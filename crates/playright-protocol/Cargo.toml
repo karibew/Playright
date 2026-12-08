@@ -2,11 +2,12 @@
 name = "playright-protocol"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 rmp-serde = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-shell-words = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

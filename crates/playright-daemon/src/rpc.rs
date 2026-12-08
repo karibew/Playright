@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 
 use crate::auth::{list_profiles, load_profile, remove_profile};
 use crate::recorder::{compile_exported_test, RecordedActionKind};
-use crate::session::{CodedAppError, DaemonState};
+use crate::session::{CodedAppError, CodedAppErrorDetails, DaemonState};
 use crate::settle::wait_for_smart_settle;
 
 pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
@@ -1144,10 +1144,10 @@ async fn dispatch_command(
                                 )
                                 .await;
                             if let Ok(c) = cap {
-                                err.snapshot_path = c.frame_path;
+                                err.details_mut().snapshot_path = c.frame_path;
                             }
                             err.code = ErrorCode::BatchStepFailed;
-                            err.failed_step_index = Some(idx);
+                            err.details_mut().failed_step_index = Some(idx);
                             err.message = format!("batch step #{idx} failed: {}", err.message);
                             return Err(err);
                         }
@@ -1874,16 +1874,17 @@ async fn dispatch_command(
                             })
                             .collect::<Vec<_>>()
                     };
-                    Err(CodedAppError {
+                    Err(CodedAppError::with_details(
                         code,
-                        message: outcome.message,
-                        failed_step_index: None,
-                        near_matches: if near.is_empty() { None } else { Some(near) },
-                        snapshot_path: None,
-                        expected: outcome.expected,
-                        actual: outcome.actual,
-                        retryable: false,
-                    })
+                        outcome.message,
+                        false,
+                        CodedAppErrorDetails {
+                            near_matches: if near.is_empty() { None } else { Some(near) },
+                            expected: outcome.expected,
+                            actual: outcome.actual,
+                            ..Default::default()
+                        },
+                    ))
                 }
             }
             .await;
@@ -1911,16 +1912,16 @@ async fn dispatch_command(
                         message: "assertion passed".to_string(),
                     })
                 } else {
-                    Err(CodedAppError {
-                        code: ErrorCode::AssertionFailed,
-                        message: outcome.message,
-                        failed_step_index: None,
-                        near_matches: None,
-                        snapshot_path: None,
-                        expected: outcome.expected,
-                        actual: outcome.actual,
-                        retryable: false,
-                    })
+                    Err(CodedAppError::with_details(
+                        ErrorCode::AssertionFailed,
+                        outcome.message,
+                        false,
+                        CodedAppErrorDetails {
+                            expected: outcome.expected,
+                            actual: outcome.actual,
+                            ..Default::default()
+                        },
+                    ))
                 }
             }
             .await;
@@ -2061,16 +2062,15 @@ async fn dispatch_command(
                         };
                         if negate {
                             if !raw_failed {
-                                Err(CodedAppError {
-                                    code: ErrorCode::VisualDiffFailed,
-                                    message: "Screenshot unexpectedly matched baseline when negated".to_string(),
-                                    failed_step_index: None,
-                                    near_matches: None,
-                                    snapshot_path: None,
-                                    expected: Some(baseline_path),
-                                    actual: None,
-                                    retryable: false,
-                                })
+                                Err(CodedAppError::with_details(
+                                    ErrorCode::VisualDiffFailed,
+                                    "Screenshot unexpectedly matched baseline when negated",
+                                    false,
+                                    CodedAppErrorDetails {
+                                        expected: Some(baseline_path),
+                                        ..Default::default()
+                                    },
+                                ))
                             } else {
                                 Ok(ResponsePayload::Ack {
                                     message: "screenshot differed from baseline as expected (negated)".to_string(),
@@ -2081,20 +2081,21 @@ async fn dispatch_command(
                             let _ = std::fs::write(&expected_out, &expected_bytes);
                             let _ = std::fs::write(&actual_out, &actual.webp_bytes);
                             let _ = std::fs::write(&diff_out, &report.diff_webp_bytes);
-                            Err(CodedAppError {
-                                code: ErrorCode::VisualDiffFailed,
-                                message: format!(
+                            Err(CodedAppError::with_details(
+                                ErrorCode::VisualDiffFailed,
+                                format!(
                                     "Screenshot mismatch: {} pixels ({:.3}%) differ from baseline",
                                     report.diff_pixels,
                                     report.diff_ratio * 100.0
                                 ),
-                                failed_step_index: None,
-                                near_matches: None,
-                                snapshot_path: Some(diff_out.to_string_lossy().to_string()),
-                                expected: Some(expected_out.to_string_lossy().to_string()),
-                                actual: Some(actual_out.to_string_lossy().to_string()),
-                                retryable: false,
-                            })
+                                false,
+                                CodedAppErrorDetails {
+                                    snapshot_path: Some(diff_out.to_string_lossy().to_string()),
+                                    expected: Some(expected_out.to_string_lossy().to_string()),
+                                    actual: Some(actual_out.to_string_lossy().to_string()),
+                                    ..Default::default()
+                                },
+                            ))
                         } else {
                             Ok(ResponsePayload::Ack {
                                 message: "screenshot matched baseline".to_string(),
@@ -2105,16 +2106,16 @@ async fn dispatch_command(
                         let _ = std::fs::create_dir_all(art_dir);
                         let _ = std::fs::write(&expected_out, &expected_bytes);
                         let _ = std::fs::write(&actual_out, &actual.webp_bytes);
-                        Err(CodedAppError {
-                            code: ErrorCode::VisualDiffFailed,
-                            message: e.to_string(),
-                            failed_step_index: None,
-                            near_matches: None,
-                            snapshot_path: None,
-                            expected: Some(expected_out.to_string_lossy().to_string()),
-                            actual: Some(actual_out.to_string_lossy().to_string()),
-                            retryable: false,
-                        })
+                        Err(CodedAppError::with_details(
+                            ErrorCode::VisualDiffFailed,
+                            e.to_string(),
+                            false,
+                            CodedAppErrorDetails {
+                                expected: Some(expected_out.to_string_lossy().to_string()),
+                                actual: Some(actual_out.to_string_lossy().to_string()),
+                                ..Default::default()
+                            },
+                        ))
                     }
                 }
             }
@@ -2377,7 +2378,8 @@ async fn dispatch_command(
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 let mut context_sids = vec![root_sid.clone()];
-                if let Some(root_arc) = { state.sessions.lock().await.get(&root_sid).cloned() } {
+                let root_arc_opt = state.sessions.lock().await.get(&root_sid).cloned();
+                if let Some(root_arc) = root_arc_opt {
                     let root_entry = root_arc.lock().await;
                     for child_sid in &root_entry.child_sessions {
                         if !context_sids.contains(child_sid) {

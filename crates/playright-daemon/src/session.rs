@@ -268,16 +268,21 @@ pub struct DaemonState {
     pub shutdown_notify: Arc<Notify>,
 }
 
-#[derive(Debug, Clone)]
-pub struct CodedAppError {
-    pub code: ErrorCode,
-    pub message: String,
+#[derive(Debug, Clone, Default)]
+pub struct CodedAppErrorDetails {
     pub failed_step_index: Option<usize>,
     pub near_matches: Option<Vec<ElementRefSummary>>,
     pub snapshot_path: Option<String>,
     pub expected: Option<String>,
     pub actual: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodedAppError {
+    pub code: ErrorCode,
+    pub message: String,
     pub retryable: bool,
+    pub details: Option<Box<CodedAppErrorDetails>>,
 }
 
 impl CodedAppError {
@@ -285,12 +290,8 @@ impl CodedAppError {
         Self {
             code: err.code(),
             message: err.to_string(),
-            failed_step_index: None,
-            near_matches: None,
-            snapshot_path: None,
-            expected: None,
-            actual: None,
             retryable: err.retryable(),
+            details: None,
         }
     }
 
@@ -298,24 +299,40 @@ impl CodedAppError {
         Self {
             code,
             message: message.into(),
-            failed_step_index: None,
-            near_matches: None,
-            snapshot_path: None,
-            expected: None,
-            actual: None,
             retryable,
+            details: None,
         }
     }
 
+    pub fn with_details(
+        code: ErrorCode,
+        message: impl Into<String>,
+        retryable: bool,
+        details: CodedAppErrorDetails,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable,
+            details: Some(Box::new(details)),
+        }
+    }
+
+    pub fn details_mut(&mut self) -> &mut CodedAppErrorDetails {
+        self.details
+            .get_or_insert_with(|| Box::new(CodedAppErrorDetails::default()))
+    }
+
     pub fn into_rpc(self) -> RpcError {
+        let details = self.details.map(|d| *d).unwrap_or_default();
         RpcError {
             code: self.code,
             message: self.message,
-            failed_step_index: self.failed_step_index,
-            near_matches: self.near_matches,
-            snapshot_path: self.snapshot_path,
-            expected: self.expected,
-            actual: self.actual,
+            failed_step_index: details.failed_step_index,
+            near_matches: details.near_matches,
+            snapshot_path: details.snapshot_path,
+            expected: details.expected,
+            actual: details.actual,
             retryable: self.retryable,
         }
     }
@@ -1239,20 +1256,20 @@ impl DaemonState {
                 } else {
                     ErrorCode::ElementNotFound
                 };
-                Err(CodedAppError {
+                Err(CodedAppError::with_details(
                     code,
-                    message: format!("target '{target}' not found on page"),
-                    failed_step_index: None,
-                    near_matches: if near_matches.is_empty() {
-                        None
-                    } else {
-                        Some(near_matches)
+                    format!("target '{target}' not found on page"),
+                    true,
+                    CodedAppErrorDetails {
+                        near_matches: if near_matches.is_empty() {
+                            None
+                        } else {
+                            Some(near_matches)
+                        },
+                        snapshot_path: entry.last_frame_path.clone(),
+                        ..Default::default()
                     },
-                    snapshot_path: entry.last_frame_path.clone(),
-                    expected: None,
-                    actual: None,
-                    retryable: true,
-                })
+                ))
             }
             ActionPointResult::NotVisible => Err(CodedAppError::simple(
                 ErrorCode::ElementNotVisible,
@@ -2297,19 +2314,19 @@ fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedT
             ))
         })?;
         let Some(rt) = entry.ref_map.get(&ref_id) else {
-            return Err(Box::new(CodedAppError {
-                code: ErrorCode::StaleRef,
-                message: format!("unknown ref '{target}' (run `playright snap` to refresh refs)"),
-                failed_step_index: None,
-                near_matches: {
-                    let m = compute_near_matches(&entry.last_elements, target);
-                    if m.is_empty() { None } else { Some(m) }
+            return Err(Box::new(CodedAppError::with_details(
+                ErrorCode::StaleRef,
+                format!("unknown ref '{target}' (run `playright snap` to refresh refs)"),
+                true,
+                CodedAppErrorDetails {
+                    near_matches: {
+                        let m = compute_near_matches(&entry.last_elements, target);
+                        if m.is_empty() { None } else { Some(m) }
+                    },
+                    snapshot_path: entry.last_frame_path.clone(),
+                    ..Default::default()
                 },
-                snapshot_path: entry.last_frame_path.clone(),
-                expected: None,
-                actual: None,
-                retryable: true,
-            }));
+            )));
         };
         let role_name = if !rt.name.is_empty() {
             Some((rt.role.clone(), rt.name.clone()))
