@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use image::codecs::webp::WebPEncoder;
 use image::{ImageEncoder, ImageFormat, Rgba, RgbaImage};
-use playright_engine::InteractiveElementRaw;
+use playright_engine::{CapturedFrame, InteractiveElementRaw};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -15,6 +15,12 @@ pub enum VisionError {
         expected_h: u32,
         actual_w: u32,
         actual_h: u32,
+    },
+    #[error("invalid RGBA frame buffer dimensions {width}x{height} ({len} bytes)")]
+    InvalidRawBuffer {
+        width: u32,
+        height: u32,
+        len: usize,
     },
 }
 
@@ -80,29 +86,85 @@ pub fn annotate_and_encode_webp(
     elements: &[InteractiveElementRaw],
     draw_som: bool,
 ) -> Result<AnnotatedFrame, VisionError> {
-    let mut img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
     let (width, height) = img.dimensions();
+    annotate_rgba_and_encode_webp(img, width, height, elements, draw_som)
+}
+
+/// Zero-decode entrypoint for raw `RGBA8` shared-memory frames and PNG captures alike,
+/// scaling CSS element boxes automatically onto Retina pixel dimensions.
+pub fn annotate_and_encode_webp_frame(
+    frame: &CapturedFrame,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<AnnotatedFrame, VisionError> {
+    let (img, css_w, css_h) = decode_captured_frame(frame)?;
+    annotate_rgba_and_encode_webp(img, css_w, css_h, elements, draw_som)
+}
+
+fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32), VisionError> {
+    match frame {
+        CapturedFrame::Png {
+            bytes,
+            css_width,
+            css_height,
+            ..
+        } => {
+            let img = image::load_from_memory_with_format(bytes, ImageFormat::Png)?.to_rgba8();
+            Ok((img, *css_width, *css_height))
+        }
+        CapturedFrame::Rgba8 {
+            pixels,
+            width,
+            height,
+            css_width,
+            css_height,
+        } => {
+            let len = pixels.len();
+            let img = RgbaImage::from_raw(*width, *height, pixels.clone()).ok_or(
+                VisionError::InvalidRawBuffer {
+                    width: *width,
+                    height: *height,
+                    len,
+                },
+            )?;
+            Ok((img, *css_width, *css_height))
+        }
+    }
+}
+
+fn annotate_rgba_and_encode_webp(
+    mut img: RgbaImage,
+    css_width: u32,
+    css_height: u32,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<AnnotatedFrame, VisionError> {
+    let (width, height) = img.dimensions();
+    let scale_x = width as f64 / css_width.max(1) as f64;
+    let scale_y = height as f64 / css_height.max(1) as f64;
 
     if draw_som {
         let mut placed_badges: Vec<Rect> = Vec::with_capacity(elements.len());
+        let badge_scale = ((2.0 * scale_x).round() as i32).max(2);
+        let digit_w = 5 * badge_scale;
+        let digit_h = 7 * badge_scale;
+        let gap = (2.0 * scale_x).round().max(2.0) as i32;
+        let pad_x = (5.0 * scale_x).round().max(4.0) as i32;
+        let pad_y = (3.0 * scale_y).round().max(3.0) as i32;
+
         for (idx, elem) in elements.iter().enumerate() {
             let ref_num = idx + 1;
             let color = role_color(&elem.role);
 
-            let ex = elem.x.round() as i32;
-            let ey = elem.y.round() as i32;
-            let ew = (elem.width.round() as i32).max(2);
-            let eh = (elem.height.round() as i32).max(2);
+            let ex = (elem.x * scale_x).round() as i32;
+            let ey = (elem.y * scale_y).round() as i32;
+            let ew = ((elem.width * scale_x).round() as i32).max(2);
+            let eh = ((elem.height * scale_y).round() as i32).max(2);
 
             draw_rect_outline(&mut img, ex, ey, ew, eh, blend_alpha(color, 180));
 
             let label = ref_num.to_string();
-            let scale = 2i32;
-            let digit_w = 5 * scale;
-            let digit_h = 7 * scale;
-            let gap = 2i32;
-            let pad_x = 5i32;
-            let pad_y = 3i32;
             let text_w = (label.len() as i32) * digit_w + ((label.len() as i32 - 1).max(0)) * gap;
             let badge_w = text_w + pad_x * 2 + 2; // +2 for 1px outline
             let badge_h = digit_h + pad_y * 2 + 2;
@@ -118,7 +180,7 @@ pub fn annotate_and_encode_webp(
                 height as i32,
                 &placed_badges,
             );
-            draw_pill_badge(&mut img, badge_rect, &label, color, scale, pad_x, pad_y, gap);
+            draw_pill_badge(&mut img, badge_rect, &label, color, badge_scale, pad_x, pad_y, gap);
             placed_badges.push(badge_rect);
         }
     }
@@ -302,13 +364,35 @@ pub fn prepare_screenshot_webp(
     crop: Option<CropRect>,
     masks: &[CropRect],
 ) -> Result<AnnotatedFrame, VisionError> {
-    let mut img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    prepare_rgba_screenshot_webp(img, 1.0, 1.0, crop, masks)
+}
+
+/// Zero-decode crop/mask/WebP encode from `CapturedFrame` using CSS-pixel rects.
+pub fn prepare_screenshot_webp_frame(
+    frame: &CapturedFrame,
+    crop: Option<CropRect>,
+    masks: &[CropRect],
+) -> Result<AnnotatedFrame, VisionError> {
+    let (img, css_w, css_h) = decode_captured_frame(frame)?;
+    let scale_x = img.width() as f64 / css_w.max(1) as f64;
+    let scale_y = img.height() as f64 / css_h.max(1) as f64;
+    prepare_rgba_screenshot_webp(img, scale_x, scale_y, crop, masks)
+}
+
+fn prepare_rgba_screenshot_webp(
+    mut img: RgbaImage,
+    scale_x: f64,
+    scale_y: f64,
+    crop: Option<CropRect>,
+    masks: &[CropRect],
+) -> Result<AnnotatedFrame, VisionError> {
     let magenta = Rgba([255, 0, 255, 255]);
     for m in masks {
-        let x0 = (m.x.floor() as i32).max(0) as u32;
-        let y0 = (m.y.floor() as i32).max(0) as u32;
-        let x1 = ((m.x + m.width).ceil() as i32).max(0) as u32;
-        let y1 = ((m.y + m.height).ceil() as i32).max(0) as u32;
+        let x0 = ((m.x * scale_x).floor() as i32).max(0) as u32;
+        let y0 = ((m.y * scale_y).floor() as i32).max(0) as u32;
+        let x1 = (((m.x + m.width) * scale_x).ceil() as i32).max(0) as u32;
+        let y1 = (((m.y + m.height) * scale_y).ceil() as i32).max(0) as u32;
         for py in y0..y1.min(img.height()) {
             for px in x0..x1.min(img.width()) {
                 img.put_pixel(px, py, magenta);
@@ -317,15 +401,22 @@ pub fn prepare_screenshot_webp(
     }
 
     let final_img = if let Some(c) = crop {
-        let x = (c.x.floor() as i32).max(0) as u32;
-        let y = (c.y.floor() as i32).max(0) as u32;
-        let w = (c.width.ceil() as u32)
+        let x = ((c.x * scale_x).floor() as i32).max(0) as u32;
+        let y = ((c.y * scale_y).floor() as i32).max(0) as u32;
+        let w = ((c.width * scale_x).ceil() as u32)
             .max(1)
             .min(img.width().saturating_sub(x).max(1));
-        let h = (c.height.ceil() as u32)
+        let h = ((c.height * scale_y).ceil() as u32)
             .max(1)
             .min(img.height().saturating_sub(y).max(1));
-        image::imageops::crop_imm(&img, x.min(img.width().saturating_sub(1)), y.min(img.height().saturating_sub(1)), w, h).to_image()
+        image::imageops::crop_imm(
+            &img,
+            x.min(img.width().saturating_sub(1)),
+            y.min(img.height().saturating_sub(1)),
+            w,
+            h,
+        )
+        .to_image()
     } else {
         img
     };
@@ -337,6 +428,25 @@ pub fn prepare_screenshot_webp(
         width,
         height,
     })
+}
+
+/// Cross-engine visual diff that normalizes `actual` onto `expected` dimensions if needed.
+pub fn diff_webp_images_normalized(
+    expected_webp: &[u8],
+    actual_webp: &[u8],
+    threshold: f64,
+) -> Result<VisualDiffReport, VisionError> {
+    let expected = image::load_from_memory_with_format(expected_webp, ImageFormat::WebP)?.to_rgba8();
+    let mut actual = image::load_from_memory_with_format(actual_webp, ImageFormat::WebP)?.to_rgba8();
+    if expected.dimensions() != actual.dimensions() {
+        actual = image::imageops::resize(
+            &actual,
+            expected.width(),
+            expected.height(),
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    diff_rgba_images(&expected, &actual, threshold, true)
 }
 
 /// Perceptual YIQ color difference between two WebP frames with optional 3x3 anti-aliasing suppression.
@@ -356,6 +466,16 @@ pub fn diff_webp_images_with_aa(
             actual_h: actual.height(),
         });
     }
+
+    diff_rgba_images(&expected, &actual, threshold, ignore_antialiasing)
+}
+
+fn diff_rgba_images(
+    expected: &RgbaImage,
+    actual: &RgbaImage,
+    threshold: f64,
+    ignore_antialiasing: bool,
+) -> Result<VisualDiffReport, VisionError> {
 
     let (w, h) = expected.dimensions();
     let mut diff_img = actual.clone();
@@ -576,5 +696,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!((masked.width, masked.height), (40, 40));
+    }
+
+    #[test]
+    fn retina_rgba8_zero_decode_som_encodes_cleanly() {
+        let pixels = vec![30u8; 640 * 400 * 4];
+        let frame = CapturedFrame::Rgba8 {
+            pixels,
+            width: 640,
+            height: 400,
+            css_width: 320,
+            css_height: 200,
+        };
+        let elems = vec![InteractiveElementRaw {
+            role: "button".into(),
+            name: "Retina".into(),
+            value: None,
+            placeholder: None,
+            disabled: false,
+            checked: None,
+            x: 40.0,
+            y: 30.0,
+            width: 100.0,
+            height: 36.0,
+            fallback_css: "button".into(),
+            backend_node_id: None,
+        }];
+        let out = annotate_and_encode_webp_frame(&frame, &elems, true).unwrap();
+        assert_eq!((out.width, out.height), (640, 400));
+        assert!(!out.webp_bytes.is_empty());
     }
 }

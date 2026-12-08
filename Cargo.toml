@@ -7,6 +7,7 @@ members = [
     "crates/playright-vision",
     "crates/playright-daemon",
     "crates/playright-cli",
+    "crates/playright-webkit",
 ]
 
 [workspace.package]
@@ -38,3 +39,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.playright-vision]
+opt-level = 3

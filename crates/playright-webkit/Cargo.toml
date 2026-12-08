@@ -1,0 +1,16 @@
+[package]
+name = "playright-webkit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+globset = { workspace = true }
+libc = { workspace = true }
+playright-engine = { path = "../playright-engine" }
+playright-protocol = { path = "../playright-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

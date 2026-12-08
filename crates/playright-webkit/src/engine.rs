@@ -1,0 +1,1117 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use playright_engine::dom_js::{
+    build_extract_interactive_js, build_resolve_selector_js, CAPTURE_PAGE_STATE_JS,
+    CHECK_ACTIONABILITY_FN_JS, EXTRACT_OVERLAY_JS,
+};
+use playright_engine::locator_js::{
+    build_assert_locator_js, build_assert_page_js, build_bounding_boxes_js,
+    build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
+};
+use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes};
+use playright_engine::{
+    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
+    ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
+    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
+    LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+};
+use playright_protocol::{
+    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, ViewportConfig,
+};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Mutex};
+
+use crate::resolve_webkit_helper_binary;
+use crate::shm::ShmRingReader;
+use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
+
+pub struct WebKitEngine {
+    transport: Arc<WebKitTransport>,
+    shm_reader: Arc<Mutex<ShmRingReader>>,
+    baseline_xpc_pids: HashSet<u32>,
+}
+
+impl WebKitEngine {
+    pub async fn launch(runtime_dir: &std::path::Path) -> Result<Arc<Self>, EngineError> {
+        let binary = resolve_webkit_helper_binary()?;
+        let baseline_xpc_pids = snapshot_webkit_xpc_pids();
+        let transport = WebKitTransport::spawn(&binary, runtime_dir).await?;
+        Ok(Arc::new(Self {
+            transport,
+            shm_reader: Arc::new(Mutex::new(ShmRingReader::new())),
+            baseline_xpc_pids,
+        }))
+    }
+}
+
+#[async_trait]
+impl BrowserEngine for WebKitEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::WebKit
+    }
+
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            supports_backend_node_id: false,
+            supports_freeze_lifecycle: true,
+            supports_network_body: true,
+            supports_network_interception: true,
+        }
+    }
+
+    async fn health_check(&self) -> Result<EngineHealth, EngineError> {
+        let alive = self.transport.is_alive();
+        let pid = Some(self.transport.pid());
+        let tree_rss_bytes = if alive {
+            webkit_footprint_bytes(self.transport.pid(), &self.baseline_xpc_pids)
+        } else {
+            0
+        };
+        Ok(EngineHealth {
+            alive,
+            pid,
+            tree_rss_bytes,
+            prewarmed_count: 0,
+        })
+    }
+
+    async fn claim_context(
+        &self,
+        opts: ContextOptions,
+    ) -> Result<Box<dyn EngineContext>, EngineError> {
+        let res = self
+            .transport
+            .call(
+                "create_context",
+                json!({
+                    "width": opts.viewport.width,
+                    "height": opts.viewport.height,
+                    "device_scale_factor": opts.viewport.device_scale_factor,
+                    "extra_headers": opts.extra_headers,
+                }),
+            )
+            .await?;
+
+        let ctx_id = res["context_id"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing WebKit context_id".into()))?
+            .to_string();
+        let page_id = res["page_id"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing WebKit page_id".into()))?
+            .to_string();
+
+        let (events_tx, _) = broadcast::channel(256);
+        let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        self.transport
+            .register_page(
+                &page_id,
+                PageEventDispatch {
+                    events_tx: events_tx.clone(),
+                    routes: Arc::clone(&route_sink),
+                },
+            )
+            .await;
+
+        Ok(Box::new(WebKitContext {
+            context_id: ctx_id,
+            page_id,
+            viewport: Arc::new(Mutex::new(opts.viewport)),
+            transport: Arc::clone(&self.transport),
+            shm_reader: Arc::clone(&self.shm_reader),
+            events_tx,
+            route_sink,
+        }))
+    }
+
+    async fn shutdown(&self) -> Result<(), EngineError> {
+        self.transport.shutdown().await;
+        Ok(())
+    }
+}
+
+pub struct WebKitContext {
+    context_id: String,
+    page_id: String,
+    viewport: Arc<Mutex<ViewportConfig>>,
+    transport: Arc<WebKitTransport>,
+    shm_reader: Arc<Mutex<ShmRingReader>>,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    route_sink: Arc<Mutex<PageRouteSink>>,
+}
+
+#[async_trait]
+impl EngineContext for WebKitContext {
+    fn context_id(&self) -> &str {
+        &self.context_id
+    }
+
+    async fn primary_page(&self) -> Result<Box<dyn EnginePage>, EngineError> {
+        Ok(Box::new(WebKitPage {
+            page_id: self.page_id.clone(),
+            viewport: Arc::clone(&self.viewport),
+            transport: Arc::clone(&self.transport),
+            shm_reader: Arc::clone(&self.shm_reader),
+            events_tx: self.events_tx.clone(),
+            route_sink: Arc::clone(&self.route_sink),
+        }))
+    }
+
+    async fn set_cookies(&self, cookies: Vec<CookieRecord>) -> Result<(), EngineError> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        self.transport
+            .call(
+                "set_cookies",
+                json!({
+                    "context_id": self.context_id,
+                    "cookies": cookies,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_cookies(&self) -> Result<Vec<CookieRecord>, EngineError> {
+        let res = self
+            .transport
+            .call(
+                "get_cookies",
+                json!({
+                    "context_id": self.context_id,
+                }),
+            )
+            .await?;
+        let cookies = serde_json::from_value(res["cookies"].clone()).unwrap_or_default();
+        Ok(cookies)
+    }
+
+    async fn add_init_script(&self, script: &str) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "add_init_script",
+                json!({
+                    "context_id": self.context_id,
+                    "script": script,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "set_extra_headers",
+                json!({
+                    "context_id": self.context_id,
+                    "headers": headers,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn dispose(&self) -> Result<(), EngineError> {
+        self.transport.unregister_page(&self.page_id).await;
+        let _ = self
+            .transport
+            .call(
+                "dispose_context",
+                json!({ "context_id": self.context_id }),
+            )
+            .await;
+        Ok(())
+    }
+}
+
+pub struct WebKitPage {
+    page_id: String,
+    viewport: Arc<Mutex<ViewportConfig>>,
+    transport: Arc<WebKitTransport>,
+    shm_reader: Arc<Mutex<ShmRingReader>>,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    route_sink: Arc<Mutex<PageRouteSink>>,
+}
+
+impl WebKitPage {
+    async fn eval_in_world(
+        &self,
+        world: &str,
+        script: &str,
+        await_promise: bool,
+    ) -> Result<Value, EngineError> {
+        let res = self
+            .transport
+            .call(
+                "eval",
+                json!({
+                    "page_id": self.page_id,
+                    "script": script,
+                    "await_promise": await_promise,
+                    "world": world,
+                }),
+            )
+            .await?;
+        let raw_json = res["value_json"].as_str().unwrap_or("null");
+        let parsed: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
+        Ok(parsed)
+    }
+}
+
+#[async_trait]
+impl EnginePage for WebKitPage {
+    fn page_id(&self) -> &str {
+        &self.page_id
+    }
+
+    async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        let res = self
+            .transport
+            .call(
+                "navigate",
+                json!({
+                    "page_id": self.page_id,
+                    "url": url,
+                    "timeout_ms": timeout_ms,
+                }),
+            )
+            .await
+            .map_err(|e| {
+                if e.code() == ErrorCode::NavigationTimeout {
+                    e
+                } else {
+                    EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
+                }
+            })?;
+        Ok(NavigationOutcome {
+            final_url: res["final_url"].as_str().unwrap_or(url).to_string(),
+            title: res["title"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "go_back",
+                json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "go_forward",
+                json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "reload",
+                json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError> {
+        *self.viewport.lock().await = viewport.clone();
+        self.transport
+            .call(
+                "set_viewport",
+                json!({
+                    "page_id": self.page_id,
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "device_scale_factor": viewport.device_scale_factor,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError> {
+        let state_str = match state {
+            LifecycleState::Active => "active",
+            LifecycleState::Frozen => "frozen",
+        };
+        let _ = self
+            .transport
+            .call(
+                "set_lifecycle_state",
+                json!({ "page_id": self.page_id, "state": state_str }),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn current_url(&self) -> Result<String, EngineError> {
+        let res = self
+            .transport
+            .call("current_url_title", json!({ "page_id": self.page_id }))
+            .await?;
+        Ok(res["url"].as_str().unwrap_or("about:blank").to_string())
+    }
+
+    async fn current_title(&self) -> Result<String, EngineError> {
+        let res = self
+            .transport
+            .call("current_url_title", json!({ "page_id": self.page_id }))
+            .await?;
+        Ok(res["title"].as_str().unwrap_or("").to_string())
+    }
+
+    async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
+        let world = if script.contains("__pr_loc_target") || script.contains("__pr_last_mutation") {
+            "playright"
+        } else {
+            "page"
+        };
+        self.eval_in_world(world, script, await_promise).await
+    }
+
+    async fn extract_interactive(
+        &self,
+        full_page: bool,
+        max_badges: usize,
+    ) -> Result<Vec<InteractiveElementRaw>, EngineError> {
+        let js = build_extract_interactive_js(full_page, max_badges);
+        let val = self.eval_in_world("playright", &js, false).await?;
+        let items: Vec<InteractiveElementRaw> = serde_json::from_value(val).unwrap_or_default();
+        Ok(items)
+    }
+
+    async fn check_actionability(
+        &self,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        role_name: Option<(&str, &str)>,
+        text_query: Option<&str>,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<ActionPointResult, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let resolve_js = build_resolve_selector_js(fallback_css, role_name, text_query);
+        let combined_js = format!(
+            r#"(async () => {{
+  const el = ({resolve_js});
+  if (!el) return {{ status: 'not_found' }};
+  window.__pr_loc_target = el;
+  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force});
+}})()"#
+        );
+
+        let mut last = ActionPointResult::NotFound;
+        loop {
+            if let Ok(val) = self.eval_in_world("playright", &combined_js, true).await {
+                if let Ok(res) = serde_json::from_value::<ActionPointResult>(val) {
+                    if matches!(res, ActionPointResult::Ready { .. }) {
+                        return Ok(res);
+                    }
+                    last = res;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(last);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "mouse_move",
+                json!({ "page_id": self.page_id, "x": x, "y": y }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mouse_click(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+    ) -> Result<(), EngineError> {
+        let btn = match button {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        };
+        self.transport
+            .call(
+                "mouse_click",
+                json!({
+                    "page_id": self.page_id,
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "click_count": click_count,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn fill_target(
+        &self,
+        x: f64,
+        y: f64,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+    ) -> Result<(), EngineError> {
+        self.mouse_click(x, y, MouseButton::Left, 1).await?;
+
+        let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        if clear {
+            let prep_js = format!(
+                r#"(() => {{
+  const css = {css_json};
+  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target || document.activeElement;
+  if (!el) return false;
+  window.__pr_loc_target = el;
+  el.focus();
+  if (typeof el.select === 'function') el.select();
+  else if (el.isContentEditable) {{
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    const s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  }}
+  return true;
+}})()"#
+            );
+            let _ = self.eval_in_world("playright", &prep_js, false).await;
+            if value.is_empty() {
+                self.key_press("Backspace").await?;
+            }
+        }
+
+        if !value.is_empty() {
+            self.transport
+                .call(
+                    "insert_text",
+                    json!({ "page_id": self.page_id, "text": value }),
+                )
+                .await?;
+        }
+
+        let val_json = serde_json::to_string(value).unwrap_or("\"\"".into());
+        let settle_val_js = format!(
+            r#"(() => {{
+  const css = {css_json};
+  const expected = {val_json};
+  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target || document.activeElement;
+  if (!el) return;
+  if ('value' in el && el.value !== expected && !el.isContentEditable) {{
+    const proto = el.tagName === 'TEXTAREA'
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(el, expected);
+    else el.value = expected;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  }}
+  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+}})()"#
+        );
+        let _ = self.eval_in_world("playright", &settle_val_js, false).await;
+        Ok(())
+    }
+
+    async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError> {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            if ch.is_ascii() {
+                self.key_press(&s).await?;
+            } else {
+                self.transport
+                    .call("insert_text", json!({ "page_id": self.page_id, "text": s }))
+                    .await?;
+            }
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "key_press",
+                json!({ "page_id": self.page_id, "key_chord": key_chord }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn select_option(
+        &self,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value_or_label: &str,
+    ) -> Result<(), EngineError> {
+        let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let val_json = serde_json::to_string(value_or_label).unwrap_or("\"\"".into());
+        let js = format!(
+            r#"(() => {{
+  const css = {css_json};
+  const target = {val_json};
+  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  if (!el) return 'not_found';
+  const opts = Array.from(el.options || []);
+  const match = opts.find(o => o.value === target) || opts.find(o => o.text.trim() === target);
+  if (!match) return 'opt_not_found';
+  el.value = match.value;
+  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  return 'ok';
+}})()"#
+        );
+        let res = self.eval_in_world("playright", &js, false).await?;
+        match res.as_str() {
+            Some("ok") => Ok(()),
+            Some("opt_not_found") => Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                format!("option '{value_or_label}' not found in select"),
+                false,
+            )),
+            _ => Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "select element not found",
+                false,
+            )),
+        }
+    }
+
+    async fn set_checked(
+        &self,
+        x: f64,
+        y: f64,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        checked: bool,
+    ) -> Result<(), EngineError> {
+        let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let js = format!(
+            r#"(() => {{
+  const css = {css_json};
+  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  if (!el) return null;
+  if (typeof el.checked === 'boolean') return el.checked;
+  return el.getAttribute('aria-checked') === 'true';
+}})()"#
+        );
+        let cur = self.eval_in_world("playright", &js, false).await?;
+        if cur.is_null() {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "checkbox/switch element not found",
+                false,
+            ));
+        }
+        if cur.as_bool().unwrap_or(false) != checked {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_input_files(
+        &self,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        files: Vec<PathBuf>,
+    ) -> Result<(), EngineError> {
+        let paths: Vec<String> = files
+            .into_iter()
+            .map(|p| {
+                std::fs::canonicalize(&p)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+
+        let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let rect_js = format!(
+            r#"(() => {{
+  const css = {css_json};
+  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  if (!el) return null;
+  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+  const r = el.getBoundingClientRect();
+  window.__pr_wk_upload_el = el;
+  return {{ x: r.left + r.width * 0.5, y: r.top + r.height * 0.5, w: r.width, h: r.height }};
+}})()"#
+        );
+        let box_val = self.eval_in_world("playright", &rect_js, false).await?;
+        if box_val.is_null() {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "file input element not found",
+                false,
+            ));
+        }
+
+        self.transport
+            .call(
+                "prepare_file_upload",
+                json!({ "page_id": self.page_id, "files": paths }),
+            )
+            .await?;
+
+        let w = box_val["w"].as_f64().unwrap_or(0.0);
+        let h = box_val["h"].as_f64().unwrap_or(0.0);
+        if w >= 1.0 && h >= 1.0 {
+            let cx = box_val["x"].as_f64().unwrap_or(0.0);
+            let cy = box_val["y"].as_f64().unwrap_or(0.0);
+            self.mouse_click(cx, cy, MouseButton::Left, 1).await?;
+        } else {
+            let _ = self
+                .eval_in_world("playright", "window.__pr_wk_upload_el?.click?.()", false)
+                .await;
+        }
+
+        // Wait briefly for WebKit's open panel handler + change event to apply FileList
+        for _ in 0..10 {
+            let len_val = self
+                .eval_in_world(
+                    "playright",
+                    "window.__pr_wk_upload_el?.files?.length ?? 0",
+                    false,
+                )
+                .await
+                .unwrap_or(Value::from(0));
+            if len_val.as_u64().unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
+        let info = self
+            .transport
+            .call(
+                "capture_rgba",
+                json!({ "page_id": self.page_id, "full_page": opts.full_page }),
+            )
+            .await?;
+        let shm_name = info["shm_name"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?;
+        let width = info["width"].as_u64().unwrap_or(1) as u32;
+        let height = info["height"].as_u64().unwrap_or(1) as u32;
+        let stride = info["stride"].as_u64().unwrap_or((width * 4) as u64) as usize;
+        let css_width = info["css_width"].as_u64().unwrap_or(width as u64) as u32;
+        let css_height = info["css_height"].as_u64().unwrap_or(height as u64) as u32;
+        let byte_len = (height as usize) * stride;
+
+        let pixels = {
+            let mut reader = self.shm_reader.lock().await;
+            reader.read_rgba(shm_name, byte_len)?
+        };
+        Ok(CapturedFrame::Rgba8 {
+            pixels,
+            width,
+            height,
+            css_width,
+            css_height,
+        })
+    }
+
+    async fn capture_page_state(
+        &self,
+    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
+    {
+        let val = self.eval_in_world("page", CAPTURE_PAGE_STATE_JS, false).await?;
+        let origin = val["origin"].as_str().unwrap_or_default().to_string();
+        let local_storage: BTreeMap<String, String> =
+            serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
+        let session_storage: BTreeMap<String, String> =
+            serde_json::from_value(val["session_storage"].clone()).unwrap_or_default();
+
+        let mut origins = Vec::new();
+        if !origin.is_empty()
+            && origin != "null"
+            && (!local_storage.is_empty() || !session_storage.is_empty())
+        {
+            origins.push(OriginStorageSnapshot {
+                origin,
+                local_storage,
+                session_storage,
+            });
+        }
+
+        let scroll = ScrollSnapshot {
+            window_x: val["window_x"].as_f64().unwrap_or(0.0),
+            window_y: val["window_y"].as_f64().unwrap_or(0.0),
+        };
+        let drafts: Vec<FormFieldDraft> =
+            serde_json::from_value(val["form_drafts"].clone()).unwrap_or_default();
+        let dirty_warn = val["dirty_live_state_warning"].as_bool().unwrap_or(false);
+        Ok((origins, scroll, drafts, dirty_warn))
+    }
+
+    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
+        let val = self
+            .eval_in_world("playright", EXTRACT_OVERLAY_JS, false)
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let framework = val["framework"].as_str().unwrap_or("unknown").to_string();
+        let message = val["message"].as_str().unwrap_or_default().to_string();
+        if message.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((framework, message)))
+        }
+    }
+
+    async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
+        let js = format!(
+            "new Promise(resolve => {{ let n = {count}; const tick = () => {{ if (--n <= 0) resolve(true); else requestAnimationFrame(tick); }}; requestAnimationFrame(tick); }})"
+        );
+        let _ = self.eval_in_world("playright", &js, true).await?;
+        Ok(())
+    }
+
+    async fn settle_probe(
+        &self,
+        ignore_patterns: &[String],
+    ) -> Result<SettleStateSnapshot, EngineError> {
+        let mut builder = GlobSetBuilder::new();
+        for pat in ignore_patterns {
+            if let Ok(g) = Glob::new(pat) {
+                builder.add(g);
+            }
+        }
+        let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
+
+        let res = self
+            .transport
+            .call("settle_probe", json!({ "page_id": self.page_id }))
+            .await
+            .unwrap_or_else(|_| json!({ "pending": [], "timing_json": "{\"last\":0,\"now\":1000}" }));
+
+        let pending_descriptions: Vec<String> = res["pending"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|desc| {
+                        let url_part = desc.split_once(' ').map(|x| x.1).unwrap_or(desc);
+                        !globset.is_match(url_part)
+                    })
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let timing: Value = res["timing_json"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
+
+        Ok(SettleStateSnapshot {
+            tracked_in_flight: pending_descriptions.len(),
+            last_dom_mutation_ms: timing["last"].as_f64().unwrap_or(0.0),
+            now_ms: timing["now"].as_f64().unwrap_or(1000.0),
+            pending_descriptions,
+        })
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn apply_emulation(
+        &self,
+        color_scheme: Option<&str>,
+        locale: Option<&str>,
+        timezone_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let _ = self
+            .transport
+            .call(
+                "apply_emulation",
+                json!({
+                    "page_id": self.page_id,
+                    "color_scheme": color_scheme,
+                    "locale": locale,
+                    "timezone_id": timezone_id,
+                }),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn resolve_strict_locator_for_action(
+        &self,
+        chain: &LocatorChain,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<ActionPointResult, EngineError> {
+        let script = build_resolve_strict_locator_js(chain, force, timeout_ms);
+        let val = self.eval_in_world("playright", &script, true).await?;
+        let status = val["status"].as_str().unwrap_or("not_found");
+        match status {
+            "ready" => Ok(ActionPointResult::Ready {
+                x: val["x"].as_f64().unwrap_or(0.0),
+                y: val["y"].as_f64().unwrap_or(0.0),
+                backend_node_id: None,
+            }),
+            "strict_violation" => {
+                let count = val["count"].as_u64().unwrap_or(2);
+                let previews = val["previews"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                Err(EngineError::coded(
+                    ErrorCode::StrictModeViolation,
+                    format!("strict mode violation: locator matched {count} elements ({previews})"),
+                    false,
+                ))
+            }
+            "not_visible" => Ok(ActionPointResult::NotVisible),
+            "disabled" => Ok(ActionPointResult::Disabled),
+            "obscured" => Ok(ActionPointResult::Obscured {
+                blocker: val["blocker"].as_str().unwrap_or("unknown").to_string(),
+            }),
+            _ => Ok(ActionPointResult::NotFound),
+        }
+    }
+
+    async fn query_locator(
+        &self,
+        chain: Option<&LocatorChain>,
+        query: &LocatorQueryKind,
+        timeout_ms: u64,
+    ) -> Result<Value, EngineError> {
+        let script = build_query_locator_js(chain, query, timeout_ms);
+        let val = self.eval_in_world("playright", &script, true).await?;
+        if matches!(
+            query,
+            LocatorQueryKind::PageUrl
+                | LocatorQueryKind::PageTitle
+                | LocatorQueryKind::PageContent
+                | LocatorQueryKind::Count
+        ) {
+            return Ok(val);
+        }
+        if val["strict_violation"].as_bool().unwrap_or(false) {
+            let count = val["count"].as_u64().unwrap_or(2);
+            let previews = val["previews"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            return Err(EngineError::coded(
+                ErrorCode::StrictModeViolation,
+                format!("strict mode violation: locator matched {count} elements ({previews})"),
+                false,
+            ));
+        }
+        if val["not_found"].as_bool().unwrap_or(false) {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "locator matched 0 elements".to_string(),
+                true,
+            ));
+        }
+        Ok(val["value"].clone())
+    }
+
+    async fn eval_locator_assertion(
+        &self,
+        chain: &LocatorChain,
+        assertion: &LocatorAssertionKind,
+        negate: bool,
+        timeout_ms: u64,
+    ) -> Result<AssertionOutcome, EngineError> {
+        let script = build_assert_locator_js(chain, assertion, negate, timeout_ms);
+        let val = self.eval_in_world("playright", &script, true).await?;
+        Ok(AssertionOutcome {
+            passed: val["passed"].as_bool().unwrap_or(false),
+            strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
+            message: val["message"]
+                .as_str()
+                .unwrap_or("assertion failed")
+                .to_string(),
+            expected: val["expected"].as_str().map(ToString::to_string),
+            actual: val["actual"].as_str().map(ToString::to_string),
+        })
+    }
+
+    async fn eval_page_assertion(
+        &self,
+        assertion: &PageAssertionKind,
+        negate: bool,
+        timeout_ms: u64,
+    ) -> Result<AssertionOutcome, EngineError> {
+        let script = build_assert_page_js(assertion, negate, timeout_ms);
+        let val = self.eval_in_world("playright", &script, true).await?;
+        Ok(AssertionOutcome {
+            passed: val["passed"].as_bool().unwrap_or(false),
+            strict_violation: false,
+            message: val["message"]
+                .as_str()
+                .unwrap_or("assertion failed")
+                .to_string(),
+            expected: val["expected"].as_str().map(ToString::to_string),
+            actual: val["actual"].as_str().map(ToString::to_string),
+        })
+    }
+
+    async fn locator_bounding_boxes(
+        &self,
+        chains: &[LocatorChain],
+    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
+        if chains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let script = build_bounding_boxes_js(chains);
+        let val = self.eval_in_world("playright", &script, false).await?;
+        let boxes: Vec<Option<ElementBoundingBox>> =
+            serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
+        Ok(boxes)
+    }
+
+    async fn extract_resilient_ts_locator(
+        &self,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
+        let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let js = format!(
+            r#"(() => {{
+  const css = {css_json};
+  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  if (!el) return null;
+  return ({EXTRACT_RESILIENT_SELECTOR_FN_JS}).call(el, css);
+}})()"#
+        );
+        let val = self.eval_in_world("playright", &js, false).await?;
+        Ok(val.as_str().map(ToString::to_string).or_else(|| {
+            fallback_css.map(|c| {
+                format!(
+                    "page.locator({})",
+                    serde_json::to_string(c).unwrap_or_default()
+                )
+            })
+        }))
+    }
+
+    async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "set_fetch_patterns",
+                json!({ "page_id": self.page_id, "patterns": patterns }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_route_intercept(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedRequestPayload>, EngineError> {
+        let notify = {
+            let mut guard = self.route_sink.lock().await;
+            if let Some(item) = guard.intercept_queue.pop_front() {
+                return Ok(Some(item));
+            }
+            Arc::clone(&guard.intercept_notify)
+        };
+
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+        let mut guard = self.route_sink.lock().await;
+        Ok(guard.intercept_queue.pop_front())
+    }
+
+    async fn resolve_route_intercept(
+        &self,
+        intercept_id: &str,
+        resolution: RouteResolution,
+    ) -> Result<(), EngineError> {
+        let res_payload = match resolution {
+            RouteResolution::Fulfill {
+                status,
+                headers,
+                body_base64,
+            } => json!({
+                "resolution": "fulfill",
+                "status": status,
+                "headers": headers,
+                "body_base64": body_base64,
+            }),
+            RouteResolution::Abort { error_reason } => json!({
+                "resolution": "abort",
+                "error_reason": error_reason,
+            }),
+            RouteResolution::Continue {
+                url,
+                method,
+                headers,
+                post_data_base64,
+            } => {
+                let _ = post_data_base64;
+                json!({
+                    "resolution": "continue",
+                    "url": url,
+                    "method": method,
+                    "headers": headers,
+                })
+            }
+        };
+
+        let _ = self
+            .transport
+            .call(
+                "resolve_route_intercept",
+                json!({
+                    "page_id": self.page_id,
+                    "intercept_id": intercept_id,
+                    "resolution": res_payload,
+                }),
+            )
+            .await;
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+fn _decode_b64_helper(input: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(input).ok()
+}

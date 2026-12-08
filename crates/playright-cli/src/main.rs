@@ -7,9 +7,10 @@ mod test_runner;
 use clap::{Parser, Subcommand, ValueEnum};
 use playright_daemon::config::RuntimePaths;
 use playright_protocol::{
-    parse_batch_step, CheckOpts, ClickOpts, Command, EvalOpts, FillOpts, HistoryDirection,
-    HoverOpts, MouseButton, OpenOpts, PressOpts, ResponseStatus, ScrollDirection, ScrollOpts,
-    SelectOpts, SnapOpts, TypeOpts, UploadOpts, ViewportConfig, WaitOpts,
+    parse_batch_step, CheckOpts, ClickOpts, Command, DiffEnginesOpts, EngineKind, EvalOpts,
+    FillOpts, HistoryDirection, HoverOpts, MouseButton, OpenOpts, PressOpts, ResponseStatus,
+    ScrollDirection, ScrollOpts, SelectOpts, SnapOpts, TypeOpts, UploadOpts, ViewportConfig,
+    WaitOpts,
 };
 
 use crate::client::{connect, send_command};
@@ -38,8 +39,18 @@ struct Cli {
     #[arg(long, global = true, help = "Fail on settle timeout instead of returning partial capsule")]
     strict_settle: bool,
 
+    #[arg(long, global = true, value_enum, help = "Browser engine: chromium, webkit, or both (open only)")]
+    engine: Option<EngineArg>,
+
     #[command(subcommand)]
     command: Subcommands,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EngineArg {
+    Chromium,
+    Webkit,
+    Both,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -276,6 +287,19 @@ enum Subcommands {
         #[arg(long)]
         no_assertions: bool,
     },
+    /// Compare Chromium vs native macOS WKWebView rendering & layout visually
+    DiffEngines {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long = "as")]
+        as_profile: Option<String>,
+        #[arg(long)]
+        viewport: Option<String>,
+        #[arg(long, default_value_t = 0.15)]
+        threshold: f64,
+        #[arg(long)]
+        out_dir: Option<String>,
+    },
     /// Manage background playrightd daemon
     Daemon {
         #[command(subcommand)]
@@ -375,6 +399,7 @@ async fn real_main() -> anyhow::Result<()> {
     let session_id = resolve_session_id(cli.session.as_deref())?;
     let timeout = cli.timeout;
     let strict_settle = cli.strict_settle;
+    let selected_engine = cli.engine;
 
     let cmd = match cli.command {
         Subcommands::Open {
@@ -384,14 +409,31 @@ async fn real_main() -> anyhow::Result<()> {
             no_snap,
         } => {
             let vp = viewport.as_deref().map(parse_viewport).transpose()?;
-            Command::Open(OpenOpts {
-                url,
-                as_profile,
-                viewport: vp,
-                snap: !no_snap,
-                strict_settle,
-                timeout_ms: timeout,
-            })
+            if selected_engine == Some(EngineArg::Both) {
+                Command::DiffEngines(DiffEnginesOpts {
+                    url: Some(url),
+                    as_profile,
+                    viewport: vp,
+                    threshold: 0.15,
+                    out_dir: None,
+                    timeout_ms: timeout,
+                })
+            } else {
+                let engine = match selected_engine {
+                    Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+                    Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+                    _ => None,
+                };
+                Command::Open(OpenOpts {
+                    url,
+                    engine,
+                    as_profile,
+                    viewport: vp,
+                    snap: !no_snap,
+                    strict_settle,
+                    timeout_ms: timeout,
+                })
+            }
         }
         Subcommands::Snap {
             full,
@@ -587,6 +629,23 @@ async fn real_main() -> anyhow::Result<()> {
             test_name: name,
             include_assertions: !no_assertions,
         },
+        Subcommands::DiffEngines {
+            url,
+            as_profile,
+            viewport,
+            threshold,
+            out_dir,
+        } => {
+            let vp = viewport.as_deref().map(parse_viewport).transpose()?;
+            Command::DiffEngines(DiffEnginesOpts {
+                url,
+                as_profile,
+                viewport: vp,
+                threshold,
+                out_dir,
+                timeout_ms: timeout,
+            })
+        }
         Subcommands::Daemon { .. } | Subcommands::Mcp { .. } | Subcommands::Test { .. } => {
             unreachable!()
         }
@@ -699,15 +758,23 @@ async fn handle_daemon_cmd(
 }
 
 fn parse_viewport(s: &str) -> anyhow::Result<ViewportConfig> {
-    let (w_str, h_str) = s
+    let (dims, dpr_str) = match s.split_once('@') {
+        Some((d, scale)) => (d, Some(scale)),
+        None => (s, None),
+    };
+    let (w_str, h_str) = dims
         .split_once('x')
-        .or_else(|| s.split_once('X'))
-        .ok_or_else(|| anyhow::anyhow!("invalid viewport '{s}', expected WxH (e.g. 1280x800)"))?;
+        .or_else(|| dims.split_once('X'))
+        .ok_or_else(|| anyhow::anyhow!("invalid viewport '{s}', expected WxH or WxH@DPR (e.g. 1280x800@2)"))?;
     let width: u32 = w_str.parse()?;
     let height: u32 = h_str.parse()?;
+    let dpr = match dpr_str {
+        Some(v) => v.parse::<f64>()?,
+        None => 1.0,
+    };
     Ok(ViewportConfig {
         width,
         height,
-        device_scale_factor: 1.0,
+        device_scale_factor: dpr,
     })
 }

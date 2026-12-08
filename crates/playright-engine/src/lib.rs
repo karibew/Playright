@@ -1,3 +1,7 @@
+pub mod dom_js;
+pub mod locator_js;
+pub mod process_mem;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -22,6 +26,7 @@ pub struct EngineCapabilities {
     pub supports_backend_node_id: bool,
     pub supports_freeze_lifecycle: bool,
     pub supports_network_body: bool,
+    pub supports_network_interception: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +140,24 @@ pub enum ActionPointResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureOptions {
     pub full_page: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum CapturedFrame {
+    Png {
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        css_width: u32,
+        css_height: u32,
+    },
+    Rgba8 {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        css_width: u32,
+        css_height: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -310,7 +333,7 @@ pub trait EnginePage: Send + Sync {
         files: Vec<PathBuf>,
     ) -> Result<(), EngineError>;
 
-    async fn capture_png(&self, opts: CaptureOptions) -> Result<(Vec<u8>, u32, u32), EngineError>;
+    async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError>;
     async fn capture_page_state(&self) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>;
     async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError>;
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;

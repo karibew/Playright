@@ -7,18 +7,21 @@ use std::time::{Duration, Instant};
 use globset::Glob;
 use playright_cdp::{
     build_hibernation_init_script, build_hibernation_restore_dom_js, discover_chrome_binary,
-    single_process_rss_bytes, ChromiumEngine, ChromiumLaunchConfig,
+    ChromiumEngine, ChromiumLaunchConfig,
 };
+use playright_engine::process_mem::single_process_rss_bytes;
 use playright_engine::{
-    ActionPointResult, BrowserEngine, CaptureOptions, ContextOptions, EngineContext, EngineError,
-    EnginePage, EngineRawEvent, HibernatedTabState, InteractiveElementRaw, LifecycleState,
-    ScrollSnapshot,
+    ActionPointResult, BrowserEngine, CaptureOptions, ContextOptions, CookieRecord, EngineContext,
+    EngineError, EnginePage, EngineRawEvent, HibernatedTabState, InteractiveElementRaw,
+    LifecycleState, OriginStorageSnapshot, ScrollSnapshot,
 };
 use playright_protocol::{
-    BatchStep, ContextCapsule, DaemonStatus, ElementRefSummary, EngineKind, ErrorCode,
-    HistoryDirection, MouseButton, RpcError, ScrollDirection, SessionSummary, TabLifecycleState,
-    TelemetryDelta, TelemetryEvent, TelemetryEventKind, ViewportConfig,
+    BatchStep, ContextCapsule, DaemonStatus, DiffEnginesOpts, ElementLayoutDrift,
+    ElementRefSummary, EngineDiffCapsule, EngineKind, ErrorCode, HistoryDirection, MouseButton,
+    RpcError, ScrollDirection, SessionSummary, TabLifecycleState, TelemetryDelta, TelemetryEvent,
+    TelemetryEventKind, ViewportConfig,
 };
+use playright_webkit::WebKitEngine;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -177,7 +180,8 @@ impl SessionEntry {
 pub struct DaemonState {
     pub paths: RuntimePaths,
     pub config: PlayRightConfig,
-    pub engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
+    pub chromium_engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
+    pub webkit_engine: Arc<RwLock<Option<Arc<WebKitEngine>>>>,
     pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
     pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
     pub next_lease_id: AtomicU64,
@@ -245,7 +249,8 @@ impl DaemonState {
         Self {
             paths,
             config,
-            engine: Arc::new(RwLock::new(None)),
+            chromium_engine: Arc::new(RwLock::new(None)),
+            webkit_engine: Arc::new(RwLock::new(None)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             route_pages: Arc::new(RwLock::new(HashMap::new())),
             next_lease_id: AtomicU64::new(1),
@@ -260,10 +265,25 @@ impl DaemonState {
         *self.last_activity.lock().await = Instant::now();
     }
 
-    pub async fn ensure_engine(&self) -> Result<Arc<ChromiumEngine>, CodedAppError> {
-        // Fast path under read lock
+    pub async fn ensure_engine_for(
+        &self,
+        kind: EngineKind,
+    ) -> Result<Arc<dyn BrowserEngine>, CodedAppError> {
+        match kind {
+            EngineKind::Chromium => {
+                let eng = self.ensure_chromium_engine().await?;
+                Ok(eng as Arc<dyn BrowserEngine>)
+            }
+            EngineKind::WebKit => {
+                let eng = self.ensure_webkit_engine().await?;
+                Ok(eng as Arc<dyn BrowserEngine>)
+            }
+        }
+    }
+
+    pub async fn ensure_chromium_engine(&self) -> Result<Arc<ChromiumEngine>, CodedAppError> {
         {
-            let guard = self.engine.read().await;
+            let guard = self.chromium_engine.read().await;
             if let Some(eng) = guard.as_ref() {
                 if let Ok(h) = eng.health_check().await {
                     if h.alive {
@@ -273,15 +293,15 @@ impl DaemonState {
             }
         }
 
-        let mut guard = self.engine.write().await;
+        let mut guard = self.chromium_engine.write().await;
         if let Some(eng) = guard.as_ref() {
             if let Ok(h) = eng.health_check().await {
                 if h.alive {
                     return Ok(Arc::clone(eng));
                 }
             }
-            warn!("Chromium engine is no longer alive; restarting and demoting active sessions to COLD");
-            self.demote_all_live_to_cold().await;
+            warn!("Chromium engine is no longer alive; restarting and demoting active Chromium sessions to COLD");
+            self.demote_live_for_engine(EngineKind::Chromium).await;
             let _ = eng.shutdown().await;
             *guard = None;
         }
@@ -304,18 +324,57 @@ impl DaemonState {
         let eng = ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts)
             .await
             .map_err(CodedAppError::from_engine)?;
-        info!("Chromium engine started (pid={})", eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0));
+        info!(
+            "Chromium engine started (pid={})",
+            eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
+        );
         *guard = Some(Arc::clone(&eng));
         Ok(eng)
     }
 
-    async fn demote_all_live_to_cold(&self) {
+    pub async fn ensure_webkit_engine(&self) -> Result<Arc<WebKitEngine>, CodedAppError> {
+        {
+            let guard = self.webkit_engine.read().await;
+            if let Some(eng) = guard.as_ref() {
+                if let Ok(h) = eng.health_check().await {
+                    if h.alive {
+                        return Ok(Arc::clone(eng));
+                    }
+                }
+            }
+        }
+
+        let mut guard = self.webkit_engine.write().await;
+        if let Some(eng) = guard.as_ref() {
+            if let Ok(h) = eng.health_check().await {
+                if h.alive {
+                    return Ok(Arc::clone(eng));
+                }
+            }
+            warn!("WebKit engine is no longer alive; restarting and demoting active WebKit sessions to COLD");
+            self.demote_live_for_engine(EngineKind::WebKit).await;
+            let _ = eng.shutdown().await;
+            *guard = None;
+        }
+
+        let eng = WebKitEngine::launch(&self.paths.runtime_dir)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        info!(
+            "WebKit native engine started (pid={})",
+            eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
+        );
+        *guard = Some(Arc::clone(&eng));
+        Ok(eng)
+    }
+
+    async fn demote_live_for_engine(&self, kind: EngineKind) {
         let arcs: Vec<Arc<Mutex<SessionEntry>>> = {
             self.sessions.lock().await.values().cloned().collect()
         };
         for arc in arcs {
             let mut entry = arc.lock().await;
-            if entry.live.is_some() {
+            if entry.engine_kind == kind && entry.live.is_some() {
                 entry.live = None;
                 entry.state = TabLifecycleState::Cold;
             }
@@ -350,6 +409,7 @@ impl DaemonState {
                 if let Ok(state) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
                     entry.url = state.url;
                     entry.title = state.title;
+                    entry.engine_kind = state.engine;
                     entry.viewport = state.viewport;
                     entry.auth_profile = state.auth_profile;
                     entry.last_frame_path = state.last_som_screenshot_path;
@@ -524,11 +584,23 @@ impl DaemonState {
     pub async fn ensure_session_hot(
         &self,
         entry: &mut SessionEntry,
+        desired_engine: Option<EngineKind>,
         override_profile: Option<&str>,
         override_viewport: Option<&ViewportConfig>,
         skip_saved_url_navigation: bool,
     ) -> Result<bool, CodedAppError> {
         entry.last_used = Instant::now();
+        if let Some(req_engine) = desired_engine {
+            if entry.engine_kind != req_engine {
+                if let Some(live) = entry.live.take() {
+                    live._event_task.abort();
+                    let _ = live.context.dispose().await;
+                    self.route_pages.write().await.remove(&entry.session_id);
+                    entry.state = TabLifecycleState::Cold;
+                }
+                entry.engine_kind = req_engine;
+            }
+        }
         if let Some(vp) = override_viewport {
             entry.viewport = vp.clone();
         }
@@ -555,7 +627,7 @@ impl DaemonState {
         // Session is COLD (either newly created or hibernated). Claim capacity & engine.
         let cap_guard = self.capacity_lock.lock().await;
         self.ensure_hot_capacity(&entry.session_id).await?;
-        let engine = self.ensure_engine().await?;
+        let engine = self.ensure_engine_for(entry.engine_kind).await?;
 
         let ctx = engine
             .claim_context(ContextOptions {
@@ -728,14 +800,17 @@ impl DaemonState {
 
         if capture_frame {
             let live = entry.live.as_ref().unwrap();
-            let (png, _, _) = live
+            let raw_frame = live
                 .page
-                .capture_png(CaptureOptions { full_page })
+                .capture_frame(CaptureOptions { full_page })
                 .await
                 .map_err(CodedAppError::from_engine)?;
-            let annotated =
-                playright_vision::annotate_and_encode_webp(&png, &entry.last_elements, !raw_only)
-                    .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+            let annotated = playright_vision::annotate_and_encode_webp_frame(
+                &raw_frame,
+                &entry.last_elements,
+                !raw_only,
+            )
+            .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
 
             entry.frame_counter += 1;
             let dest = if let Some(custom) = out_path {
@@ -1342,8 +1417,15 @@ impl DaemonState {
     }
 
     pub async fn daemon_status(&self) -> DaemonStatus {
-        let engine_opt = { self.engine.read().await.clone() };
-        let health = if let Some(eng) = engine_opt {
+        let chrom_opt = { self.chromium_engine.read().await.clone() };
+        let chrom_health = if let Some(eng) = chrom_opt {
+            eng.health_check().await.ok()
+        } else {
+            None
+        };
+
+        let wk_opt = { self.webkit_engine.read().await.clone() };
+        let wk_health = if let Some(eng) = wk_opt {
             eng.health_check().await.ok()
         } else {
             None
@@ -1365,9 +1447,11 @@ impl DaemonState {
         }
 
         let daemon_rss = single_process_rss_bytes(std::process::id());
-        let chromium_pid = health.as_ref().and_then(|h| h.pid);
-        let chromium_rss = health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
-        let prewarmed = health.as_ref().map(|h| h.prewarmed_count).unwrap_or(0);
+        let chromium_pid = chrom_health.as_ref().and_then(|h| h.pid);
+        let chromium_rss = chrom_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
+        let webkit_pid = wk_health.as_ref().and_then(|h| h.pid);
+        let webkit_rss = wk_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
+        let prewarmed = chrom_health.as_ref().map(|h| h.prewarmed_count).unwrap_or(0);
 
         DaemonStatus {
             daemon_pid: std::process::id(),
@@ -1375,7 +1459,9 @@ impl DaemonState {
             daemon_rss_bytes: daemon_rss,
             chromium_pid,
             chromium_tree_rss_bytes: chromium_rss,
-            total_rss_bytes: daemon_rss + chromium_rss,
+            webkit_pid,
+            webkit_tree_rss_bytes: webkit_rss,
+            total_rss_bytes: daemon_rss + chromium_rss + webkit_rss,
             hot_tabs,
             frozen_tabs,
             cold_tabs,
@@ -1476,9 +1562,168 @@ impl DaemonState {
         Ok((settle.settled, settle.warning))
     }
 
+    pub async fn run_diff_engines(
+        &self,
+        session_id: &str,
+        opts: DiffEnginesOpts,
+    ) -> Result<EngineDiffCapsule, CodedAppError> {
+        let started = Instant::now();
+        let timeout = opts
+            .timeout_ms
+            .unwrap_or(self.config.settle.default_timeout_ms);
+
+        let (session_url, session_vp, session_prof, cookies, origins, scroll) = {
+            let arc = self.get_or_create_session(session_id).await;
+            let entry = arc.lock().await;
+            let mut ck = Vec::new();
+            let mut orig = Vec::new();
+            let mut scr = ScrollSnapshot::default();
+            if opts.url.is_none() {
+                if let Some(ref live) = entry.live {
+                    ck = live.context.get_cookies().await.unwrap_or_default();
+                    let (o, s, _, _) = live.page.capture_page_state().await.unwrap_or_else(|_| {
+                        (Vec::new(), ScrollSnapshot::default(), Vec::new(), false)
+                    });
+                    orig = o;
+                    scr = s;
+                } else if entry.hibernated_file.exists() {
+                    if let Ok(bytes) = std::fs::read(&entry.hibernated_file) {
+                        if let Ok(st) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
+                            ck = st.cookies;
+                            orig = st.origin_storage;
+                            scr = st.scroll_state;
+                        }
+                    }
+                }
+            }
+            (
+                entry.url.clone(),
+                entry.viewport.clone(),
+                entry.auth_profile.clone(),
+                ck,
+                orig,
+                scr,
+            )
+        };
+
+        let target_url = opts.url.unwrap_or(session_url);
+        if target_url.is_empty() || target_url == "about:blank" {
+            return Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                "diff-engines requires --url <URL> or a session with an already opened page",
+                false,
+            ));
+        }
+
+        let viewport = opts.viewport.unwrap_or(session_vp);
+        let profile_name = opts.as_profile.or(session_prof);
+        let profile = match profile_name.as_deref() {
+            Some(p) => Some(load_profile(&self.paths.profiles_dir, p).map_err(CodedAppError::from_engine)?),
+            None => None,
+        };
+
+        let (chrom_eng, wk_eng) = tokio::try_join!(
+            self.ensure_engine_for(EngineKind::Chromium),
+            self.ensure_engine_for(EngineKind::WebKit)
+        )?;
+
+        let (chrom_res, wk_res) = tokio::try_join!(
+            capture_engine_for_diff(
+                chrom_eng,
+                &target_url,
+                &viewport,
+                &cookies,
+                &origins,
+                profile.as_ref(),
+                &scroll,
+                timeout,
+                &self.config.settle.ignore_url_patterns,
+                self.config.settle.quiet_window_ms,
+                self.config.vision.max_som_badges,
+            ),
+            capture_engine_for_diff(
+                wk_eng,
+                &target_url,
+                &viewport,
+                &cookies,
+                &origins,
+                profile.as_ref(),
+                &scroll,
+                timeout,
+                &self.config.settle.ignore_url_patterns,
+                self.config.settle.quiet_window_ms,
+                self.config.vision.max_som_badges,
+            )
+        )?;
+
+        let (chrom_webp, chrom_elems, chromium_errors) = chrom_res;
+        let (wk_webp, wk_elems, webkit_errors) = wk_res;
+
+        let out_dir = opts
+            .out_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.paths.frames_dir.join(session_id).join("engine-diff"));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let chromium_frame_path = out_dir.join("chromium.webp");
+        let webkit_frame_path = out_dir.join("webkit.webp");
+        let diff_frame_path = out_dir.join("engine-diff.webp");
+
+        std::fs::write(&chromium_frame_path, &chrom_webp).map_err(|e| {
+            CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("failed to write {}: {e}", chromium_frame_path.display()),
+                false,
+            )
+        })?;
+        std::fs::write(&webkit_frame_path, &wk_webp).map_err(|e| {
+            CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("failed to write {}: {e}", webkit_frame_path.display()),
+                false,
+            )
+        })?;
+
+        let yiq_threshold = opts.threshold.clamp(0.01, 1.0);
+        let diff = playright_vision::diff_webp_images_normalized(&chrom_webp, &wk_webp, yiq_threshold)
+            .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+        std::fs::write(&diff_frame_path, &diff.diff_webp_bytes).map_err(|e| {
+            CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("failed to write {}: {e}", diff_frame_path.display()),
+                false,
+            )
+        })?;
+
+        let layout_shifts = compute_layout_shifts(&chrom_elems, &wk_elems);
+        let divergence_pct = diff.diff_ratio * 100.0;
+        let within_threshold = divergence_pct <= 2.5 && layout_shifts.is_empty();
+
+        Ok(EngineDiffCapsule {
+            session_id: session_id.to_string(),
+            url: target_url,
+            viewport,
+            threshold: opts.threshold,
+            within_threshold,
+            diff_pixels: diff.diff_pixels,
+            total_pixels: diff.total_pixels,
+            divergence_pct,
+            chromium_frame_path: chromium_frame_path.to_string_lossy().to_string(),
+            webkit_frame_path: webkit_frame_path.to_string_lossy().to_string(),
+            diff_frame_path: diff_frame_path.to_string_lossy().to_string(),
+            layout_shifts,
+            chromium_errors,
+            webkit_errors,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.close_all_sessions().await;
-        if let Some(eng) = self.engine.write().await.take() {
+        if let Some(eng) = self.chromium_engine.write().await.take() {
+            let _ = eng.shutdown().await;
+        }
+        if let Some(eng) = self.webkit_engine.write().await.take() {
             let _ = eng.shutdown().await;
         }
         let _ = std::fs::remove_file(&self.paths.socket_path);
@@ -1749,4 +1994,151 @@ fn macos_vm_pressure_level() -> i32 {
 #[cfg(not(target_os = "macos"))]
 fn macos_vm_pressure_level() -> i32 {
     1
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_engine_for_diff(
+    engine: Arc<dyn BrowserEngine>,
+    url: &str,
+    viewport: &ViewportConfig,
+    cookies: &[CookieRecord],
+    origins: &[OriginStorageSnapshot],
+    profile: Option<&AuthProfile>,
+    scroll: &ScrollSnapshot,
+    timeout_ms: u64,
+    ignore_patterns: &[String],
+    quiet_window_ms: u64,
+    max_som_badges: usize,
+) -> Result<(Vec<u8>, Vec<InteractiveElementRaw>, Vec<TelemetryEventKind>), CodedAppError> {
+    let ctx = engine
+        .claim_context(ContextOptions {
+            viewport: viewport.clone(),
+            extra_headers: BTreeMap::new(),
+        })
+        .await
+        .map_err(CodedAppError::from_engine)?;
+
+    if !cookies.is_empty() {
+        let _ = ctx.set_cookies(cookies.to_vec()).await;
+    }
+    if !origins.is_empty() {
+        let script = build_hibernation_init_script(origins);
+        let _ = ctx.add_init_script(&script).await;
+    }
+    if let Some(prof) = profile {
+        inject_profile_into_context(ctx.as_ref(), prof).await?;
+    }
+
+    let res = async {
+        let page = ctx.primary_page().await.map_err(CodedAppError::from_engine)?;
+        let mut rx = page.subscribe_events();
+
+        let _ = page
+            .navigate(url, timeout_ms)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let _ = wait_for_smart_settle(
+            page.as_ref(),
+            ignore_patterns,
+            quiet_window_ms,
+            timeout_ms,
+            false,
+        )
+        .await;
+
+        if scroll.window_x != 0.0 || scroll.window_y != 0.0 {
+            let _ = page
+                .eval_json(
+                    &format!("window.scrollTo({}, {})", scroll.window_x, scroll.window_y),
+                    false,
+                )
+                .await;
+        }
+
+        let _ = page.eval_json("document.fonts.ready", true).await;
+        let _ = page
+            .eval_json(
+                r#"(() => {
+                  if (!document.getElementById('__pr_freeze_anim')) {
+                    const s = document.createElement('style');
+                    s.id = '__pr_freeze_anim';
+                    s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; caret-color: transparent !important; }';
+                    document.head?.appendChild(s);
+                  }
+                })()"#,
+                false,
+            )
+            .await;
+
+        let elements = page
+            .extract_interactive(false, max_som_badges)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let raw_frame = page
+            .capture_frame(CaptureOptions { full_page: false })
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let encoded =
+            playright_vision::annotate_and_encode_webp_frame(&raw_frame, &[], false).map_err(|e| {
+                CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+            })?;
+
+        let mut errors = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineRawEvent::Telemetry(kind) = ev {
+                if matches!(
+                    kind,
+                    TelemetryEventKind::ConsoleError { .. }
+                        | TelemetryEventKind::UncaughtError { .. }
+                        | TelemetryEventKind::HttpFailure { .. }
+                        | TelemetryEventKind::RequestFailed { .. }
+                        | TelemetryEventKind::FrameworkErrorOverlay { .. }
+                ) {
+                    errors.push(kind);
+                }
+            }
+        }
+        Ok((encoded.webp_bytes, elements, errors))
+    }
+    .await;
+
+    let _ = ctx.dispose().await;
+    res
+}
+
+fn compute_layout_shifts(
+    chromium_elems: &[InteractiveElementRaw],
+    webkit_elems: &[InteractiveElementRaw],
+) -> Vec<ElementLayoutDrift> {
+    let mut shifts = Vec::new();
+    let mut used_wk = vec![false; webkit_elems.len()];
+
+    for (idx, ce) in chromium_elems.iter().enumerate() {
+        let name_trimmed = ce.name.trim();
+        if name_trimmed.is_empty() {
+            continue;
+        }
+        let Some((wk_idx, we)) = webkit_elems.iter().enumerate().find(|(i, we)| {
+            !used_wk[*i] && we.role == ce.role && we.name.trim() == name_trimmed
+        }) else {
+            continue;
+        };
+        used_wk[wk_idx] = true;
+        let dx = we.x - ce.x;
+        let dy = we.y - ce.y;
+        let dw = we.width - ce.width;
+        let dh = we.height - ce.height;
+        if dx.abs() > 4.0 || dy.abs() > 4.0 || dw.abs() > 6.0 || dh.abs() > 6.0 {
+            shifts.push(ElementLayoutDrift {
+                ref_id: (idx + 1) as u32,
+                role: ce.role.clone(),
+                name: ce.name.clone(),
+                dx,
+                dy,
+                dw,
+                dh,
+            });
+        }
+    }
+    shifts
 }

@@ -1,0 +1,345 @@
+use std::collections::{HashMap, VecDeque};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use playright_engine::{EngineError, EngineRawEvent};
+use playright_protocol::{ErrorCode, InterceptedRequestPayload, TelemetryEventKind};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
+use tracing::warn;
+
+#[derive(Debug)]
+pub struct PageRouteSink {
+    pub intercept_queue: VecDeque<InterceptedRequestPayload>,
+    pub intercept_notify: Arc<Notify>,
+}
+
+impl PageRouteSink {
+    pub fn new() -> Self {
+        Self {
+            intercept_queue: VecDeque::new(),
+            intercept_notify: Arc::new(Notify::new()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PageEventDispatch {
+    pub events_tx: broadcast::Sender<EngineRawEvent>,
+    pub routes: Arc<Mutex<PageRouteSink>>,
+}
+
+pub struct WebKitTransport {
+    pid: u32,
+    socket_path: PathBuf,
+    child: Mutex<Option<Child>>,
+    alive: Arc<AtomicBool>,
+    next_id: AtomicU64,
+    writer_tx: mpsc::UnboundedSender<Vec<u8>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>>,
+}
+
+impl WebKitTransport {
+    pub async fn spawn(binary: &Path, runtime_dir: &Path) -> Result<Arc<Self>, EngineError> {
+        let daemon_pid = std::process::id();
+        let socket_path = runtime_dir.join(format!("wk-{daemon_pid}.sock"));
+        let _ = std::fs::remove_file(&socket_path);
+        let shm_prefix = format!("/prwk_{daemon_pid}");
+
+        let mut cmd = Command::new(binary);
+        cmd.args([
+            "--socket",
+            &socket_path.to_string_lossy(),
+            "--parent-pid",
+            &daemon_pid.to_string(),
+            "--shm-prefix",
+            &shm_prefix,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut rlim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+                    (rlim.rlim_cur as libc::c_int).min(1024)
+                } else {
+                    256
+                };
+                for fd in 3..max_fd {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            EngineError::coded(
+                ErrorCode::EngineUnavailable,
+                format!("failed to spawn playright-webkit {}: {e}", binary.display()),
+                false,
+            )
+        })?;
+        let pid = child.id();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let stream = loop {
+            if socket_path.exists() {
+                if let Ok(s) = UnixStream::connect(&socket_path).await {
+                    break s;
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err_txt = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    use std::io::Read as _;
+                    let _ = se.read_to_string(&mut err_txt);
+                }
+                return Err(EngineError::coded(
+                    ErrorCode::EngineUnavailable,
+                    format!("playright-webkit exited early ({status}): {err_txt}"),
+                    false,
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(EngineError::coded(
+                    ErrorCode::EngineUnavailable,
+                    "timed out waiting for playright-webkit Unix socket",
+                    true,
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        };
+
+        let (mut rd, mut wr) = stream.into_split();
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let write_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            while let Some(frame) = writer_rx.recv().await {
+                let len = (frame.len() as u32).to_be_bytes();
+                if wr.write_all(&len).await.is_err() || wr.write_all(&frame).await.is_err() {
+                    write_alive.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
+        let read_alive = Arc::clone(&alive);
+        let read_pending = Arc::clone(&pending);
+        let read_sinks = Arc::clone(&page_sinks);
+        tokio::spawn(async move {
+            loop {
+                let mut hdr = [0u8; 4];
+                if rd.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(hdr) as usize;
+                if len == 0 || len > 64 * 1024 * 1024 {
+                    break;
+                }
+                let mut buf = vec![0u8; len];
+                if rd.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
+                    continue;
+                };
+                let id = val["id"].as_u64().unwrap_or(0);
+                if id > 0 {
+                    let tx_opt = { read_pending.lock().await.remove(&id) };
+                    if let Some(tx) = tx_opt {
+                        if val["ok"].as_bool().unwrap_or(false) {
+                            let _ = tx.send(Ok(val["result"].clone()));
+                        } else {
+                            let msg = val["error"]
+                                .as_str()
+                                .unwrap_or("unknown WebKit helper error")
+                                .to_string();
+                            let _ = tx.send(Err(msg));
+                        }
+                    }
+                } else if let Some(ev_name) = val["event"].as_str() {
+                    let page_id = val["page_id"].as_str().unwrap_or("");
+                    let payload = &val["payload"];
+                    let sink_opt = { read_sinks.lock().await.get(page_id).cloned() };
+                    if let Some(sink) = sink_opt {
+                        dispatch_push_event(&sink, ev_name, payload).await;
+                    }
+                }
+            }
+
+            read_alive.store(false, Ordering::SeqCst);
+            let mut pend = read_pending.lock().await;
+            for (_, tx) in pend.drain() {
+                let _ = tx.send(Err("playright-webkit helper disconnected".to_string()));
+            }
+        });
+
+        let transport = Arc::new(Self {
+            pid,
+            socket_path,
+            child: Mutex::new(Some(child)),
+            alive,
+            next_id: AtomicU64::new(1),
+            writer_tx,
+            pending,
+            page_sinks,
+        });
+
+        let _ = transport.call("ping", json!({})).await?;
+        Ok(transport)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub async fn register_page(&self, page_id: &str, dispatch: PageEventDispatch) {
+        self.page_sinks
+            .lock()
+            .await
+            .insert(page_id.to_string(), dispatch);
+    }
+
+    pub async fn unregister_page(&self, page_id: &str) {
+        self.page_sinks.lock().await.remove(page_id);
+    }
+
+    pub async fn call(&self, op: &str, params: Value) -> Result<Value, EngineError> {
+        if !self.is_alive() {
+            return Err(EngineError::Disconnected(
+                "playright-webkit helper disconnected".into(),
+            ));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({
+            "id": id,
+            "op": op,
+            "params": params,
+        });
+        let bytes = serde_json::to_vec(&msg)
+            .map_err(|e| EngineError::Internal(format!("serialize webkit rpc error: {e}")))?;
+
+        let (tx, rx) = oneshot::channel();
+        {
+            self.pending.lock().await.insert(id, tx);
+        }
+        if self.writer_tx.send(bytes).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(EngineError::Disconnected(
+                "playright-webkit write channel closed".into(),
+            ));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(msg))) => {
+                let code = if msg.contains("timed out") {
+                    ErrorCode::NavigationTimeout
+                } else {
+                    ErrorCode::ScriptEvaluationError
+                };
+                Err(EngineError::coded(code, msg, false))
+            }
+            Ok(Err(_)) => Err(EngineError::Disconnected(
+                "playright-webkit response channel dropped".into(),
+            )),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    format!("playright-webkit RPC '{op}' timed out"),
+                    true,
+                ))
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if self.is_alive() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.call("shutdown", json!({})),
+            )
+            .await;
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        let mut guard = self.child.lock().await;
+        if let Some(mut c) = guard.take() {
+            for _ in 0..10 {
+                if let Ok(Some(_)) = c.try_wait() {
+                    let _ = std::fs::remove_file(&self.socket_path);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for WebKitTransport {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut c) = guard.take() {
+                if let Ok(None) = c.try_wait() {
+                    warn!("killing playright-webkit pid={} on Drop", c.id());
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Value) {
+    match event {
+        "frame_navigated" => {
+            if let Some(url) = payload["url"].as_str() {
+                let _ = sink.events_tx.send(EngineRawEvent::FrameNavigated {
+                    url: url.to_string(),
+                });
+            }
+        }
+        "telemetry" => {
+            if let Ok(kind) = serde_json::from_value::<TelemetryEventKind>(payload["kind"].clone()) {
+                let _ = sink.events_tx.send(EngineRawEvent::Telemetry(kind));
+            }
+        }
+        "route_intercepted" => {
+            if let Ok(item) = serde_json::from_value::<InterceptedRequestPayload>(payload.clone()) {
+                let mut guard = sink.routes.lock().await;
+                guard.intercept_queue.push_back(item);
+                guard.intercept_notify.notify_one();
+            }
+        }
+        _ => {}
+    }
+}

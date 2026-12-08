@@ -197,6 +197,7 @@ async function main(): Promise<void> {
           };
 
           const leaseResp = await client.send('default', 'lease_test_context', {
+            engine,
             viewport: useOpts.viewport
               ? {
                   width: useOpts.viewport.width,

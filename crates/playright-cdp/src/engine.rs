@@ -8,10 +8,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::{
-    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, ContextOptions,
-    CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext, EngineError, EngineHealth,
-    EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw, LifecycleState,
-    NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
+    ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
+    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
+    LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
@@ -211,6 +211,7 @@ impl BrowserEngine for ChromiumEngine {
             supports_backend_node_id: true,
             supports_freeze_lifecycle: true,
             supports_network_body: true,
+            supports_network_interception: true,
         }
     }
 
@@ -1234,7 +1235,7 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
-    async fn capture_png(&self, opts: CaptureOptions) -> Result<(Vec<u8>, u32, u32), EngineError> {
+    async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
         let vp = self.viewport.lock().await.clone();
         let mut params = json!({
             "format": "png",
@@ -1253,7 +1254,14 @@ impl EnginePage for ChromiumPage {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| EngineError::Internal(format!("screenshot base64 decode error: {e}")))?;
-        Ok((bytes, vp.width, vp.height))
+        let (width, height) = png_ihdr_dimensions(&bytes).unwrap_or((vp.width, vp.height));
+        Ok(CapturedFrame::Png {
+            bytes,
+            width,
+            height,
+            css_width: vp.width,
+            css_height: vp.height,
+        })
     }
 
     async fn capture_page_state(
@@ -2010,4 +2018,13 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
             }
         }
     }
+}
+
+fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((w.max(1), h.max(1)))
 }

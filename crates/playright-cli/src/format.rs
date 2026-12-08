@@ -29,13 +29,17 @@ pub fn format_response_human(resp: &RpcResponse) -> String {
             let total_mb = st.total_rss_bytes as f64 / (1024.0 * 1024.0);
             let daemon_mb = st.daemon_rss_bytes as f64 / (1024.0 * 1024.0);
             let chrome_mb = st.chromium_tree_rss_bytes as f64 / (1024.0 * 1024.0);
+            let wk_mb = st.webkit_tree_rss_bytes as f64 / (1024.0 * 1024.0);
             out.push_str(&format!(
-                "[playrightd] pid={} uptime={}s rss={:.1} MB (daemon={:.1} MB, chromium_tree={:.1} MB)\n",
-                st.daemon_pid, st.uptime_secs, total_mb, daemon_mb, chrome_mb
+                "[playrightd] pid={} uptime={}s rss={:.1} MB (daemon={:.1} MB, chromium={:.1} MB, webkit={:.1} MB)\n",
+                st.daemon_pid, st.uptime_secs, total_mb, daemon_mb, chrome_mb, wk_mb
             ));
             out.push_str(&format!(
-                "Chromium pid={} | Tabs: HOT={} FROZEN={} COLD={} PREWARMED={} (cap={})",
+                "Chromium pid={} | WebKit pid={} | Tabs: HOT={} FROZEN={} COLD={} PREWARMED={} (cap={})",
                 st.chromium_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                st.webkit_pid
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "none".to_string()),
                 st.hot_tabs,
@@ -107,6 +111,40 @@ pub fn format_response_human(resp: &RpcResponse) -> String {
                 ));
             } else {
                 out.push_str(code);
+            }
+        }
+        Some(ResponsePayload::EngineDiff(d)) => {
+            let status_txt = if d.within_threshold {
+                "within threshold"
+            } else {
+                "EXCEEDED threshold"
+            };
+            out.push_str(&format!(
+                "[playright] diff-engines session={} ({}ms)\nURL: {}\nVisual divergence: {:.2}% ({status_txt}, {}/{} px)\nChromium: {}\nWebKit:   {}\nDiff:     {}\n",
+                d.session_id,
+                d.elapsed_ms,
+                d.url,
+                d.divergence_pct,
+                d.diff_pixels,
+                d.total_pixels,
+                d.chromium_frame_path,
+                d.webkit_frame_path,
+                d.diff_frame_path,
+            ));
+            if !d.layout_shifts.is_empty() {
+                out.push_str(&format!("\nLayout shifts ({}):\n", d.layout_shifts.len()));
+                for s in &d.layout_shifts {
+                    out.push_str(&format!(
+                        "  @{} [{}] {:?}: dx={:+.1} dy={:+.1} dw={:+.1} dh={:+.1}\n",
+                        s.ref_id, s.role, s.name, s.dx, s.dy, s.dw, s.dh
+                    ));
+                }
+            }
+            if !d.chromium_errors.is_empty() {
+                out.push_str(&format!("Chromium errors: {}\n", d.chromium_errors.len()));
+            }
+            if !d.webkit_errors.is_empty() {
+                out.push_str(&format!("WebKit errors: {}\n", d.webkit_errors.len()));
             }
         }
         None => out.push_str("[playright] ok"),

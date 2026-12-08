@@ -10,7 +10,7 @@ use playright_protocol::{
     ResponseStatus, RpcRequest, RpcResponse, ScrollDirection, TabLifecycleState, TelemetryDelta,
     TelemetryEventKind, PROTOCOL_VERSION,
 };
-use playright_vision::{diff_webp_images, prepare_screenshot_webp, CropRect};
+use playright_vision::{diff_webp_images, prepare_screenshot_webp_frame, CropRect};
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
 
@@ -292,6 +292,7 @@ async fn dispatch_command(
                 let rehydrated = state
                     .ensure_session_hot(
                         &mut entry,
+                        opts.engine,
                         opts.as_profile.as_deref(),
                         opts.viewport.as_ref(),
                         true,
@@ -362,7 +363,7 @@ async fn dispatch_command(
             }
 
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -388,7 +389,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -456,7 +457,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -508,7 +509,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -552,7 +553,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -608,7 +609,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -648,7 +649,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -688,7 +689,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -728,7 +729,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -775,7 +776,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -816,7 +817,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
@@ -871,7 +872,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 let val = live
                     .page
@@ -894,7 +895,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let rehydrated = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
                 let (settled, warning) = state
                     .navigate_history(&mut entry, direction, timeout, strict_settle)
@@ -929,13 +930,17 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
+            let first_engine = match steps.first() {
+                Some(playright_protocol::BatchStep::Open(o)) => o.engine,
+                _ => None,
+            };
             let starts_with_open = matches!(
                 steps.first(),
                 Some(playright_protocol::BatchStep::Open(_))
             );
             let res = async {
                 let rehydrated = state
-                    .ensure_session_hot(&mut entry, None, None, starts_with_open)
+                    .ensure_session_hot(&mut entry, first_engine, None, None, starts_with_open)
                     .await?;
                 let mut settled = true;
                 let mut settle_warning = None;
@@ -1011,7 +1016,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let summary = state.save_auth_profile(&mut entry, &name).await?;
                 Ok(ResponsePayload::Ack {
                     message: format!(
@@ -1030,7 +1035,7 @@ async fn dispatch_command(
                 let prof = load_profile(&state.paths.profiles_dir, &name)
                     .map_err(CodedAppError::from_engine)?;
                 let _ = state
-                    .ensure_session_hot(&mut entry, Some(&name), None, false)
+                    .ensure_session_hot(&mut entry, None, Some(&name), None, false)
                     .await?;
                 Ok(ResponsePayload::Ack {
                     message: format!(
@@ -1053,6 +1058,7 @@ async fn dispatch_command(
                 let _ = state
                     .ensure_session_hot(
                         &mut entry,
+                        opts.engine,
                         opts.as_profile.as_deref(),
                         opts.viewport.as_ref(),
                         true,
@@ -1141,7 +1147,7 @@ async fn dispatch_command(
             let mut entry = arc.lock().await;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 let force = matches!(
                     action,
@@ -1319,7 +1325,7 @@ async fn dispatch_command(
             let mut entry = arc.lock().await;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 if let playright_protocol::LocatorQueryKind::Screenshot { full_page } = query {
                     let crop = if let Some(ref loc) = locator {
@@ -1339,22 +1345,21 @@ async fn dispatch_command(
                                     true,
                                 )
                             })?;
-                        let dpr = entry.viewport.device_scale_factor;
                         Some(CropRect {
-                            x: b.x * dpr,
-                            y: b.y * dpr,
-                            width: b.width * dpr,
-                            height: b.height * dpr,
+                            x: b.x,
+                            y: b.y,
+                            width: b.width,
+                            height: b.height,
                         })
                     } else {
                         None
                     };
-                    let (png, _, _) = live
+                    let raw_frame = live
                         .page
-                        .capture_png(CaptureOptions { full_page })
+                        .capture_frame(CaptureOptions { full_page })
                         .await
                         .map_err(CodedAppError::from_engine)?;
-                    let webp = prepare_screenshot_webp(&png, crop, &[])
+                    let webp = prepare_screenshot_webp_frame(&raw_frame, crop, &[])
                         .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
                     use base64::Engine as _;
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&webp.webp_bytes);
@@ -1384,7 +1389,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 let outcome = live
                     .page
@@ -1450,7 +1455,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 let outcome = live
                     .page
@@ -1494,7 +1499,7 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 let _ = live.page.eval_json("document.fonts.ready", true).await;
                 if disable_animations {
@@ -1514,7 +1519,6 @@ async fn dispatch_command(
                         .await;
                 }
 
-                let dpr = entry.viewport.device_scale_factor;
                 let crop = if let Some(ref loc) = locator {
                     let boxes = live
                         .page
@@ -1529,10 +1533,10 @@ async fn dispatch_command(
                         )
                     })?;
                     Some(CropRect {
-                        x: b.x * dpr,
-                        y: b.y * dpr,
-                        width: b.width * dpr,
-                        height: b.height * dpr,
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
                     })
                 } else {
                     None
@@ -1547,16 +1551,16 @@ async fn dispatch_command(
                     .into_iter()
                     .flatten()
                     .map(|b| CropRect {
-                        x: b.x * dpr,
-                        y: b.y * dpr,
-                        width: b.width * dpr,
-                        height: b.height * dpr,
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
                     })
                     .collect();
 
-                let (png, _, _) = live
+                let raw_frame = live
                     .page
-                    .capture_png(CaptureOptions { full_page })
+                    .capture_frame(CaptureOptions { full_page })
                     .await
                     .map_err(CodedAppError::from_engine)?;
 
@@ -1567,7 +1571,7 @@ async fn dispatch_command(
                         .await;
                 }
 
-                let actual = prepare_screenshot_webp(&png, crop, &masks).map_err(|e| {
+                let actual = prepare_screenshot_webp_frame(&raw_frame, crop, &masks).map_err(|e| {
                     CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
                 })?;
 
@@ -1760,6 +1764,13 @@ async fn dispatch_command(
                     step_count,
                 })
             };
+            (res, None)
+        }
+        Command::DiffEngines(opts) => {
+            let res = state
+                .run_diff_engines(&session_id, opts)
+                .await
+                .map(ResponsePayload::EngineDiff);
             (res, None)
         }
     }

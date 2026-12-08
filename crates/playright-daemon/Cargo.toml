@@ -12,6 +12,7 @@ playright-cdp = { path = "../playright-cdp" }
 playright-engine = { path = "../playright-engine" }
 playright-protocol = { path = "../playright-protocol" }
 playright-vision = { path = "../playright-vision" }
+playright-webkit = { path = "../playright-webkit" }
 rmp-serde = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

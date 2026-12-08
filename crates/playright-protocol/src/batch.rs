@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CheckOpts, ClickOpts, EvalOpts, FillOpts, HoverOpts, MouseButton, OpenOpts, PressOpts,
-    ScrollDirection, ScrollOpts, SelectOpts, TypeOpts, WaitOpts,
+    CheckOpts, ClickOpts, EngineKind, EvalOpts, FillOpts, HoverOpts, MouseButton, OpenOpts,
+    PressOpts, ScrollDirection, ScrollOpts, SelectOpts, TypeOpts, WaitOpts,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -53,12 +53,22 @@ pub fn parse_batch_step(input: &str) -> Result<BatchStep, String> {
 fn parse_open(args: &[String]) -> Result<BatchStep, String> {
     let mut url: Option<String> = None;
     let mut as_profile: Option<String> = None;
+    let mut engine: Option<EngineKind> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--as" => {
                 i += 1;
                 as_profile = Some(args.get(i).ok_or("--as requires a profile name")?.clone());
+            }
+            "--engine" => {
+                i += 1;
+                let eng = args.get(i).ok_or("--engine requires chromium or webkit")?;
+                engine = Some(match eng.as_str() {
+                    "chromium" => EngineKind::Chromium,
+                    "webkit" => EngineKind::WebKit,
+                    other => return Err(format!("invalid --engine in batch step: {other}")),
+                });
             }
             flag if flag.starts_with("--") => return Err(format!("unknown flag for open: {flag}")),
             val => {
@@ -72,6 +82,7 @@ fn parse_open(args: &[String]) -> Result<BatchStep, String> {
     }
     Ok(BatchStep::Open(OpenOpts {
         url: url.ok_or("open requires <url>")?,
+        engine,
         as_profile,
         viewport: None,
         snap: false,

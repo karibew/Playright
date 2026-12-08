@@ -1,4 +1,4 @@
-use playright_engine::{FormFieldDraft, OriginStorageSnapshot};
+use crate::{FormFieldDraft, OriginStorageSnapshot};
 use serde_json::json;
 
 /// Injected via `Page.addScriptToEvaluateOnNewDocument` on every context/page.

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MouseButton, ViewportConfig};
+use crate::{EngineKind, MouseButton, ViewportConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "match_kind", rename_all = "snake_case")]
@@ -208,6 +208,8 @@ pub enum PageAssertionKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LeaseContextOpts {
+    #[serde(default)]
+    pub engine: Option<EngineKind>,
     #[serde(default)]
     pub viewport: Option<ViewportConfig>,
     #[serde(default)]

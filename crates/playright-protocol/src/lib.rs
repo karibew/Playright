@@ -306,15 +306,38 @@ pub enum Command {
         #[serde(default = "default_true")]
         include_assertions: bool,
     },
+    DiffEngines(DiffEnginesOpts),
 }
 
 fn default_diff_threshold() -> f64 {
     0.1
 }
 
+fn default_engine_diff_threshold() -> f64 {
+    0.15
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiffEnginesOpts {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub as_profile: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<ViewportConfig>,
+    #[serde(default = "default_engine_diff_threshold")]
+    pub threshold: f64,
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenOpts {
     pub url: String,
+    #[serde(default)]
+    pub engine: Option<EngineKind>,
     #[serde(default)]
     pub as_profile: Option<String>,
     #[serde(default)]
@@ -511,6 +534,37 @@ pub enum ResponsePayload {
         output_path: Option<String>,
         step_count: usize,
     },
+    EngineDiff(EngineDiffCapsule),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElementLayoutDrift {
+    pub ref_id: u32,
+    pub role: String,
+    pub name: String,
+    pub dx: f64,
+    pub dy: f64,
+    pub dw: f64,
+    pub dh: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineDiffCapsule {
+    pub session_id: String,
+    pub url: String,
+    pub viewport: ViewportConfig,
+    pub threshold: f64,
+    pub within_threshold: bool,
+    pub diff_pixels: u64,
+    pub total_pixels: u64,
+    pub divergence_pct: f64,
+    pub chromium_frame_path: String,
+    pub webkit_frame_path: String,
+    pub diff_frame_path: String,
+    pub layout_shifts: Vec<ElementLayoutDrift>,
+    pub chromium_errors: Vec<TelemetryEventKind>,
+    pub webkit_errors: Vec<TelemetryEventKind>,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -640,6 +694,10 @@ pub struct DaemonStatus {
     pub daemon_rss_bytes: u64,
     pub chromium_pid: Option<u32>,
     pub chromium_tree_rss_bytes: u64,
+    #[serde(default)]
+    pub webkit_pid: Option<u32>,
+    #[serde(default)]
+    pub webkit_tree_rss_bytes: u64,
     pub total_rss_bytes: u64,
     pub hot_tabs: usize,
     pub frozen_tabs: usize,

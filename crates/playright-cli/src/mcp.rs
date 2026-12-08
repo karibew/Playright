@@ -97,6 +97,11 @@ async fn handle_tool_call(
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'url'"))?
                 .to_string(),
+            engine: match args["engine"].as_str() {
+                Some("webkit") => Some(playright_protocol::EngineKind::WebKit),
+                Some("chromium") => Some(playright_protocol::EngineKind::Chromium),
+                _ => None,
+            },
             as_profile: args["as"].as_str().map(ToString::to_string),
             viewport: None,
             snap: args["snap"].as_bool().unwrap_or(true),
