@@ -118,26 +118,25 @@ function mergedTimeoutMs(): number | undefined {
   return timeoutMs;
 }
 
+function isInternalFrame(rawLine: string): boolean {
+  const norm = rawLine.replace(/\\/g, '/');
+  return (
+    norm.includes('node:internal') ||
+    norm.includes('/node_modules/') ||
+    norm.includes('/@playright/test/') ||
+    norm.includes('/packages/test/src/') ||
+    norm.includes('/packages/test/dist/') ||
+    norm.includes('/sdk/test/src/') ||
+    norm.includes('/sdk/test/dist/')
+  );
+}
+
 function callerLine(): number {
   const stack = new Error().stack ?? '';
   const lines = stack.split('\n');
-  for (const line of lines) {
-    if (
-      line.includes('runner.ts') ||
-      line.includes('worker.ts') ||
-      line.includes('worker.js') ||
-      line.includes('index.ts') ||
-      line.includes('index.js') ||
-      line.includes('expect.ts') ||
-      line.includes('page.ts') ||
-      line.includes('locator.ts') ||
-      line.includes('ipc.ts') ||
-      line.includes('@playright/test') ||
-      line.includes('packages/test/src') ||
-      line.includes('packages/test/dist') ||
-      line.includes('node_modules') ||
-      line.includes('node:internal')
-    ) {
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || isInternalFrame(line)) {
       continue;
     }
     const m = line.match(/:(\d+)(?::\d+)?\)?$/);

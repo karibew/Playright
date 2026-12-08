@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use globset::Glob;
@@ -10,10 +11,11 @@ use playright_cdp::{
 use playright_daemon::auth::{load_profile, save_profile};
 use playright_daemon::config::RuntimePaths;
 use playright_daemon::recorder::{compile_exported_test, ActionLogEntry, RecordedActionKind};
-use playright_engine::{BrowserEngine, ContextOptions};
+use playright_engine::{BrowserEngine, ContextOptions, EnginePage, OriginStorageSnapshot};
 use serde::Deserialize;
-use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+static HEADFUL_TMP_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 struct TempDirGuard(PathBuf);
 
@@ -21,6 +23,21 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Keeps Chrome `SingletonSocket` paths well under macOS's 104-byte `sun_path` limit
+/// even when `PLAYRIGHT_RUNTIME_DIR` sits inside a long `/var/folders/...` path.
+fn create_short_headful_tmp_dir(tag: &str) -> anyhow::Result<PathBuf> {
+    let seq = HEADFUL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = PathBuf::from(format!("/tmp/pr-{tag}-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
 }
 
 pub async fn run_auth_login(
@@ -35,10 +52,7 @@ pub async fn run_auth_login(
     let bin = discover_chrome_binary_for_mode(&paths.runtime_dir, "auto", headless_test)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let tmp_dir = paths
-        .runtime_dir
-        .join(format!("auth-login-tmp-{}-{}", std::process::id(), now_millis()));
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = create_short_headful_tmp_dir("au")?;
     let _guard = TempDirGuard(tmp_dir.clone());
 
     let engine = ChromiumEngine::launch(
@@ -89,26 +103,54 @@ pub async fn run_auth_login(
         );
 
         let initial_url = nav.final_url.clone();
+        let wait_matched_start = matcher
+            .as_ref()
+            .is_some_and(|g| initial_url == url && g.is_match(&initial_url));
+        let mut saw_url_change = initial_url != url;
+        let mut last_url = initial_url.clone();
+        let mut last_cookies = ctx.get_cookies().await.unwrap_or_default();
+        let mut origin_map: BTreeMap<String, OriginStorageSnapshot> = BTreeMap::new();
+        if let Ok((origins, _, _, _)) = page.capture_page_state().await {
+            for snap in origins {
+                origin_map.insert(snap.origin.clone(), snap);
+            }
+        }
+
         let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
         let mut stdin_eof = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
 
         loop {
-            if let Some(ref glob) = matcher {
-                if let Ok(cur) = page.current_url().await {
-                    if !cur.is_empty() && cur != "about:blank" && glob.is_match(&cur) {
-                        break;
-                    }
-                    let _ = &initial_url;
-                }
-            }
-
             if let Ok(h) = engine.health_check().await {
                 if !h.alive {
                     break;
                 }
             } else {
                 break;
+            }
+
+            let Ok(cur) = page.current_url().await else {
+                // Tab/window was closed manually by the user
+                break;
+            };
+            if !cur.is_empty() && cur != "about:blank" {
+                if cur != initial_url {
+                    saw_url_change = true;
+                }
+                last_url = cur.clone();
+                if let Ok(ck) = ctx.get_cookies().await {
+                    last_cookies = ck;
+                }
+                if let Ok((origins, _, _, _)) = page.capture_page_state().await {
+                    for snap in origins {
+                        origin_map.insert(snap.origin.clone(), snap);
+                    }
+                }
+                if let Some(ref glob) = matcher {
+                    if glob.is_match(&cur) && (!wait_matched_start || saw_url_change) {
+                        break;
+                    }
+                }
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -140,15 +182,29 @@ pub async fn run_auth_login(
             }
         }
 
-        let final_url = page.current_url().await.unwrap_or(nav.final_url);
-        let cookies = ctx.get_cookies().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        let (origin_storage, _, _, _) = page
-            .capture_page_state()
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Ok(cur) = page.current_url().await {
+            if !cur.is_empty() && cur != "about:blank" {
+                last_url = cur;
+            }
+        }
+        if let Ok(ck) = ctx.get_cookies().await {
+            last_cookies = ck;
+        }
+        if let Ok((origins, _, _, _)) = page.capture_page_state().await {
+            for snap in origins {
+                origin_map.insert(snap.origin.clone(), snap);
+            }
+        }
 
-        let summary = save_profile(&paths.profiles_dir, name, final_url, cookies, origin_storage)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let origin_storage: Vec<OriginStorageSnapshot> = origin_map.into_values().collect();
+        let summary = save_profile(
+            &paths.profiles_dir,
+            name,
+            last_url,
+            last_cookies,
+            origin_storage,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         if json_out {
             println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -170,20 +226,47 @@ const RECORDER_INIT_SCRIPT: &str = r#"(() => {
   if (window.__prRecInstalled) return;
   window.__prRecInstalled = true;
   const KEY = '__pr_rec_events';
+  let memQueue = [];
   const load = () => {
-    try { return JSON.parse(sessionStorage.getItem(KEY) || '[]'); } catch { return []; }
+    try { return JSON.parse(sessionStorage.getItem(KEY) || '[]'); } catch { return memQueue.slice(); }
+  };
+  const save = (arr) => {
+    memQueue = arr.slice();
+    try { sessionStorage.setItem(KEY, JSON.stringify(arr)); } catch {}
   };
   const pushEv = (ev) => {
     const arr = load();
-    arr.push(ev);
-    try { sessionStorage.setItem(KEY, JSON.stringify(arr)); } catch {}
+    if (
+      ev.kind === 'fill' &&
+      arr.length > 0 &&
+      arr[arr.length - 1].kind === 'fill' &&
+      arr[arr.length - 1].locator === ev.locator &&
+      arr[arr.length - 1].url === ev.url
+    ) {
+      arr[arr.length - 1].value = ev.value;
+    } else {
+      arr.push(ev);
+    }
+    save(arr);
   };
+  window.__prDrainRecEvents = () => {
+    const arr = load();
+    memQueue = [];
+    try { sessionStorage.removeItem(KEY); } catch {}
+    return arr;
+  };
+  const lastFilledByEl = new WeakMap();
   const esc = (s) => JSON.stringify(String(s || ''));
+  const isStableCssId = (id) => {
+    if (!id || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(id)) return false;
+    if (/^(radix-|headlessui-|react-select-|mui-|ember\d|v-\d)/i.test(id)) return false;
+    return true;
+  };
   const toLocator = (el) => {
     if (!el || el.nodeType !== 1) return "page.locator('body')";
-    const tid = el.getAttribute('data-testid') || el.getAttribute('data-test');
+    const tid = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-cy');
     if (tid) return `page.getByTestId(${esc(tid)})`;
-    if (el.id) return `page.locator(${esc('#' + el.id)})`;
+    if (isStableCssId(el.id)) return `page.locator(${esc('#' + el.id)})`;
     if (el.labels && el.labels.length > 0 && el.labels[0].innerText.trim()) {
       return `page.getByLabel(${esc(el.labels[0].innerText.trim())})`;
     }
@@ -195,11 +278,24 @@ const RECORDER_INIT_SCRIPT: &str = r#"(() => {
     if (role && text && text.length < 60) {
       return `page.getByRole(${esc(role)}, { name: ${esc(text)} })`;
     }
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr && /^[A-Za-z0-9_.-]+$/.test(nameAttr)) {
+      return `page.locator(${esc(tag + '[name="' + nameAttr + '"]')})`;
+    }
     if (text && text.length < 60) return `page.getByText(${esc(text)})`;
+    if (el.id) return `page.locator(${esc('[id=' + JSON.stringify(el.id) + ']')})`;
     return `page.locator(${esc(tag)})`;
   };
+  const targetFromEvent = (e) => (e.composedPath && e.composedPath()[0]) || e.target;
+  const isTextLikeInput = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'textarea') return true;
+    return tag === 'input' && el.type !== 'checkbox' && el.type !== 'radio' && el.type !== 'button' && el.type !== 'submit' && el.type !== 'file';
+  };
   document.addEventListener('click', (e) => {
-    const el = e.target && e.target.closest ? e.target.closest('button,a,input,select,textarea,[role=button],[role=link]') : e.target;
+    const raw = targetFromEvent(e);
+    const el = raw && raw.closest ? raw.closest('button,a,input,select,textarea,[role=button],[role=link]') : raw;
     if (!el) return;
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
@@ -209,19 +305,28 @@ const RECORDER_INIT_SCRIPT: &str = r#"(() => {
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     pushEv({ kind: 'click', locator: toLocator(el), url: location.href });
   }, true);
+  document.addEventListener('input', (e) => {
+    const el = targetFromEvent(e);
+    if (!isTextLikeInput(el)) return;
+    lastFilledByEl.set(el, el.value);
+    pushEv({ kind: 'fill', locator: toLocator(el), value: el.value, url: location.href });
+  }, true);
   document.addEventListener('change', (e) => {
-    const el = e.target;
+    const el = targetFromEvent(e);
     if (!el || el.nodeType !== 1) return;
     const tag = el.tagName.toLowerCase();
     if (tag === 'select') {
       pushEv({ kind: 'select', locator: toLocator(el), value: el.value, url: location.href });
-    } else if ((tag === 'input' && el.type !== 'checkbox' && el.type !== 'radio') || tag === 'textarea') {
+    } else if (isTextLikeInput(el)) {
+      if (lastFilledByEl.get(el) === el.value) return;
+      lastFilledByEl.set(el, el.value);
       pushEv({ kind: 'fill', locator: toLocator(el), value: el.value, url: location.href });
     }
   }, true);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target && e.target.nodeType === 1) {
-      pushEv({ kind: 'press', locator: toLocator(e.target), key: 'Enter', url: location.href });
+    const el = targetFromEvent(e);
+    if (e.key === 'Enter' && el && el.nodeType === 1) {
+      pushEv({ kind: 'press', locator: toLocator(el), key: 'Enter', url: location.href });
     }
   }, true);
 })();"#;
@@ -252,10 +357,7 @@ pub async fn run_record(
     let bin = discover_chrome_binary_for_mode(&paths.runtime_dir, "auto", headless_test)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let tmp_dir = paths
-        .runtime_dir
-        .join(format!("record-tmp-{}-{}", std::process::id(), now_millis()));
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = create_short_headful_tmp_dir("rc")?;
     let _guard = TempDirGuard(tmp_dir.clone());
 
     let engine = ChromiumEngine::launch(
@@ -308,6 +410,8 @@ pub async fn run_record(
 
         let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
         let mut stdin_eof = false;
+        let mut collected_events: Vec<RecordedDomEvent> = Vec::new();
+        let mut last_heading: Option<String> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
 
         loop {
@@ -318,6 +422,10 @@ pub async fn run_record(
             } else {
                 break;
             }
+            if page.current_url().await.is_err() {
+                break;
+            }
+            drain_recorder_step(page.as_ref(), &mut collected_events, &mut last_heading).await;
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
@@ -347,33 +455,10 @@ pub async fn run_record(
             }
         }
 
-        let raw_events = page
-            .eval_json("(() => { try { return JSON.parse(sessionStorage.getItem('__pr_rec_events') || '[]'); } catch { return []; } })()", false)
-            .await
-            .unwrap_or_else(|_| json!([]));
+        drain_recorder_step(page.as_ref(), &mut collected_events, &mut last_heading).await;
 
-        let heading = page
-            .eval_json(
-                r#"(() => {
-                  const list = document.querySelectorAll('h1, h2, [role="heading"]');
-                  for (const h of list) {
-                    const st = window.getComputedStyle(h);
-                    const r = h.getBoundingClientRect();
-                    if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
-                      const t = (h.innerText || h.textContent || '').trim();
-                      if (t) return t;
-                    }
-                  }
-                  return null;
-                })()"#,
-                false,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
-
-        let events: Vec<RecordedDomEvent> =
-            serde_json::from_value(raw_events).unwrap_or_default();
+        let events = collected_events;
+        let heading = last_heading;
 
         let mut entries = vec![ActionLogEntry {
             kind: RecordedActionKind::Goto {
@@ -440,9 +525,58 @@ pub async fn run_record(
     res
 }
 
-fn now_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+async fn drain_recorder_step(
+    page: &dyn EnginePage,
+    collected: &mut Vec<RecordedDomEvent>,
+    last_heading: &mut Option<String>,
+) {
+    if let Ok(raw) = page
+        .eval_json(
+            "(() => window.__prDrainRecEvents ? window.__prDrainRecEvents() : [])()",
+            false,
+        )
+        .await
+    {
+        if let Ok(batch) = serde_json::from_value::<Vec<RecordedDomEvent>>(raw) {
+            for ev in batch {
+                if ev.kind == "fill" {
+                    if let Some(prev) = collected.last_mut() {
+                        if prev.kind == "fill" && prev.locator == ev.locator && prev.url == ev.url {
+                            prev.value = ev.value;
+                            continue;
+                        }
+                    }
+                }
+                collected.push(ev);
+            }
+        }
+    }
+
+    if let Ok(val) = page
+        .eval_json(
+            r#"(() => {
+              const list = document.querySelectorAll('h1, h2, [role="heading"]');
+              for (const h of list) {
+                const st = window.getComputedStyle(h);
+                const r = h.getBoundingClientRect();
+                if (st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+                  const t = (h.innerText || h.textContent || '').trim();
+                  if (t) return t;
+                }
+              }
+              return null;
+            })()"#,
+            false,
+        )
+        .await
+    {
+        if let Some(h) = val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        {
+            *last_heading = Some(h);
+        }
+    }
 }

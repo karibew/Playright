@@ -1,18 +1,24 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use playright_daemon::config::RuntimePaths;
 use playright_protocol::{
-    parse_batch_step, validate_session_id, ClickOpts, Command, FillOpts, MouseButton, OpenOpts,
-    PressOpts, ResponsePayload, ResponseStatus, SnapOpts,
+    parse_batch_step, validate_session_id, ClickOpts, Command, EngineKind, FillOpts, MouseButton,
+    OpenOpts, PressOpts, ResponsePayload, ResponseStatus, SnapOpts,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::client::send_command;
+
+const MAX_WATCH_BODY_BYTES: usize = 2 * 1024 * 1024;
+const WATCH_CONN_LIMIT: usize = 64;
+const WATCH_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 const WATCH_HTML: &str = r##"<!doctype html>
 <html lang="en">
@@ -230,6 +236,11 @@ const WATCH_HTML: &str = r##"<!doctype html>
   <div class="toolbar">
     <input id="new-sid" class="mono" placeholder="session (e.g. demo)" style="width:150px" />
     <input id="new-url" class="mono" placeholder="https://example.com or http://localhost:3000" style="flex:1;min-width:240px" />
+    <select id="new-engine">
+      <option value="">Default Engine</option>
+      <option value="chromium">Chromium</option>
+      <option value="webkit">WebKit</option>
+    </select>
     <select id="new-auth"><option value="">No Auth Profile</option></select>
     <button class="primary" onclick="openNewSession()">Open Session</button>
     <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted)">
@@ -299,6 +310,8 @@ const TOKEN = "__PR_TOKEN__";
 let currentOverview = { status: null, sessions: [], profiles: [] };
 let activeSession = null;
 let activePinned = false;
+let activeViewport = { width: null, height: null };
+let refreshInFlight = false;
 
 async function api(path, opts = {}) {
   const headers = Object.assign({ "X-PlayRight-Token": TOKEN }, opts.headers || {});
@@ -311,16 +324,26 @@ async function api(path, opts = {}) {
 }
 
 function escapeHtml(s) {
-  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  return String(s ?? "")
+    .replace(/&/g,"&amp;")
+    .replace(/</g,"&lt;")
+    .replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;")
+    .replace(/'/g,"&#39;")
+    .replace(/\\/g,"&#92;");
 }
 
 async function refreshOverview() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
   try {
     currentOverview = await api("/api/overview");
     renderOverview();
     if (activeSession) await refreshStage();
   } catch (e) {
     console.error(e);
+  } finally {
+    refreshInFlight = false;
   }
 }
 
@@ -356,7 +379,7 @@ function renderOverview() {
       ? `<img src="/api/frame?id=${encodeURIComponent(s.session_id)}&t=${ts}" alt="${escapeHtml(s.session_id)}" />`
       : `<span>No frame captured yet</span>`;
     return `
-      <div class="card" onclick="openStage('${escapeHtml(s.session_id)}')">
+      <div class="card" data-session-id="${escapeHtml(s.session_id)}">
         <div class="card-head">
           <strong class="mono">${escapeHtml(s.session_id)}${s.pinned ? " [PIN]" : ""}</strong>
           <div style="display:flex;gap:6px;align-items:center">
@@ -380,11 +403,12 @@ function renderOverview() {
 async function openNewSession() {
   const sid = document.getElementById("new-sid").value.trim() || ("watch-" + Math.floor(Math.random() * 900 + 100));
   const url = document.getElementById("new-url").value.trim() || "https://example.com";
+  const engine = document.getElementById("new-engine").value || null;
   const as_profile = document.getElementById("new-auth").value || null;
   await api("/api/action", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: sid, action: "open", url, as_profile })
+    body: JSON.stringify({ session_id: sid, action: "open", url, engine, as_profile })
   });
   await refreshOverview();
   openStage(sid);
@@ -392,6 +416,7 @@ async function openNewSession() {
 
 async function openStage(sid) {
   activeSession = sid;
+  activeViewport = { width: null, height: null };
   document.getElementById("stage-modal").classList.add("open");
   document.getElementById("export-box").style.display = "none";
   await refreshStage();
@@ -399,6 +424,7 @@ async function openStage(sid) {
 
 function closeModal() {
   activeSession = null;
+  activeViewport = { width: null, height: null };
   document.getElementById("stage-modal").classList.remove("open");
 }
 
@@ -425,6 +451,9 @@ async function refreshStage() {
 
   try {
     const det = await api(`/api/session?id=${encodeURIComponent(activeSession)}`);
+    if (det.capsule && det.capsule.viewport_width && det.capsule.viewport_height) {
+      activeViewport = { width: det.capsule.viewport_width, height: det.capsule.viewport_height };
+    }
     const refs = (det.capsule && det.capsule.refs) ? det.capsule.refs : [];
     document.getElementById("st-refs").innerHTML = refs.length
       ? refs.slice(0, 40).map(r => `
@@ -432,7 +461,7 @@ async function refreshStage() {
           <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
             <strong style="color:var(--emerald)">@${r.ref_id}</strong> [${escapeHtml(r.role)}] "${escapeHtml(r.name)}"
           </span>
-          <button style="padding:2px 7px;font-size:11px" onclick="clickRef('@${r.ref_id}')">Click</button>
+          <button style="padding:2px 7px;font-size:11px" data-ref-target="@${r.ref_id}">Click</button>
         </div>`).join("")
       : `<div class="mono" style="font-size:11.5px;color:var(--muted)">Run Live Snap to inspect @refs.</div>`;
 
@@ -477,9 +506,39 @@ async function act(action, extra = {}) {
 async function clickCanvas(ev) {
   const img = ev.currentTarget;
   if (!img.naturalWidth || !img.clientWidth) return;
-  const x = Math.round(ev.offsetX * (img.naturalWidth / img.clientWidth));
-  const y = Math.round(ev.offsetY * (img.naturalHeight / img.clientHeight));
+  const cssW = (activeViewport && activeViewport.width) ? activeViewport.width : img.naturalWidth;
+  const cssH = (activeViewport && activeViewport.height) ? activeViewport.height : img.naturalHeight;
+  const x = Math.round(ev.offsetX * (cssW / img.clientWidth));
+  const y = Math.round(ev.offsetY * (cssH / img.clientHeight));
   await act("click_at", { x, y });
+}
+
+function splitBatchSteps(raw) {
+  const out = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length && (raw[i + 1] === "|" || raw[i + 1] === "\\")) {
+      cur += raw[++i];
+      continue;
+    }
+    if ((ch === "\"" || ch === "'") && (!quote || quote === ch)) {
+      quote = quote ? null : ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !quote) {
+      const t = cur.trim();
+      if (t) out.push(t);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  const t = cur.trim();
+  if (t) out.push(t);
+  return out;
 }
 
 async function clickRef(target) { await act("click_ref", { target }); }
@@ -494,7 +553,8 @@ async function saveAuthPrompt() {
 async function runBatch() {
   const raw = document.getElementById("batch-input").value.trim();
   if (!raw) return;
-  const steps = raw.split("|").map(s => s.trim()).filter(Boolean);
+  const steps = splitBatchSteps(raw);
+  if (!steps.length) return;
   await act("do", { steps });
 }
 async function exportSpec() {
@@ -504,6 +564,15 @@ async function exportSpec() {
     document.getElementById("st-export").textContent = resp.data.payload.code || "";
   }
 }
+
+document.getElementById("session-grid").addEventListener("click", (ev) => {
+  const card = ev.target.closest(".card[data-session-id]");
+  if (card) openStage(card.dataset.sessionId);
+});
+document.getElementById("st-refs").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-ref-target]");
+  if (btn) clickRef(btn.dataset.refTarget);
+});
 
 refreshOverview();
 setInterval(() => {
@@ -520,6 +589,8 @@ struct ActionBody {
     action: String,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    engine: Option<String>,
     #[serde(default)]
     as_profile: Option<String>,
     #[serde(default)]
@@ -553,6 +624,7 @@ pub async fn run_watch(paths: RuntimePaths, port: u16, no_open: bool) -> anyhow:
     }
 
     let paths = Arc::new(paths);
+    let conn_sem = Arc::new(Semaphore::new(WATCH_CONN_LIMIT));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -560,10 +632,19 @@ pub async fn run_watch(paths: RuntimePaths, port: u16, no_open: bool) -> anyhow:
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let p = Arc::clone(&paths);
                 let tok = Arc::clone(&token);
                 tokio::spawn(async move {
-                    let _ = handle_http(stream, &p, &tok).await;
+                    let _permit = permit;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        handle_http(stream, &p, &tok, bound_port),
+                    )
+                    .await;
                 });
             }
         }
@@ -597,9 +678,19 @@ fn open_in_os_browser(url: &str) {
     }
 }
 
-async fn read_http_request(
-    stream: &mut TcpStream,
-) -> anyhow::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
+enum ReadReqOutcome {
+    Eof,
+    BadRequest(&'static str),
+    PayloadTooLarge,
+    Request {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    },
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutcome> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -607,7 +698,7 @@ async fn read_http_request(
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
             if raw.is_empty() {
-                return Ok(None);
+                return Ok(ReadReqOutcome::Eof);
             }
             anyhow::bail!("unexpected EOF while reading HTTP headers");
         }
@@ -617,7 +708,7 @@ async fn read_http_request(
             break;
         }
         if raw.len() > 64 * 1024 {
-            anyhow::bail!("HTTP header too large");
+            return Ok(ReadReqOutcome::PayloadTooLarge);
         }
     }
 
@@ -635,23 +726,35 @@ async fn read_http_request(
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(2 * 1024 * 1024);
+    let content_len: usize = match headers.get("content-length") {
+        Some(raw_len) => match raw_len.parse::<usize>() {
+            Ok(n) if n > MAX_WATCH_BODY_BYTES => return Ok(ReadReqOutcome::PayloadTooLarge),
+            Ok(n) => n,
+            Err(_) => return Ok(ReadReqOutcome::BadRequest("invalid Content-Length")),
+        },
+        None => 0,
+    };
 
     let mut body = raw[(header_end + 4)..].to_vec();
+    if body.len() > MAX_WATCH_BODY_BYTES {
+        return Ok(ReadReqOutcome::PayloadTooLarge);
+    }
     while body.len() < content_len {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
             break;
         }
-        body.extend_from_slice(&tmp[..n]);
+        let need = (content_len - body.len()).min(n);
+        body.extend_from_slice(&tmp[..need]);
     }
     body.truncate(content_len);
 
-    Ok(Some((method, target, headers, body)))
+    Ok(ReadReqOutcome::Request {
+        method,
+        target,
+        headers,
+        body,
+    })
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
@@ -710,17 +813,50 @@ fn extract_cookie(headers: &HashMap<String, String>, name: &str) -> Option<Strin
     None
 }
 
-fn has_valid_api_auth(headers: &HashMap<String, String>, token: &str) -> bool {
-    if headers
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let len_eq = usize::from(ab.len() == bb.len());
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = 0;
+    for i in 0..max_len {
+        let x = *ab.get(i).unwrap_or(&0);
+        let y = *bb.get(i).unwrap_or(&0);
+        diff |= x ^ y;
+    }
+    len_eq == 1 && diff == 0
+}
+
+fn has_valid_header_token(headers: &HashMap<String, String>, token: &str) -> bool {
+    headers
         .get("x-playright-token")
-        .map(|s| s == token)
+        .map(|s| constant_time_eq(s, token))
         .unwrap_or(false)
-    {
+}
+
+fn has_valid_frame_auth(headers: &HashMap<String, String>, token: &str) -> bool {
+    if has_valid_header_token(headers, token) {
         return true;
     }
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let sfs_l = sfs.trim().to_ascii_lowercase();
+        if sfs_l != "same-origin" {
+            return false;
+        }
+    }
     extract_cookie(headers, "pr_watch_tok")
-        .map(|s| s == token)
+        .map(|s| constant_time_eq(&s, token))
         .unwrap_or(false)
+}
+
+fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 async fn write_http_resp(
@@ -731,7 +867,7 @@ async fn write_http_resp(
     body: &[u8],
 ) -> anyhow::Result<()> {
     let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n",
         body.len()
     );
     for (k, v) in extra_headers {
@@ -763,42 +899,96 @@ async fn handle_http(
     mut stream: TcpStream,
     paths: &RuntimePaths,
     token: &str,
+    bound_port: u16,
 ) -> anyhow::Result<()> {
-    let Some((method, target, headers, body)) = read_http_request(&mut stream).await? else {
-        return Ok(());
+    let (method, target, headers, body) = match read_http_request(&mut stream).await? {
+        ReadReqOutcome::Eof => return Ok(()),
+        ReadReqOutcome::BadRequest(msg) => {
+            write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+            return Ok(());
+        }
+        ReadReqOutcome::PayloadTooLarge => {
+            write_json_resp(
+                &mut stream,
+                "413 Payload Too Large",
+                &json!({ "error": "payload too large" }),
+            )
+            .await?;
+            return Ok(());
+        }
+        ReadReqOutcome::Request {
+            method,
+            target,
+            headers,
+            body,
+        } => (method, target, headers, body),
     };
     let (path, raw_query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let query = parse_query_params(raw_query);
 
     if method == "GET" && path == "/" {
         let qtok = query.get("token").map(String::as_str);
-        let ctok = extract_cookie(&headers, "pr_watch_tok");
-        let authed = qtok == Some(token) || ctok.as_deref() == Some(token);
-        if !authed {
+        if let Some(qt) = qtok {
+            if constant_time_eq(qt, token) {
+                let cookie_hdr = format!("pr_watch_tok={token}; Path=/; HttpOnly; SameSite=Strict");
+                write_http_resp(
+                    &mut stream,
+                    "302 Found",
+                    "text/plain; charset=utf-8",
+                    &[
+                        ("Set-Cookie", &cookie_hdr),
+                        ("Location", "/"),
+                        ("Cache-Control", "no-store"),
+                    ],
+                    b"",
+                )
+                .await?;
+                return Ok(());
+            }
             write_http_resp(
                 &mut stream,
                 "403 Forbidden",
                 "text/plain; charset=utf-8",
-                &[],
+                &[("Cache-Control", "no-store")],
+                b"Forbidden: invalid Mission Control token.",
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let ctok = extract_cookie(&headers, "pr_watch_tok");
+        if !ctok
+            .as_deref()
+            .is_some_and(|c| constant_time_eq(c, token))
+        {
+            write_http_resp(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                &[("Cache-Control", "no-store")],
                 b"Forbidden: open PlayRight Mission Control via the tokenized URL printed in your terminal.",
             )
             .await?;
             return Ok(());
         }
         let html = WATCH_HTML.replace("__PR_TOKEN__", token);
-        let cookie_hdr = format!("pr_watch_tok={token}; Path=/; HttpOnly; SameSite=Strict");
         write_http_resp(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            &[("Set-Cookie", &cookie_hdr)],
+            &[
+                ("Cache-Control", "no-store"),
+                ("Content-Security-Policy", WATCH_CSP),
+            ],
             html.as_bytes(),
         )
         .await?;
         return Ok(());
     }
 
-    if !has_valid_api_auth(&headers, token) {
+    if (method == "GET" && path == "/api/frame") && has_valid_frame_auth(&headers, token) {
+        // Allowed for same-origin <img> tags or header-authenticated requests; handled below.
+    } else if !has_valid_header_token(&headers, token) {
         write_json_resp(&mut stream, "403 Forbidden", &json!({ "error": "forbidden" })).await?;
         return Ok(());
     }
@@ -968,6 +1158,33 @@ async fn handle_http(
             .await?;
         }
         ("POST", "/api/action") => {
+            if let Some(origin) = headers.get("origin") {
+                let allowed_ip = format!("http://127.0.0.1:{bound_port}");
+                let allowed_host = format!("http://localhost:{bound_port}");
+                if origin != &allowed_ip && origin != &allowed_host {
+                    write_json_resp(
+                        &mut stream,
+                        "403 Forbidden",
+                        &json!({ "error": "forbidden origin" }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            let ctype_ok = headers
+                .get("content-type")
+                .map(|c| c.trim().to_ascii_lowercase().starts_with("application/json"))
+                .unwrap_or(false);
+            if !ctype_ok {
+                write_json_resp(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    &json!({ "error": "Content-Type must be application/json" }),
+                )
+                .await?;
+                return Ok(());
+            }
+
             let act: ActionBody = match serde_json::from_slice(&body) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1003,15 +1220,32 @@ async fn dispatch_watch_action(
 ) -> anyhow::Result<playright_protocol::RpcResponse> {
     let sid = act.session_id;
     let cmd = match act.action.as_str() {
-        "open" => Command::Open(OpenOpts {
-            url: act.url.unwrap_or_else(|| "https://example.com".to_string()),
-            engine: None,
-            as_profile: act.as_profile.filter(|s| !s.trim().is_empty()),
-            viewport: None,
-            snap: true,
-            strict_settle: false,
-            timeout_ms: Some(15_000),
-        }),
+        "open" => {
+            let engine = match act.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some("chromium") => Some(EngineKind::Chromium),
+                Some("webkit") => Some(EngineKind::WebKit),
+                Some(other) => anyhow::bail!("unsupported engine '{other}'"),
+                None => None,
+            };
+            let as_profile = match act.as_profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => {
+                    if !is_valid_profile_name(p) {
+                        anyhow::bail!("invalid profile name '{p}'");
+                    }
+                    Some(p.to_string())
+                }
+                None => None,
+            };
+            Command::Open(OpenOpts {
+                url: act.url.unwrap_or_else(|| "https://example.com".to_string()),
+                engine,
+                as_profile,
+                viewport: None,
+                snap: true,
+                strict_settle: false,
+                timeout_ms: Some(15_000),
+            })
+        }
         "snap" => Command::Snap(SnapOpts {
             full_page: false,
             raw_only: false,
@@ -1086,9 +1320,13 @@ async fn dispatch_watch_action(
             target_session: Some(sid.clone()),
             all: false,
         },
-        "auth_save" => Command::AuthSave {
-            name: act.name.unwrap_or_else(|| "default".to_string()),
-        },
+        "auth_save" => {
+            let prof_name = act.name.unwrap_or_else(|| "default".to_string());
+            if !is_valid_profile_name(&prof_name) {
+                anyhow::bail!("invalid profile name '{prof_name}'");
+            }
+            Command::AuthSave { name: prof_name }
+        }
         "export_test" => Command::ExportTest {
             output_path: None,
             test_name: act.test_name,

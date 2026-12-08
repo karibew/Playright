@@ -1,4 +1,4 @@
-import type { PlayRightConfig } from './types.ts';
+import type { PlayRightConfig, PlayRightUseOptions } from './types.ts';
 
 export { expect } from './expect.ts';
 export { test } from './runner.ts';
@@ -15,12 +15,44 @@ export type {
   PlayRightConfig,
   PlayRightProject,
   PlayRightUseOptions,
+  PlayRightWebServer,
+  ReporterDescription,
+  ReporterName,
   Request,
   Response,
   Route,
   TestInfo,
   VisualDiffOptions,
 } from './types.ts';
+
+const DEVICE_PRESETS: Record<string, PlayRightUseOptions> = {
+  'Desktop Chrome': { engine: 'chromium', viewport: { width: 1280, height: 720 } },
+  'Desktop Edge': { engine: 'chromium', viewport: { width: 1280, height: 720 } },
+  'Desktop Firefox': { engine: 'chromium', viewport: { width: 1280, height: 720 } },
+  'Desktop Safari': { engine: 'webkit', viewport: { width: 1280, height: 720 } },
+  'Mobile Chrome': { engine: 'chromium', viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 },
+  'Mobile Safari': { engine: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  'Pixel 5': { engine: 'chromium', viewport: { width: 393, height: 851 }, deviceScaleFactor: 2 },
+  'Pixel 7': { engine: 'chromium', viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 },
+  'iPhone 13': { engine: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  'iPhone 14': { engine: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  'iPhone 15': { engine: 'webkit', viewport: { width: 393, height: 852 }, deviceScaleFactor: 2 },
+  'iPad Pro 11': { engine: 'webkit', viewport: { width: 834, height: 1194 }, deviceScaleFactor: 2 },
+};
+
+export const devices: Record<string, PlayRightUseOptions> = new Proxy(DEVICE_PRESETS, {
+  get(target, prop) {
+    if (typeof prop !== 'string') return undefined;
+    if (prop in target) return target[prop];
+    const isApple = /safari|iphone|ipad/i.test(prop);
+    return {
+      engine: isApple ? 'webkit' : 'chromium',
+      viewport: /mobile|iphone|pixel|galaxy/i.test(prop)
+        ? { width: 390, height: 844 }
+        : { width: 1280, height: 720 },
+    } satisfies PlayRightUseOptions;
+  },
+});
 
 export function defineConfig(config: PlayRightConfig): PlayRightConfig {
   return config;

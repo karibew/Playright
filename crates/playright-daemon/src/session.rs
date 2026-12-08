@@ -1060,6 +1060,8 @@ impl DaemonState {
             frame_width: entry.last_frame_w,
             frame_height: entry.last_frame_h,
             frame_bytes: entry.last_frame_bytes,
+            viewport_width: Some(entry.viewport.width),
+            viewport_height: Some(entry.viewport.height),
             refs,
             batch_steps_completed,
         })
@@ -1680,6 +1682,7 @@ impl DaemonState {
             cold_tabs,
             prewarmed_contexts: prewarmed,
             max_hot_tabs: self.effective_max_hot_tabs(),
+            headed: !self.config.engines.chromium.headless,
         }
     }
 

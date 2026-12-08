@@ -186,7 +186,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         let headedEnv = ProcessInfo.processInfo.environment["PLAYRIGHT_HEADED"] ?? ""
         let isHeaded = headedEnv == "1" || headedEnv.lowercased() == "true"
         let rect = NSRect(x: 0, y: 0, width: self.viewportWidth, height: self.viewportHeight)
-        let styleMask: NSWindow.StyleMask = isHeaded ? [.titled, .closable, .resizable] : [.borderless]
+        let styleMask: NSWindow.StyleMask = isHeaded ? [.titled, .miniaturizable, .resizable] : [.borderless]
         self.window = OffscreenHostWindow(
             contentRect: rect,
             styleMask: styleMask,

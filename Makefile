@@ -7,7 +7,7 @@ build-sdk:
 	node packages/test/scripts/build.mjs
 
 install: build
-	./install.sh --from-source
+	./install.sh --from-source --skip-build
 
 test:
 	cargo test --workspace -- --test-threads=1

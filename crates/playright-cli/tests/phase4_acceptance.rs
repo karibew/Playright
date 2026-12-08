@@ -176,6 +176,24 @@ async fn start_phase4_server(rec_ready: Arc<AtomicBool>) -> (String, std::thread
                             )
                             .await;
                         }
+                        ("GET", "/login-trap") => {
+                            let body = r#"<!doctype html><html><body>
+<h1>Trap Login Redirect</h1>
+<script>
+  setTimeout(() => { window.location.href = '/welcome-final'; }, 250);
+</script></body></html>"#;
+                            write_http(&mut socket, "200 OK", "text/html", &[], body).await;
+                        }
+                        ("GET", "/welcome-final") => {
+                            write_http(
+                                &mut socket,
+                                "200 OK",
+                                "text/html",
+                                &[("Set-Cookie", "pr_trap=passed; Path=/; HttpOnly")],
+                                "<!doctype html><html><body><h1>Final Welcome</h1></body></html>",
+                            )
+                            .await;
+                        }
                         ("GET", "/welcome") => {
                             write_http(
                                 &mut socket,
@@ -210,6 +228,23 @@ async fn start_phase4_server(rec_ready: Arc<AtomicBool>) -> (String, std::thread
 </body></html>"#;
                             write_http(&mut socket, "200 OK", "text/html", &[], body).await;
                         }
+                        ("GET", "/rec-unblurred") => {
+                            let body = r#"<!doctype html><html><body>
+  <h1>Dynamic Unblurred Recorder</h1>
+  <input id=":r1:" type="text" placeholder="Project name" />
+  <button id="rec2-go">Save</button>
+  <script>
+    setTimeout(() => {
+      const inp = document.getElementById(':r1:');
+      inp.value = 'PlayRight Beton';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('rec2-go').click();
+      fetch('/rec-ready', { method: 'POST' });
+    }, 250);
+  </script>
+</body></html>"#;
+                            write_http(&mut socket, "200 OK", "text/html", &[], body).await;
+                        }
                         ("POST", "/rec-ready") => {
                             ready_flag.store(true, Ordering::Release);
                             write_http(&mut socket, "200 OK", "text/plain", &[], "ok").await;
@@ -234,16 +269,50 @@ async fn http_req(
     token: Option<&str>,
     json_body: Option<&Value>,
 ) -> (u16, String, Vec<u8>) {
+    http_req_raw(
+        port,
+        method,
+        path,
+        token,
+        None,
+        None,
+        json_body.is_some().then_some("application/json"),
+        None,
+        json_body.map(|v| serde_json::to_vec(v).unwrap()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn http_req_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    token_hdr: Option<&str>,
+    cookie_hdr: Option<&str>,
+    origin_hdr: Option<&str>,
+    content_type: Option<&str>,
+    declared_len: Option<usize>,
+    body_bytes_opt: Option<Vec<u8>>,
+) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let body_bytes = json_body
-        .map(|v| serde_json::to_vec(v).unwrap())
-        .unwrap_or_default();
+    let body_bytes = body_bytes_opt.unwrap_or_default();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
-    if let Some(tok) = token {
+    if let Some(tok) = token_hdr {
         req.push_str(&format!("X-PlayRight-Token: {tok}\r\n"));
     }
-    if json_body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
+    if let Some(ck) = cookie_hdr {
+        req.push_str(&format!("Cookie: {ck}\r\n"));
+    }
+    if let Some(orig) = origin_hdr {
+        req.push_str(&format!("Origin: {orig}\r\n"));
+    }
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(len) = declared_len {
+        req.push_str(&format!("Content-Length: {len}\r\n"));
+    } else if !body_bytes.is_empty() {
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     req.push_str("\r\n");
@@ -589,4 +658,287 @@ test('migrated Playwright spec executes cleanly', async ({{ page }}) => {{
     assert_eq!(parsed["stats"]["failed"], 0, "{stdout}");
 
     println!("[PASS P4-3] `dist/index.d.ts`, `playright init`, and `playright migrate -> playright test` (1/1 passed) verified");
+}
+
+#[tokio::test]
+async fn p4_4_beton_phase4_security_headful_and_sdk_regressions() {
+    let rec_ready = Arc::new(AtomicBool::new(false));
+    let (base_url, _srv) = start_phase4_server(Arc::clone(&rec_ready)).await;
+    let env = Phase4Env::new("p4beton");
+
+    // 1. Retina viewport capsule + delayed telemetry preservation under watch polling
+    env.run_ok(&[
+        "--session",
+        "watch-ret",
+        "open",
+        &format!("{base_url}/app"),
+        "--viewport",
+        "1280x800@2",
+    ]);
+    env.run_ok(&[
+        "--session",
+        "watch-ret",
+        "eval",
+        "(() => { setTimeout(() => console.error('beton-agent-telemetry'), 120); return 'armed'; })()",
+    ]);
+    tokio::time::sleep(Duration::from_millis(320)).await;
+
+    let watch_port = find_free_port();
+    let mut watch_child = StdCommand::new(Phase4Env::bin())
+        .args(["watch", "--port", &watch_port.to_string(), "--no-open"])
+        .current_dir(&env.project_dir)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env_remove("PLAYRIGHT_SESSION")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn playright watch");
+
+    let stdout = watch_child.stdout.take().unwrap();
+    let _watch_guard = ChildGuard(watch_child);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(idx) = line.find("?token=") {
+                let tok = line[(idx + 7)..].trim().to_string();
+                let _ = tx.send(tok);
+                break;
+            }
+        }
+    });
+    let token = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("watch tokenized URL");
+
+    // 1a. Token bootstrap 302 redirect scrubs URL token & sets HttpOnly SameSite=Strict cookie
+    let (redir_code, redir_hdrs, _) =
+        http_req_raw(watch_port, "GET", &format!("/?token={token}"), None, None, None, None, None, None).await;
+    assert_eq!(redir_code, 302, "{redir_hdrs}");
+    assert!(redir_hdrs.contains("Location: /"), "{redir_hdrs}");
+    assert!(redir_hdrs.contains("pr_watch_tok="), "{redir_hdrs}");
+
+    let (html_code, html_hdrs, _) = http_req_raw(
+        watch_port,
+        "GET",
+        "/",
+        None,
+        Some(&format!("pr_watch_tok={token}")),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(html_code, 200, "{html_hdrs}");
+    assert!(html_hdrs.contains("Content-Security-Policy:"), "{html_hdrs}");
+    assert!(html_hdrs.contains("Referrer-Policy: no-referrer"), "{html_hdrs}");
+
+    // 1b. Cross-port CSRF hardening on POST /api/action
+    let payload = serde_json::to_vec(&json!({ "session_id": "watch-ret", "action": "snap" })).unwrap();
+    let (cookie_only_code, _, _) = http_req_raw(
+        watch_port,
+        "POST",
+        "/api/action",
+        None,
+        Some(&format!("pr_watch_tok={token}")),
+        None,
+        Some("application/json"),
+        None,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(cookie_only_code, 403, "cookie-only POST /api/action must be rejected");
+
+    let (bad_origin_code, _, _) = http_req_raw(
+        watch_port,
+        "POST",
+        "/api/action",
+        Some(&token),
+        None,
+        Some("http://127.0.0.1:3000"),
+        Some("application/json"),
+        None,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(bad_origin_code, 403, "cross-port Origin must be rejected");
+
+    let (bad_ctype_code, _, _) = http_req_raw(
+        watch_port,
+        "POST",
+        "/api/action",
+        Some(&token),
+        None,
+        None,
+        Some("text/plain"),
+        None,
+        Some(payload),
+    )
+    .await;
+    assert_eq!(bad_ctype_code, 415, "non-JSON Content-Type must be rejected");
+
+    let (too_big_code, _, _) = http_req_raw(
+        watch_port,
+        "POST",
+        "/api/action",
+        Some(&token),
+        None,
+        None,
+        Some("application/json"),
+        Some(3_000_000),
+        Some(b"{}".to_vec()),
+    )
+    .await;
+    assert_eq!(too_big_code, 413, "oversized Content-Length must return 413");
+
+    // 1c. Non-intrusive /api/session exposes CSS viewport dimensions & preserves agent telemetry_delta
+    let (sess_code, _, sess_body) =
+        http_req(watch_port, "GET", "/api/session?id=watch-ret", Some(&token), None).await;
+    assert_eq!(sess_code, 200);
+    let sess_json: Value = serde_json::from_slice(&sess_body).unwrap();
+    assert_eq!(sess_json["capsule"]["viewport_width"], 1280, "{sess_json}");
+    assert_eq!(sess_json["capsule"]["viewport_height"], 800, "{sess_json}");
+
+    let eval_raw = env.run_ok(&["--session", "watch-ret", "--json", "eval", "1+1"]);
+    assert!(
+        eval_raw.contains("beton-agent-telemetry"),
+        "Mission Control watch must not steal agent telemetry_delta: {eval_raw}"
+    );
+
+    // 2. auth login --wait-url initial URL match trap
+    let trap_raw = env.run_ok(&[
+        "--json",
+        "auth",
+        "login",
+        "trap",
+        &format!("{base_url}/login-trap?next=/welcome"),
+        "--wait-url",
+        "*welcome*",
+        "--headless-test",
+    ]);
+    let trap_val: Value = serde_json::from_str(&trap_raw).unwrap();
+    assert_eq!(
+        trap_val["cookie_count"], 1,
+        "auth login must wait for post-redirect /welcome-final cookie instead of exiting on initial ?next=/welcome: {trap_raw}"
+    );
+
+    // 3. playright record captures unblurred `input` event & skips dynamic React `:r1:` id
+    rec_ready.store(false, Ordering::Release);
+    let rec_spec = env.project_dir.join("tests").join("rec-unblurred.spec.ts");
+    let mut rec_child = StdCommand::new(Phase4Env::bin())
+        .args([
+            "record",
+            &format!("{base_url}/rec-unblurred"),
+            "-o",
+            "tests/rec-unblurred.spec.ts",
+            "--name",
+            "unblurred dynamic id flow",
+            "--headless-test",
+        ])
+        .current_dir(&env.project_dir)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env_remove("PLAYRIGHT_SESSION")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn playright record");
+
+    let mut rec_stdin = rec_child.stdin.take().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !rec_ready.load(Ordering::Acquire) {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for /rec-unblurred");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rec_stdin.write_all(b"\n").unwrap();
+    rec_stdin.flush().unwrap();
+    drop(rec_stdin);
+    let rec_out = rec_child.wait_with_output().unwrap();
+    assert!(rec_out.status.success(), "{}", String::from_utf8_lossy(&rec_out.stderr));
+    let rec_code = std::fs::read_to_string(&rec_spec).unwrap();
+    assert!(
+        rec_code.contains("getByPlaceholder(\"Project name\")"),
+        "expected getByPlaceholder instead of brittle dynamic :r1: id: {rec_code}"
+    );
+    assert!(rec_code.contains("fill(\"PlayRight Beton\")"), "{rec_code}");
+    let rec_run_raw = env.run_ok(&["test", "tests/rec-unblurred.spec.ts", "--json"]);
+    let rec_run_json: Value = serde_json::from_str(&rec_run_raw).unwrap();
+    assert_eq!(rec_run_json["stats"]["passed"], 1, "{rec_run_raw}");
+
+    // 4. Migrate with `devices['Pixel 5']`, tuple reporters, `forbidOnly`, and `*.page.ts` line filter
+    let mig_adv = env.project_dir.join("mig-adv");
+    std::fs::create_dir_all(mig_adv.join("tests")).unwrap();
+    std::fs::write(
+        mig_adv.join("playwright.config.ts"),
+        r#"import { devices, defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './tests',
+  forbidOnly: true,
+  reporter: [['html'], ['list']],
+  projects: [
+    { name: 'pixel', use: { ...devices['Pixel 5'] } },
+  ],
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mig_adv.join("tests").join("login.page.ts"),
+        format!(
+            r#"import {{ test, expect }} from '@playwright/test';
+
+export function registerPixelTest() {{
+  test('helper in *.page.ts keeps exact caller line', async ({{ page }}) => {{
+    await page.goto('{base_url}/app');
+    await expect(page.locator('#hdr')).toHaveText('Mission App');
+  }});
+}}
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        mig_adv.join("tests").join("flow.spec.ts"),
+        format!(
+            r#"import {{ test, expect }} from '@playwright/test';
+import {{ registerPixelTest }} from './login.page.ts';
+
+registerPixelTest();
+
+test('target pixel flow test', async ({{ page }}) => {{
+  await page.goto('{base_url}/app');
+  await expect(page.locator('#hdr')).toHaveText('Mission App');
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    env.run_ok(&["migrate", "--dir", mig_adv.to_str().unwrap()]);
+    let run_adv = env.run_in_dir(&mig_adv, &["test", "--json"]);
+    let adv_stdout = String::from_utf8_lossy(&run_adv.stdout).to_string();
+    assert!(
+        run_adv.status.success(),
+        "advanced migrated test failed:\nstdout:\n{adv_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_adv.stderr)
+    );
+    let adv_json: Value = serde_json::from_str(&adv_stdout).unwrap();
+    assert_eq!(adv_json["stats"]["passed"], 2, "{adv_stdout}");
+    assert_eq!(adv_json["stats"]["failed"], 0, "{adv_stdout}");
+    let helper_test = adv_json["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "helper in *.page.ts keeps exact caller line")
+        .expect("helper test result");
+    assert_eq!(
+        helper_test["line"], 4,
+        "callerLine must report line 4 inside login.page.ts (not skip *.page.ts): {adv_stdout}"
+    );
+
+    println!("[PASS P4-4] CSRF/413/302 Mission Control, Retina/telemetry-safe watch, wait-url trap, unblurred `:r1:` recorder & Pixel5/page.ts migration passed");
 }

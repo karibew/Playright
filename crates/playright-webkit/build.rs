@@ -18,10 +18,20 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let built_bin = out_dir.join("playright-webkit");
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let swift_arch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other if !other.is_empty() => other,
+        _ => "arm64",
+    };
+    let swift_target = format!("{swift_arch}-apple-macosx12.0");
 
     let status = Command::new("swiftc")
         .args([
             "-O",
+            "-target",
+            &swift_target,
             "-import-objc-header",
             bridging_h.to_str().unwrap(),
             main_swift.to_str().unwrap(),

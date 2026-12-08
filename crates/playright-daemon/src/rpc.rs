@@ -7,9 +7,9 @@ use std::time::Instant;
 use playright_engine::{ActionPointResult, CaptureOptions, EngineError, HibernatedTabState};
 use playright_protocol::framing::{read_frame, read_handshake, write_frame};
 use playright_protocol::{
-    Command, ContextCapsule, ErrorCode, LocatorActionKind, MouseButton, ResponsePayload,
-    ResponseStatus, RpcRequest, RpcResponse, ScrollDirection, TabLifecycleState, TelemetryDelta,
-    TelemetryEventKind, PROTOCOL_VERSION,
+    Command, ContextCapsule, ElementRefSummary, ErrorCode, LocatorActionKind, MouseButton,
+    ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection, TabLifecycleState,
+    TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
 };
 use playright_vision::{diff_webp_images, prepare_screenshot_webp_frame, CropRect};
 use tokio::net::UnixStream;
@@ -403,11 +403,9 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
 
-            if opts.cached && entry.state == TabLifecycleState::Cold {
-                let cached_res = Ok(build_cached_cold_capsule(&entry, started.elapsed().as_millis() as u64));
-                drop(entry);
-                let delta = drain_session_telemetry(state, &session_id).await;
-                return (cached_res.map(ResponsePayload::Capsule), delta);
+            if opts.cached {
+                let cached_res = Ok(build_cached_capsule(&entry, started.elapsed().as_millis() as u64));
+                return (cached_res.map(ResponsePayload::Capsule), None);
             }
 
             let res = async {
@@ -2080,17 +2078,18 @@ async fn dispatch_command(
     }
 }
 
-fn build_cached_cold_capsule(
+fn build_cached_capsule(
     entry: &crate::session::SessionEntry,
     elapsed_ms: u64,
 ) -> ContextCapsule {
-    let state_opt: Option<HibernatedTabState> = if entry.hibernated_file.exists() {
-        std::fs::read(&entry.hibernated_file)
-            .ok()
-            .and_then(|b| rmp_serde::from_slice(&b).ok())
-    } else {
-        None
-    };
+    let state_opt: Option<HibernatedTabState> =
+        if entry.state == TabLifecycleState::Cold && entry.hibernated_file.exists() {
+            std::fs::read(&entry.hibernated_file)
+                .ok()
+                .and_then(|b| rmp_serde::from_slice(&b).ok())
+        } else {
+            None
+        };
 
     let (url, title, frame_path, dirty_warn) = if let Some(st) = state_opt {
         (
@@ -2108,10 +2107,29 @@ fn build_cached_cold_capsule(
         )
     };
 
+    let refs = entry
+        .last_elements
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| ElementRefSummary {
+            ref_id: (idx + 1) as u32,
+            role: item.role.clone(),
+            name: item.name.clone(),
+            value: item.value.clone(),
+            placeholder: item.placeholder.clone(),
+            disabled: item.disabled,
+            checked: item.checked,
+            x: item.x,
+            y: item.y,
+            width: item.width,
+            height: item.height,
+        })
+        .collect();
+
     ContextCapsule {
         session_id: entry.session_id.clone(),
         engine: entry.engine_kind,
-        state: TabLifecycleState::Cold,
+        state: entry.state,
         elapsed_ms,
         rehydrated: false,
         dirty_live_state_warning: dirty_warn,
@@ -2123,7 +2141,9 @@ fn build_cached_cold_capsule(
         frame_width: entry.last_frame_w,
         frame_height: entry.last_frame_h,
         frame_bytes: entry.last_frame_bytes,
-        refs: Vec::new(),
+        viewport_width: Some(entry.viewport.width),
+        viewport_height: Some(entry.viewport.height),
+        refs,
         batch_steps_completed: None,
     }
 }

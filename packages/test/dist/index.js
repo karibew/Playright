@@ -1433,12 +1433,17 @@ function mergedTimeoutMs() {
   }
   return timeoutMs;
 }
+function isInternalFrame(rawLine) {
+  const norm = rawLine.replace(/\\/g, "/");
+  return norm.includes("node:internal") || norm.includes("/node_modules/") || norm.includes("/@playright/test/") || norm.includes("/packages/test/src/") || norm.includes("/packages/test/dist/") || norm.includes("/sdk/test/src/") || norm.includes("/sdk/test/dist/");
+}
 function callerLine() {
   const stack = new Error().stack ?? "";
   const lines = stack.split(`
 `);
-  for (const line of lines) {
-    if (line.includes("runner.ts") || line.includes("worker.ts") || line.includes("worker.js") || line.includes("index.ts") || line.includes("index.js") || line.includes("expect.ts") || line.includes("page.ts") || line.includes("locator.ts") || line.includes("ipc.ts") || line.includes("@playright/test") || line.includes("packages/test/src") || line.includes("packages/test/dist") || line.includes("node_modules") || line.includes("node:internal")) {
+  for (let i = 1;i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || isInternalFrame(line)) {
       continue;
     }
     const m = line.match(/:(\d+)(?::\d+)?\)?$/);
@@ -1566,11 +1571,39 @@ function buildTestFn(customFixtures, mode = {}) {
 var test = buildTestFn({});
 
 // src/index.ts
+var DEVICE_PRESETS = {
+  "Desktop Chrome": { engine: "chromium", viewport: { width: 1280, height: 720 } },
+  "Desktop Edge": { engine: "chromium", viewport: { width: 1280, height: 720 } },
+  "Desktop Firefox": { engine: "chromium", viewport: { width: 1280, height: 720 } },
+  "Desktop Safari": { engine: "webkit", viewport: { width: 1280, height: 720 } },
+  "Mobile Chrome": { engine: "chromium", viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 },
+  "Mobile Safari": { engine: "webkit", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  "Pixel 5": { engine: "chromium", viewport: { width: 393, height: 851 }, deviceScaleFactor: 2 },
+  "Pixel 7": { engine: "chromium", viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 },
+  "iPhone 13": { engine: "webkit", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  "iPhone 14": { engine: "webkit", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  "iPhone 15": { engine: "webkit", viewport: { width: 393, height: 852 }, deviceScaleFactor: 2 },
+  "iPad Pro 11": { engine: "webkit", viewport: { width: 834, height: 1194 }, deviceScaleFactor: 2 }
+};
+var devices = new Proxy(DEVICE_PRESETS, {
+  get(target, prop) {
+    if (typeof prop !== "string")
+      return;
+    if (prop in target)
+      return target[prop];
+    const isApple = /safari|iphone|ipad/i.test(prop);
+    return {
+      engine: isApple ? "webkit" : "chromium",
+      viewport: /mobile|iphone|pixel|galaxy/i.test(prop) ? { width: 390, height: 844 } : { width: 1280, height: 720 }
+    };
+  }
+});
 function defineConfig(config) {
   return config;
 }
 export {
   test,
   expect,
+  devices,
   defineConfig
 };

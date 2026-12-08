@@ -6,17 +6,28 @@ PREFIX_BIN="${PLAYRIGHT_BIN_DIR:-$HOME/.local/bin}"
 RUNTIME_DIR="${PLAYRIGHT_RUNTIME_DIR:-$HOME/.playright}"
 SKILLS_DIR="${PLAYRIGHT_SKILLS_DIR:-$HOME/.agents/skills/playright}"
 MODE="auto"
+SKIP_BUILD=0
 
 for arg in "$@"; do
   case "$arg" in
     --from-source) MODE="source" ;;
     --binary) MODE="binary" ;;
+    --skip-build) SKIP_BUILD=1 ;;
     --help|-h)
-      echo "Usage: install.sh [--from-source | --binary]"
+      echo "Usage: install.sh [--from-source | --binary] [--skip-build]"
       exit 0
       ;;
   esac
 done
+
+install_bin() {
+  local src="$1"
+  local dst="$2"
+  local tmp="${dst}.tmp.$$"
+  cp "$src" "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$dst"
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 if [ "$MODE" = "auto" ]; then
@@ -31,19 +42,17 @@ mkdir -p "$PREFIX_BIN" "$RUNTIME_DIR/sdk" "$SKILLS_DIR"
 
 if [ "$MODE" = "source" ]; then
   echo "[playright] Installing from local checkout ($SCRIPT_DIR)..."
-  if ! [ -x "$SCRIPT_DIR/target/release/playright" ]; then
+  if [ "$SKIP_BUILD" != "1" ] || ! [ -x "$SCRIPT_DIR/target/release/playright" ]; then
     (cd "$SCRIPT_DIR" && cargo build --release)
   fi
   if [ -f "$SCRIPT_DIR/packages/test/scripts/build.mjs" ]; then
     (cd "$SCRIPT_DIR" && node ./packages/test/scripts/build.mjs)
   fi
 
-  cp "$SCRIPT_DIR/target/release/playright" "$PREFIX_BIN/playright"
-  chmod +x "$PREFIX_BIN/playright"
+  install_bin "$SCRIPT_DIR/target/release/playright" "$PREFIX_BIN/playright"
 
   if [ "$(uname -s)" = "Darwin" ] && [ -f "$SCRIPT_DIR/target/release/playright-webkit" ]; then
-    cp "$SCRIPT_DIR/target/release/playright-webkit" "$PREFIX_BIN/playright-webkit"
-    chmod +x "$PREFIX_BIN/playright-webkit"
+    install_bin "$SCRIPT_DIR/target/release/playright-webkit" "$PREFIX_BIN/playright-webkit"
   fi
 
   rm -rf "$RUNTIME_DIR/sdk/test"
@@ -82,27 +91,29 @@ else
   ARCHIVE="playright-${TARGET}.tar.gz"
   echo "[playright] Downloading ${BASE_URL}/${ARCHIVE}..."
   curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "$TMP_DIR/$ARCHIVE"
-  if curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
-    EXPECTED_SHA="$(awk -v f="$ARCHIVE" '$2==f {print $1}' "$TMP_DIR/SHA256SUMS")"
-    if [ -n "$EXPECTED_SHA" ]; then
-      if command -v shasum >/dev/null 2>&1; then
-        ACTUAL_SHA="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
-      else
-        ACTUAL_SHA="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
-      fi
-      if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-        echo "Checksum verification failed for $ARCHIVE" >&2
-        exit 1
-      fi
-    fi
+  if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS"; then
+    echo "Failed to download ${BASE_URL}/SHA256SUMS for integrity verification" >&2
+    exit 1
+  fi
+  EXPECTED_SHA="$(awk -v f="$ARCHIVE" '{ name=$2; sub(/^\*/, "", name); if (name==f) print $1 }' "$TMP_DIR/SHA256SUMS")"
+  if [ -z "$EXPECTED_SHA" ]; then
+    echo "Missing SHA256SUMS entry for $ARCHIVE" >&2
+    exit 1
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
+  else
+    ACTUAL_SHA="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
+  fi
+  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "Checksum verification failed for $ARCHIVE" >&2
+    exit 1
   fi
 
   tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
-  cp "$TMP_DIR/bin/playright" "$PREFIX_BIN/playright"
-  chmod +x "$PREFIX_BIN/playright"
+  install_bin "$TMP_DIR/bin/playright" "$PREFIX_BIN/playright"
   if [ -f "$TMP_DIR/bin/playright-webkit" ]; then
-    cp "$TMP_DIR/bin/playright-webkit" "$PREFIX_BIN/playright-webkit"
-    chmod +x "$PREFIX_BIN/playright-webkit"
+    install_bin "$TMP_DIR/bin/playright-webkit" "$PREFIX_BIN/playright-webkit"
   fi
   rm -rf "$RUNTIME_DIR/sdk/test"
   cp -R "$TMP_DIR/sdk/test" "$RUNTIME_DIR/sdk/test"

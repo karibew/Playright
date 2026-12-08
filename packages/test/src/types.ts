@@ -146,6 +146,27 @@ export interface PlayRightProject {
   use?: PlayRightUseOptions;
 }
 
+export type ReporterName =
+  | 'terminal'
+  | 'agent'
+  | 'json'
+  | 'junit'
+  | 'list'
+  | 'html'
+  | 'line'
+  | 'dot';
+
+export type ReporterDescription =
+  | ReporterName
+  | [ReporterName, Record<string, unknown>?];
+
+export interface PlayRightWebServer {
+  command: string;
+  url: string;
+  reuseExistingServer?: boolean;
+  timeout?: number;
+}
+
 export interface PlayRightConfig {
   testDir?: string;
   testMatch?: string | string[];
@@ -161,18 +182,9 @@ export interface PlayRightConfig {
   workers?: number;
   retries?: number;
   fullyParallel?: boolean;
-  reporter?:
-    | 'terminal'
-    | 'agent'
-    | 'json'
-    | 'junit'
-    | Array<'terminal' | 'agent' | 'json' | 'junit'>;
-  webServer?: {
-    command: string;
-    url: string;
-    reuseExistingServer?: boolean;
-    timeout?: number;
-  };
+  forbidOnly?: boolean;
+  reporter?: ReporterName | ReporterDescription[];
+  webServer?: PlayRightWebServer | PlayRightWebServer[];
   use?: PlayRightUseOptions;
   projects?: PlayRightProject[];
 }

@@ -86,44 +86,6 @@ export type AriaRole =
   | 'treeitem'
   | (string & {});
 
-export type StringMatcherPayload =
-  | { match_kind: 'exact'; value: string }
-  | { match_kind: 'substring'; value: string }
-  | { match_kind: 'regex'; source: string; flags: string };
-
-export type LocatorStepPayload =
-  | { kind: 'css'; selector: string }
-  | { kind: 'x_path'; expression: string }
-  | {
-      kind: 'role';
-      role: string;
-      name?: StringMatcherPayload;
-      exact?: boolean;
-      checked?: boolean;
-      disabled?: boolean;
-      level?: number;
-    }
-  | { kind: 'text'; matcher: StringMatcherPayload; exact?: boolean }
-  | { kind: 'label'; matcher: StringMatcherPayload; exact?: boolean }
-  | { kind: 'placeholder'; matcher: StringMatcherPayload; exact?: boolean }
-  | { kind: 'alt_text'; matcher: StringMatcherPayload; exact?: boolean }
-  | { kind: 'title'; matcher: StringMatcherPayload; exact?: boolean }
-  | { kind: 'test_id'; matcher: StringMatcherPayload }
-  | {
-      kind: 'filter';
-      has_text?: StringMatcherPayload;
-      has_not_text?: StringMatcherPayload;
-      has?: LocatorChainPayload;
-      has_not?: LocatorChainPayload;
-    }
-  | { kind: 'and'; other: LocatorChainPayload }
-  | { kind: 'or'; other: LocatorChainPayload }
-  | { kind: 'nth'; index: number };
-
-export interface LocatorChainPayload {
-  steps: LocatorStepPayload[];
-}
-
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
@@ -147,6 +109,27 @@ export interface PlayRightProject {
   use?: PlayRightUseOptions;
 }
 
+export type ReporterName =
+  | 'terminal'
+  | 'agent'
+  | 'json'
+  | 'junit'
+  | 'list'
+  | 'html'
+  | 'line'
+  | 'dot';
+
+export type ReporterDescription =
+  | ReporterName
+  | [ReporterName, Record<string, unknown>?];
+
+export interface PlayRightWebServer {
+  command: string;
+  url: string;
+  reuseExistingServer?: boolean;
+  timeout?: number;
+}
+
 export interface PlayRightConfig {
   testDir?: string;
   testMatch?: string | string[];
@@ -162,18 +145,9 @@ export interface PlayRightConfig {
   workers?: number;
   retries?: number;
   fullyParallel?: boolean;
-  reporter?:
-    | 'terminal'
-    | 'agent'
-    | 'json'
-    | 'junit'
-    | Array<'terminal' | 'agent' | 'json' | 'junit'>;
-  webServer?: {
-    command: string;
-    url: string;
-    reuseExistingServer?: boolean;
-    timeout?: number;
-  };
+  forbidOnly?: boolean;
+  reporter?: ReporterName | ReporterDescription[];
+  webServer?: PlayRightWebServer | PlayRightWebServer[];
   use?: PlayRightUseOptions;
   projects?: PlayRightProject[];
 }
@@ -565,4 +539,5 @@ export interface TestType<Fixtures = BuiltinFixtures> {
 
 export declare const expect: ExpectFn;
 export declare const test: TestType<BuiltinFixtures>;
+export declare const devices: Record<string, PlayRightUseOptions>;
 export declare function defineConfig(config: PlayRightConfig): PlayRightConfig;

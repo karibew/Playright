@@ -20,6 +20,12 @@ jobs:
           node-version: "22"
       - name: Build @playright/test SDK dist
         run: node packages/test/scripts/build.mjs
+      - name: Test Node-only stripTypeScriptTypes SDK build fallback
+        run: |
+          BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
+          node packages/test/scripts/build.mjs
+      - name: Typecheck @playright/test dist/index.d.ts
+        run: bunx tsc --noEmit --strict packages/test/dist/index.d.ts
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit tests
@@ -38,6 +44,12 @@ jobs:
           node-version: "22"
       - name: Build @playright/test SDK dist
         run: node packages/test/scripts/build.mjs
+      - name: Test Node-only stripTypeScriptTypes SDK build fallback
+        run: |
+          BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
+          node packages/test/scripts/build.mjs
+      - name: Typecheck @playright/test dist/index.d.ts
+        run: bunx tsc --noEmit --strict packages/test/dist/index.d.ts
       - name: Clippy (including Swift playright-webkit)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit tests (including Darwin SHM)

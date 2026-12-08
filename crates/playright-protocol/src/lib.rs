@@ -614,6 +614,10 @@ pub struct ContextCapsule {
     pub frame_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_height: Option<u32>,
     pub refs: Vec<ElementRefSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_steps_completed: Option<usize>,
@@ -732,6 +736,8 @@ pub struct DaemonStatus {
     pub cold_tabs: usize,
     pub prewarmed_contexts: usize,
     pub max_hot_tabs: usize,
+    #[serde(default)]
+    pub headed: bool,
 }
 
 /// Validates a session identifier against path traversal and control characters.

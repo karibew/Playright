@@ -24,6 +24,13 @@ pub struct TestCmdOpts {
     pub engine_override: Option<EngineKind>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum LoadedWebServerField {
+    Single(LoadedWebServerMeta),
+    Multiple(Vec<LoadedWebServerMeta>),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LoadedConfigMeta {
@@ -32,7 +39,7 @@ struct LoadedConfigMeta {
     retries: Option<usize>,
     reporter: Option<serde_json::Value>,
     projects: Option<Vec<LoadedProjectMeta>>,
-    web_server: Option<LoadedWebServerMeta>,
+    web_server: Option<LoadedWebServerField>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,8 +174,13 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let _ = connect(paths, true).await?;
 
     // Optional webServer lifecycle with dedicated PGID & RAII cleanup on all exit/error paths
-    let mut managed_server: Option<ManagedWebServer> = None;
-    if let Some(ref ws) = cfg_meta.web_server {
+    let mut managed_servers: Vec<ManagedWebServer> = Vec::new();
+    let web_servers: Vec<LoadedWebServerMeta> = match cfg_meta.web_server {
+        Some(LoadedWebServerField::Single(ws)) => vec![ws],
+        Some(LoadedWebServerField::Multiple(list)) => list,
+        None => Vec::new(),
+    };
+    for ws in web_servers {
         let already_up = ws.reuse_existing_server && check_http_reachable(&ws.url).await;
         if !already_up {
             let mut ws_cmd = TokioCommand::new("sh");
@@ -181,7 +193,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             let child = ws_cmd.spawn()?;
             #[cfg(unix)]
             let pgid = child.id().unwrap_or(0) as libc::pid_t;
-            managed_server = Some(ManagedWebServer {
+            managed_servers.push(ManagedWebServer {
                 #[cfg(unix)]
                 pgid,
                 child,
@@ -193,7 +205,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let (spec_files, line_filters) = discover_specs(&cwd, &opts.targets, cfg_meta.test_dir.as_deref())?;
     if spec_files.is_empty() {
         eprintln!("No test files found matching *.spec.ts / *.test.ts");
-        if let Some(mut s) = managed_server {
+        for mut s in managed_servers.into_iter().rev() {
             s.shutdown().await;
         }
         return Ok(1);
@@ -280,7 +292,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
     }
 
-    if let Some(mut s) = managed_server {
+    for mut s in managed_servers.into_iter().rev() {
         s.shutdown().await;
     }
 
@@ -410,22 +422,23 @@ pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyh
         return Ok(local_nm.canonicalize().unwrap_or(local_nm));
     }
 
-    let runtime_sdk = paths.runtime_dir.join("sdk").join("test");
-    if runtime_sdk.join("package.json").exists() {
-        return Ok(runtime_sdk);
-    }
-
+    // Prefer workspace/binary-adjacent packages over stale global ~/.playright/sdk/test during local development
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
-            let share_sdk = anc.join("share").join("playright").join("sdk").join("test");
-            if share_sdk.join("package.json").exists() {
-                return Ok(share_sdk);
-            }
             let cand = anc.join("packages").join("test");
             if cand.join("package.json").exists() {
-                return Ok(cand);
+                return Ok(cand.canonicalize().unwrap_or(cand));
+            }
+            let share_sdk = anc.join("share").join("playright").join("sdk").join("test");
+            if share_sdk.join("package.json").exists() {
+                return Ok(share_sdk.canonicalize().unwrap_or(share_sdk));
             }
         }
+    }
+
+    let runtime_sdk = paths.runtime_dir.join("sdk").join("test");
+    if runtime_sdk.join("package.json").exists() {
+        return Ok(runtime_sdk.canonicalize().unwrap_or(runtime_sdk));
     }
 
     let compile_time = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"));
@@ -436,7 +449,7 @@ pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyh
     for anc in cwd.ancestors() {
         let cand = anc.join("packages").join("test");
         if cand.join("package.json").exists() {
-            return Ok(cand);
+            return Ok(cand.canonicalize().unwrap_or(cand));
         }
     }
 
@@ -525,7 +538,12 @@ fn find_config_path(cwd: &Path, explicit: Option<&str>) -> anyhow::Result<Option
         }
         return Ok(Some(abs));
     }
-    for name in ["playright.config.ts", "playright.config.mts", "playright.config.js"] {
+    for name in [
+        "playright.config.ts",
+        "playright.config.mts",
+        "playright.config.js",
+        "playright.config.mjs",
+    ] {
         let cand = cwd.join(name);
         if cand.exists() {
             return Ok(Some(cand));
@@ -663,32 +681,44 @@ fn is_spec_file(name: &str) -> bool {
         || name.ends_with(".test.ts")
         || name.ends_with(".spec.mts")
         || name.ends_with(".test.mts")
+        || name.ends_with(".spec.js")
+        || name.ends_with(".test.js")
+        || name.ends_with(".spec.mjs")
+        || name.ends_with(".test.mjs")
+}
+
+fn normalize_reporter_name(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "html" | "list" | "line" | "dot" => "terminal".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn choose_reporters(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) -> Vec<String> {
     if let Some(r) = cli_arg {
-        return vec![r.to_lowercase()];
+        return vec![normalize_reporter_name(r)];
     }
     if let Some(v) = cfg_val {
         if let Some(s) = v.as_str() {
-            return vec![s.to_lowercase()];
+            return vec![normalize_reporter_name(s)];
         }
         if let Some(arr) = v.as_array() {
-            let mut list: Vec<String> = arr
-                .iter()
-                .filter_map(|x| {
-                    x.as_str()
-                        .map(|s| s.to_lowercase())
-                        .or_else(|| {
-                            x.as_array()
-                                .and_then(|pair| pair.first())
-                                .and_then(|n| n.as_str())
-                                .map(|s| s.to_lowercase())
-                        })
-                })
-                .collect();
+            let mut list: Vec<String> = Vec::new();
+            for x in arr {
+                let raw = x.as_str().map(str::to_string).or_else(|| {
+                    x.as_array()
+                        .and_then(|pair| pair.first())
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                });
+                if let Some(name) = raw {
+                    let norm = normalize_reporter_name(&name);
+                    if !list.contains(&norm) {
+                        list.push(norm);
+                    }
+                }
+            }
             if !list.is_empty() {
-                list.dedup();
                 return list;
             }
         }

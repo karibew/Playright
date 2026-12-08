@@ -11,9 +11,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use playright_daemon::config::RuntimePaths;
 use playright_protocol::{
     parse_batch_step, CheckOpts, ClickOpts, Command, DiffEnginesOpts, EngineKind, EvalOpts,
-    FillOpts, HistoryDirection, HoverOpts, MouseButton, OpenOpts, PressOpts, ResponseStatus,
-    ScrollDirection, ScrollOpts, SelectOpts, SnapOpts, TypeOpts, UploadOpts, ViewportConfig,
-    WaitOpts,
+    FillOpts, HistoryDirection, HoverOpts, MouseButton, OpenOpts, PressOpts, ResponsePayload,
+    ResponseStatus, ScrollDirection, ScrollOpts, SnapOpts, SelectOpts, TypeOpts, UploadOpts,
+    ViewportConfig, WaitOpts,
 };
 
 use crate::client::{connect, send_command};
@@ -397,6 +397,31 @@ fn resolve_caller_path(raw: &str) -> anyhow::Result<String> {
     }
 }
 
+async fn ensure_daemon_headed_mode(paths: &RuntimePaths, suppress_log: bool) -> anyhow::Result<()> {
+    if !paths.socket_path.exists() {
+        return Ok(());
+    }
+    let Ok(resp) = send_command(paths, "default", Command::Status, false).await else {
+        return Ok(());
+    };
+    if let Some(ResponsePayload::Status(st)) = resp.data {
+        if !st.headed {
+            let _ = send_command(paths, "default", Command::Shutdown, false).await;
+            for _ in 0..80 {
+                if !paths.socket_path.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let _ = connect(paths, true).await?;
+            if !suppress_log {
+                eprintln!("[playright] switched playrightd to --headed mode (existing sessions preserved)");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = real_main().await {
@@ -411,6 +436,22 @@ async fn real_main() -> anyhow::Result<()> {
         std::env::set_var("PLAYRIGHT_HEADED", "1");
     }
     let paths = RuntimePaths::resolve()?;
+
+    let uses_daemon = !matches!(
+        cli.command,
+        Subcommands::Init { .. }
+            | Subcommands::Migrate { .. }
+            | Subcommands::Record { .. }
+            | Subcommands::Auth {
+                action: AuthSubcommand::Login { .. }
+            }
+            | Subcommands::Daemon {
+                action: DaemonSubcommand::Stop | DaemonSubcommand::Logs | DaemonSubcommand::Run
+            }
+    );
+    if cli.headed && uses_daemon {
+        ensure_daemon_headed_mode(&paths, cli.quiet || cli.json).await?;
+    }
 
     if let Subcommands::Daemon { action } = cli.command {
         return handle_daemon_cmd(&paths, action, cli.json).await;
