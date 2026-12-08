@@ -60,6 +60,7 @@ impl Phase3Env {
             .expect("failed to execute playright")
     }
 
+    #[cfg(target_os = "macos")]
     fn run_ok(&self, args: &[&str]) -> String {
         let out = self.run_in_project(args);
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();

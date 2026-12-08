@@ -49,8 +49,14 @@ fn main() {
         let _ = Command::new("strip").arg(&built_bin).status();
     }
 
-    // Copy adjacent to target/<profile>/playright for standalone binary distribution
-    if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+    // Copy adjacent to target/<profile>/playright for standalone binary distribution.
+    // Older Cargo uses target/<profile>/build/<pkg>-<hash>/out while newer Cargo uses
+    // target/<profile>/build/<pkg>/<hash>/out; climbing to `build`'s parent handles both.
+    if let Some(profile_dir) = out_dir
+        .ancestors()
+        .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("build"))
+        .and_then(|b| b.parent())
+    {
         let sibling = profile_dir.join("playright-webkit");
         let _ = std::fs::copy(&built_bin, &sibling);
     }
