@@ -1,0 +1,416 @@
+import fs from 'node:fs/promises';
+import type { DaemonSocketClient } from './ipc.ts';
+import type {
+  AriaRole,
+  ByRoleOptions,
+  ClickOptions,
+  ForceTimeoutOptions,
+  Locator,
+  LocatorChainPayload,
+  LocatorFilterOptions,
+  LocatorStepPayload,
+  ScreenshotOptions,
+  StringMatcherPayload,
+  TimeoutOption,
+} from './types.ts';
+
+export function toStringMatcher(
+  input: string | RegExp,
+  exact: boolean
+): StringMatcherPayload {
+  if (input instanceof RegExp) {
+    return {
+      match_kind: 'regex',
+      source: input.source,
+      flags: input.flags.replace(/g/g, ''),
+    };
+  }
+  return exact
+    ? { match_kind: 'exact', value: input }
+    : { match_kind: 'substring', value: input };
+}
+
+export class LocatorImpl implements Locator {
+  readonly chain: LocatorChainPayload;
+  readonly client: DaemonSocketClient;
+  readonly sessionId: string;
+  readonly defaultTimeout: number;
+  readonly settleMode: string;
+
+  constructor(
+    client: DaemonSocketClient,
+    sessionId: string,
+    steps: LocatorStepPayload[],
+    defaultTimeout = 5000,
+    settleMode = 'smart'
+  ) {
+    this.client = client;
+    this.sessionId = sessionId;
+    this.chain = { steps };
+    this.defaultTimeout = defaultTimeout;
+    this.settleMode = settleMode;
+  }
+
+  private append(step: LocatorStepPayload): LocatorImpl {
+    return new LocatorImpl(
+      this.client,
+      this.sessionId,
+      [...this.chain.steps, step],
+      this.defaultTimeout,
+      this.settleMode
+    );
+  }
+
+  locator(selector: string, options?: LocatorFilterOptions): Locator {
+    let next: LocatorImpl = selector.startsWith('xpath=') || selector.startsWith('//')
+      ? this.append({
+          kind: 'x_path',
+          expression: selector.startsWith('xpath=') ? selector.slice(6) : selector,
+        })
+      : this.append({ kind: 'css', selector });
+    if (options) {
+      next = next.filter(options) as LocatorImpl;
+    }
+    return next;
+  }
+
+  getByRole(role: AriaRole, options?: ByRoleOptions): Locator {
+    return this.append({
+      kind: 'role',
+      role,
+      name:
+        options?.name !== undefined
+          ? toStringMatcher(options.name, !!options?.exact)
+          : undefined,
+      exact: options?.exact,
+      checked: options?.checked,
+      disabled: options?.disabled,
+      level: options?.level,
+    });
+  }
+
+  getByText(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: 'text',
+      matcher: toStringMatcher(text, exact),
+      exact,
+    });
+  }
+
+  getByLabel(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: 'label',
+      matcher: toStringMatcher(text, exact),
+      exact,
+    });
+  }
+
+  getByPlaceholder(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: 'placeholder',
+      matcher: toStringMatcher(text, exact),
+      exact,
+    });
+  }
+
+  getByAltText(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: 'alt_text',
+      matcher: toStringMatcher(text, exact),
+      exact,
+    });
+  }
+
+  getByTitle(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: 'title',
+      matcher: toStringMatcher(text, exact),
+      exact,
+    });
+  }
+
+  getByTestId(testId: string | RegExp): Locator {
+    return this.append({
+      kind: 'test_id',
+      matcher: toStringMatcher(testId, true),
+    });
+  }
+
+  filter(options: LocatorFilterOptions): Locator {
+    return this.append({
+      kind: 'filter',
+      has_text:
+        options.hasText !== undefined
+          ? toStringMatcher(options.hasText, false)
+          : undefined,
+      has_not_text:
+        options.hasNotText !== undefined
+          ? toStringMatcher(options.hasNotText, false)
+          : undefined,
+      has: options.has instanceof LocatorImpl ? options.has.chain : undefined,
+      has_not:
+        options.hasNot instanceof LocatorImpl ? options.hasNot.chain : undefined,
+    });
+  }
+
+  and(other: Locator): Locator {
+    if (!(other instanceof LocatorImpl)) {
+      throw new Error('and() requires a PlayRight Locator');
+    }
+    return this.append({ kind: 'and', other: other.chain });
+  }
+
+  or(other: Locator): Locator {
+    if (!(other instanceof LocatorImpl)) {
+      throw new Error('or() requires a PlayRight Locator');
+    }
+    return this.append({ kind: 'or', other: other.chain });
+  }
+
+  first(): Locator {
+    return this.append({ kind: 'nth', index: 0 });
+  }
+
+  last(): Locator {
+    return this.append({ kind: 'nth', index: -1 });
+  }
+
+  nth(index: number): Locator {
+    return this.append({ kind: 'nth', index });
+  }
+
+  private async runAction(action: unknown, timeout?: number): Promise<void> {
+    await this.client.send(this.sessionId, 'locator_action', {
+      locator: this.chain,
+      action,
+      timeout_ms: timeout ?? this.defaultTimeout,
+      settle_mode: this.settleMode,
+    });
+  }
+
+  private async runQuery<T>(query: unknown, timeout?: number): Promise<T> {
+    const resp = await this.client.send(this.sessionId, 'locator_query', {
+      locator: this.chain,
+      query,
+      timeout_ms: timeout ?? this.defaultTimeout,
+    });
+    return resp.data?.payload as T;
+  }
+
+  async click(options?: ClickOptions): Promise<void> {
+    await this.runAction(
+      {
+        action: 'click',
+        button: options?.button ?? 'left',
+        click_count: options?.clickCount ?? 1,
+        force: !!options?.force,
+      },
+      options?.timeout
+    );
+  }
+
+  async dblclick(options?: ClickOptions): Promise<void> {
+    await this.runAction(
+      {
+        action: 'click',
+        button: options?.button ?? 'left',
+        click_count: 2,
+        force: !!options?.force,
+      },
+      options?.timeout
+    );
+  }
+
+  async fill(value: string, options?: TimeoutOption): Promise<void> {
+    await this.runAction({ action: 'fill', value }, options?.timeout);
+  }
+
+  async clear(options?: TimeoutOption): Promise<void> {
+    await this.runAction({ action: 'clear' }, options?.timeout);
+  }
+
+  async press(key: string, options?: TimeoutOption): Promise<void> {
+    await this.runAction({ action: 'press', key }, options?.timeout);
+  }
+
+  async pressSequentially(
+    text: string,
+    options?: { delay?: number; timeout?: number }
+  ): Promise<void> {
+    await this.runAction(
+      { action: 'press_sequentially', text, delay_ms: options?.delay ?? 0 },
+      options?.timeout
+    );
+  }
+
+  async selectOption(
+    values: string | string[] | { label?: string; value?: string; index?: number },
+    options?: TimeoutOption
+  ): Promise<string[]> {
+    let normalized: string[];
+    if (typeof values === 'string') {
+      normalized = [values];
+    } else if (Array.isArray(values)) {
+      normalized = values;
+    } else {
+      normalized = [values.value ?? values.label ?? ''];
+    }
+    await this.runAction(
+      { action: 'select_option', values: normalized },
+      options?.timeout
+    );
+    return normalized;
+  }
+
+  async check(options?: ForceTimeoutOptions): Promise<void> {
+    await this.runAction(
+      { action: 'check', force: !!options?.force },
+      options?.timeout
+    );
+  }
+
+  async uncheck(options?: ForceTimeoutOptions): Promise<void> {
+    await this.runAction(
+      { action: 'uncheck', force: !!options?.force },
+      options?.timeout
+    );
+  }
+
+  async hover(options?: ForceTimeoutOptions): Promise<void> {
+    await this.runAction(
+      { action: 'hover', force: !!options?.force },
+      options?.timeout
+    );
+  }
+
+  async focus(options?: TimeoutOption): Promise<void> {
+    await this.runAction({ action: 'focus' }, options?.timeout);
+  }
+
+  async scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void> {
+    await this.runAction({ action: 'scroll_into_view' }, options?.timeout);
+  }
+
+  async setInputFiles(
+    files: string | string[],
+    options?: TimeoutOption
+  ): Promise<void> {
+    const arr = Array.isArray(files) ? files : [files];
+    await this.runAction(
+      { action: 'set_input_files', files: arr },
+      options?.timeout
+    );
+  }
+
+  async textContent(options?: TimeoutOption): Promise<string | null> {
+    return this.runQuery<string | null>({ query: 'text_content' }, options?.timeout);
+  }
+
+  async innerText(options?: TimeoutOption): Promise<string> {
+    return this.runQuery<string>({ query: 'inner_text' }, options?.timeout);
+  }
+
+  async inputValue(options?: TimeoutOption): Promise<string> {
+    return this.runQuery<string>({ query: 'input_value' }, options?.timeout);
+  }
+
+  async getAttribute(name: string, options?: TimeoutOption): Promise<string | null> {
+    return this.runQuery<string | null>(
+      { query: 'get_attribute', name },
+      options?.timeout
+    );
+  }
+
+  async isVisible(options?: TimeoutOption): Promise<boolean> {
+    return this.runQuery<boolean>({ query: 'is_visible' }, options?.timeout);
+  }
+
+  async isEnabled(options?: TimeoutOption): Promise<boolean> {
+    return this.runQuery<boolean>({ query: 'is_enabled' }, options?.timeout);
+  }
+
+  async isChecked(options?: TimeoutOption): Promise<boolean> {
+    return this.runQuery<boolean>({ query: 'is_checked' }, options?.timeout);
+  }
+
+  async count(): Promise<number> {
+    return this.runQuery<number>({ query: 'count' });
+  }
+
+  async all(): Promise<Locator[]> {
+    const total = await this.count();
+    const out: Locator[] = [];
+    for (let i = 0; i < total; i++) {
+      out.push(this.nth(i));
+    }
+    return out;
+  }
+
+  async boundingBox(
+    options?: TimeoutOption
+  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    return this.runQuery<{ x: number; y: number; width: number; height: number } | null>(
+      { query: 'bounding_box' },
+      options?.timeout
+    );
+  }
+
+  async screenshot(options?: ScreenshotOptions): Promise<Buffer> {
+    const res = await this.runQuery<{ base64: string }>({
+      query: 'screenshot',
+      full_page: !!options?.fullPage,
+    });
+    const buf = Buffer.from(res.base64, 'base64');
+    if (options?.path) {
+      await fs.writeFile(options.path, buf);
+    }
+    return buf;
+  }
+
+  describe(): string {
+    return this.chain.steps
+      .map((s) => {
+        switch (s.kind) {
+          case 'css':
+            return `locator(${JSON.stringify(s.selector)})`;
+          case 'x_path':
+            return `locator(${JSON.stringify('xpath=' + s.expression)})`;
+          case 'role':
+            return s.name
+              ? `getByRole(${JSON.stringify(s.role)}, { name: ${fmtMatcher(s.name)} })`
+              : `getByRole(${JSON.stringify(s.role)})`;
+          case 'text':
+            return `getByText(${fmtMatcher(s.matcher)})`;
+          case 'label':
+            return `getByLabel(${fmtMatcher(s.matcher)})`;
+          case 'placeholder':
+            return `getByPlaceholder(${fmtMatcher(s.matcher)})`;
+          case 'alt_text':
+            return `getByAltText(${fmtMatcher(s.matcher)})`;
+          case 'title':
+            return `getByTitle(${fmtMatcher(s.matcher)})`;
+          case 'test_id':
+            return `getByTestId(${fmtMatcher(s.matcher)})`;
+          case 'filter':
+            return 'filter(...)';
+          case 'and':
+            return 'and(...)';
+          case 'or':
+            return 'or(...)';
+          case 'nth':
+            return s.index === 0 ? 'first()' : s.index === -1 ? 'last()' : `nth(${s.index})`;
+        }
+      })
+      .join('.');
+  }
+}
+
+function fmtMatcher(m: StringMatcherPayload): string {
+  if (m.match_kind === 'regex') return `/${m.source}/${m.flags}`;
+  return JSON.stringify(m.value);
+}

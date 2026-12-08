@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{load_profile, now_unix_ms, save_profile, AuthProfile};
 use crate::config::{PlayRightConfig, RuntimePaths};
+use crate::recorder::{ActionLogEntry, RecordedActionKind};
 use crate::settle::wait_for_smart_settle;
 
 const TELEMETRY_RING_CAPACITY: usize = 512;
@@ -106,7 +108,7 @@ impl TelemetryBuffer {
 
 pub struct LiveSessionHandles {
     pub context: Box<dyn EngineContext>,
-    pub page: Box<dyn EnginePage>,
+    pub page: Arc<dyn EnginePage>,
     pub _event_task: JoinHandle<()>,
 }
 
@@ -123,6 +125,7 @@ pub struct SessionEntry {
     pub ref_map: HashMap<u32, RefTarget>,
     pub last_elements: Vec<InteractiveElementRaw>,
     pub telemetry: Arc<Mutex<TelemetryBuffer>>,
+    pub action_log: Vec<ActionLogEntry>,
     pub frame_counter: u64,
     pub last_frame_path: Option<String>,
     pub last_frame_w: Option<u32>,
@@ -149,6 +152,7 @@ impl SessionEntry {
             ref_map: HashMap::new(),
             last_elements: Vec::new(),
             telemetry: Arc::new(Mutex::new(TelemetryBuffer::new())),
+            action_log: Vec::new(),
             frame_counter: 0,
             last_frame_path: None,
             last_frame_w: None,
@@ -158,6 +162,16 @@ impl SessionEntry {
             live: None,
         }
     }
+
+    pub fn record_action(&mut self, kind: RecordedActionKind, url_before: String, url_after: String) {
+        if !self.session_id.starts_with("test-") {
+            self.action_log.push(ActionLogEntry {
+                kind,
+                url_before,
+                url_after,
+            });
+        }
+    }
 }
 
 pub struct DaemonState {
@@ -165,6 +179,8 @@ pub struct DaemonState {
     pub config: PlayRightConfig,
     pub engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
     pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
+    pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
+    pub next_lease_id: AtomicU64,
     pub capacity_lock: Mutex<()>,
     pub start_time: Instant,
     pub last_activity: Arc<Mutex<Instant>>,
@@ -178,6 +194,8 @@ pub struct CodedAppError {
     pub failed_step_index: Option<usize>,
     pub near_matches: Option<Vec<ElementRefSummary>>,
     pub snapshot_path: Option<String>,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
     pub retryable: bool,
 }
 
@@ -189,6 +207,8 @@ impl CodedAppError {
             failed_step_index: None,
             near_matches: None,
             snapshot_path: None,
+            expected: None,
+            actual: None,
             retryable: err.retryable(),
         }
     }
@@ -200,6 +220,8 @@ impl CodedAppError {
             failed_step_index: None,
             near_matches: None,
             snapshot_path: None,
+            expected: None,
+            actual: None,
             retryable,
         }
     }
@@ -211,6 +233,8 @@ impl CodedAppError {
             failed_step_index: self.failed_step_index,
             near_matches: self.near_matches,
             snapshot_path: self.snapshot_path,
+            expected: self.expected,
+            actual: self.actual,
             retryable: self.retryable,
         }
     }
@@ -223,6 +247,8 @@ impl DaemonState {
             config,
             engine: Arc::new(RwLock::new(None)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            route_pages: Arc::new(RwLock::new(HashMap::new())),
+            next_lease_id: AtomicU64::new(1),
             capacity_lock: Mutex::new(()),
             start_time: Instant::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -450,6 +476,7 @@ impl DaemonState {
             live._event_task.abort();
             let _ = live.context.dispose().await;
         }
+        self.route_pages.write().await.remove(&entry.session_id);
         entry.state = TabLifecycleState::Cold;
     }
 
@@ -457,10 +484,11 @@ impl DaemonState {
         ctx: Box<dyn EngineContext>,
         telemetry: Arc<Mutex<TelemetryBuffer>>,
     ) -> Result<LiveSessionHandles, CodedAppError> {
-        let page = ctx
-            .primary_page()
-            .await
-            .map_err(CodedAppError::from_engine)?;
+        let page: Arc<dyn EnginePage> = Arc::from(
+            ctx.primary_page()
+                .await
+                .map_err(CodedAppError::from_engine)?,
+        );
         let mut rx = page.subscribe_events();
         let tel = telemetry.clone();
         let event_task = tokio::spawn(async move {
@@ -569,6 +597,10 @@ impl DaemonState {
         }
 
         let live = Self::spawn_live_handles(ctx, entry.telemetry.clone()).await?;
+        self.route_pages
+            .write()
+            .await
+            .insert(entry.session_id.clone(), Arc::clone(&live.page));
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
         drop(cap_guard);
@@ -808,6 +840,8 @@ impl DaemonState {
                         Some(near_matches)
                     },
                     snapshot_path: entry.last_frame_path.clone(),
+                    expected: None,
+                    actual: None,
                     retryable: true,
                 })
             }
@@ -921,6 +955,30 @@ impl DaemonState {
         }
     }
 
+    pub async fn compute_ts_locator(
+        &self,
+        entry: &SessionEntry,
+        bnid: Option<i64>,
+        css: Option<&str>,
+        raw_target: &str,
+    ) -> String {
+        if let Some(ref live) = entry.live {
+            if let Ok(Some(expr)) = live.page.extract_resilient_ts_locator(bnid, css).await {
+                return expr;
+            }
+        }
+        if let Some(txt) = raw_target.strip_prefix("text=") {
+            return format!(
+                "page.getByText({})",
+                serde_json::to_string(txt).unwrap_or_default()
+            );
+        }
+        format!(
+            "page.locator({})",
+            serde_json::to_string(css.unwrap_or(raw_target)).unwrap_or_default()
+        )
+    }
+
     pub async fn execute_batch_step(
         &self,
         entry: &mut SessionEntry,
@@ -928,6 +986,7 @@ impl DaemonState {
         default_timeout: u64,
         strict_settle: bool,
     ) -> Result<(bool, Option<String>), CodedAppError> {
+        let url_before = entry.url.clone();
         match step {
             BatchStep::Open(opts) => {
                 if let Some(ref prof_name) = opts.as_profile {
@@ -939,23 +998,33 @@ impl DaemonState {
                     entry.auth_profile = Some(prof_name.clone());
                 }
                 let timeout = opts.timeout_ms.unwrap_or(default_timeout);
-                let live = entry.live.as_ref().unwrap();
-                let outcome = live
-                    .page
-                    .navigate(&opts.url, timeout)
+                let (outcome, settle) = {
+                    let live = entry.live.as_ref().unwrap();
+                    let outcome = live
+                        .page
+                        .navigate(&opts.url, timeout)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let settle = wait_for_smart_settle(
+                        live.page.as_ref(),
+                        &self.config.settle.ignore_url_patterns,
+                        self.config.settle.quiet_window_ms,
+                        timeout,
+                        strict_settle || opts.strict_settle,
+                    )
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                entry.url = outcome.final_url;
+                    (outcome, settle)
+                };
+                entry.url = outcome.final_url.clone();
                 entry.title = outcome.title;
-                let settle = wait_for_smart_settle(
-                    live.page.as_ref(),
-                    &self.config.settle.ignore_url_patterns,
-                    self.config.settle.quiet_window_ms,
-                    timeout,
-                    strict_settle || opts.strict_settle,
-                )
-                .await
-                .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Goto {
+                        url: opts.url.clone(),
+                    },
+                    url_before,
+                    outcome.final_url,
+                );
                 self.refresh_refs_for_entry(entry, false).await?;
                 Ok((settle.settled, settle.warning))
             }
@@ -964,23 +1033,41 @@ impl DaemonState {
                     self.refresh_refs_for_entry(entry, false).await?;
                 }
                 let timeout = opts.timeout_ms.unwrap_or(default_timeout);
-                let (x, y, _, _) = self
+                let (x, y, bnid, css) = self
                     .resolve_action_target(entry, &opts.target, opts.force, timeout)
                     .await?;
-                let live = entry.live.as_ref().unwrap();
-                live.page
-                    .mouse_click(x, y, opts.button, opts.click_count)
+                let loc_ts = self
+                    .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
+                    .await;
+                let (settle, url_after) = {
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .mouse_click(x, y, opts.button, opts.click_count)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let settle = wait_for_smart_settle(
+                        live.page.as_ref(),
+                        &self.config.settle.ignore_url_patterns,
+                        self.config.settle.quiet_window_ms,
+                        timeout,
+                        strict_settle || opts.strict_settle,
+                    )
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let settle = wait_for_smart_settle(
-                    live.page.as_ref(),
-                    &self.config.settle.ignore_url_patterns,
-                    self.config.settle.quiet_window_ms,
-                    timeout,
-                    strict_settle || opts.strict_settle,
-                )
-                .await
-                .map_err(CodedAppError::from_engine)?;
+                    let url_after = live
+                        .page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| url_before.clone());
+                    (settle, url_after)
+                };
+                entry.url = url_after.clone();
+                let kind = if opts.click_count >= 2 {
+                    RecordedActionKind::DblClick { locator_ts: loc_ts }
+                } else {
+                    RecordedActionKind::Click { locator_ts: loc_ts }
+                };
+                entry.record_action(kind, url_before, url_after);
                 Ok((settle.settled, settle.warning))
             }
             BatchStep::Fill(opts) => {
@@ -991,11 +1078,22 @@ impl DaemonState {
                 let (x, y, bnid, css) = self
                     .resolve_action_target(entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = self
+                    .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Fill {
+                        locator_ts: loc_ts,
+                        value: opts.value.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 Ok((true, None))
             }
             BatchStep::Type(opts) => {
@@ -1003,9 +1101,12 @@ impl DaemonState {
                     self.refresh_refs_for_entry(entry, false).await?;
                 }
                 let timeout = opts.timeout_ms.unwrap_or(default_timeout);
-                let (x, y, _, _) = self
+                let (x, y, bnid, css) = self
                     .resolve_action_target(entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = self
+                    .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .mouse_click(x, y, MouseButton::Left, 1)
@@ -1015,33 +1116,60 @@ impl DaemonState {
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Type {
+                        locator_ts: loc_ts,
+                        text: opts.text.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 Ok((true, None))
             }
             BatchStep::Press(opts) => {
+                let mut loc_ts = None;
                 if let Some(ref t) = opts.target {
-                    let (x, y, _, _) = self
+                    let (x, y, bnid, css) = self
                         .resolve_action_target(entry, t, false, default_timeout)
                         .await?;
+                    loc_ts = Some(self.compute_ts_locator(entry, bnid, css.as_deref(), t).await);
                     let live = entry.live.as_ref().unwrap();
                     live.page
                         .mouse_click(x, y, MouseButton::Left, 1)
                         .await
                         .map_err(CodedAppError::from_engine)?;
                 }
-                let live = entry.live.as_ref().unwrap();
-                live.page
-                    .key_press(&opts.key)
+                let (settle, url_after) = {
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .key_press(&opts.key)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let settle = wait_for_smart_settle(
+                        live.page.as_ref(),
+                        &self.config.settle.ignore_url_patterns,
+                        self.config.settle.quiet_window_ms,
+                        opts.timeout_ms.unwrap_or(default_timeout),
+                        strict_settle || opts.strict_settle,
+                    )
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let settle = wait_for_smart_settle(
-                    live.page.as_ref(),
-                    &self.config.settle.ignore_url_patterns,
-                    self.config.settle.quiet_window_ms,
-                    opts.timeout_ms.unwrap_or(default_timeout),
-                    strict_settle || opts.strict_settle,
-                )
-                .await
-                .map_err(CodedAppError::from_engine)?;
+                    let url_after = live
+                        .page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| url_before.clone());
+                    (settle, url_after)
+                };
+                entry.url = url_after.clone();
+                entry.record_action(
+                    RecordedActionKind::Press {
+                        locator_ts: loc_ts,
+                        key: opts.key.clone(),
+                    },
+                    url_before,
+                    url_after,
+                );
                 Ok((settle.settled, settle.warning))
             }
             BatchStep::Select(opts) => {
@@ -1052,11 +1180,22 @@ impl DaemonState {
                 let (_, _, bnid, css) = self
                     .resolve_action_target(entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = self
+                    .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .select_option(bnid, css.as_deref(), &opts.value)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Select {
+                        locator_ts: loc_ts,
+                        value: opts.value.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 Ok((true, None))
             }
             BatchStep::Check(opts) => {
@@ -1067,11 +1206,22 @@ impl DaemonState {
                 let (x, y, bnid, css) = self
                     .resolve_action_target(entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = self
+                    .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .set_checked(x, y, bnid, css.as_deref(), opts.checked)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Check {
+                        locator_ts: loc_ts,
+                        checked: opts.checked,
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 Ok((true, None))
             }
             BatchStep::Hover(opts) => {
@@ -1121,6 +1271,21 @@ impl DaemonState {
                     timeout,
                 )
                 .await?;
+                if let Some(ref txt) = opts.text {
+                    entry.record_action(
+                        RecordedActionKind::WaitText { text: txt.clone() },
+                        url_before.clone(),
+                        url_before,
+                    );
+                } else if let Some(ref u) = opts.url {
+                    entry.record_action(
+                        RecordedActionKind::WaitUrl {
+                            url_glob: u.clone(),
+                        },
+                        url_before.clone(),
+                        url_before,
+                    );
+                }
                 Ok((true, None))
             }
             BatchStep::AuthUse { name } => {
@@ -1241,6 +1406,7 @@ impl DaemonState {
     }
 
     pub async fn close_session(&self, target_id: &str) -> bool {
+        self.route_pages.write().await.remove(target_id);
         let removed = self.sessions.lock().await.remove(target_id);
         if let Some(arc) = removed {
             let mut entry = arc.lock().await;
@@ -1256,6 +1422,7 @@ impl DaemonState {
     }
 
     pub async fn close_all_sessions(&self) -> usize {
+        self.route_pages.write().await.clear();
         let drained: Vec<Arc<Mutex<SessionEntry>>> = {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, v)| v).collect()
@@ -1468,6 +1635,8 @@ fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedT
                     if m.is_empty() { None } else { Some(m) }
                 },
                 snapshot_path: entry.last_frame_path.clone(),
+                expected: None,
+                actual: None,
                 retryable: true,
             });
         };

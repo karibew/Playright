@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod launcher;
+pub mod locator_js;
 pub mod scripts;
 pub mod transport;
 

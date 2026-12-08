@@ -85,6 +85,30 @@ pub fn format_response_human(resp: &RpcResponse) -> String {
                 }
             }
         }
+        Some(ResponsePayload::LeaseCreated { session_id }) => {
+            out.push_str(&format!("[playright] leased test context {session_id}"));
+        }
+        Some(ResponsePayload::QueryResult(val)) => {
+            out.push_str(&serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string()));
+        }
+        Some(ResponsePayload::RouteIntercepted(opt)) => {
+            out.push_str(
+                &serde_json::to_string_pretty(opt).unwrap_or_else(|_| "null".to_string()),
+            );
+        }
+        Some(ResponsePayload::ExportedTest {
+            code,
+            output_path,
+            step_count,
+        }) => {
+            if let Some(p) = output_path {
+                out.push_str(&format!(
+                    "[playright] exported {step_count} step(s) -> {p}"
+                ));
+            } else {
+                out.push_str(code);
+            }
+        }
         None => out.push_str("[playright] ok"),
     }
     out.trim_end().to_string()

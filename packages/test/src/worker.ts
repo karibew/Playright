@@ -1,0 +1,347 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { setActiveExpectContext } from './expect.ts';
+import { DaemonSocketClient, PlayRightRpcError } from './ipc.ts';
+import { APIRequestContextImpl, BrowserContextImpl, PageImpl } from './page.ts';
+import { resetRegistry, type RegisteredTest } from './runner.ts';
+import type { PlayRightConfig, PlayRightUseOptions, TestInfo } from './types.ts';
+
+interface WorkerJob {
+  socketPath: string;
+  configPath?: string;
+  specFiles: string[];
+  grep?: string;
+  lineFilter?: number;
+  projectName?: string;
+  projectUse?: PlayRightUseOptions;
+  updateSnapshots: boolean;
+  retries: number;
+  resultsDir: string;
+}
+
+interface TestResultEvent {
+  type: 'test_result';
+  file: string;
+  line: number;
+  title: string;
+  titlePath: string[];
+  projectName: string;
+  engine: string;
+  status: 'passed' | 'failed' | 'skipped';
+  durationMs: number;
+  errorMessage?: string;
+  locator?: string;
+  expected?: string;
+  actual?: string;
+  nearMatches?: Array<{ ref_id: number; role: string; name: string }>;
+  failureSomPath?: string;
+  diffPaths?: { expected: string; actual: string; diff?: string };
+  telemetryEvents: Array<Record<string, unknown>>;
+}
+
+function emitEvent(ev: TestResultEvent): void {
+  process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
+}
+
+function slugify(parts: string[]): string {
+  return parts
+    .join('-')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 80);
+}
+
+async function runWithFixtures(
+  t: RegisteredTest,
+  builtin: Record<string, unknown>,
+  testInfo: TestInfo
+): Promise<void> {
+  const keys = Object.keys(t.customFixtures);
+  const resolved: Record<string, unknown> = { ...builtin };
+  let idx = 0;
+
+  const invokeNext = async (): Promise<void> => {
+    if (idx < keys.length) {
+      const k = keys[idx++];
+      const def = t.customFixtures[k];
+      let used = false;
+      await def(
+        resolved,
+        async (val: unknown) => {
+          used = true;
+          resolved[k] = val;
+          await invokeNext();
+        },
+        testInfo
+      );
+      if (!used) {
+        await invokeNext();
+      }
+      return;
+    }
+
+    try {
+      for (const hook of t.beforeEachHooks) {
+        await hook(resolved, testInfo);
+      }
+      await t.fn(resolved, testInfo);
+    } finally {
+      for (const hook of t.afterEachHooks) {
+        await hook(resolved, testInfo);
+      }
+    }
+  };
+
+  await invokeNext();
+}
+
+async function main(): Promise<void> {
+  const rawJob = process.env.PLAYRIGHT_WORKER_JOB;
+  if (!rawJob) {
+    throw new Error('PLAYRIGHT_WORKER_JOB not set');
+  }
+  const job = JSON.parse(rawJob) as WorkerJob;
+
+  let config: PlayRightConfig = {};
+  if (job.configPath) {
+    const mod = await import(pathToFileURL(job.configPath).href);
+    config = (mod.default ?? mod) as PlayRightConfig;
+  }
+
+  const client = new DaemonSocketClient(job.socketPath);
+  await client.connect();
+
+  const grepRe = job.grep ? new RegExp(job.grep) : null;
+
+  try {
+    for (const file of job.specFiles) {
+      const absFile = path.resolve(file);
+      const reg = resetRegistry(absFile);
+      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+
+      const hasOnly = reg.tests.some((t) => t.only);
+      const selected = reg.tests.filter((t) => {
+        if (hasOnly && !t.only) return false;
+        if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
+        if (job.lineFilter !== undefined && Math.abs(t.line - job.lineFilter) > 3) {
+          return false;
+        }
+        return true;
+      });
+
+      if (selected.length === 0) continue;
+
+      const baseReq = new APIRequestContextImpl(
+        config.use?.baseURL ?? job.projectUse?.baseURL,
+        config.use?.extraHTTPHeaders
+      );
+      const beforeAllRun = new Set<unknown>();
+      for (const t of selected) {
+        for (const h of t.beforeAllHooks) {
+          if (!beforeAllRun.has(h)) {
+            beforeAllRun.add(h);
+            await h({ request: baseReq });
+          }
+        }
+      }
+
+      for (const t of selected) {
+        const useOpts: PlayRightUseOptions = {
+          ...(config.use ?? {}),
+          ...(job.projectUse ?? {}),
+          ...t.useOptions,
+        };
+        const engine = useOpts.engine ?? 'chromium';
+        const projectName = job.projectName ?? engine;
+
+        if (t.skip) {
+          emitEvent({
+            type: 'test_result',
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine,
+            status: 'skipped',
+            durationMs: 0,
+            telemetryEvents: [],
+          });
+          continue;
+        }
+
+        const maxAttempts = 1 + (job.retries ?? config.retries ?? 0);
+        let finalEvent: TestResultEvent | null = null;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const started = Date.now();
+          const slug = slugify([path.basename(absFile, '.ts'), ...t.titlePath]);
+          const outputDir = path.join(job.resultsDir, slug);
+          const testInfo: TestInfo = {
+            title: t.title,
+            titlePath: t.titlePath,
+            file: absFile,
+            line: t.line,
+            retry: attempt,
+            projectName,
+            outputDir,
+            snapshotPath: (...segments: string[]) =>
+              path.join(
+                path.dirname(absFile),
+                useOpts.snapshotDir ?? '__screenshots__',
+                path.basename(absFile),
+                ...segments
+              ),
+          };
+
+          const leaseResp = await client.send('default', 'lease_test_context', {
+            viewport: useOpts.viewport
+              ? {
+                  width: useOpts.viewport.width,
+                  height: useOpts.viewport.height,
+                  device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+                }
+              : undefined,
+            color_scheme: useOpts.colorScheme,
+            locale: useOpts.locale,
+            timezone_id: useOpts.timezoneId,
+            extra_headers: useOpts.extraHTTPHeaders ?? {},
+            as_profile: useOpts.as,
+          });
+          const sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
+
+          const page = new PageImpl(client, job.socketPath, sessionId, {
+            baseURL: useOpts.baseURL,
+            actionTimeout: useOpts.actionTimeout,
+            settleMode: useOpts.settleMode,
+          });
+          const context = new BrowserContextImpl(page);
+          const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
+
+          const expectCtx = {
+            testInfo,
+            engine,
+            updateSnapshots: job.updateSnapshots,
+            defaultExpectTimeout: config.expect?.timeout ?? 5000,
+            snapshotDir: useOpts.snapshotDir ?? '__screenshots__',
+            defaultVisualOpts: config.expect?.toMatchScreenshot,
+            lastFailedLocator: undefined as string | undefined,
+            lastExpected: undefined as string | undefined,
+            lastActual: undefined as string | undefined,
+            lastDiffPaths: undefined as { expected: string; actual: string; diff?: string } | undefined,
+            lastNearMatches: undefined as Array<{ ref_id: number; role: string; name: string }> | undefined,
+          };
+          setActiveExpectContext(expectCtx);
+
+          let failedErr: unknown = null;
+          let skippedDynamic = false;
+          try {
+            await runWithFixtures(t, { page, context, request }, testInfo);
+          } catch (err) {
+            if (err instanceof Error && err.message.startsWith('__PR_SKIP__:')) {
+              skippedDynamic = true;
+            } else {
+              failedErr = err;
+            }
+          } finally {
+            setActiveExpectContext(null);
+            await page.cleanup();
+          }
+
+          let failureSomPath: string | undefined;
+          if (failedErr && useOpts.screenshot !== 'off') {
+            await fs.mkdir(outputDir, { recursive: true });
+            failureSomPath = path.join(outputDir, 'failure-som.webp');
+          }
+
+          const relResp = await client.send(sessionId, 'release_test_context', {
+            capture_failure_snap: failureSomPath,
+          });
+          const telemetryEvents =
+            ((relResp.data?.payload as Array<Record<string, unknown>>) ?? []);
+
+          const durationMs = Date.now() - started;
+
+          if (skippedDynamic) {
+            finalEvent = {
+              type: 'test_result',
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: 'skipped',
+              durationMs,
+              telemetryEvents: [],
+            };
+            break;
+          }
+
+          if (!failedErr) {
+            finalEvent = {
+              type: 'test_result',
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: 'passed',
+              durationMs,
+              telemetryEvents: [],
+            };
+            break;
+          }
+
+          const errMsg =
+            failedErr instanceof Error ? failedErr.message : String(failedErr);
+          const rpcErr = failedErr instanceof PlayRightRpcError ? failedErr : null;
+
+          finalEvent = {
+            type: 'test_result',
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine,
+            status: 'failed',
+            durationMs,
+            errorMessage: errMsg,
+            locator: expectCtx.lastFailedLocator,
+            expected: expectCtx.lastExpected ?? rpcErr?.expected,
+            actual: expectCtx.lastActual ?? rpcErr?.actual,
+            nearMatches: expectCtx.lastNearMatches ?? rpcErr?.nearMatches,
+            failureSomPath,
+            diffPaths: expectCtx.lastDiffPaths,
+            telemetryEvents,
+          };
+        }
+
+        if (finalEvent) {
+          emitEvent(finalEvent);
+        }
+      }
+
+      const afterAllRun = new Set<unknown>();
+      for (const t of selected) {
+        for (const h of t.afterAllHooks) {
+          if (!afterAllRun.has(h)) {
+            afterAllRun.add(h);
+            await h({ request: baseReq });
+          }
+        }
+      }
+    }
+  } finally {
+    client.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

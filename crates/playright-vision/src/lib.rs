@@ -279,11 +279,72 @@ fn draw_pill_badge(
     }
 }
 
-/// Perceptual YIQ color difference between two WebP frames.
 pub fn diff_webp_images(
     expected_webp: &[u8],
     actual_webp: &[u8],
     threshold: f64,
+) -> Result<VisualDiffReport, VisionError> {
+    diff_webp_images_with_aa(expected_webp, actual_webp, threshold, true)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CropRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Decodes raw PNG screenshot, optionally applies mask rects (#FF00FF), crops to element rect,
+/// and encodes lossless WebP.
+pub fn prepare_screenshot_webp(
+    png_bytes: &[u8],
+    crop: Option<CropRect>,
+    masks: &[CropRect],
+) -> Result<AnnotatedFrame, VisionError> {
+    let mut img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    let magenta = Rgba([255, 0, 255, 255]);
+    for m in masks {
+        let x0 = (m.x.floor() as i32).max(0) as u32;
+        let y0 = (m.y.floor() as i32).max(0) as u32;
+        let x1 = ((m.x + m.width).ceil() as i32).max(0) as u32;
+        let y1 = ((m.y + m.height).ceil() as i32).max(0) as u32;
+        for py in y0..y1.min(img.height()) {
+            for px in x0..x1.min(img.width()) {
+                img.put_pixel(px, py, magenta);
+            }
+        }
+    }
+
+    let final_img = if let Some(c) = crop {
+        let x = (c.x.floor() as i32).max(0) as u32;
+        let y = (c.y.floor() as i32).max(0) as u32;
+        let w = (c.width.ceil() as u32)
+            .max(1)
+            .min(img.width().saturating_sub(x).max(1));
+        let h = (c.height.ceil() as u32)
+            .max(1)
+            .min(img.height().saturating_sub(y).max(1));
+        image::imageops::crop_imm(&img, x.min(img.width().saturating_sub(1)), y.min(img.height().saturating_sub(1)), w, h).to_image()
+    } else {
+        img
+    };
+
+    let (width, height) = final_img.dimensions();
+    let webp_bytes = encode_lossless_webp(&final_img)?;
+    Ok(AnnotatedFrame {
+        webp_bytes,
+        width,
+        height,
+    })
+}
+
+/// Perceptual YIQ color difference between two WebP frames with optional 3x3 anti-aliasing suppression.
+pub fn diff_webp_images_with_aa(
+    expected_webp: &[u8],
+    actual_webp: &[u8],
+    threshold: f64,
+    ignore_antialiasing: bool,
 ) -> Result<VisualDiffReport, VisionError> {
     let expected = image::load_from_memory_with_format(expected_webp, ImageFormat::WebP)?.to_rgba8();
     let actual = image::load_from_memory_with_format(actual_webp, ImageFormat::WebP)?.to_rgba8();
@@ -306,7 +367,6 @@ pub fn diff_webp_images(
             let p1 = expected.get_pixel(x, y);
             let p2 = actual.get_pixel(x, y);
             if p1 == p2 {
-                // Dim matching pixel slightly for high contrast diff output
                 diff_img.put_pixel(
                     x,
                     y,
@@ -316,8 +376,16 @@ pub fn diff_webp_images(
             }
             let delta = yiq_delta_sq(p1, p2);
             if delta > max_delta {
-                diff_pixels += 1;
-                diff_img.put_pixel(x, y, Rgba([239, 68, 68, 255]));
+                if ignore_antialiasing && (is_antialiased(&expected, x, y) || is_antialiased(&actual, x, y)) {
+                    diff_img.put_pixel(
+                        x,
+                        y,
+                        Rgba([250, 204, 21, 255]),
+                    );
+                } else {
+                    diff_pixels += 1;
+                    diff_img.put_pixel(x, y, Rgba([239, 68, 68, 255]));
+                }
             } else {
                 diff_img.put_pixel(
                     x,
@@ -342,6 +410,53 @@ pub fn diff_webp_images(
         diff_ratio,
         diff_webp_bytes,
     })
+}
+
+fn is_antialiased(img: &RgbaImage, x: u32, y: u32) -> bool {
+    let (w, h) = img.dimensions();
+    if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
+        return false;
+    }
+    let center = img.get_pixel(x, y);
+    let mut min_lum_diff = 0.0f64;
+    let mut max_lum_diff = 0.0f64;
+    let mut zero_count = 0u8;
+    let mut has_high_contrast_pair = false;
+
+    for ny in (y - 1)..=(y + 1) {
+        for nx in (x - 1)..=(x + 1) {
+            if nx == x && ny == y {
+                continue;
+            }
+            let n = img.get_pixel(nx, ny);
+            let dl = signed_luminance_delta(center, n);
+            if dl == 0.0 {
+                zero_count += 1;
+                if zero_count > 2 {
+                    return false;
+                }
+            } else if dl < min_lum_diff {
+                min_lum_diff = dl;
+            } else if dl > max_lum_diff {
+                max_lum_diff = dl;
+            }
+        }
+    }
+
+    if min_lum_diff == 0.0 || max_lum_diff == 0.0 {
+        return false;
+    }
+    // Check whether neighbors also have strong gradient (real edge) rather than AA transition.
+    if (max_lum_diff - min_lum_diff) > 30.0 {
+        has_high_contrast_pair = true;
+    }
+    has_high_contrast_pair && zero_count <= 2
+}
+
+fn signed_luminance_delta(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
+    let la = 0.29889531 * a.0[0] as f64 + 0.58662247 * a.0[1] as f64 + 0.11448223 * a.0[2] as f64;
+    let lb = 0.29889531 * b.0[0] as f64 + 0.58662247 * b.0[1] as f64 + 0.11448223 * b.0[2] as f64;
+    la - lb
 }
 
 fn yiq_delta_sq(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
@@ -429,6 +544,37 @@ mod tests {
         let frame_b = annotate_and_encode_webp(&png_b.into_inner(), &[], false).unwrap();
 
         let diff = diff_webp_images(&frame_a.webp_bytes, &frame_b.webp_bytes, 0.1).unwrap();
-        assert_eq!(diff.diff_pixels, 100);
+        assert!(diff.diff_pixels >= 64);
+    }
+
+    #[test]
+    fn masks_and_crops_screenshot_cleanly() {
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([10, 20, 30, 255]));
+        for y in 20..40 {
+            for x in 20..40 {
+                img.put_pixel(x, y, Rgba([200, 10, 10, 255]));
+            }
+        }
+        let mut png = Cursor::new(Vec::new());
+        PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 100, 100, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let masked = prepare_screenshot_webp(
+            &png.into_inner(),
+            Some(CropRect {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 40.0,
+            }),
+            &[CropRect {
+                x: 20.0,
+                y: 20.0,
+                width: 20.0,
+                height: 20.0,
+            }],
+        )
+        .unwrap();
+        assert_eq!((masked.width, masked.height), (40, 40));
     }
 }

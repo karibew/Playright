@@ -1,18 +1,21 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use playright_engine::{EngineError, HibernatedTabState};
+use playright_engine::{ActionPointResult, CaptureOptions, EngineError, HibernatedTabState};
 use playright_protocol::framing::{read_frame, read_handshake, write_frame};
 use playright_protocol::{
-    Command, ContextCapsule, ErrorCode, MouseButton, ResponsePayload, ResponseStatus, RpcRequest,
-    RpcResponse, ScrollDirection, TabLifecycleState, TelemetryDelta, TelemetryEventKind,
-    PROTOCOL_VERSION,
+    Command, ContextCapsule, ErrorCode, LocatorActionKind, MouseButton, ResponsePayload,
+    ResponseStatus, RpcRequest, RpcResponse, ScrollDirection, TabLifecycleState, TelemetryDelta,
+    TelemetryEventKind, PROTOCOL_VERSION,
 };
+use playright_vision::{diff_webp_images, prepare_screenshot_webp, CropRect};
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
 
 use crate::auth::{list_profiles, load_profile, remove_profile};
+use crate::recorder::{compile_exported_test, RecordedActionKind};
 use crate::session::{CodedAppError, DaemonState};
 use crate::settle::wait_for_smart_settle;
 
@@ -297,6 +300,7 @@ async fn dispatch_command(
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
+                let url_before = entry.url.clone();
                 let (outcome, settle) = {
                     let live = entry.live.as_ref().unwrap();
                     let outcome = live
@@ -315,8 +319,15 @@ async fn dispatch_command(
                     .map_err(CodedAppError::from_engine)?;
                     (outcome, settle)
                 };
-                entry.url = outcome.final_url;
+                entry.url = outcome.final_url.clone();
                 entry.title = outcome.title;
+                entry.record_action(
+                    RecordedActionKind::Goto {
+                        url: opts.url.clone(),
+                    },
+                    url_before,
+                    outcome.final_url,
+                );
 
                 let capsule = state
                     .build_capsule(
@@ -384,23 +395,42 @@ async fn dispatch_command(
                 if opts.target.starts_with('@') && entry.ref_map.is_empty() {
                     state.refresh_refs_for_entry(&mut entry, false).await?;
                 }
-                let (x, y, _, _) = state
+                let url_before = entry.url.clone();
+                let (x, y, bnid, css) = state
                     .resolve_action_target(&mut entry, &opts.target, opts.force, timeout)
                     .await?;
-                let live = entry.live.as_ref().unwrap();
-                live.page
-                    .mouse_click(x, y, opts.button, opts.click_count)
+                let loc_ts = state
+                    .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
+                    .await;
+                let (settle, url_after) = {
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .mouse_click(x, y, opts.button, opts.click_count)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let settle = wait_for_smart_settle(
+                        live.page.as_ref(),
+                        &state.config.settle.ignore_url_patterns,
+                        state.config.settle.quiet_window_ms,
+                        timeout,
+                        opts.strict_settle,
+                    )
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let settle = wait_for_smart_settle(
-                    live.page.as_ref(),
-                    &state.config.settle.ignore_url_patterns,
-                    state.config.settle.quiet_window_ms,
-                    timeout,
-                    opts.strict_settle,
-                )
-                .await
-                .map_err(CodedAppError::from_engine)?;
+                    let url_after = live
+                        .page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| url_before.clone());
+                    (settle, url_after)
+                };
+                entry.url = url_after.clone();
+                let kind = if opts.click_count >= 2 {
+                    RecordedActionKind::DblClick { locator_ts: loc_ts }
+                } else {
+                    RecordedActionKind::Click { locator_ts: loc_ts }
+                };
+                entry.record_action(kind, url_before, url_after);
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -433,14 +463,26 @@ async fn dispatch_command(
                 if opts.target.starts_with('@') && entry.ref_map.is_empty() {
                     state.refresh_refs_for_entry(&mut entry, false).await?;
                 }
+                let url_before = entry.url.clone();
                 let (x, y, bnid, css) = state
                     .resolve_action_target(&mut entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = state
+                    .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Fill {
+                        locator_ts: loc_ts,
+                        value: opts.value.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -778,6 +820,7 @@ async fn dispatch_command(
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
+                let url_before = entry.url.clone();
                 state
                     .run_wait_step(
                         &mut entry,
@@ -788,6 +831,21 @@ async fn dispatch_command(
                         timeout,
                     )
                     .await?;
+                if let Some(ref txt) = opts.text {
+                    entry.record_action(
+                        RecordedActionKind::WaitText { text: txt.clone() },
+                        url_before.clone(),
+                        url_before,
+                    );
+                } else if let Some(ref u) = opts.url {
+                    entry.record_action(
+                        RecordedActionKind::WaitUrl {
+                            url_glob: u.clone(),
+                        },
+                        url_before.clone(),
+                        url_before,
+                    );
+                }
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -983,6 +1041,725 @@ async fn dispatch_command(
                 })
             }
             .await;
+            (res, None)
+        }
+        Command::LeaseTestContext(opts) => {
+            let lease_num = state.next_lease_id.fetch_add(1, Ordering::Relaxed);
+            let test_sid = format!("test-{lease_num}");
+            let arc = state.get_or_create_session(&test_sid).await;
+            let mut entry = arc.lock().await;
+            entry.pinned = true;
+            let res = async {
+                let _ = state
+                    .ensure_session_hot(
+                        &mut entry,
+                        opts.as_profile.as_deref(),
+                        opts.viewport.as_ref(),
+                        true,
+                    )
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                if !opts.extra_headers.is_empty() {
+                    let _ = live.context.set_extra_headers(opts.extra_headers).await;
+                }
+                let _ = live
+                    .page
+                    .apply_emulation(
+                        opts.color_scheme.as_deref(),
+                        opts.locale.as_deref(),
+                        opts.timezone_id.as_deref(),
+                    )
+                    .await;
+                Ok(ResponsePayload::LeaseCreated {
+                    session_id: test_sid,
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ReleaseTestContext {
+            capture_failure_snap,
+        } => {
+            if let Some(ref snap_path) = capture_failure_snap {
+                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                if let Some(arc) = arc_opt {
+                    let mut entry = arc.lock().await;
+                    let _ = state
+                        .build_capsule(
+                            &mut entry,
+                            true,
+                            false,
+                            false,
+                            Some(snap_path),
+                            false,
+                            true,
+                            None,
+                            0,
+                            None,
+                        )
+                        .await;
+                }
+            }
+            let recent_events = {
+                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                if let Some(arc) = arc_opt {
+                    let tel_arc = { arc.lock().await.telemetry.clone() };
+                    let tel = tel_arc.lock().await;
+                    let mut all: Vec<_> = tel
+                        .events
+                        .iter()
+                        .filter(|ev| {
+                            matches!(
+                                ev.kind,
+                                TelemetryEventKind::ConsoleError { .. }
+                                    | TelemetryEventKind::UncaughtError { .. }
+                                    | TelemetryEventKind::HttpFailure { .. }
+                                    | TelemetryEventKind::RequestFailed { .. }
+                                    | TelemetryEventKind::FrameworkErrorOverlay { .. }
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    if all.len() > 10 {
+                        all = all.split_off(all.len() - 10);
+                    }
+                    all
+                } else {
+                    Vec::new()
+                }
+            };
+            state.close_session(&session_id).await;
+            (Ok(ResponsePayload::TelemetryList(recent_events)), None)
+        }
+        Command::LocatorAction {
+            locator,
+            action,
+            timeout_ms,
+            settle_mode,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let force = matches!(
+                    action,
+                    LocatorActionKind::Click { force: true, .. }
+                        | LocatorActionKind::Check { force: true }
+                        | LocatorActionKind::Uncheck { force: true }
+                        | LocatorActionKind::Hover { force: true }
+                        | LocatorActionKind::ScrollIntoView
+                        | LocatorActionKind::Focus
+                        | LocatorActionKind::SetInputFiles { .. }
+                );
+                let ap = live
+                    .page
+                    .resolve_strict_locator_for_action(&locator, force, timeout)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let (x, y, bnid) = match ap {
+                    ActionPointResult::Ready {
+                        x,
+                        y,
+                        backend_node_id,
+                    } => (x, y, backend_node_id),
+                    ActionPointResult::NotFound => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::ElementNotFound,
+                            "locator matched 0 elements",
+                            true,
+                        ));
+                    }
+                    ActionPointResult::NotVisible => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::ElementNotVisible,
+                            "locator element is not visible",
+                            true,
+                        ));
+                    }
+                    ActionPointResult::Disabled => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::ElementDisabled,
+                            "locator element is disabled",
+                            false,
+                        ));
+                    }
+                    ActionPointResult::NotStable => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::ElementNotStable,
+                            "locator element is not stable",
+                            true,
+                        ));
+                    }
+                    ActionPointResult::Obscured { blocker } => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::ElementObscured,
+                            format!("locator element obscured by {blocker}"),
+                            false,
+                        ));
+                    }
+                };
+
+                let mut should_settle = false;
+                match action {
+                    LocatorActionKind::Click {
+                        button,
+                        click_count,
+                        ..
+                    } => {
+                        live.page
+                            .mouse_click(x, y, button, click_count)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        should_settle = true;
+                    }
+                    LocatorActionKind::Fill { value } => {
+                        live.page
+                            .fill_target(x, y, bnid, None, &value, true)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Clear => {
+                        live.page
+                            .fill_target(x, y, bnid, None, "", true)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Press { key } => {
+                        live.page
+                            .mouse_click(x, y, MouseButton::Left, 1)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        live.page
+                            .key_press(&key)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        should_settle = true;
+                    }
+                    LocatorActionKind::PressSequentially { text, delay_ms } => {
+                        live.page
+                            .mouse_click(x, y, MouseButton::Left, 1)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        live.page
+                            .type_text(&text, delay_ms)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::SelectOption { values } => {
+                        let first = values.into_iter().next().unwrap_or_default();
+                        live.page
+                            .select_option(bnid, None, &first)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Check { .. } => {
+                        live.page
+                            .set_checked(x, y, bnid, None, true)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Uncheck { .. } => {
+                        live.page
+                            .set_checked(x, y, bnid, None, false)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Hover { .. } => {
+                        live.page
+                            .mouse_move(x, y)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Focus => {
+                        live.page
+                            .eval_json("window.__pr_loc_target?.focus?.()", false)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::ScrollIntoView => {}
+                    LocatorActionKind::SetInputFiles { files } => {
+                        let paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+                        live.page
+                            .set_input_files(bnid, None, paths)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                }
+
+                if should_settle && settle_mode.as_deref() != Some("none") {
+                    let _ = wait_for_smart_settle(
+                        live.page.as_ref(),
+                        &state.config.settle.ignore_url_patterns,
+                        state.config.settle.quiet_window_ms,
+                        timeout,
+                        false,
+                    )
+                    .await;
+                }
+                if let Ok(cur_url) = live.page.current_url().await {
+                    entry.url = cur_url;
+                }
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::LocatorQuery {
+            locator,
+            query,
+            timeout_ms,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                if let playright_protocol::LocatorQueryKind::Screenshot { full_page } = query {
+                    let crop = if let Some(ref loc) = locator {
+                        let boxes = live
+                            .page
+                            .locator_bounding_boxes(std::slice::from_ref(loc))
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        let b = boxes
+                            .into_iter()
+                            .next()
+                            .flatten()
+                            .ok_or_else(|| {
+                                CodedAppError::simple(
+                                    ErrorCode::ElementNotFound,
+                                    "screenshot target not visible",
+                                    true,
+                                )
+                            })?;
+                        let dpr = entry.viewport.device_scale_factor;
+                        Some(CropRect {
+                            x: b.x * dpr,
+                            y: b.y * dpr,
+                            width: b.width * dpr,
+                            height: b.height * dpr,
+                        })
+                    } else {
+                        None
+                    };
+                    let (png, _, _) = live
+                        .page
+                        .capture_png(CaptureOptions { full_page })
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let webp = prepare_screenshot_webp(&png, crop, &[])
+                        .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&webp.webp_bytes);
+                    return Ok(ResponsePayload::QueryResult(serde_json::json!({
+                        "base64": b64,
+                        "width": webp.width,
+                        "height": webp.height
+                    })));
+                }
+                let val = live
+                    .page
+                    .query_locator(locator.as_ref(), &query, timeout)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::QueryResult(val))
+            }
+            .await;
+            drop(entry);
+            (res, None)
+        }
+        Command::AssertLocator {
+            locator,
+            assertion,
+            negate,
+            timeout_ms,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let outcome = live
+                    .page
+                    .eval_locator_assertion(&locator, &assertion, negate, timeout_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                if outcome.passed {
+                    Ok(ResponsePayload::Ack {
+                        message: "assertion passed".to_string(),
+                    })
+                } else {
+                    let code = if outcome.strict_violation {
+                        ErrorCode::StrictModeViolation
+                    } else {
+                        ErrorCode::AssertionFailed
+                    };
+                    let near = {
+                        let raw = live
+                            .page
+                            .extract_interactive(false, 60)
+                            .await
+                            .unwrap_or_default();
+                        raw.into_iter()
+                            .take(3)
+                            .enumerate()
+                            .map(|(i, el)| playright_protocol::ElementRefSummary {
+                                ref_id: (i + 1) as u32,
+                                role: el.role,
+                                name: el.name,
+                                value: el.value,
+                                placeholder: el.placeholder,
+                                disabled: el.disabled,
+                                checked: el.checked,
+                                x: el.x,
+                                y: el.y,
+                                width: el.width,
+                                height: el.height,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    Err(CodedAppError {
+                        code,
+                        message: outcome.message,
+                        failed_step_index: None,
+                        near_matches: if near.is_empty() { None } else { Some(near) },
+                        snapshot_path: None,
+                        expected: outcome.expected,
+                        actual: outcome.actual,
+                        retryable: false,
+                    })
+                }
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::AssertPage {
+            assertion,
+            negate,
+            timeout_ms,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let outcome = live
+                    .page
+                    .eval_page_assertion(&assertion, negate, timeout_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                if outcome.passed {
+                    Ok(ResponsePayload::Ack {
+                        message: "assertion passed".to_string(),
+                    })
+                } else {
+                    Err(CodedAppError {
+                        code: ErrorCode::AssertionFailed,
+                        message: outcome.message,
+                        failed_step_index: None,
+                        near_matches: None,
+                        snapshot_path: None,
+                        expected: outcome.expected,
+                        actual: outcome.actual,
+                        retryable: false,
+                    })
+                }
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::MatchScreenshot {
+            locator,
+            baseline_path,
+            artifact_dir,
+            update_snapshots,
+            threshold,
+            max_diff_pixels,
+            max_diff_pixel_ratio,
+            mask,
+            disable_animations,
+            full_page,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let _ = live.page.eval_json("document.fonts.ready", true).await;
+                if disable_animations {
+                    let _ = live
+                        .page
+                        .eval_json(
+                            r#"(() => {
+                              if (!document.getElementById('__pr_freeze_anim')) {
+                                const s = document.createElement('style');
+                                s.id = '__pr_freeze_anim';
+                                s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; caret-color: transparent !important; }';
+                                document.head.appendChild(s);
+                              }
+                            })()"#,
+                            false,
+                        )
+                        .await;
+                }
+
+                let dpr = entry.viewport.device_scale_factor;
+                let crop = if let Some(ref loc) = locator {
+                    let boxes = live
+                        .page
+                        .locator_bounding_boxes(std::slice::from_ref(loc))
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let b = boxes.into_iter().next().flatten().ok_or_else(|| {
+                        CodedAppError::simple(
+                            ErrorCode::ElementNotFound,
+                            "screenshot locator element not visible",
+                            true,
+                        )
+                    })?;
+                    Some(CropRect {
+                        x: b.x * dpr,
+                        y: b.y * dpr,
+                        width: b.width * dpr,
+                        height: b.height * dpr,
+                    })
+                } else {
+                    None
+                };
+
+                let mask_boxes = live
+                    .page
+                    .locator_bounding_boxes(&mask)
+                    .await
+                    .unwrap_or_default();
+                let masks: Vec<CropRect> = mask_boxes
+                    .into_iter()
+                    .flatten()
+                    .map(|b| CropRect {
+                        x: b.x * dpr,
+                        y: b.y * dpr,
+                        width: b.width * dpr,
+                        height: b.height * dpr,
+                    })
+                    .collect();
+
+                let (png, _, _) = live
+                    .page
+                    .capture_png(CaptureOptions { full_page })
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+
+                if disable_animations {
+                    let _ = live
+                        .page
+                        .eval_json("document.getElementById('__pr_freeze_anim')?.remove()", false)
+                        .await;
+                }
+
+                let actual = prepare_screenshot_webp(&png, crop, &masks).map_err(|e| {
+                    CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+                })?;
+
+                let baseline = Path::new(&baseline_path);
+                if update_snapshots || !baseline.exists() {
+                    if let Some(p) = baseline.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    std::fs::write(baseline, &actual.webp_bytes).map_err(|e| {
+                        CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!("failed to write baseline {baseline_path}: {e}"),
+                            false,
+                        )
+                    })?;
+                    return Ok(ResponsePayload::Ack {
+                        message: format!("saved snapshot baseline {baseline_path}"),
+                    });
+                }
+
+                let expected_bytes = std::fs::read(baseline).map_err(|e| {
+                    CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!("failed to read baseline {baseline_path}: {e}"),
+                        false,
+                    )
+                })?;
+
+                let art_dir = Path::new(&artifact_dir);
+                let expected_out = art_dir.join("expected.webp");
+                let actual_out = art_dir.join("actual.webp");
+                let diff_out = art_dir.join("diff.webp");
+
+                match diff_webp_images(&expected_bytes, &actual.webp_bytes, threshold) {
+                    Ok(report) => {
+                        let failed = if let Some(max_px) = max_diff_pixels {
+                            report.diff_pixels > max_px
+                        } else if let Some(max_ratio) = max_diff_pixel_ratio {
+                            report.diff_ratio > max_ratio
+                        } else {
+                            report.diff_pixels > 0
+                        };
+                        if failed {
+                            let _ = std::fs::create_dir_all(art_dir);
+                            let _ = std::fs::write(&expected_out, &expected_bytes);
+                            let _ = std::fs::write(&actual_out, &actual.webp_bytes);
+                            let _ = std::fs::write(&diff_out, &report.diff_webp_bytes);
+                            Err(CodedAppError {
+                                code: ErrorCode::VisualDiffFailed,
+                                message: format!(
+                                    "Screenshot mismatch: {} pixels ({:.3}%) differ from baseline",
+                                    report.diff_pixels,
+                                    report.diff_ratio * 100.0
+                                ),
+                                failed_step_index: None,
+                                near_matches: None,
+                                snapshot_path: Some(diff_out.to_string_lossy().to_string()),
+                                expected: Some(expected_out.to_string_lossy().to_string()),
+                                actual: Some(actual_out.to_string_lossy().to_string()),
+                                retryable: false,
+                            })
+                        } else {
+                            Ok(ResponsePayload::Ack {
+                                message: "screenshot matched baseline".to_string(),
+                            })
+                        }
+                    }
+                    Err(e) => {
+                        let _ = std::fs::create_dir_all(art_dir);
+                        let _ = std::fs::write(&expected_out, &expected_bytes);
+                        let _ = std::fs::write(&actual_out, &actual.webp_bytes);
+                        Err(CodedAppError {
+                            code: ErrorCode::VisualDiffFailed,
+                            message: e.to_string(),
+                            failed_step_index: None,
+                            near_matches: None,
+                            snapshot_path: None,
+                            expected: Some(expected_out.to_string_lossy().to_string()),
+                            actual: Some(actual_out.to_string_lossy().to_string()),
+                            retryable: false,
+                        })
+                    }
+                }
+            }
+            .await;
+            (res, None)
+        }
+        Command::SetNetworkRoutes { patterns } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .set_fetch_patterns(patterns)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "routes updated".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session has no live page for route interception",
+                    true,
+                )),
+            };
+            (res, None)
+        }
+        Command::PollRouteIntercept { timeout_ms } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .poll_route_intercept(timeout_ms)
+                    .await
+                    .map(ResponsePayload::RouteIntercepted)
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::RouteIntercepted(None)),
+            };
+            (res, None)
+        }
+        Command::ResolveRouteIntercept {
+            intercept_id,
+            resolution,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .resolve_route_intercept(&intercept_id, resolution)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "intercept resolved".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::Ack {
+                    message: "session already closed".to_string(),
+                }),
+            };
+            (res, None)
+        }
+        Command::ExportTest {
+            output_path,
+            test_name,
+            include_assertions,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let entry = arc.lock().await;
+            let final_heading = if include_assertions {
+                if let Some(ref live) = entry.live {
+                    live.page
+                        .eval_json(
+                            "document.querySelector('h1,h2,[role=\"heading\"],[role=\"status\"]')?.innerText?.trim() || null",
+                            false,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_str().map(ToString::to_string))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let name = test_name.unwrap_or_else(|| format!("{} flow", entry.session_id));
+            let (code, step_count) = compile_exported_test(
+                &name,
+                entry.auth_profile.as_deref(),
+                &entry.action_log,
+                final_heading.as_deref(),
+                include_assertions,
+            );
+            drop(entry);
+            let res = if let Some(ref out_p) = output_path {
+                let p = Path::new(out_p);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(p, &code) {
+                    Ok(()) => Ok(ResponsePayload::ExportedTest {
+                        code,
+                        output_path,
+                        step_count,
+                    }),
+                    Err(e) => Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!("failed to write exported test {out_p}: {e}"),
+                        false,
+                    )),
+                }
+            } else {
+                Ok(ResponsePayload::ExportedTest {
+                    code,
+                    output_path: None,
+                    step_count,
+                })
+            };
             (res, None)
         }
     }

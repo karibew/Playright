@@ -57,6 +57,8 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 | Check logs & RAM | `playright console --errors`, `playright network --errors`, `playright status` |
 | Keep session hot in RAM | `playright sessions pin` |
 | Clean up session | `playright sessions close` |
+| Run E2E test suite | `playright test --reporter=agent` |
+| Export session to E2E spec | `playright export-test tests/flow.spec.ts` |
 
 ## Built-In MCP Mode
 

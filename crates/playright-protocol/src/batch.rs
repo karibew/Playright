@@ -23,7 +23,7 @@ pub enum BatchStep {
 }
 
 pub fn parse_batch_step(input: &str) -> Result<BatchStep, String> {
-    let tokens = shell_words::split(input).map_err(|e| format!("invalid shell quoting: {e}"))?;
+    let tokens = split_batch_tokens(input)?;
     if tokens.is_empty() {
         return Err("empty batch step".to_string());
     }
@@ -341,6 +341,79 @@ fn parse_eval(args: &[String]) -> Result<BatchStep, String> {
     }))
 }
 
+fn split_batch_tokens(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        return Err("invalid shell quoting: trailing backslash".to_string());
+                    }
+                }
+                _ => cur.push(c),
+            }
+            continue;
+        }
+        match c {
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                in_token = true;
+                let next = chars
+                    .next()
+                    .ok_or_else(|| "invalid shell quoting: trailing backslash".to_string())?;
+                cur.push(next);
+            }
+            _ => {
+                in_token = true;
+                cur.push(c);
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return Err("invalid shell quoting: unterminated quote".to_string());
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +459,15 @@ mod tests {
                 force: true,
                 ..
             }) if target == "@3"
+        ));
+        let s5 = parse_batch_step(r#"fill #code "SAVE20""#).unwrap();
+        assert!(matches!(
+            s5,
+            BatchStep::Fill(FillOpts {
+                target,
+                value,
+                ..
+            }) if target == "#code" && value == "SAVE20"
         ));
     }
 }

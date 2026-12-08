@@ -2,6 +2,7 @@ mod client;
 mod format;
 mod mcp;
 mod session_id;
+mod test_runner;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use playright_daemon::config::RuntimePaths;
@@ -249,6 +250,32 @@ enum Subcommands {
     },
     /// Show playrightd status, RAM RSS, and tab pool metrics
     Status,
+    /// Run @playright/test E2E suite against warm playrightd
+    Test {
+        targets: Vec<String>,
+        #[arg(long)]
+        config: Option<String>,
+        #[arg(long)]
+        workers: Option<usize>,
+        #[arg(long)]
+        grep: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        reporter: Option<String>,
+        #[arg(short = 'u', long)]
+        update_snapshots: bool,
+        #[arg(long)]
+        retries: Option<usize>,
+    },
+    /// Export recorded interactive session actions as a @playright/test spec file
+    ExportTest {
+        output: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        no_assertions: bool,
+    },
     /// Manage background playrightd daemon
     Daemon {
         #[command(subcommand)]
@@ -308,6 +335,41 @@ async fn real_main() -> anyhow::Result<()> {
 
     if let Subcommands::Mcp { .. } = cli.command {
         return mcp::run_mcp_stdio(paths).await;
+    }
+
+    if let Subcommands::Test {
+        targets,
+        config,
+        workers,
+        grep,
+        project,
+        reporter,
+        update_snapshots,
+        retries,
+    } = cli.command
+    {
+        let code = test_runner::run_test_command(
+            &paths,
+            test_runner::TestCmdOpts {
+                targets,
+                config,
+                workers,
+                grep,
+                project,
+                reporter: if cli.json {
+                    Some("json".to_string())
+                } else {
+                    reporter
+                },
+                update_snapshots,
+                retries,
+            },
+        )
+        .await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
     }
 
     let session_id = resolve_session_id(cli.session.as_deref())?;
@@ -516,7 +578,18 @@ async fn real_main() -> anyhow::Result<()> {
             },
         },
         Subcommands::Status => Command::Status,
-        Subcommands::Daemon { .. } | Subcommands::Mcp { .. } => unreachable!(),
+        Subcommands::ExportTest {
+            output,
+            name,
+            no_assertions,
+        } => Command::ExportTest {
+            output_path: output,
+            test_name: name,
+            include_assertions: !no_assertions,
+        },
+        Subcommands::Daemon { .. } | Subcommands::Mcp { .. } | Subcommands::Test { .. } => {
+            unreachable!()
+        }
     };
 
     let resp = send_command(&paths, &session_id, cmd, true).await?;

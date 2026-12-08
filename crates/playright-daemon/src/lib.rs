@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod recorder;
 pub mod rpc;
 pub mod session;
 pub mod settle;

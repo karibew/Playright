@@ -1,0 +1,8 @@
+{
+  "name": "playright-monorepo",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ]
+}

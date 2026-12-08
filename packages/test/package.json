@@ -1,0 +1,10 @@
+{
+  "name": "@playright/test",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "description": "Zero-cold-start Playwright-compatible E2E test SDK backed by playrightd",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

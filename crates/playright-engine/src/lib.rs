@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use playright_protocol::{
-    EngineKind, ErrorCode, MouseButton, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, TelemetryEventKind,
+    ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -147,6 +149,23 @@ pub struct SettleStateSnapshot {
     pub last_dom_mutation_ms: f64,
     pub now_ms: f64,
     pub pending_descriptions: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssertionOutcome {
+    pub passed: bool,
+    pub strict_violation: bool,
+    pub message: String,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElementBoundingBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -297,4 +316,65 @@ pub trait EnginePage: Send + Sync {
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
     async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
+
+    // Phase 2 engine-side locator, assertion, visual prep, and interception APIs
+    async fn apply_emulation(
+        &self,
+        color_scheme: Option<&str>,
+        locale: Option<&str>,
+        timezone_id: Option<&str>,
+    ) -> Result<(), EngineError>;
+
+    async fn resolve_strict_locator_for_action(
+        &self,
+        chain: &LocatorChain,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<ActionPointResult, EngineError>;
+
+    async fn query_locator(
+        &self,
+        chain: Option<&LocatorChain>,
+        query: &LocatorQueryKind,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, EngineError>;
+
+    async fn eval_locator_assertion(
+        &self,
+        chain: &LocatorChain,
+        assertion: &LocatorAssertionKind,
+        negate: bool,
+        timeout_ms: u64,
+    ) -> Result<AssertionOutcome, EngineError>;
+
+    async fn eval_page_assertion(
+        &self,
+        assertion: &PageAssertionKind,
+        negate: bool,
+        timeout_ms: u64,
+    ) -> Result<AssertionOutcome, EngineError>;
+
+    async fn locator_bounding_boxes(
+        &self,
+        chains: &[LocatorChain],
+    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError>;
+
+    async fn extract_resilient_ts_locator(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+    ) -> Result<Option<String>, EngineError>;
+
+    async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError>;
+
+    async fn poll_route_intercept(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedRequestPayload>, EngineError>;
+
+    async fn resolve_route_intercept(
+        &self,
+        intercept_id: &str,
+        resolution: RouteResolution,
+    ) -> Result<(), EngineError>;
 }

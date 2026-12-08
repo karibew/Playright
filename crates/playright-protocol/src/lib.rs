@@ -1,9 +1,15 @@
 pub mod batch;
 pub mod framing;
+pub mod locator;
 
 use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
+pub use locator::{
+    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
+    LocatorChain, LocatorQueryKind, LocatorStep, PageAssertionKind, RouteResolution,
+    StringMatcher,
+};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
@@ -163,6 +169,10 @@ pub struct RpcError {
     pub near_matches: Option<Vec<ElementRefSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
     pub retryable: bool,
 }
 
@@ -225,6 +235,81 @@ pub enum Command {
     SetPinned {
         pinned: bool,
     },
+    LeaseTestContext(LeaseContextOpts),
+    ReleaseTestContext {
+        #[serde(default)]
+        capture_failure_snap: Option<String>,
+    },
+    LocatorAction {
+        locator: LocatorChain,
+        action: LocatorActionKind,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        settle_mode: Option<String>,
+    },
+    LocatorQuery {
+        #[serde(default)]
+        locator: Option<LocatorChain>,
+        query: LocatorQueryKind,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    AssertLocator {
+        locator: LocatorChain,
+        assertion: LocatorAssertionKind,
+        #[serde(default)]
+        negate: bool,
+        timeout_ms: u64,
+    },
+    AssertPage {
+        assertion: PageAssertionKind,
+        #[serde(default)]
+        negate: bool,
+        timeout_ms: u64,
+    },
+    MatchScreenshot {
+        #[serde(default)]
+        locator: Option<LocatorChain>,
+        baseline_path: String,
+        artifact_dir: String,
+        #[serde(default)]
+        update_snapshots: bool,
+        #[serde(default = "default_diff_threshold")]
+        threshold: f64,
+        #[serde(default)]
+        max_diff_pixels: Option<u64>,
+        #[serde(default)]
+        max_diff_pixel_ratio: Option<f64>,
+        #[serde(default)]
+        mask: Vec<LocatorChain>,
+        #[serde(default = "default_true")]
+        disable_animations: bool,
+        #[serde(default)]
+        full_page: bool,
+    },
+    SetNetworkRoutes {
+        patterns: Vec<String>,
+    },
+    PollRouteIntercept {
+        timeout_ms: u64,
+    },
+    ResolveRouteIntercept {
+        intercept_id: String,
+        resolution: RouteResolution,
+    },
+    ExportTest {
+        #[serde(default)]
+        output_path: Option<String>,
+        #[serde(default)]
+        test_name: Option<String>,
+        #[serde(default = "default_true")]
+        include_assertions: bool,
+    },
+}
+
+fn default_diff_threshold() -> f64 {
+    0.1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -413,7 +498,19 @@ pub enum ResponsePayload {
     AuthList(Vec<AuthProfileSummary>),
     TelemetryList(Vec<TelemetryEvent>),
     Sessions(Vec<SessionSummary>),
-    Ack { message: String },
+    Ack {
+        message: String,
+    },
+    LeaseCreated {
+        session_id: String,
+    },
+    QueryResult(serde_json::Value),
+    RouteIntercepted(Option<InterceptedRequestPayload>),
+    ExportedTest {
+        code: String,
+        output_path: Option<String>,
+        step_count: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

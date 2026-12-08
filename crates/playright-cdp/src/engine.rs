@@ -8,19 +8,25 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::{
-    ActionPointResult, BrowserEngine, CaptureOptions, ContextOptions, CookieRecord,
-    EngineCapabilities, EngineContext, EngineError, EngineHealth, EnginePage, EngineRawEvent,
-    FormFieldDraft, InteractiveElementRaw, LifecycleState, NavigationOutcome,
-    OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, ContextOptions,
+    CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext, EngineError, EngineHealth,
+    EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw, LifecycleState,
+    NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, MouseButton, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, TelemetryEventKind,
+    ViewportConfig,
 };
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 use tracing::warn;
 
 use crate::launcher::{process_tree_rss_bytes, ChromiumLaunchConfig};
+use crate::locator_js::{
+    build_assert_locator_js, build_assert_page_js, build_bounding_boxes_js,
+    build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
+};
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
     build_storage_init_script, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
@@ -41,6 +47,8 @@ struct PageTelemetryState {
     in_flight: HashMap<String, TrackedRequest>,
     pending_error_bodies: HashMap<String, (String, String, u16)>,
     events_tx: broadcast::Sender<EngineRawEvent>,
+    intercept_queue: VecDeque<InterceptedRequestPayload>,
+    intercept_notify: Arc<Notify>,
 }
 
 impl PageTelemetryState {
@@ -50,6 +58,8 @@ impl PageTelemetryState {
             in_flight: HashMap::new(),
             pending_error_bodies: HashMap::new(),
             events_tx,
+            intercept_queue: VecDeque::new(),
+            intercept_notify: Arc::new(Notify::new()),
         }
     }
 }
@@ -1345,6 +1355,357 @@ impl EnginePage for ChromiumPage {
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent> {
         self.events_tx.subscribe()
     }
+
+    async fn apply_emulation(
+        &self,
+        color_scheme: Option<&str>,
+        locale: Option<&str>,
+        timezone_id: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if let Some(cs) = color_scheme {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setEmulatedMedia",
+                    Some(json!({
+                        "features": [{ "name": "prefers-color-scheme", "value": cs }]
+                    })),
+                )
+                .await;
+        }
+        if let Some(loc) = locale {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setLocaleOverride",
+                    Some(json!({ "locale": loc })),
+                )
+                .await;
+        }
+        if let Some(tz) = timezone_id {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setTimezoneOverride",
+                    Some(json!({ "timezoneId": tz })),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn resolve_strict_locator_for_action(
+        &self,
+        chain: &LocatorChain,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<ActionPointResult, EngineError> {
+        let script = build_resolve_strict_locator_js(chain, force, timeout_ms);
+        let val = self.eval_json(&script, true).await?;
+        let status = val["status"].as_str().unwrap_or("not_found");
+        match status {
+            "ready" => {
+                let x = val["x"].as_f64().unwrap_or(0.0);
+                let y = val["y"].as_f64().unwrap_or(0.0);
+                let bnid = if let Ok(ev) = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Runtime.evaluate",
+                        Some(json!({ "expression": "window.__pr_loc_target", "returnByValue": false })),
+                    )
+                    .await
+                {
+                    if let Some(obj_id) = ev["result"]["objectId"].as_str() {
+                        self.conn
+                            .call(
+                                Some(&self.cdp_session_id),
+                                "DOM.describeNode",
+                                Some(json!({ "objectId": obj_id })),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|d| d["node"]["backendNodeId"].as_i64())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok(ActionPointResult::Ready {
+                    x,
+                    y,
+                    backend_node_id: bnid,
+                })
+            }
+            "strict_violation" => {
+                let count = val["count"].as_u64().unwrap_or(2);
+                let previews = val["previews"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                Err(EngineError::coded(
+                    ErrorCode::StrictModeViolation,
+                    format!("strict mode violation: locator matched {count} elements ({previews})"),
+                    false,
+                ))
+            }
+            "not_visible" => Ok(ActionPointResult::NotVisible),
+            "disabled" => Ok(ActionPointResult::Disabled),
+            "obscured" => Ok(ActionPointResult::Obscured {
+                blocker: val["blocker"].as_str().unwrap_or("unknown").to_string(),
+            }),
+            _ => Ok(ActionPointResult::NotFound),
+        }
+    }
+
+    async fn query_locator(
+        &self,
+        chain: Option<&LocatorChain>,
+        query: &LocatorQueryKind,
+        timeout_ms: u64,
+    ) -> Result<Value, EngineError> {
+        let script = build_query_locator_js(chain, query, timeout_ms);
+        let val = self.eval_json(&script, true).await?;
+        if matches!(
+            query,
+            LocatorQueryKind::PageUrl
+                | LocatorQueryKind::PageTitle
+                | LocatorQueryKind::PageContent
+                | LocatorQueryKind::Count
+        ) {
+            return Ok(val);
+        }
+        if val["strict_violation"].as_bool().unwrap_or(false) {
+            let count = val["count"].as_u64().unwrap_or(2);
+            let previews = val["previews"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            return Err(EngineError::coded(
+                ErrorCode::StrictModeViolation,
+                format!("strict mode violation: locator matched {count} elements ({previews})"),
+                false,
+            ));
+        }
+        if val["not_found"].as_bool().unwrap_or(false) {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "locator matched 0 elements".to_string(),
+                true,
+            ));
+        }
+        Ok(val["value"].clone())
+    }
+
+    async fn eval_locator_assertion(
+        &self,
+        chain: &LocatorChain,
+        assertion: &LocatorAssertionKind,
+        negate: bool,
+        timeout_ms: u64,
+    ) -> Result<AssertionOutcome, EngineError> {
+        let script = build_assert_locator_js(chain, assertion, negate, timeout_ms);
+        let val = self.eval_json(&script, true).await?;
+        Ok(AssertionOutcome {
+            passed: val["passed"].as_bool().unwrap_or(false),
+            strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
+            message: val["message"].as_str().unwrap_or("assertion failed").to_string(),
+            expected: val["expected"].as_str().map(ToString::to_string),
+            actual: val["actual"].as_str().map(ToString::to_string),
+        })
+    }
+
+    async fn eval_page_assertion(
+        &self,
+        assertion: &PageAssertionKind,
+        negate: bool,
+        timeout_ms: u64,
+    ) -> Result<AssertionOutcome, EngineError> {
+        let script = build_assert_page_js(assertion, negate, timeout_ms);
+        let val = self.eval_json(&script, true).await?;
+        Ok(AssertionOutcome {
+            passed: val["passed"].as_bool().unwrap_or(false),
+            strict_violation: false,
+            message: val["message"].as_str().unwrap_or("assertion failed").to_string(),
+            expected: val["expected"].as_str().map(ToString::to_string),
+            actual: val["actual"].as_str().map(ToString::to_string),
+        })
+    }
+
+    async fn locator_bounding_boxes(
+        &self,
+        chains: &[LocatorChain],
+    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
+        if chains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let script = build_bounding_boxes_js(chains);
+        let val = self.eval_json(&script, false).await?;
+        let boxes: Vec<Option<ElementBoundingBox>> =
+            serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
+        Ok(boxes)
+    }
+
+    async fn extract_resilient_ts_locator(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
+        let Some((obj_id, _)) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        else {
+            return Ok(fallback_css.map(|c| {
+                format!(
+                    "page.locator({})",
+                    serde_json::to_string(c).unwrap_or_default()
+                )
+            }));
+        };
+
+        let res = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": obj_id,
+                    "functionDeclaration": EXTRACT_RESILIENT_SELECTOR_FN_JS,
+                    "arguments": [{ "value": fallback_css }],
+                    "returnByValue": true,
+                })),
+            )
+            .await?;
+
+        Ok(res["result"]["value"].as_str().map(ToString::to_string))
+    }
+
+    async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
+        if patterns.is_empty() {
+            let _ = self
+                .conn
+                .call(Some(&self.cdp_session_id), "Fetch.disable", None)
+                .await;
+            return Ok(());
+        }
+        let cdp_patterns: Vec<Value> = patterns
+            .into_iter()
+            .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
+            .collect();
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Fetch.enable",
+                Some(json!({ "patterns": cdp_patterns })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_route_intercept(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedRequestPayload>, EngineError> {
+        let notify = {
+            let mut guard = self.telemetry.lock().await;
+            if let Some(item) = guard.intercept_queue.pop_front() {
+                return Ok(Some(item));
+            }
+            guard.intercept_notify.clone()
+        };
+
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+        let mut guard = self.telemetry.lock().await;
+        Ok(guard.intercept_queue.pop_front())
+    }
+
+    async fn resolve_route_intercept(
+        &self,
+        intercept_id: &str,
+        resolution: RouteResolution,
+    ) -> Result<(), EngineError> {
+        match resolution {
+            RouteResolution::Fulfill {
+                status,
+                headers,
+                body_base64,
+            } => {
+                let cdp_headers: Vec<Value> = headers
+                    .into_iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect();
+                let mut params = json!({
+                    "requestId": intercept_id,
+                    "responseCode": status,
+                    "responseHeaders": cdp_headers,
+                });
+                if let Some(b64) = body_base64 {
+                    params["body"] = json!(b64);
+                }
+                let _ = self
+                    .conn
+                    .call(Some(&self.cdp_session_id), "Fetch.fulfillRequest", Some(params))
+                    .await;
+            }
+            RouteResolution::Abort { error_reason } => {
+                let reason = error_reason.unwrap_or_else(|| "Aborted".to_string());
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Fetch.failRequest",
+                        Some(json!({
+                            "requestId": intercept_id,
+                            "errorReason": reason,
+                        })),
+                    )
+                    .await;
+            }
+            RouteResolution::Continue {
+                url,
+                method,
+                headers,
+                post_data_base64,
+            } => {
+                let mut params = json!({ "requestId": intercept_id });
+                if let Some(u) = url {
+                    params["url"] = json!(u);
+                }
+                if let Some(m) = method {
+                    params["method"] = json!(m);
+                }
+                if let Some(hdrs) = headers {
+                    let cdp_headers: Vec<Value> = hdrs
+                        .into_iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    params["headers"] = json!(cdp_headers);
+                }
+                if let Some(pd) = post_data_base64 {
+                    params["postData"] = json!(pd);
+                }
+                let _ = self
+                    .conn
+                    .call(Some(&self.cdp_session_id), "Fetch.continueRequest", Some(params))
+                    .await;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn build_hibernation_init_script(snapshots: &[OriginStorageSnapshot]) -> String {
@@ -1589,6 +1950,34 @@ async fn cdp_event_router(
                     .await
                     .events_tx
                     .send(EngineRawEvent::TargetCrashed { reason });
+            }
+            "Fetch.requestPaused" => {
+                let intercept_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
+                let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
+                let resource_type = ev.params["resourceType"].as_str().unwrap_or("Other").to_string();
+                let post_data = ev.params["request"]["postData"].as_str().map(ToString::to_string);
+                let mut headers = BTreeMap::new();
+                if let Some(obj) = ev.params["request"]["headers"].as_object() {
+                    for (k, v) in obj {
+                        if let Some(vs) = v.as_str() {
+                            headers.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                }
+                if !intercept_id.is_empty() {
+                    let payload = InterceptedRequestPayload {
+                        intercept_id,
+                        url,
+                        method,
+                        resource_type,
+                        headers,
+                        post_data,
+                    };
+                    let mut guard = state_arc.lock().await;
+                    guard.intercept_queue.push_back(payload);
+                    guard.intercept_notify.notify_one();
+                }
             }
             _ => {}
         }

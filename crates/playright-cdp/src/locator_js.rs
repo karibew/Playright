@@ -1,0 +1,812 @@
+use playright_protocol::{
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, PageAssertionKind,
+};
+use serde_json::json;
+
+/// Shared locator runtime engine evaluated inside page context.
+const LOCATOR_RUNTIME_CORE: &str = r#"
+function __prNormWs(s) {
+  return String(s ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function __prMatches(actual, matcher, defaultExact) {
+  if (!matcher) return true;
+  const text = String(actual ?? '');
+  if (matcher.match_kind === 'exact') {
+    return __prNormWs(text) === __prNormWs(matcher.value);
+  }
+  if (matcher.match_kind === 'substring') {
+    if (defaultExact) {
+      return __prNormWs(text) === __prNormWs(matcher.value);
+    }
+    return __prNormWs(text).toLowerCase().includes(__prNormWs(matcher.value).toLowerCase());
+  }
+  if (matcher.match_kind === 'regex') {
+    const flags = (matcher.flags || '').replace(/g/g, '');
+    return new RegExp(matcher.source, flags).test(text);
+  }
+  return false;
+}
+
+function __prAllElements(root) {
+  const out = [];
+  const start = root || document.documentElement;
+  if (!start) return out;
+  const walk = (node) => {
+    if (node.nodeType === 1) {
+      out.push(node);
+      if (node.shadowRoot) {
+        for (const c of node.shadowRoot.children) walk(c);
+      }
+      for (const c of node.children) walk(c);
+    }
+  };
+  walk(start);
+  return out;
+}
+
+function __prGetRole(el) {
+  const explicit = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/)[0];
+  if (explicit) return explicit;
+  const tag = el.tagName;
+  if (tag === 'A' && el.hasAttribute('href')) return 'link';
+  if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
+  if (/^H[1-6]$/.test(tag)) return 'heading';
+  if (tag === 'IMG') return 'img';
+  if (tag === 'TEXTAREA') return 'textbox';
+  if (tag === 'SELECT') return 'combobox';
+  if (tag === 'OPTION') return 'option';
+  if (tag === 'DIALOG') return 'dialog';
+  if (tag === 'NAV') return 'navigation';
+  if (tag === 'MAIN') return 'main';
+  if (tag === 'HEADER') return 'banner';
+  if (tag === 'FOOTER') return 'contentinfo';
+  if (tag === 'UL' || tag === 'OL') return 'list';
+  if (tag === 'LI') return 'listitem';
+  if (tag === 'TR') return 'row';
+  if (tag === 'TD') return 'cell';
+  if (tag === 'TH') return 'columnheader';
+  if (tag === 'INPUT') {
+    const t = (el.getAttribute('type') || 'text').toLowerCase();
+    if (t === 'checkbox') return 'checkbox';
+    if (t === 'radio') return 'radio';
+    if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+    if (t === 'search') return 'searchbox';
+    if (t === 'hidden') return '';
+    return 'textbox';
+  }
+  return '';
+}
+
+function __prAccessibleName(el) {
+  const labelledBy = el.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const parts = labelledBy.split(/\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean);
+    if (parts.length) return __prNormWs(parts.join(' '));
+  }
+  const ariaLabel = el.getAttribute('aria-label');
+  if (ariaLabel && ariaLabel.trim()) return __prNormWs(ariaLabel);
+  if (el.id) {
+    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+    if (lbl && lbl.innerText.trim()) return __prNormWs(lbl.innerText);
+  }
+  const closestLbl = el.closest('label');
+  if (closestLbl) {
+    const clone = closestLbl.cloneNode(true);
+    clone.querySelectorAll('input,select,textarea').forEach(n => n.remove());
+    const txt = __prNormWs(clone.innerText);
+    if (txt) return txt;
+  }
+  for (const attr of ['alt', 'title', 'placeholder']) {
+    const v = el.getAttribute(attr);
+    if (v && v.trim()) return __prNormWs(v);
+  }
+  if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase()) && el.value) {
+    return __prNormWs(el.value);
+  }
+  return __prNormWs(el.innerText || el.textContent || '');
+}
+
+function __prIsVisible(el) {
+  if (!el || !el.isConnected) return false;
+  const style = getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+
+function __prIsEnabled(el) {
+  return !(el.disabled || el.getAttribute('aria-disabled') === 'true');
+}
+
+function __prIsChecked(el) {
+  if (typeof el.checked === 'boolean') return el.checked;
+  return el.getAttribute('aria-checked') === 'true';
+}
+
+function __prEvalStep(roots, step) {
+  const dedup = (arr) => {
+    const seen = new Set();
+    const out = [];
+    for (const el of arr) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        out.push(el);
+      }
+    }
+    return out;
+  };
+
+  const candidatesFromRoots = (rList) => {
+    const all = [];
+    for (const r of rList) all.push(...__prAllElements(r));
+    return dedup(all);
+  };
+
+  switch (step.kind) {
+    case 'css': {
+      const out = [];
+      for (const r of roots) {
+        const host = r === document.documentElement ? document : r;
+        try {
+          host.querySelectorAll(step.selector).forEach(el => out.push(el));
+        } catch (_) {}
+      }
+      return dedup(out);
+    }
+    case 'x_path': {
+      const out = [];
+      for (const r of roots) {
+        try {
+          const snap = document.evaluate(step.expression, r, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+          for (let i = 0; i < snap.snapshotLength; i++) {
+            const node = snap.snapshotItem(i);
+            if (node && node.nodeType === 1) out.push(node);
+          }
+        } catch (_) {}
+      }
+      return dedup(out);
+    }
+    case 'role': {
+      const targetRole = step.role.toLowerCase();
+      return candidatesFromRoots(roots).filter(el => {
+        if (__prGetRole(el) !== targetRole) return false;
+        if (step.level !== null && step.level !== undefined) {
+          const lvl = el.getAttribute('aria-level')
+            ? parseInt(el.getAttribute('aria-level'), 10)
+            : (/^H([1-6])$/.test(el.tagName) ? parseInt(el.tagName[1], 10) : null);
+          if (lvl !== step.level) return false;
+        }
+        if (step.checked !== null && step.checked !== undefined) {
+          if (__prIsChecked(el) !== step.checked) return false;
+        }
+        if (step.disabled !== null && step.disabled !== undefined) {
+          if ((!__prIsEnabled(el)) !== step.disabled) return false;
+        }
+        if (step.name) {
+          if (!__prMatches(__prAccessibleName(el), step.name, !!step.exact)) return false;
+        }
+        return true;
+      });
+    }
+    case 'text': {
+      const all = candidatesFromRoots(roots);
+      const matching = all.filter(el => {
+        if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName)) return false;
+        return __prMatches(el.innerText || el.textContent || '', step.matcher, !!step.exact);
+      });
+      // Leaf-most filter: omit ancestor if a descendant also matches the same text step
+      return matching.filter(el => !matching.some(other => other !== el && el.contains(other)));
+    }
+    case 'label': {
+      const all = candidatesFromRoots(roots);
+      const out = [];
+      for (const el of all) {
+        if (!['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName) && !el.hasAttribute('role')) continue;
+        let lblText = el.getAttribute('aria-label') || '';
+        if (!lblText && el.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl) lblText = lbl.innerText;
+        }
+        if (!lblText) {
+          const cl = el.closest('label');
+          if (cl) {
+            const clone = cl.cloneNode(true);
+            clone.querySelectorAll('input,select,textarea').forEach(n => n.remove());
+            lblText = clone.innerText || '';
+          }
+        }
+        if (lblText && __prMatches(lblText, step.matcher, !!step.exact)) out.push(el);
+      }
+      return dedup(out);
+    }
+    case 'placeholder': {
+      return candidatesFromRoots(roots).filter(el => {
+        const ph = el.getAttribute('placeholder');
+        return ph !== null && __prMatches(ph, step.matcher, !!step.exact);
+      });
+    }
+    case 'alt_text': {
+      return candidatesFromRoots(roots).filter(el => {
+        const alt = el.getAttribute('alt');
+        return alt !== null && __prMatches(alt, step.matcher, !!step.exact);
+      });
+    }
+    case 'title': {
+      return candidatesFromRoots(roots).filter(el => {
+        const t = el.getAttribute('title');
+        return t !== null && __prMatches(t, step.matcher, !!step.exact);
+      });
+    }
+    case 'test_id': {
+      return candidatesFromRoots(roots).filter(el => {
+        const tid = el.getAttribute('data-testid');
+        return tid !== null && __prMatches(tid, step.matcher, true);
+      });
+    }
+    case 'filter': {
+      return roots.filter(el => {
+        const txt = el.innerText || el.textContent || '';
+        if (step.has_text && !__prMatches(txt, step.has_text, false)) return false;
+        if (step.has_not_text && __prMatches(txt, step.has_not_text, false)) return false;
+        if (step.has && __prEvalChain([el], step.has).length === 0) return false;
+        if (step.has_not && __prEvalChain([el], step.has_not).length > 0) return false;
+        return true;
+      });
+    }
+    case 'and': {
+      const otherSet = new Set(__prEvalChain([document.documentElement], step.other));
+      return roots.filter(el => otherSet.has(el));
+    }
+    case 'or': {
+      const right = __prEvalChain([document.documentElement], step.other);
+      return dedup([...roots, ...right]);
+    }
+    case 'nth': {
+      if (roots.length === 0) return [];
+      if (step.index === -1) return [roots[roots.length - 1]];
+      if (step.index >= 0 && step.index < roots.length) return [roots[step.index]];
+      return [];
+    }
+    default:
+      return [];
+  }
+}
+
+function __prEvalChain(initialRoots, chain) {
+  let current = initialRoots;
+  for (const step of (chain?.steps || [])) {
+    current = __prEvalStep(current, step);
+  }
+  return current;
+}
+
+function __prDescribeEl(el) {
+  const tag = el.tagName.toLowerCase();
+  const role = __prGetRole(el);
+  const name = __prAccessibleName(el).slice(0, 48);
+  return `${tag}${role ? `[role=${role}]` : ''}${name ? ` "${name}"` : ''}`;
+}
+"#;
+
+pub fn build_resolve_strict_locator_js(
+    chain: &LocatorChain,
+    force: bool,
+    timeout_ms: u64,
+) -> String {
+    let chain_json = json!(chain);
+    format!(
+        r#"(async () => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAIN = {chain_json};
+  const FORCE = {force};
+  const TIMEOUT_MS = {timeout_ms};
+
+  function probeOnce() {{
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+    if (matched.length === 0) return {{ status: 'not_found' }};
+    if (matched.length > 1) {{
+      return {{
+        status: 'strict_violation',
+        count: matched.length,
+        previews: matched.slice(0, 3).map(__prDescribeEl),
+      }};
+    }}
+    const el = matched[0];
+    if (!el.isConnected) return {{ status: 'not_found' }};
+    el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+    if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
+    if (!FORCE && !__prIsEnabled(el)) return {{ status: 'disabled' }};
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width * 0.5;
+    const cy = r.top + r.height * 0.5;
+    if (!FORCE) {{
+      const hit = document.elementFromPoint(cx, cy);
+      if (!hit || (hit !== el && !el.contains(hit) && !hit.contains(el))) {{
+        return {{ status: 'obscured', blocker: hit ? __prDescribeEl(hit) : 'outside viewport' }};
+      }}
+    }}
+    window.__pr_loc_target = el;
+    return {{ status: 'ready', x: cx, y: cy }};
+  }}
+
+  const first = probeOnce();
+  if (first.status === 'ready' || first.status === 'strict_violation' || first.status === 'disabled') {{
+    return first;
+  }}
+
+  return await new Promise((resolve) => {{
+    let done = false;
+    let lastRes = first;
+    const finish = (res) => {{
+      if (done) return;
+      done = true;
+      obs.disconnect();
+      clearInterval(iv);
+      clearTimeout(tm);
+      resolve(res);
+    }};
+    const check = () => {{
+      const res = probeOnce();
+      lastRes = res;
+      if (res.status === 'ready' || res.status === 'strict_violation' || res.status === 'disabled') {{
+        finish(res);
+      }}
+    }};
+    const obs = new MutationObserver(check);
+    if (document.documentElement) {{
+      obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+    }}
+    const iv = setInterval(check, 60);
+    const tm = setTimeout(() => finish(lastRes), TIMEOUT_MS);
+  }});
+}})()"#
+    )
+}
+
+pub fn build_query_locator_js(
+    chain: Option<&LocatorChain>,
+    query: &LocatorQueryKind,
+    timeout_ms: u64,
+) -> String {
+    let chain_json = json!(chain);
+    let query_json = json!(query);
+    format!(
+        r#"(async () => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAIN = {chain_json};
+  const QUERY = {query_json};
+  const TIMEOUT_MS = {timeout_ms};
+
+  if (QUERY.query === 'page_url') return window.location.href;
+  if (QUERY.query === 'page_title') return document.title;
+  if (QUERY.query === 'page_content') return document.documentElement.outerHTML;
+  if (QUERY.query === 'count') {{
+    return __prEvalChain([document.documentElement], CHAIN).length;
+  }}
+
+  const evalImmediate = () => {{
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+    if (QUERY.query === 'is_visible') {{
+      if (matched.length === 0) return {{ ok: true, value: false }};
+      if (matched.length > 1) return {{ strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) }};
+      return {{ ok: true, value: __prIsVisible(matched[0]) }};
+    }}
+    if (matched.length === 0) return {{ not_found: true }};
+    if (matched.length > 1) return {{ strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) }};
+    const el = matched[0];
+    switch (QUERY.query) {{
+      case 'text_content': return {{ ok: true, value: el.textContent }};
+      case 'inner_text': return {{ ok: true, value: el.innerText }};
+      case 'input_value': return {{ ok: true, value: el.value ?? '' }};
+      case 'get_attribute': return {{ ok: true, value: el.getAttribute(QUERY.name) }};
+      case 'is_enabled': return {{ ok: true, value: __prIsEnabled(el) }};
+      case 'is_checked': return {{ ok: true, value: __prIsChecked(el) }};
+      case 'bounding_box': {{
+        if (!__prIsVisible(el)) return {{ ok: true, value: null }};
+        const r = el.getBoundingClientRect();
+        return {{ ok: true, value: {{ x: r.left, y: r.top, width: r.width, height: r.height }} }};
+      }}
+      default: return {{ ok: true, value: null }};
+    }}
+  }};
+
+  const immediate = evalImmediate();
+  if (immediate.ok || immediate.strict_violation) return immediate;
+
+  return await new Promise((resolve) => {{
+    let done = false;
+    const finish = (v) => {{
+      if (done) return;
+      done = true;
+      obs.disconnect();
+      clearInterval(iv);
+      clearTimeout(tm);
+      resolve(v);
+    }};
+    const check = () => {{
+      const res = evalImmediate();
+      if (res.ok || res.strict_violation) finish(res);
+    }};
+    const obs = new MutationObserver(check);
+    if (document.documentElement) {{
+      obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+    }}
+    const iv = setInterval(check, 60);
+    const tm = setTimeout(() => finish({{ not_found: true }}), TIMEOUT_MS);
+  }});
+}})()"#
+    )
+}
+
+pub fn build_assert_locator_js(
+    chain: &LocatorChain,
+    assertion: &LocatorAssertionKind,
+    negate: bool,
+    timeout_ms: u64,
+) -> String {
+    let chain_json = json!(chain);
+    let assert_json = json!(assertion);
+    format!(
+        r#"(async () => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAIN = {chain_json};
+  const ASSERT = {assert_json};
+  const NEGATE = {negate};
+  const TIMEOUT_MS = {timeout_ms};
+
+  function evaluateOnce() {{
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+
+    if (ASSERT.assert === 'to_have_count') {{
+      const rawOk = matched.length === ASSERT.count;
+      const passed = NEGATE ? !rawOk : rawOk;
+      return {{
+        passed,
+        strict_violation: false,
+        expected: String(ASSERT.count),
+        actual: String(matched.length),
+        message: passed ? '' : `expected count ${{NEGATE ? 'not ' : ''}}${{ASSERT.count}}, received ${{matched.length}}`,
+      }};
+    }}
+
+    if (matched.length > 1) {{
+      return {{
+        passed: false,
+        strict_violation: true,
+        expected: '1 element',
+        actual: `${{matched.length}} elements: ${{matched.slice(0, 3).map(__prDescribeEl).join(', ')}}`,
+        message: `strict mode violation: locator resolved to ${{matched.length}} elements`,
+      }};
+    }}
+
+    if (ASSERT.assert === 'to_be_visible') {{
+      const rawOk = matched.length === 1 && __prIsVisible(matched[0]);
+      const passed = NEGATE ? !rawOk : rawOk;
+      return {{
+        passed,
+        strict_violation: false,
+        expected: NEGATE ? 'hidden' : 'visible',
+        actual: rawOk ? 'visible' : (matched.length === 0 ? 'not found' : 'hidden'),
+        message: passed ? '' : `expected element to be ${{NEGATE ? 'hidden' : 'visible'}}`,
+      }};
+    }}
+
+    if (ASSERT.assert === 'to_be_hidden') {{
+      const rawOk = matched.length === 0 || !__prIsVisible(matched[0]);
+      const passed = NEGATE ? !rawOk : rawOk;
+      return {{
+        passed,
+        strict_violation: false,
+        expected: NEGATE ? 'visible' : 'hidden',
+        actual: rawOk ? 'hidden' : 'visible',
+        message: passed ? '' : `expected element to be ${{NEGATE ? 'visible' : 'hidden'}}`,
+      }};
+    }}
+
+    if (matched.length === 0) {{
+      return {{
+        passed: false,
+        strict_violation: false,
+        expected: ASSERT.assert,
+        actual: 'not found',
+        message: `locator matched 0 elements`,
+      }};
+    }}
+
+    const el = matched[0];
+    let rawOk = false;
+    let expectedStr = '';
+    let actualStr = '';
+
+    switch (ASSERT.assert) {{
+      case 'to_be_enabled':
+        rawOk = __prIsEnabled(el);
+        expectedStr = 'enabled';
+        actualStr = rawOk ? 'enabled' : 'disabled';
+        break;
+      case 'to_be_disabled':
+        rawOk = !__prIsEnabled(el);
+        expectedStr = 'disabled';
+        actualStr = rawOk ? 'disabled' : 'enabled';
+        break;
+      case 'to_be_checked':
+        rawOk = __prIsChecked(el) === ASSERT.checked;
+        expectedStr = String(ASSERT.checked);
+        actualStr = String(__prIsChecked(el));
+        break;
+      case 'to_be_focused':
+        rawOk = document.activeElement === el;
+        expectedStr = 'focused';
+        actualStr = rawOk ? 'focused' : __prDescribeEl(document.activeElement || document.body);
+        break;
+      case 'to_have_text': {{
+        const actual = ASSERT.use_inner_text ? (el.innerText || '') : (el.textContent || '');
+        const m = ASSERT.expected[0];
+        const cmpActual = ASSERT.ignore_case ? actual.toLowerCase() : actual;
+        const cmpMatcher = ASSERT.ignore_case && m?.value
+          ? {{ ...m, value: m.value.toLowerCase() }}
+          : m;
+        rawOk = __prMatches(cmpActual, cmpMatcher, true);
+        expectedStr = m?.value ?? `/${{m?.source}}/`;
+        actualStr = __prNormWs(actual);
+        break;
+      }}
+      case 'to_contain_text': {{
+        const actual = el.innerText || el.textContent || '';
+        const m = ASSERT.expected[0];
+        const cmpActual = ASSERT.ignore_case ? actual.toLowerCase() : actual;
+        const cmpMatcher = ASSERT.ignore_case && m?.value
+          ? {{ ...m, value: m.value.toLowerCase() }}
+          : m;
+        rawOk = __prMatches(cmpActual, cmpMatcher, false);
+        expectedStr = m?.value ?? `/${{m?.source}}/`;
+        actualStr = __prNormWs(actual);
+        break;
+      }}
+      case 'to_have_value': {{
+        const actual = el.value ?? '';
+        rawOk = __prMatches(actual, ASSERT.expected, true);
+        expectedStr = ASSERT.expected?.value ?? `/${{ASSERT.expected?.source}}/`;
+        actualStr = actual;
+        break;
+      }}
+      case 'to_have_attribute': {{
+        const actual = el.getAttribute(ASSERT.name);
+        if (ASSERT.expected) {{
+          rawOk = actual !== null && __prMatches(actual, ASSERT.expected, true);
+          expectedStr = `${{ASSERT.name}}=${{ASSERT.expected.value ?? ASSERT.expected.source}}`;
+        }} else {{
+          rawOk = actual !== null;
+          expectedStr = `has attribute ${{ASSERT.name}}`;
+        }}
+        actualStr = actual === null ? '<missing>' : `${{ASSERT.name}}=${{actual}}`;
+        break;
+      }}
+      case 'to_have_class': {{
+        const actual = el.getAttribute('class') || '';
+        const m = ASSERT.expected[0];
+        rawOk = __prMatches(actual, m, true);
+        expectedStr = m?.value ?? `/${{m?.source}}/`;
+        actualStr = actual;
+        break;
+      }}
+    }}
+
+    const passed = NEGATE ? !rawOk : rawOk;
+    return {{
+      passed,
+      strict_violation: false,
+      expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
+      actual: actualStr,
+      message: passed ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{JSON.stringify(expectedStr)}}) failed`,
+    }};
+  }}
+
+  const immediate = evaluateOnce();
+  if (immediate.passed || immediate.strict_violation) return immediate;
+
+  return await new Promise((resolve) => {{
+    let done = false;
+    let last = immediate;
+    const finish = (r) => {{
+      if (done) return;
+      done = true;
+      obs.disconnect();
+      window.removeEventListener('input', check, true);
+      window.removeEventListener('change', check, true);
+      window.removeEventListener('focusin', check, true);
+      clearInterval(iv);
+      clearTimeout(tm);
+      resolve(r);
+    }};
+    const check = () => {{
+      const r = evaluateOnce();
+      last = r;
+      if (r.passed || r.strict_violation) finish(r);
+    }};
+    const obs = new MutationObserver(check);
+    if (document.documentElement) {{
+      obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+    }}
+    window.addEventListener('input', check, true);
+    window.addEventListener('change', check, true);
+    window.addEventListener('focusin', check, true);
+    const iv = setInterval(check, 80);
+    const tm = setTimeout(() => finish(last), TIMEOUT_MS);
+  }});
+}})()"#
+    )
+}
+
+pub fn build_assert_page_js(
+    assertion: &PageAssertionKind,
+    negate: bool,
+    timeout_ms: u64,
+) -> String {
+    let assert_json = json!(assertion);
+    format!(
+        r#"(async () => {{
+  {LOCATOR_RUNTIME_CORE}
+  const ASSERT = {assert_json};
+  const NEGATE = {negate};
+  const TIMEOUT_MS = {timeout_ms};
+
+  function evaluateOnce() {{
+    const actual = ASSERT.assert === 'to_have_url' ? window.location.href : document.title;
+    const rawOk = __prMatches(actual, ASSERT.expected, true);
+    const passed = NEGATE ? !rawOk : rawOk;
+    const expectedStr = ASSERT.expected?.value ?? `/${{ASSERT.expected?.source}}/`;
+    return {{
+      passed,
+      strict_violation: false,
+      expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
+      actual,
+      message: passed ? '' : `expect(page).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{JSON.stringify(expectedStr)}}) failed`,
+    }};
+  }}
+
+  const immediate = evaluateOnce();
+  if (immediate.passed) return immediate;
+
+  return await new Promise((resolve) => {{
+    let done = false;
+    let last = immediate;
+    const finish = (r) => {{
+      if (done) return;
+      done = true;
+      obs.disconnect();
+      window.removeEventListener('popstate', check);
+      window.removeEventListener('hashchange', check);
+      clearInterval(iv);
+      clearTimeout(tm);
+      resolve(r);
+    }};
+    const check = () => {{
+      const r = evaluateOnce();
+      last = r;
+      if (r.passed) finish(r);
+    }};
+    const obs = new MutationObserver(check);
+    if (document.documentElement) {{
+      obs.observe(document.documentElement, {{ childList: true, subtree: true, characterData: true }});
+    }}
+    window.addEventListener('popstate', check);
+    window.addEventListener('hashchange', check);
+    const iv = setInterval(check, 60);
+    const tm = setTimeout(() => finish(last), TIMEOUT_MS);
+  }});
+}})()"#
+    )
+}
+
+pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
+    let chains_json = json!(chains);
+    format!(
+        r#"(() => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAINS = {chains_json};
+  return CHAINS.map(c => {{
+    const matched = __prEvalChain([document.documentElement], c);
+    if (!matched.length || !__prIsVisible(matched[0])) return null;
+    const r = matched[0].getBoundingClientRect();
+    return {{ x: r.left, y: r.top, width: r.width, height: r.height }};
+  }});
+}})()"#
+    )
+}
+
+/// Computes a resilient Playwright TypeScript locator expression for `this` DOM element.
+pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
+  const el = this;
+  if (!el || !el.isConnected) return null;
+
+  const esc = (s) => JSON.stringify(String(s));
+  const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+  const testId = el.getAttribute('data-testid');
+  if (testId && document.querySelectorAll(`[data-testid="${CSS.escape(testId)}"]`).length === 1) {
+    return `page.getByTestId(${esc(testId)})`;
+  }
+
+  const inferRole = (n) => {
+    const exp = (n.getAttribute('role') || '').trim().toLowerCase();
+    if (exp) return exp;
+    if (n.tagName === 'A' && n.hasAttribute('href')) return 'link';
+    if (n.tagName === 'BUTTON' || n.tagName === 'SUMMARY') return 'button';
+    if (/^H[1-6]$/.test(n.tagName)) return 'heading';
+    if (n.tagName === 'SELECT') return 'combobox';
+    if (n.tagName === 'TEXTAREA') return 'textbox';
+    if (n.tagName === 'INPUT') {
+      const t = (n.type || 'text').toLowerCase();
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'submit' || t === 'button') return 'button';
+      if (t === 'search') return 'searchbox';
+      return 'textbox';
+    }
+    return '';
+  };
+
+  const getLabel = (n) => {
+    const al = n.getAttribute('aria-label');
+    if (al && al.trim()) return norm(al);
+    if (n.id) {
+      const lbl = document.querySelector(`label[for="${CSS.escape(n.id)}"]`);
+      if (lbl && lbl.innerText.trim()) return norm(lbl.innerText);
+    }
+    const cl = n.closest('label');
+    if (cl) {
+      const clone = cl.cloneNode(true);
+      clone.querySelectorAll('input,select,textarea').forEach(x => x.remove());
+      const t = norm(clone.innerText);
+      if (t) return t;
+    }
+    return '';
+  };
+
+  const accName = (n) => {
+    const lbl = getLabel(n);
+    if (lbl) return lbl;
+    for (const a of ['placeholder', 'title', 'alt']) {
+      const v = n.getAttribute(a);
+      if (v && v.trim()) return norm(v);
+    }
+    if (n.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((n.type || '').toLowerCase()) && n.value) {
+      return norm(n.value);
+    }
+    return norm(n.innerText || n.textContent || '').slice(0, 80);
+  };
+
+  const role = inferRole(el);
+  const name = accName(el);
+  if (role && name) {
+    const same = Array.from(document.querySelectorAll('*')).filter(n => inferRole(n) === role && accName(n) === name);
+    if (same.length === 1) {
+      return `page.getByRole(${esc(role)}, { name: ${esc(name)} })`;
+    }
+  }
+
+  const label = getLabel(el);
+  if (label) {
+    const same = Array.from(document.querySelectorAll('input,select,textarea')).filter(n => getLabel(n) === label);
+    if (same.length === 1) {
+      return `page.getByLabel(${esc(label)})`;
+    }
+  }
+
+  const ph = el.getAttribute('placeholder');
+  if (ph && document.querySelectorAll(`[placeholder="${CSS.escape(ph)}"]`).length === 1) {
+    return `page.getByPlaceholder(${esc(ph)})`;
+  }
+
+  const txt = norm(el.innerText || '');
+  if (txt && txt.length <= 60) {
+    return `page.getByText(${esc(txt)}, { exact: true })`;
+  }
+
+  if (fallbackCss) {
+    return `page.locator(${esc(fallbackCss)})`;
+  }
+  return null;
+}"#;
