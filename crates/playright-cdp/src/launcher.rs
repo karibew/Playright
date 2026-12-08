@@ -21,6 +21,14 @@ pub fn discover_chrome_binary(
     runtime_dir: &Path,
     configured: &str,
 ) -> Result<PathBuf, EngineError> {
+    discover_chrome_binary_for_mode(runtime_dir, configured, true)
+}
+
+pub fn discover_chrome_binary_for_mode(
+    runtime_dir: &Path,
+    configured: &str,
+    headless: bool,
+) -> Result<PathBuf, EngineError> {
     if let Ok(env_path) = std::env::var("PLAYRIGHT_CHROME_PATH") {
         let p = PathBuf::from(&env_path);
         if p.exists() {
@@ -45,13 +53,15 @@ pub fn discover_chrome_binary(
         ));
     }
 
-    // Managed chrome-headless-shell under ~/.playright/browsers/
-    let browsers_dir = runtime_dir.join("browsers");
-    if let Ok(entries) = std::fs::read_dir(&browsers_dir) {
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("chrome-headless-shell");
-            if candidate.exists() {
-                return Ok(candidate);
+    // Managed chrome-headless-shell under ~/.playright/browsers/ (headless mode only)
+    if headless {
+        let browsers_dir = runtime_dir.join("browsers");
+        if let Ok(entries) = std::fs::read_dir(&browsers_dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("chrome-headless-shell");
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
             }
         }
     }
@@ -70,12 +80,17 @@ pub fn discover_chrome_binary(
         }
     }
 
-    for bin in [
-        "chrome-headless-shell",
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-    ] {
+    let fallback_bins: &[&str] = if headless {
+        &[
+            "chrome-headless-shell",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+        ]
+    } else {
+        &["google-chrome", "chromium", "chromium-browser"]
+    };
+    for bin in fallback_bins {
         if let Ok(out) = Command::new("which").arg(bin).output() {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();

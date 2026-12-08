@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use globset::Glob;
 use playright_cdp::{
-    build_hibernation_init_script, build_hibernation_restore_dom_js, discover_chrome_binary,
-    ChromiumEngine, ChromiumLaunchConfig,
+    build_hibernation_init_script, build_hibernation_restore_dom_js,
+    discover_chrome_binary_for_mode, ChromiumEngine, ChromiumLaunchConfig,
 };
 use playright_engine::process_mem::single_process_rss_bytes;
 use playright_engine::{
@@ -137,6 +137,7 @@ pub struct SessionMetaSnapshot {
     pub title: String,
     pub last_used: Instant,
     pub auth_profile: Option<String>,
+    pub last_frame_path: Option<String>,
 }
 
 #[derive(Clone)]
@@ -181,6 +182,7 @@ impl SessionEntry {
             title: String::new(),
             last_used: Instant::now(),
             auth_profile: None,
+            last_frame_path: None,
         }));
         Self {
             hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
@@ -224,6 +226,7 @@ impl SessionEntry {
             m.title = self.title.clone();
             m.last_used = self.last_used;
             m.auth_profile = self.auth_profile.clone();
+            m.last_frame_path = self.last_frame_path.clone();
         }
     }
 
@@ -421,9 +424,10 @@ impl DaemonState {
             *guard = None;
         }
 
-        let bin = discover_chrome_binary(
+        let bin = discover_chrome_binary_for_mode(
             &self.paths.runtime_dir,
             &self.config.engines.chromium.binary_path,
+            self.config.engines.chromium.headless,
         )
         .map_err(CodedAppError::from_engine)?;
 
@@ -1693,6 +1697,7 @@ impl DaemonState {
                     title: m.title.clone(),
                     idle_secs: m.last_used.elapsed().as_secs(),
                     auth_profile: m.auth_profile.clone(),
+                    last_frame_path: m.last_frame_path.clone(),
                 });
             }
         }

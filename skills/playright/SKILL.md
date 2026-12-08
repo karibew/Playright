@@ -1,6 +1,6 @@
 ---
 name: playright
-description: Ultra-lightweight, agent-native browser automation and visual verification CLI backed by a single shared daemon (`playrightd`). Use whenever you need to open a local or remote web app, verify visual layout or CSS styling, click/fill forms, inspect network/console errors, or test user flows across isolated agent sessions without spawning heavy Playwright instances.
+description: Ultra-lightweight, agent-native browser automation and visual verification CLI backed by a single shared daemon (`playrightd`). Use whenever you need to open a local or remote web app, verify visual layout or CSS styling, click/fill forms, inspect network/console errors, watch agent sessions live, or run/migrate Playwright E2E suites.
 ---
 
 # PlayRight Agent Workflow
@@ -13,8 +13,12 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
    - PlayRight automatically isolates your session via `PLAYRIGHT_SESSION`, `AGENT_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_THREAD_ID`, or your terminal TTY+parent PID signature.
    - Pass `--session <name>` only when intentionally spawning parallel sub-tabs or sharing a session explicitly.
 
-2. **Use Auth Cloning Instead of Logging In Repeatedly**:
-   - Once logged in during a session, save credentials with:
+2. **Use Auth Cloning & Human Takeover Instead of Repeating Logins**:
+   - Let a human complete OAuth/SSO/2FA interactively once in a visible window:
+     ```bash
+     playright auth login admin http://localhost:3000/login --wait-url "**/dashboard*"
+     ```
+   - Or capture from an active CLI session:
      ```bash
      playright auth save admin
      ```
@@ -40,26 +44,28 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
      - HTTP `>= 400` responses including method, URL, status, and the first 512 bytes of response body
      - Extracted Next.js / Vite compiler & runtime error overlays
 
-5. **Inspect the Annotated `.webp` Frame Visually**:
+5. **Inspect Visually or Open Live Mission Control**:
    - Every `open` and `snap` prints `Frame: ~/.playright/cache/frames/.../0001.webp` with numbered Set-of-Mark pills (`@1`, `@2`, `@3`) color-coded by role (blue = buttons, emerald = inputs, amber = links, violet = toggles/selects).
-   - Open that `.webp` file directly with your file/image viewer whenever verifying layout, spacing, alignment, overlapping text, or visual bugs.
+   - Run `playright watch` to inspect all live agent tabs, WebP thumbnails, logs, and remote pointer clicks in a browser dashboard, or pass `--headed` on daemon start to show visible Chromium/WebKit windows.
 
 ## Quick Command Reference
 
 | Task | Command |
 | :--- | :--- |
 | Navigate & snap | `playright open http://localhost:3000` |
+| Visible browser window | `playright --headed open http://localhost:3000` |
+| Human-in-the-loop OAuth | `playright auth login admin http://localhost:3000/login` |
 | Open with auth profile | `playright open http://localhost:3000/app --as admin` |
+| Live Mission Control UI | `playright watch` |
 | Re-capture current page | `playright snap` (`--full` for full page, `--cached` when cold) |
 | Batch actions | `playright do 'fill @1 "val"' 'click @2' --snap` |
 | Single click / fill / key | `playright click @3 --snap`, `playright fill @2 "txt"`, `playright press Enter` |
 | Run JS expression | `playright eval "document.title"` |
 | Check logs & RAM | `playright console --errors`, `playright network --errors`, `playright status` |
-| Keep session hot in RAM | `playright sessions pin` |
-| Clean up session | `playright sessions close` |
+| Dual-engine Safari check | `playright open http://localhost:3000 --engine both`, `playright diff-engines` |
+| Init / migrate project | `playright init --yes`, `playright migrate` |
+| Export or record E2E spec | `playright export-test tests/flow.spec.ts`, `playright record http://localhost:3000 -o tests/flow.spec.ts` |
 | Run E2E test suite | `playright test --reporter=agent` |
-| Dual-engine Safari check | `playright open http://localhost:3000 --engine webkit`, `playright diff-engines` |
-| Export session to E2E spec | `playright export-test tests/flow.spec.ts` |
 
 ## Built-In MCP Mode
 

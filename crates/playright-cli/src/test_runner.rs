@@ -151,11 +151,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
 
-    let pkg_dir = resolve_test_package_dir()?;
+    let cwd = std::env::current_dir()?;
+    let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
     let node_modules_root = ensure_runtime_symlink(paths, &pkg_dir)?;
     let (runtime_bin, is_bun) = detect_js_runtime()?;
 
-    let cwd = std::env::current_dir()?;
     let config_path = find_config_path(&cwd, opts.config.as_deref())?;
     let cfg_meta = if let Some(ref cp) = config_path {
         load_config_metadata(&runtime_bin, is_bun, cp, &node_modules_root, &pkg_dir).await?
@@ -227,7 +227,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     let mut all_results: Vec<TestResultEvent> = Vec::new();
     let mut worker_crashed = false;
-    let worker_script = pkg_dir.join("src").join("worker.ts");
+    let worker_script = resolve_worker_entrypoint(&pkg_dir);
 
     for (project_name, project_use) in projects {
         let chunk_count = worker_count.min(spec_files.len()).max(1);
@@ -322,7 +322,7 @@ async fn run_single_worker(
     if is_bun {
         cmd.arg("--no-install");
     } else {
-        let pkg_index = pkg_dir.join("src").join("index.ts");
+        let pkg_index = resolve_index_entrypoint(pkg_dir);
         let hook_code = format!(
             "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@playright/test') return {{ url: pathToFileURL({:?}).href, shortCircuit: true }}; return next(specifier, ctx); }} }});",
             pkg_index.to_string_lossy()
@@ -376,11 +376,55 @@ async fn run_single_worker(
     Ok((events, None))
 }
 
-fn resolve_test_package_dir() -> anyhow::Result<PathBuf> {
+fn resolve_worker_entrypoint(pkg_dir: &Path) -> PathBuf {
+    let src_worker = pkg_dir.join("src").join("worker.ts");
+    if src_worker.exists() {
+        src_worker
+    } else {
+        pkg_dir.join("dist").join("worker.js")
+    }
+}
+
+fn resolve_index_entrypoint(pkg_dir: &Path) -> PathBuf {
+    let src_index = pkg_dir.join("src").join("index.ts");
+    if pkg_dir.join("src").join("worker.ts").exists() && src_index.exists() {
+        return src_index;
+    }
+    let dist_index = pkg_dir.join("dist").join("index.js");
+    if dist_index.exists() {
+        return dist_index;
+    }
+    src_index
+}
+
+pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyhow::Result<PathBuf> {
     if let Ok(env_dir) = std::env::var("PLAYRIGHT_TEST_PKG_DIR") {
         let p = PathBuf::from(&env_dir);
         if p.join("package.json").exists() {
             return Ok(p);
+        }
+    }
+
+    let local_nm = cwd.join("node_modules").join("@playright").join("test");
+    if local_nm.join("package.json").exists() {
+        return Ok(local_nm.canonicalize().unwrap_or(local_nm));
+    }
+
+    let runtime_sdk = paths.runtime_dir.join("sdk").join("test");
+    if runtime_sdk.join("package.json").exists() {
+        return Ok(runtime_sdk);
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let share_sdk = anc.join("share").join("playright").join("sdk").join("test");
+            if share_sdk.join("package.json").exists() {
+                return Ok(share_sdk);
+            }
+            let cand = anc.join("packages").join("test");
+            if cand.join("package.json").exists() {
+                return Ok(cand);
+            }
         }
     }
 
@@ -389,16 +433,6 @@ fn resolve_test_package_dir() -> anyhow::Result<PathBuf> {
         return Ok(compile_time.canonicalize().unwrap_or(compile_time));
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join("packages").join("test");
-            if cand.join("package.json").exists() {
-                return Ok(cand);
-            }
-        }
-    }
-
-    let cwd = std::env::current_dir()?;
     for anc in cwd.ancestors() {
         let cand = anc.join("packages").join("test");
         if cand.join("package.json").exists() {
@@ -406,7 +440,35 @@ fn resolve_test_package_dir() -> anyhow::Result<PathBuf> {
         }
     }
 
-    anyhow::bail!("could not locate @playright/test package; set PLAYRIGHT_TEST_PKG_DIR")
+    anyhow::bail!("could not locate @playright/test package; run install.sh or set PLAYRIGHT_TEST_PKG_DIR")
+}
+
+pub(crate) fn ensure_project_sdk_symlink(
+    project_dir: &Path,
+    pkg_dir: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let link_path = project_dir.join("node_modules").join("@playright").join("test");
+    if link_path.exists() && std::fs::read_link(&link_path).is_err() {
+        // Real installed package already present; keep untouched
+        return Ok(None);
+    }
+    if let Some(parent) = link_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let needs_link = match std::fs::read_link(&link_path) {
+        Ok(cur) => cur != pkg_dir,
+        Err(_) => true,
+    };
+    if needs_link {
+        if std::fs::symlink_metadata(&link_path).is_ok() {
+            let _ = std::fs::remove_file(&link_path);
+            let _ = std::fs::remove_dir_all(&link_path);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(pkg_dir, &link_path)?;
+        return Ok(Some(link_path));
+    }
+    Ok(None)
 }
 
 fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -484,7 +546,7 @@ async fn load_config_metadata(
     if is_bun {
         cmd.arg("--no-install");
     } else {
-        let pkg_index = pkg_dir.join("src").join("index.ts");
+        let pkg_index = resolve_index_entrypoint(pkg_dir);
         let hook_code = format!(
             "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@playright/test') return {{ url: pathToFileURL({:?}).href, shortCircuit: true }}; return next(specifier, ctx); }} }});",
             pkg_index.to_string_lossy()

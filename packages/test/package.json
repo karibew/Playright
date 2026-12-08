@@ -1,10 +1,24 @@
 {
   "name": "@playright/test",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
-  "main": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "description": "Zero-cold-start Playwright-compatible E2E test SDK backed by playrightd",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "bun": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "package.json"
+  ],
+  "scripts": {
+    "build": "node ./scripts/build.mjs"
   }
 }

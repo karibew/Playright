@@ -16,6 +16,7 @@ DerivedData/
 # Node / TypeScript / Bun
 node_modules/
 dist/
+!packages/test/dist/
 build/
 .turbo/
 *.tsbuildinfo

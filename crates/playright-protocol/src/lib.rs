@@ -711,6 +711,8 @@ pub struct SessionSummary {
     pub title: String,
     pub idle_secs: u64,
     pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_frame_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

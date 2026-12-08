@@ -10,8 +10,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+globset = { workspace = true }
 libc = { workspace = true }
+playright-cdp = { path = "../playright-cdp" }
 playright-daemon = { path = "../playright-daemon" }
+playright-engine = { path = "../playright-engine" }
 playright-protocol = { path = "../playright-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,4 +25,3 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
-playright-cdp = { path = "../playright-cdp" }

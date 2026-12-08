@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            include_webkit: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            include_webkit: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build @playright/test SDK
+        run: node packages/test/scripts/build.mjs
+      - name: Build Rust release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package tarball
+        shell: bash
+        run: |
+          STAGE="stage/playright-${{ matrix.target }}"
+          mkdir -p "$STAGE/bin" "$STAGE/sdk/test" "$STAGE/skills/playright"
+          cp "target/${{ matrix.target }}/release/playright" "$STAGE/bin/playright"
+          if [ "${{ matrix.include_webkit }}" = "true" ] && [ -f "target/${{ matrix.target }}/release/playright-webkit" ]; then
+            cp "target/${{ matrix.target }}/release/playright-webkit" "$STAGE/bin/playright-webkit"
+          fi
+          cp packages/test/package.json "$STAGE/sdk/test/package.json"
+          cp -R packages/test/dist "$STAGE/sdk/test/dist"
+          cp -R packages/test/src "$STAGE/sdk/test/src"
+          cp skills/playright/SKILL.md "$STAGE/skills/playright/SKILL.md"
+          tar -C "$STAGE" -czf "playright-${{ matrix.target }}.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: playright-${{ matrix.target }}.tar.gz
+
+  publish-release:
+    needs: build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          generate_release_notes: true

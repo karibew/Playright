@@ -115,7 +115,19 @@ function normalizeFnSource(raw: string): string {
   return trimmed;
 }
 
+export const PAGE_BRAND = Symbol.for('playright.PageImpl');
+
+export function isPageLike(val: unknown): val is PageImpl {
+  return (
+    val instanceof PageImpl ||
+    (typeof val === 'object' &&
+      val !== null &&
+      (val as Record<symbol, unknown>)[PAGE_BRAND] === true)
+  );
+}
+
 export class PageImpl implements Page {
+  readonly [PAGE_BRAND] = true;
   readonly client: DaemonSocketClient;
   readonly sessionId: string;
   readonly baseURL?: string;

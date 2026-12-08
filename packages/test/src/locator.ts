@@ -30,7 +30,19 @@ export function toStringMatcher(
     : { match_kind: 'substring', value: input };
 }
 
+export const LOCATOR_BRAND = Symbol.for('playright.LocatorImpl');
+
+export function isLocatorLike(val: unknown): val is LocatorImpl {
+  return (
+    val instanceof LocatorImpl ||
+    (typeof val === 'object' &&
+      val !== null &&
+      (val as Record<symbol, unknown>)[LOCATOR_BRAND] === true)
+  );
+}
+
 export class LocatorImpl implements Locator {
+  readonly [LOCATOR_BRAND] = true;
   readonly chain: LocatorChainPayload;
   readonly client: DaemonSocketClient;
   readonly sessionId: string;

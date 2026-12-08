@@ -183,21 +183,35 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             self.config.preferences.isElementFullscreenEnabled = false
         }
 
+        let headedEnv = ProcessInfo.processInfo.environment["PLAYRIGHT_HEADED"] ?? ""
+        let isHeaded = headedEnv == "1" || headedEnv.lowercased() == "true"
         let rect = NSRect(x: 0, y: 0, width: self.viewportWidth, height: self.viewportHeight)
+        let styleMask: NSWindow.StyleMask = isHeaded ? [.titled, .closable, .resizable] : [.borderless]
         self.window = OffscreenHostWindow(
             contentRect: rect,
-            styleMask: [.borderless],
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
         self.window.isReleasedWhenClosed = false
-        self.window.isOpaque = false
-        self.window.alphaValue = 0.0
-        self.window.hasShadow = false
-        self.window.ignoresMouseEvents = true
-        self.window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
-        self.window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
-        self.window.orderBack(nil)
+        if isHeaded {
+            self.window.isOpaque = true
+            self.window.alphaValue = 1.0
+            self.window.hasShadow = true
+            self.window.ignoresMouseEvents = false
+            self.window.level = .normal
+            self.window.title = "PlayRight WebKit · \(pageId)"
+            self.window.center()
+            self.window.orderFrontRegardless()
+        } else {
+            self.window.isOpaque = false
+            self.window.alphaValue = 0.0
+            self.window.hasShadow = false
+            self.window.ignoresMouseEvents = true
+            self.window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
+            self.window.collectionBehavior = [.stationary, .ignoresCycle, .transient]
+            self.window.orderBack(nil)
+        }
 
         self.webView = WKWebView(
             frame: NSRect(x: 0, y: 0, width: self.viewportWidth, height: self.viewportHeight),
@@ -1795,7 +1809,9 @@ private func parseArgs() -> (String, pid_t, String) {
 @MainActor
 func runApp() {
     let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
+    let headedEnv = ProcessInfo.processInfo.environment["PLAYRIGHT_HEADED"] ?? ""
+    let isHeaded = headedEnv == "1" || headedEnv.lowercased() == "true"
+    app.setActivationPolicy(isHeaded ? .accessory : .prohibited)
 
     let (socketPath, parentPid, shmPrefix) = parseArgs()
     do {

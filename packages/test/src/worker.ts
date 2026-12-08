@@ -446,7 +446,13 @@ async function main(): Promise<void> {
 
             const errMsg =
               failedErr instanceof Error ? failedErr.message : String(failedErr);
-            const rpcErr = failedErr instanceof PlayRightRpcError ? failedErr : null;
+            const rpcErr =
+              failedErr instanceof PlayRightRpcError ||
+              (typeof failedErr === 'object' &&
+                failedErr !== null &&
+                (failedErr as { name?: string }).name === 'PlayRightRpcError')
+                ? (failedErr as PlayRightRpcError)
+                : null;
 
             finalEvent = {
               type: 'test_result',

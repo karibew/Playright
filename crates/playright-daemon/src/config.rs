@@ -221,6 +221,12 @@ impl PlayRightConfig {
         if std::env::var("PLAYRIGHT_NO_HIBERNATE").as_deref() == Ok("1") {
             cfg.memory.hibernate_after_secs = 0;
         }
+        if matches!(
+            std::env::var("PLAYRIGHT_HEADED").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        ) {
+            cfg.engines.chromium.headless = false;
+        }
         cfg
     }
 }

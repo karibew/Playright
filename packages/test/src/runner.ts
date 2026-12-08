@@ -125,10 +125,16 @@ function callerLine(): number {
     if (
       line.includes('runner.ts') ||
       line.includes('worker.ts') ||
+      line.includes('worker.js') ||
+      line.includes('index.ts') ||
+      line.includes('index.js') ||
       line.includes('expect.ts') ||
       line.includes('page.ts') ||
       line.includes('locator.ts') ||
       line.includes('ipc.ts') ||
+      line.includes('@playright/test') ||
+      line.includes('packages/test/src') ||
+      line.includes('packages/test/dist') ||
       line.includes('node_modules') ||
       line.includes('node:internal')
     ) {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { PlayRightRpcError } from './ipc.ts';
-import { LocatorImpl, toStringMatcher } from './locator.ts';
-import { PageImpl } from './page.ts';
+import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
+import { isPageLike, PageImpl } from './page.ts';
 import type {
   Locator,
   Page,
@@ -46,15 +46,21 @@ function recordErrorMeta(err: unknown, locatorDesc?: string): never {
     if (locatorDesc) {
       ctx.lastFailedLocator = locatorDesc;
     }
-    if (err instanceof PlayRightRpcError) {
-      if (err.expected !== undefined) ctx.lastExpected = err.expected;
-      if (err.actual !== undefined) ctx.lastActual = err.actual;
-      if (err.nearMatches) ctx.lastNearMatches = err.nearMatches;
-      if (err.code === 'VISUAL_DIFF_FAILED' && err.expected && err.actual) {
+    if (
+      err instanceof PlayRightRpcError ||
+      (typeof err === 'object' &&
+        err !== null &&
+        (err as { name?: string }).name === 'PlayRightRpcError')
+    ) {
+      const rpc = err as PlayRightRpcError;
+      if (rpc.expected !== undefined) ctx.lastExpected = rpc.expected;
+      if (rpc.actual !== undefined) ctx.lastActual = rpc.actual;
+      if (rpc.nearMatches) ctx.lastNearMatches = rpc.nearMatches;
+      if (rpc.code === 'VISUAL_DIFF_FAILED' && rpc.expected && rpc.actual) {
         ctx.lastDiffPaths = {
-          expected: err.expected,
-          actual: err.actual,
-          diff: err.snapshotPath,
+          expected: rpc.expected,
+          actual: rpc.actual,
+          diff: rpc.snapshotPath,
         };
       }
     }
@@ -389,7 +395,7 @@ async function runMatchScreenshot(
   const artifactDir =
     ctx?.testInfo.outputDir ?? path.join(process.cwd(), 'test-results', safeName);
   const maskChains = (opts?.mask ?? [])
-    .filter((m): m is LocatorImpl => m instanceof LocatorImpl)
+    .filter((m): m is LocatorImpl => isLocatorLike(m))
     .map((m) => m.chain);
 
   try {
@@ -613,10 +619,10 @@ function expectImpl(
   actual: unknown,
   soft = false
 ): LocatorAssertions | PageAssertions | ValueAssertions {
-  if (actual instanceof LocatorImpl) {
+  if (isLocatorLike(actual)) {
     return makeLocatorAssertions(actual, false, soft);
   }
-  if (actual instanceof PageImpl) {
+  if (isPageLike(actual)) {
     return makePageAssertions(actual, false, soft);
   }
   return makeValueAssertions(actual, false, soft);

@@ -268,28 +268,35 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 
 ## Quickstart & Complete CLI Reference
 
-### 1. Build Release Binaries
+### 1. Install or Build from Source
 
 ```bash
+# Quick install (macOS & Linux release binaries + @playright/test SDK + agent skill)
+curl -fsSL https://raw.githubusercontent.com/karibew/PlayRight/main/install.sh | sh
+
+# Or build & install directly from source (adds playright, playright-webkit, ~/.playright/sdk/test, and SKILL.md)
 git clone https://github.com/karibew/PlayRight.git
 cd PlayRight
-cargo build --release
-
-# Output artifacts:
-#   target/release/playright         (8.2 MB — CLI + playrightd + MCP stdio + test runner)
-#   target/release/playright-webkit  (241 KB on macOS — Swift 6 WKWebView + Metal helper)
+make install
 ```
 
-Add `target/release` to your `PATH` (keep `playright-webkit` next to `playright`, or `cargo test` automatically resolves both).
+Initialize a fresh project or migrate an existing Playwright suite in one command:
+
+```bash
+playright init --yes       # creates playright.config.ts, tests/example.spec.ts & links @playright/test
+playright migrate          # rewrites @playwright/test imports & translates playwright.config.*
+playright watch            # opens Live Mission Control web dashboard for all running agent tabs
+```
 
 ### 2. Core CLI Cheat Sheet
 
-Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--timeout <ms>` · `--engine <chromium|webkit|both>` · `--strict-settle`
+Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--timeout <ms>` · `--engine <chromium|webkit|both>` · `--headed` · `--strict-settle`
 
 | Command | Arguments & Key Flags | Purpose |
 | :--- | :--- | :--- |
 | `open` | `<url> [--as <profile>] [--viewport WxH] [--no-snap]` | Claim/rehydrate isolated context, load Auth Vault profile, navigate, smart-settle, snap |
 | `snap` | `[--full] [--raw] [--cached] [--no-som] [--out <path>]` | Capture SoM WebP frame + refresh `@refs` (`--out` resolves relative to caller CWD) |
+| `watch` | `[--port <n>] [--no-open]` | Launch token-authenticated Live Mission Control grid, clickable WebP canvas & logs |
 | `click` | `<target> [--button left\|right\|middle] [--dbl] [--force] [--snap]` | Click `@ref` or locator with 6-step actionability & 5-point hit-test |
 | `fill` | `<target> <value> [--clear] [--snap]` | Clear and fill controlled inputs (`input` + `change` safe for React/Vue) |
 | `type` | `<target> <text> [--delay <ms>] [--snap]` | Key-by-key typing (`keyDown`/`char`/`keyUp`) for command palettes & autocomplete |
@@ -303,14 +310,16 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `eval` | `<js_expression>` | Evaluate async JS (`await` supported) and return JSON |
 | `back` / `forward` / `reload` | `[--snap]` | History navigation with HMR-aware Smart Settle |
 | `do` | `'<step1>' '<step2>' ... [--snap]` | Execute batched steps sequentially in 1 IPC round-trip |
-| `auth` | `save <name> \| use <name> \| list \| rm <name>` | Snapshot, inject (`--as`), inspect, or delete local auth profiles (`0600`) |
+| `auth` | `save <name> \| login <name> <url> [--wait-url <glob>] \| use \| list \| rm` | Snapshot, capture via human-in-the-loop browser login, inject (`--as`), or delete vaults (`0600`) |
 | `console` / `network` | `[--errors] [--clear] [--limit <n>]` | Query buffered console or network logs (`--errors` filters `>= 400` / exceptions) |
 | `sessions` | `list \| close [<id>\|--all] \| pin \| unpin` | Inspect session states (`HOT`/`FROZEN`/`COLD`), RSS footprint, pin or close tabs |
 | `status` | `[--json]` | Inspect `playrightd` PID, uptime, Chromium/WebKit PIDs, RSS & tab counts |
-| `daemon` | `start \| stop \| restart \| logs` | Explicit daemon supervision and log tailing |
+| `daemon` | `start \| stop \| restart \| logs` | Explicit daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
+| `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@playright/test` workspace link |
+| `migrate` | `[--dir <path>] [--dry-run]` | Migrate an existing Playwright repository (`playwright.config.*` & specs) to `@playright/test` |
 | `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [-u]` | Run `@playright/test` `.spec.ts` suites against warm daemon contexts |
 | `export-test` | `<out.spec.ts> [--session <id>] [--name <title>] [--assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
-| `record` | `<url> -o <out.spec.ts>` | Interactive headful browser recording straight into `@playright/test` |
+| `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@playright/test` |
 | `diff-engines` | `[--session <id>] [--threshold <f>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
 | `mcp` | `[--stdio]` | Start embedded stdio MCP server from the same `playright` binary |
 
@@ -360,8 +369,8 @@ PlayRight/
 │   ├── playright-cdp/                  # Zero-port FD 3/4 CDP pipe transport & Chromium supervisor
 │   ├── playright-vision/               # Set-of-Mark compositor, WebP encoding, YIQ perceptual diff
 │   ├── playright-daemon/               # playrightd: LRU pool, smart settle, recorder, auth vault
-│   └── playright-cli/                  # Static binary (CLI, test coordinator, MCP stdio server)
-│       └── tests/                      # phase1, phase2, phase3 & hardening_acceptance suites
+│   └── playright-cli/                  # Static binary (CLI, Mission Control, init/migrate, MCP, runner)
+│       └── tests/                      # phase1, phase2, phase3, phase4 & hardening_acceptance suites
 ├── swift/
 │   └── playright-webkit/               # Swift 6 macOS WKWebView + Metal + POSIX SHM IPC helper
 ├── packages/
@@ -383,6 +392,7 @@ PlayRight/
 | **Phase 2 — `@playright/test`** | Drop-in TS SDK (`1.65s` / 20 tests), `MutationObserver` waits, Rust YIQ `toMatchScreenshot`, Failure Capsules, `export-test`, `record` | [phase-2-e2e-test-runner-and-recorder.md](docs/specs/phase-2-e2e-test-runner-and-recorder.md) |
 | **Phase 3 — Native WebKit** | `BrowserEngine` trait, `241 KB` Swift 6 helper, `12 ms` Metal + POSIX SHM capture, `isTrusted` `NSEvent`, `--engine both`, `diff-engines` | [phase-3-webkit-native-dual-engine.md](docs/specs/phase-3-webkit-native-dual-engine.md) |
 | **Hardening Pass** | `umask 077` / `0600` locks, Shadow DOM & scoped `and`/`or`, `O_EXCL` SHM wraparound, UDS lease reaping, crash recovery | [hardening_acceptance.rs](crates/playright-cli/tests/hardening_acceptance.rs) |
+| **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/phase4_acceptance.rs) |
 
 ---
 

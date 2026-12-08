@@ -1,8 +1,11 @@
 mod client;
 mod format;
+mod headful;
+mod init_cmd;
 mod mcp;
 mod session_id;
 mod test_runner;
+mod watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use playright_daemon::config::RuntimePaths;
@@ -41,6 +44,9 @@ struct Cli {
 
     #[arg(long, global = true, value_enum, help = "Browser engine: chromium, webkit, or both (open only)")]
     engine: Option<EngineArg>,
+
+    #[arg(long, global = true, help = "Run browser windows visibly (sets PLAYRIGHT_HEADED=1 when starting daemon)")]
+    headed: bool,
 
     #[command(subcommand)]
     command: Subcommands,
@@ -300,6 +306,39 @@ enum Subcommands {
         #[arg(long)]
         out_dir: Option<String>,
     },
+    /// Open Live Mission Control web dashboard for all active sessions
+    Watch {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Interactively record actions in a browser window into a @playright/test spec
+    Record {
+        url: String,
+        #[arg(short = 'o', long)]
+        output: Option<String>,
+        #[arg(long = "as")]
+        as_profile: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, hide = true)]
+        headless_test: bool,
+    },
+    /// Initialize playright.config.ts, tests/example.spec.ts, and @playright/test link
+    Init {
+        #[arg(long, short = 'y')]
+        yes: bool,
+        #[arg(long)]
+        dir: Option<String>,
+    },
+    /// Migrate an existing Playwright repository to @playright/test
+    Migrate {
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage background playrightd daemon
     Daemon {
         #[command(subcommand)]
@@ -316,6 +355,14 @@ enum Subcommands {
 enum AuthSubcommand {
     Save { name: String },
     Use { name: String },
+    Login {
+        name: String,
+        url: String,
+        #[arg(long)]
+        wait_url: Option<String>,
+        #[arg(long, hide = true)]
+        headless_test: bool,
+    },
     List,
     Rm { name: String },
 }
@@ -360,6 +407,9 @@ async fn main() {
 
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.headed {
+        std::env::set_var("PLAYRIGHT_HEADED", "1");
+    }
     let paths = RuntimePaths::resolve()?;
 
     if let Subcommands::Daemon { action } = cli.command {
@@ -368,6 +418,59 @@ async fn real_main() -> anyhow::Result<()> {
 
     if let Subcommands::Mcp { .. } = cli.command {
         return mcp::run_mcp_stdio(paths).await;
+    }
+
+    if let Subcommands::Watch { port, no_open } = cli.command {
+        return watch::run_watch(paths, port, no_open).await;
+    }
+
+    if let Subcommands::Init { yes, dir } = cli.command {
+        return init_cmd::run_init(&paths, yes, dir.as_deref(), cli.json);
+    }
+
+    if let Subcommands::Migrate { dir, dry_run } = cli.command {
+        return init_cmd::run_migrate(&paths, dir.as_deref(), dry_run, cli.json);
+    }
+
+    if let Subcommands::Auth {
+        action:
+            AuthSubcommand::Login {
+                name,
+                url,
+                wait_url,
+                headless_test,
+            },
+    } = cli.command
+    {
+        return headful::run_auth_login(
+            &paths,
+            &name,
+            &url,
+            wait_url.as_deref(),
+            headless_test,
+            cli.json,
+        )
+        .await;
+    }
+
+    if let Subcommands::Record {
+        url,
+        output,
+        as_profile,
+        name,
+        headless_test,
+    } = cli.command
+    {
+        let resolved_out = output.as_deref().map(resolve_caller_path).transpose()?;
+        return headful::run_record(
+            &paths,
+            &url,
+            resolved_out.as_deref(),
+            as_profile.as_deref(),
+            name.as_deref(),
+            headless_test,
+        )
+        .await;
     }
 
     if let Subcommands::Test {
@@ -642,6 +745,7 @@ async fn real_main() -> anyhow::Result<()> {
                 }
                 AuthSubcommand::List => Command::AuthList,
                 AuthSubcommand::Rm { name } => Command::AuthRemove { name },
+                AuthSubcommand::Login { .. } => unreachable!(),
             }
         }
         Subcommands::Console {
@@ -720,7 +824,13 @@ async fn real_main() -> anyhow::Result<()> {
                 timeout_ms: timeout,
             })
         }
-        Subcommands::Daemon { .. } | Subcommands::Mcp { .. } | Subcommands::Test { .. } => {
+        Subcommands::Daemon { .. }
+        | Subcommands::Mcp { .. }
+        | Subcommands::Test { .. }
+        | Subcommands::Watch { .. }
+        | Subcommands::Record { .. }
+        | Subcommands::Init { .. }
+        | Subcommands::Migrate { .. } => {
             unreachable!()
         }
     };

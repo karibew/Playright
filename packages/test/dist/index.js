@@ -1,0 +1,1576 @@
+// src/expect.ts
+import assert from "node:assert/strict";
+import path2 from "node:path";
+
+// src/ipc.ts
+import net from "node:net";
+var PROTOCOL_VERSION = 1;
+
+class PlayRightRpcError extends Error {
+  code;
+  expected;
+  actual;
+  snapshotPath;
+  nearMatches;
+  constructor(err) {
+    super(err.message);
+    this.name = "PlayRightRpcError";
+    this.code = err.code;
+    this.expected = err.expected;
+    this.actual = err.actual;
+    this.snapshotPath = err.snapshot_path;
+    this.nearMatches = err.near_matches;
+  }
+}
+
+class DaemonSocketClient {
+  socketPath;
+  socket = null;
+  buffer = Buffer.alloc(0);
+  nextReqId = 1;
+  pending = new Map;
+  connecting = null;
+  closed = false;
+  constructor(socketPath) {
+    this.socketPath = socketPath;
+  }
+  rejectAllPending(err) {
+    for (const item of this.pending.values()) {
+      item.reject(err);
+    }
+    this.pending.clear();
+  }
+  async connect() {
+    if (this.closed) {
+      throw new Error("DaemonSocketClient is closed");
+    }
+    if (this.socket && !this.socket.destroyed)
+      return;
+    if (this.connecting)
+      return this.connecting;
+    this.connecting = new Promise((resolve, reject) => {
+      let settled = false;
+      this.buffer = Buffer.alloc(0);
+      const sock = net.createConnection({ path: this.socketPath }, () => {
+        sock.write(Buffer.from([74]));
+        this.socket = sock;
+        settled = true;
+        resolve();
+      });
+      sock.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+        this.rejectAllPending(err instanceof Error ? err : new Error(String(err)));
+      });
+      sock.on("data", (chunk) => this.onData(chunk));
+      sock.on("close", () => {
+        this.buffer = Buffer.alloc(0);
+        if (this.socket === sock) {
+          this.socket = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(new Error("playrightd socket closed before handshake"));
+        }
+        this.rejectAllPending(new Error("playrightd socket closed unexpectedly"));
+      });
+    }).finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+  onData(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    while (this.buffer.length >= 4) {
+      const frameLen = this.buffer.readUInt32LE(0);
+      if (this.buffer.length < 4 + frameLen)
+        break;
+      const payload = this.buffer.subarray(4, 4 + frameLen).toString("utf8");
+      this.buffer = this.buffer.subarray(4 + frameLen);
+      let resp;
+      try {
+        resp = JSON.parse(payload);
+      } catch (err) {
+        const parseErr = err instanceof Error ? err : new Error(String(err));
+        const firstKey = this.pending.keys().next().value;
+        if (firstKey !== undefined) {
+          const item2 = this.pending.get(firstKey);
+          this.pending.delete(firstKey);
+          item2?.reject(parseErr);
+        }
+        continue;
+      }
+      const item = this.pending.get(resp.request_id);
+      if (item) {
+        this.pending.delete(resp.request_id);
+        item.resolve(resp);
+      } else if (this.pending.size > 0) {
+        const fallbackKey = this.pending.keys().next().value;
+        if (fallbackKey !== undefined) {
+          const fb = this.pending.get(fallbackKey);
+          this.pending.delete(fallbackKey);
+          fb?.resolve(resp);
+        }
+      }
+    }
+  }
+  async send(sessionId, cmdType, args) {
+    if (this.closed) {
+      throw new Error("DaemonSocketClient is closed");
+    }
+    await this.connect();
+    if (!this.socket || this.socket.destroyed) {
+      await this.connect();
+    }
+    const reqId = this.nextReqId++;
+    const req = {
+      protocol_version: PROTOCOL_VERSION,
+      request_id: reqId,
+      session_id: sessionId,
+      client_pid: process.pid,
+      command: args !== undefined ? { type: cmdType, args } : { type: cmdType }
+    };
+    const jsonBytes = Buffer.from(JSON.stringify(req), "utf8");
+    const lenBuf = Buffer.allocUnsafe(4);
+    lenBuf.writeUInt32LE(jsonBytes.length, 0);
+    const resp = await new Promise((resolve, reject) => {
+      if (this.closed || !this.socket || this.socket.destroyed) {
+        reject(new Error("playrightd socket is closed"));
+        return;
+      }
+      this.pending.set(reqId, { resolve, reject });
+      this.socket.write(Buffer.concat([lenBuf, jsonBytes]), (writeErr) => {
+        if (writeErr) {
+          const entry = this.pending.get(reqId);
+          if (entry) {
+            this.pending.delete(reqId);
+            entry.reject(writeErr);
+          }
+        }
+      });
+    });
+    if (resp.status === "error" && resp.error) {
+      throw new PlayRightRpcError(resp.error);
+    }
+    return resp;
+  }
+  close() {
+    this.closed = true;
+    this.buffer = Buffer.alloc(0);
+    this.rejectAllPending(new Error("DaemonSocketClient closed"));
+    if (this.socket && !this.socket.destroyed) {
+      this.socket.end();
+      this.socket.destroy();
+    }
+    this.socket = null;
+  }
+}
+
+// src/locator.ts
+import fs from "node:fs/promises";
+function toStringMatcher(input, exact) {
+  if (input instanceof RegExp) {
+    return {
+      match_kind: "regex",
+      source: input.source,
+      flags: input.flags.replace(/g/g, "")
+    };
+  }
+  return exact ? { match_kind: "exact", value: input } : { match_kind: "substring", value: input };
+}
+var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
+function isLocatorLike(val) {
+  return val instanceof LocatorImpl || typeof val === "object" && val !== null && val[LOCATOR_BRAND] === true;
+}
+
+class LocatorImpl {
+  [LOCATOR_BRAND] = true;
+  chain;
+  client;
+  sessionId;
+  defaultTimeout;
+  settleMode;
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "smart") {
+    this.client = client;
+    this.sessionId = sessionId;
+    this.chain = { steps };
+    this.defaultTimeout = defaultTimeout;
+    this.settleMode = settleMode;
+  }
+  append(step) {
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode);
+  }
+  locator(selector, options) {
+    let next = selector.startsWith("xpath=") || selector.startsWith("//") ? this.append({
+      kind: "x_path",
+      expression: selector.startsWith("xpath=") ? selector.slice(6) : selector
+    }) : this.append({ kind: "css", selector });
+    if (options) {
+      next = next.filter(options);
+    }
+    return next;
+  }
+  getByRole(role, options) {
+    return this.append({
+      kind: "role",
+      role,
+      name: options?.name !== undefined ? toStringMatcher(options.name, !!options?.exact) : undefined,
+      exact: options?.exact,
+      checked: options?.checked,
+      disabled: options?.disabled,
+      level: options?.level
+    });
+  }
+  getByText(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "text",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByLabel(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "label",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByPlaceholder(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "placeholder",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByAltText(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "alt_text",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByTitle(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "title",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByTestId(testId) {
+    return this.append({
+      kind: "test_id",
+      matcher: toStringMatcher(testId, true)
+    });
+  }
+  filter(options) {
+    return this.append({
+      kind: "filter",
+      has_text: options.hasText !== undefined ? toStringMatcher(options.hasText, false) : undefined,
+      has_not_text: options.hasNotText !== undefined ? toStringMatcher(options.hasNotText, false) : undefined,
+      has: options.has instanceof LocatorImpl ? options.has.chain : undefined,
+      has_not: options.hasNot instanceof LocatorImpl ? options.hasNot.chain : undefined
+    });
+  }
+  and(other) {
+    if (!(other instanceof LocatorImpl)) {
+      throw new Error("and() requires a PlayRight Locator");
+    }
+    return this.append({ kind: "and", other: other.chain });
+  }
+  or(other) {
+    if (!(other instanceof LocatorImpl)) {
+      throw new Error("or() requires a PlayRight Locator");
+    }
+    return this.append({ kind: "or", other: other.chain });
+  }
+  first() {
+    return this.append({ kind: "nth", index: 0 });
+  }
+  last() {
+    return this.append({ kind: "nth", index: -1 });
+  }
+  nth(index) {
+    return this.append({ kind: "nth", index });
+  }
+  async runAction(action, timeout) {
+    const resp = await this.client.send(this.sessionId, "locator_action", {
+      locator: this.chain,
+      action,
+      timeout_ms: timeout ?? this.defaultTimeout,
+      settle_mode: this.settleMode
+    });
+    return resp.data?.payload;
+  }
+  async runQuery(query, timeout) {
+    const resp = await this.client.send(this.sessionId, "locator_query", {
+      locator: this.chain,
+      query,
+      timeout_ms: timeout ?? this.defaultTimeout
+    });
+    return resp.data?.payload;
+  }
+  async click(options) {
+    await this.runAction({
+      action: "click",
+      button: options?.button ?? "left",
+      click_count: options?.clickCount ?? 1,
+      force: !!options?.force
+    }, options?.timeout);
+  }
+  async dblclick(options) {
+    await this.runAction({
+      action: "click",
+      button: options?.button ?? "left",
+      click_count: 2,
+      force: !!options?.force
+    }, options?.timeout);
+  }
+  async fill(value, options) {
+    await this.runAction({ action: "fill", value }, options?.timeout);
+  }
+  async clear(options) {
+    await this.runAction({ action: "clear" }, options?.timeout);
+  }
+  async press(key, options) {
+    await this.runAction({ action: "press", key }, options?.timeout);
+  }
+  async pressSequentially(text, options) {
+    await this.runAction({ action: "press_sequentially", text, delay_ms: options?.delay ?? 0 }, options?.timeout);
+  }
+  async selectOption(values, options) {
+    const rawArr = Array.isArray(values) ? values : [values];
+    const stringValues = [];
+    const specs = [];
+    for (const item of rawArr) {
+      if (typeof item === "string") {
+        stringValues.push(item);
+      } else if (item && typeof item === "object") {
+        specs.push({
+          value: item.value,
+          label: item.label,
+          index: item.index
+        });
+      }
+    }
+    const payload = await this.runAction({ action: "select_option", values: stringValues, specs }, options?.timeout);
+    if (Array.isArray(payload)) {
+      return payload.map((x) => String(x));
+    }
+    return stringValues;
+  }
+  async check(options) {
+    await this.runAction({ action: "check", force: !!options?.force }, options?.timeout);
+  }
+  async uncheck(options) {
+    await this.runAction({ action: "uncheck", force: !!options?.force }, options?.timeout);
+  }
+  async hover(options) {
+    await this.runAction({ action: "hover", force: !!options?.force }, options?.timeout);
+  }
+  async focus(options) {
+    await this.runAction({ action: "focus" }, options?.timeout);
+  }
+  async scrollIntoViewIfNeeded(options) {
+    await this.runAction({ action: "scroll_into_view" }, options?.timeout);
+  }
+  async setInputFiles(files, options) {
+    const arr = Array.isArray(files) ? files : [files];
+    await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
+  }
+  async textContent(options) {
+    return this.runQuery({ query: "text_content" }, options?.timeout);
+  }
+  async innerText(options) {
+    return this.runQuery({ query: "inner_text" }, options?.timeout);
+  }
+  async inputValue(options) {
+    return this.runQuery({ query: "input_value" }, options?.timeout);
+  }
+  async getAttribute(name, options) {
+    return this.runQuery({ query: "get_attribute", name }, options?.timeout);
+  }
+  async isVisible(options) {
+    return this.runQuery({ query: "is_visible" }, options?.timeout);
+  }
+  async isEnabled(options) {
+    return this.runQuery({ query: "is_enabled" }, options?.timeout);
+  }
+  async isChecked(options) {
+    return this.runQuery({ query: "is_checked" }, options?.timeout);
+  }
+  async count() {
+    return this.runQuery({ query: "count" });
+  }
+  async all() {
+    const total = await this.count();
+    const out = [];
+    for (let i = 0;i < total; i++) {
+      out.push(this.nth(i));
+    }
+    return out;
+  }
+  async boundingBox(options) {
+    return this.runQuery({ query: "bounding_box" }, options?.timeout);
+  }
+  async screenshot(options) {
+    const res = await this.runQuery({
+      query: "screenshot",
+      full_page: !!options?.fullPage
+    });
+    const buf = Buffer.from(res.base64, "base64");
+    if (options?.path) {
+      await fs.writeFile(options.path, buf);
+    }
+    return buf;
+  }
+  describe() {
+    return this.chain.steps.map((s) => {
+      switch (s.kind) {
+        case "css":
+          return `locator(${JSON.stringify(s.selector)})`;
+        case "x_path":
+          return `locator(${JSON.stringify("xpath=" + s.expression)})`;
+        case "role":
+          return s.name ? `getByRole(${JSON.stringify(s.role)}, { name: ${fmtMatcher(s.name)} })` : `getByRole(${JSON.stringify(s.role)})`;
+        case "text":
+          return `getByText(${fmtMatcher(s.matcher)})`;
+        case "label":
+          return `getByLabel(${fmtMatcher(s.matcher)})`;
+        case "placeholder":
+          return `getByPlaceholder(${fmtMatcher(s.matcher)})`;
+        case "alt_text":
+          return `getByAltText(${fmtMatcher(s.matcher)})`;
+        case "title":
+          return `getByTitle(${fmtMatcher(s.matcher)})`;
+        case "test_id":
+          return `getByTestId(${fmtMatcher(s.matcher)})`;
+        case "filter":
+          return "filter(...)";
+        case "and":
+          return "and(...)";
+        case "or":
+          return "or(...)";
+        case "nth":
+          return s.index === 0 ? "first()" : s.index === -1 ? "last()" : `nth(${s.index})`;
+      }
+    }).join(".");
+  }
+}
+function fmtMatcher(m) {
+  if (m.match_kind === "regex")
+    return `/${m.source}/${m.flags}`;
+  return JSON.stringify(m.value);
+}
+
+// src/page.ts
+import fs2 from "node:fs/promises";
+import path from "node:path";
+function globToRegex(glob) {
+  let out = "";
+  for (let i = 0;i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*" && glob[i + 1] === "*") {
+      if (glob[i + 2] === "/") {
+        out += "(?:.*/)?";
+        i += 2;
+      } else {
+        out += ".*";
+        i++;
+      }
+    } else if (ch === "*") {
+      out += "[^/]*";
+    } else if (ch === "?") {
+      out += ".";
+    } else if ("/.+^$()[]{}|\\".includes(ch)) {
+      out += "\\" + ch;
+    } else {
+      out += ch;
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+function matchesUrlPattern(url, pattern) {
+  if (pattern instanceof RegExp) {
+    pattern.lastIndex = 0;
+    return pattern.test(url);
+  }
+  if (!pattern.includes("*") && !pattern.includes("?")) {
+    return url.includes(pattern);
+  }
+  const rx = globToRegex(pattern);
+  if (rx.test(url))
+    return true;
+  if (pattern.startsWith("/")) {
+    try {
+      const parsed = new URL(url);
+      return rx.test(`${parsed.pathname}${parsed.search}`);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+function toCdpFetchPattern(pattern) {
+  if (pattern instanceof RegExp)
+    return "*";
+  const normalized = pattern.replace(/\*\*\//g, "*");
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
+    return normalized;
+  }
+  if (normalized.startsWith("/")) {
+    return `*://*${normalized}*`;
+  }
+  return `*${normalized}*`;
+}
+function normalizeFnSource(raw) {
+  const trimmed = raw.trim();
+  if (/^(?:async\s+)?function\b/.test(trimmed) || /^(?:async\s+)?\(/.test(trimmed) || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("async ")) {
+    const rest = trimmed.slice("async ".length).trimStart();
+    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest)) {
+      return `async function ${rest}`;
+    }
+  } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
+    return `function ${trimmed}`;
+  }
+  return trimmed;
+}
+var PAGE_BRAND = Symbol.for("playright.PageImpl");
+function isPageLike(val) {
+  return val instanceof PageImpl || typeof val === "object" && val !== null && val[PAGE_BRAND] === true;
+}
+
+class PageImpl {
+  [PAGE_BRAND] = true;
+  client;
+  sessionId;
+  baseURL;
+  defaultTimeout;
+  settleMode;
+  socketPath;
+  currentUrl = "about:blank";
+  routes = [];
+  routeClient = null;
+  routeLoopActive = false;
+  listeners = new Map;
+  lastWaitResponseSeq = 0;
+  lastWaitRequestSeq = 0;
+  claimedResponseSeqs = new Set;
+  claimedRequestSeqs = new Set;
+  keyboard;
+  mouse;
+  constructor(client, socketPath, sessionId, options) {
+    this.client = client;
+    this.socketPath = socketPath;
+    this.sessionId = sessionId;
+    this.baseURL = options.baseURL;
+    this.defaultTimeout = options.actionTimeout ?? 5000;
+    this.settleMode = options.settleMode ?? "smart";
+    this.keyboard = {
+      press: async (key) => {
+        await this.client.send(this.sessionId, "press", {
+          key,
+          snap: false,
+          strict_settle: false,
+          timeout_ms: this.defaultTimeout
+        });
+      },
+      type: async (text, opts) => {
+        await this.client.send(this.sessionId, "keyboard_type", {
+          text,
+          delay_ms: opts?.delay ?? 0
+        });
+      }
+    };
+    this.mouse = {
+      move: async (x, y) => {
+        await this.client.send(this.sessionId, "mouse_move", { x, y });
+      },
+      click: async (x, y, opts) => {
+        await this.client.send(this.sessionId, "mouse_click_at", {
+          x,
+          y,
+          click_count: opts?.clickCount ?? 1,
+          button: opts?.button ?? "left"
+        });
+      }
+    };
+  }
+  async syncTelemetryWatermark() {
+    try {
+      const resp = await this.client.send(this.sessionId, "get_network", {
+        errors_only: false,
+        clear: false,
+        limit: 200
+      });
+      const list = resp.data?.payload ?? [];
+      let maxSeq = 0;
+      for (const ev of list) {
+        if (typeof ev.seq === "number" && ev.seq > maxSeq) {
+          maxSeq = ev.seq;
+        }
+      }
+      this.lastWaitResponseSeq = maxSeq;
+      this.lastWaitRequestSeq = maxSeq;
+      this.claimedResponseSeqs.clear();
+      this.claimedRequestSeqs.clear();
+    } catch {}
+  }
+  resolveUrl(target) {
+    if (!this.baseURL)
+      return target;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target))
+      return target;
+    return new URL(target, this.baseURL).toString();
+  }
+  async goto(url, options) {
+    await this.syncTelemetryWatermark();
+    const resolved = this.resolveUrl(url);
+    const resp = await this.client.send(this.sessionId, "open", {
+      url: resolved,
+      snap: false,
+      strict_settle: false,
+      timeout_ms: options?.timeout ?? 15000
+    });
+    const cap = resp.data?.payload;
+    if (cap?.url) {
+      this.currentUrl = cap.url;
+    } else {
+      this.currentUrl = resolved;
+    }
+    return {
+      url: () => this.currentUrl,
+      status: () => 200,
+      ok: () => true,
+      headers: () => ({}),
+      text: async () => this.content(),
+      json: async () => JSON.parse(await this.content())
+    };
+  }
+  async reload(options) {
+    const resp = await this.client.send(this.sessionId, "navigate_history", {
+      direction: "reload",
+      snap: false,
+      strict_settle: false,
+      timeout_ms: options?.timeout ?? 15000
+    });
+    const cap = resp.data?.payload;
+    if (cap?.url)
+      this.currentUrl = cap.url;
+    return null;
+  }
+  async goBack(options) {
+    const resp = await this.client.send(this.sessionId, "navigate_history", {
+      direction: "back",
+      snap: false,
+      strict_settle: false,
+      timeout_ms: options?.timeout ?? 15000
+    });
+    const cap = resp.data?.payload;
+    if (cap?.url)
+      this.currentUrl = cap.url;
+    return null;
+  }
+  async goForward(options) {
+    const resp = await this.client.send(this.sessionId, "navigate_history", {
+      direction: "forward",
+      snap: false,
+      strict_settle: false,
+      timeout_ms: options?.timeout ?? 15000
+    });
+    const cap = resp.data?.payload;
+    if (cap?.url)
+      this.currentUrl = cap.url;
+    return null;
+  }
+  url() {
+    return this.currentUrl;
+  }
+  async title() {
+    const resp = await this.client.send(this.sessionId, "locator_query", {
+      query: { query: "page_title" }
+    });
+    return String(resp.data?.payload ?? "");
+  }
+  async content() {
+    const resp = await this.client.send(this.sessionId, "locator_query", {
+      query: { query: "page_content" }
+    });
+    return String(resp.data?.payload ?? "");
+  }
+  async setViewportSize(size) {
+    await this.client.send(this.sessionId, "set_viewport", {
+      width: size.width,
+      height: size.height
+    });
+  }
+  async evaluate(fn, arg) {
+    const expression = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const resp = await this.client.send(this.sessionId, "eval", { expression });
+    return resp.data?.payload ?? undefined;
+  }
+  async waitForURL(url, options) {
+    const timeout = options?.timeout ?? 15000;
+    if (typeof url === "function") {
+      const start = Date.now();
+      while (Date.now() - start < timeout) {
+        const resp2 = await this.client.send(this.sessionId, "locator_query", {
+          query: { query: "page_url" }
+        });
+        const cur = String(resp2.data?.payload ?? "");
+        this.currentUrl = cur;
+        if (url(new URL(cur)))
+          return;
+        await this.waitForTimeout(30);
+      }
+      throw new Error(`waitForURL timed out after ${timeout}ms`);
+    }
+    const expected = url instanceof RegExp ? {
+      match_kind: "regex",
+      source: url.source,
+      flags: url.flags.replace(/g/g, "")
+    } : { match_kind: "regex", source: globToRegex(this.resolveUrl(url)).source, flags: "" };
+    await this.client.send(this.sessionId, "assert_page", {
+      assertion: { assert: "to_have_url", expected },
+      negate: false,
+      timeout_ms: timeout
+    });
+    const resp = await this.client.send(this.sessionId, "locator_query", {
+      query: { query: "page_url" }
+    });
+    this.currentUrl = String(resp.data?.payload ?? this.currentUrl);
+  }
+  async waitForTimeout(timeout) {
+    await new Promise((r) => setTimeout(r, timeout));
+  }
+  async waitForResponse(predicate, options) {
+    const timeout = options?.timeout ?? 15000;
+    const startSeq = this.lastWaitResponseSeq;
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      const resp = await this.client.send(this.sessionId, "get_network", {
+        errors_only: false,
+        clear: false,
+        limit: 200
+      });
+      const list = resp.data?.payload ?? [];
+      for (let i = 0;i < list.length; i++) {
+        const ev = list[i];
+        const seq = typeof ev.seq === "number" ? ev.seq : 0;
+        if (seq <= startSeq || this.claimedResponseSeqs.has(seq))
+          continue;
+        const k = ev.kind;
+        if (k.type !== "http_request" && k.type !== "http_failure")
+          continue;
+        const reqUrl = String(k.url ?? "");
+        if (!reqUrl)
+          continue;
+        const status = Number(k.status);
+        const bodyPreview = k.body_preview != null ? String(k.body_preview) : "";
+        const resObj = {
+          url: () => reqUrl,
+          status: () => status,
+          ok: () => status >= 200 && status < 300,
+          headers: () => ({}),
+          text: async () => bodyPreview,
+          json: async () => JSON.parse(bodyPreview || "null")
+        };
+        const matched = typeof predicate === "function" ? await predicate(resObj) : matchesUrlPattern(reqUrl, predicate);
+        if (matched && !this.claimedResponseSeqs.has(seq)) {
+          this.claimedResponseSeqs.add(seq);
+          if (seq > this.lastWaitResponseSeq) {
+            this.lastWaitResponseSeq = seq;
+          }
+          return resObj;
+        }
+      }
+      await this.waitForTimeout(30);
+    }
+    throw new Error(`waitForResponse timed out after ${timeout}ms`);
+  }
+  async waitForRequest(predicate, options) {
+    const timeout = options?.timeout ?? 15000;
+    const startSeq = this.lastWaitRequestSeq;
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      const resp = await this.client.send(this.sessionId, "get_network", {
+        errors_only: false,
+        clear: false,
+        limit: 200
+      });
+      const list = resp.data?.payload ?? [];
+      for (let i = 0;i < list.length; i++) {
+        const ev = list[i];
+        const seq = typeof ev.seq === "number" ? ev.seq : 0;
+        if (seq <= startSeq || this.claimedRequestSeqs.has(seq))
+          continue;
+        const k = ev.kind;
+        if (k.type !== "http_request" && k.type !== "http_failure" && k.type !== "request_failed") {
+          continue;
+        }
+        const reqUrl = String(k.url ?? "");
+        if (!reqUrl)
+          continue;
+        const method = String(k.method ?? "GET");
+        const reqObj = {
+          url: () => reqUrl,
+          method: () => method,
+          headers: () => ({}),
+          postData: () => null,
+          postDataJSON: () => null,
+          resourceType: () => "fetch"
+        };
+        const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
+        if (matched && !this.claimedRequestSeqs.has(seq)) {
+          this.claimedRequestSeqs.add(seq);
+          if (seq > this.lastWaitRequestSeq) {
+            this.lastWaitRequestSeq = seq;
+          }
+          return reqObj;
+        }
+      }
+      await this.waitForTimeout(30);
+    }
+    throw new Error(`waitForRequest timed out after ${timeout}ms`);
+  }
+  async route(url, handler) {
+    this.routes.push({
+      matcher: url,
+      cdpPattern: toCdpFetchPattern(url),
+      handler
+    });
+    await this.syncFetchPatterns();
+  }
+  async unroute(url) {
+    this.routes = this.routes.filter((r) => String(r.matcher) !== String(url));
+    await this.syncFetchPatterns();
+  }
+  async syncFetchPatterns() {
+    if (!this.routeClient) {
+      this.routeClient = new DaemonSocketClient(this.socketPath);
+    }
+    const patterns = Array.from(new Set(this.routes.map((r) => r.cdpPattern)));
+    await this.routeClient.send(this.sessionId, "set_network_routes", { patterns });
+    if (patterns.length > 0 && !this.routeLoopActive) {
+      this.routeLoopActive = true;
+      this.runRouteLoop();
+    } else if (patterns.length === 0) {
+      this.routeLoopActive = false;
+    }
+  }
+  async runRouteLoop() {
+    const routeClient = this.routeClient;
+    while (this.routeLoopActive && routeClient && this.routeClient === routeClient) {
+      try {
+        const resp = await routeClient.send(this.sessionId, "poll_route_intercept", {
+          timeout_ms: 200
+        });
+        const payload = resp.data?.payload;
+        if (!payload)
+          continue;
+        let resolved = false;
+        const reqObj = {
+          url: () => payload.url,
+          method: () => payload.method,
+          headers: () => payload.headers ?? {},
+          postData: () => payload.post_data ?? null,
+          postDataJSON: () => payload.post_data ? JSON.parse(payload.post_data) : null,
+          resourceType: () => payload.resource_type
+        };
+        const routeObj = {
+          request: () => reqObj,
+          fulfill: async (opts) => {
+            if (resolved)
+              return;
+            resolved = true;
+            const headers = { ...opts?.headers ?? {} };
+            let bodyBase64 = "";
+            if (opts?.json !== undefined) {
+              const jsonText = JSON.stringify(opts.json);
+              if (!headers["content-type"] && !headers["Content-Type"]) {
+                headers["content-type"] = "application/json";
+              }
+              bodyBase64 = Buffer.from(jsonText, "utf8").toString("base64");
+            } else if (opts?.body !== undefined) {
+              if (opts.contentType && !headers["content-type"] && !headers["Content-Type"]) {
+                headers["content-type"] = opts.contentType;
+              }
+              bodyBase64 = opts.body instanceof Uint8Array ? Buffer.from(opts.body).toString("base64") : Buffer.from(opts.body, "utf8").toString("base64");
+            }
+            await routeClient.send(this.sessionId, "resolve_route_intercept", {
+              intercept_id: payload.intercept_id,
+              resolution: {
+                resolution: "fulfill",
+                status: opts?.status ?? 200,
+                headers,
+                body_base64: bodyBase64
+              }
+            });
+          },
+          abort: async (errorCode) => {
+            if (resolved)
+              return;
+            resolved = true;
+            await routeClient.send(this.sessionId, "resolve_route_intercept", {
+              intercept_id: payload.intercept_id,
+              resolution: {
+                resolution: "abort",
+                error_reason: errorCode ?? "Failed"
+              }
+            });
+          },
+          continue: async (opts) => {
+            if (resolved)
+              return;
+            resolved = true;
+            const postDataBase64 = opts?.postData !== undefined ? opts.postData instanceof Uint8Array ? Buffer.from(opts.postData).toString("base64") : Buffer.from(opts.postData, "utf8").toString("base64") : undefined;
+            await routeClient.send(this.sessionId, "resolve_route_intercept", {
+              intercept_id: payload.intercept_id,
+              resolution: {
+                resolution: "continue",
+                url: opts?.url,
+                method: opts?.method,
+                headers: opts?.headers,
+                post_data_base64: postDataBase64
+              }
+            });
+          }
+        };
+        (async () => {
+          try {
+            const matching = this.routes.filter((r) => matchesUrlPattern(payload.url, r.matcher));
+            const handler = matching.at(-1)?.handler;
+            if (handler) {
+              await handler(routeObj, reqObj);
+            }
+            if (!resolved) {
+              await routeObj.continue();
+            }
+          } catch {
+            if (!resolved) {
+              try {
+                await routeObj.continue();
+              } catch {}
+            }
+          }
+        })();
+      } catch {
+        break;
+      }
+    }
+  }
+  async cleanup() {
+    this.routeLoopActive = false;
+    const rc = this.routeClient;
+    this.routeClient = null;
+    if (rc) {
+      try {
+        await Promise.race([
+          rc.send(this.sessionId, "set_network_routes", { patterns: [] }),
+          new Promise((resolve) => setTimeout(resolve, 500))
+        ]);
+      } catch {} finally {
+        rc.close();
+      }
+    }
+  }
+  async screenshot(options) {
+    const resp = await this.client.send(this.sessionId, "locator_query", {
+      query: { query: "screenshot", full_page: !!options?.fullPage }
+    });
+    const res = resp.data?.payload;
+    const bytes = new Uint8Array(Buffer.from(res.base64, "base64"));
+    if (options?.path) {
+      await fs2.mkdir(path.dirname(options.path), { recursive: true });
+      await fs2.writeFile(options.path, bytes);
+    }
+    return bytes;
+  }
+  on(event, listener) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+  }
+  rootLocator() {
+    return new LocatorImpl(this.client, this.sessionId, [], this.defaultTimeout, this.settleMode);
+  }
+  locator(selector, options) {
+    return this.rootLocator().locator(selector, options);
+  }
+  getByRole(role, options) {
+    return this.rootLocator().getByRole(role, options);
+  }
+  getByText(text, options) {
+    return this.rootLocator().getByText(text, options);
+  }
+  getByLabel(text, options) {
+    return this.rootLocator().getByLabel(text, options);
+  }
+  getByPlaceholder(text, options) {
+    return this.rootLocator().getByPlaceholder(text, options);
+  }
+  getByAltText(text, options) {
+    return this.rootLocator().getByAltText(text, options);
+  }
+  getByTitle(text, options) {
+    return this.rootLocator().getByTitle(text, options);
+  }
+  getByTestId(testId) {
+    return this.rootLocator().getByTestId(testId);
+  }
+}
+
+// src/expect.ts
+function getActiveExpectContext() {
+  return globalThis.__playrightExpectContext ?? null;
+}
+function recordErrorMeta(err, locatorDesc) {
+  const ctx = getActiveExpectContext();
+  if (ctx) {
+    if (locatorDesc) {
+      ctx.lastFailedLocator = locatorDesc;
+    }
+    if (err instanceof PlayRightRpcError || typeof err === "object" && err !== null && err.name === "PlayRightRpcError") {
+      const rpc = err;
+      if (rpc.expected !== undefined)
+        ctx.lastExpected = rpc.expected;
+      if (rpc.actual !== undefined)
+        ctx.lastActual = rpc.actual;
+      if (rpc.nearMatches)
+        ctx.lastNearMatches = rpc.nearMatches;
+      if (rpc.code === "VISUAL_DIFF_FAILED" && rpc.expected && rpc.actual) {
+        ctx.lastDiffPaths = {
+          expected: rpc.expected,
+          actual: rpc.actual,
+          diff: rpc.snapshotPath
+        };
+      }
+    }
+  }
+  throw err;
+}
+function handleSoftOrThrow(err, soft) {
+  const ctx = getActiveExpectContext();
+  if (soft && ctx) {
+    if (!ctx.softErrors)
+      ctx.softErrors = [];
+    ctx.softErrors.push(err instanceof Error ? err : new Error(String(err)));
+    return;
+  }
+  throw err;
+}
+function makeLocatorAssertions(loc, negate, soft = false) {
+  const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+  const runAssert = async (assertion, timeout) => {
+    try {
+      await loc.client.send(loc.sessionId, "assert_locator", {
+        locator: loc.chain,
+        assertion,
+        negate,
+        timeout_ms: timeout ?? defaultTimeout
+      });
+    } catch (err) {
+      try {
+        recordErrorMeta(err, loc.describe());
+      } catch (recorded) {
+        handleSoftOrThrow(recorded, soft);
+      }
+    }
+  };
+  return {
+    get not() {
+      return makeLocatorAssertions(loc, !negate, soft);
+    },
+    toBeVisible: (opts) => runAssert({ assert: "to_be_visible" }, opts?.timeout),
+    toBeHidden: (opts) => runAssert({ assert: "to_be_hidden" }, opts?.timeout),
+    toBeEnabled: (opts) => runAssert({ assert: "to_be_enabled" }, opts?.timeout),
+    toBeDisabled: (opts) => runAssert({ assert: "to_be_disabled" }, opts?.timeout),
+    toBeChecked: (opts) => runAssert({ assert: "to_be_checked", checked: opts?.checked ?? true }, opts?.timeout),
+    toBeFocused: (opts) => runAssert({ assert: "to_be_focused" }, opts?.timeout),
+    toHaveText: (expected, opts) => {
+      const matchAll = Array.isArray(expected);
+      const arr = matchAll ? expected : [expected];
+      const matchers = arr.map((x) => toStringMatcher(x, true));
+      return runAssert({
+        assert: "to_have_text",
+        expected: matchers,
+        use_inner_text: !!opts?.useInnerText,
+        ignore_case: !!opts?.ignoreCase,
+        match_all: matchAll
+      }, opts?.timeout);
+    },
+    toContainText: (expected, opts) => {
+      const matchAll = Array.isArray(expected);
+      const arr = matchAll ? expected : [expected];
+      const matchers = arr.map((x) => toStringMatcher(x, false));
+      return runAssert({
+        assert: "to_contain_text",
+        expected: matchers,
+        ignore_case: !!opts?.ignoreCase,
+        match_all: matchAll
+      }, opts?.timeout);
+    },
+    toHaveValue: (value, opts) => runAssert({ assert: "to_have_value", expected: toStringMatcher(value, true) }, opts?.timeout),
+    toHaveAttribute: (name, value, opts) => runAssert({
+      assert: "to_have_attribute",
+      name,
+      expected: value !== undefined ? toStringMatcher(value, true) : undefined
+    }, opts?.timeout),
+    toHaveClass: (expected, opts) => {
+      const matchAll = Array.isArray(expected);
+      const arr = matchAll ? expected : [expected];
+      const matchers = arr.map((x) => toStringMatcher(x, true));
+      return runAssert({ assert: "to_have_class", expected: matchers, match_all: matchAll }, opts?.timeout);
+    },
+    toHaveCount: (count, opts) => runAssert({ assert: "to_have_count", count }, opts?.timeout),
+    toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
+    toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
+  };
+}
+function makePageAssertions(page, negate, soft = false) {
+  const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+  const runAssert = async (assertion, timeout) => {
+    try {
+      await page.client.send(page.sessionId, "assert_page", {
+        assertion,
+        negate,
+        timeout_ms: timeout ?? defaultTimeout
+      });
+    } catch (err) {
+      try {
+        recordErrorMeta(err, "page");
+      } catch (recorded) {
+        handleSoftOrThrow(recorded, soft);
+      }
+    }
+  };
+  return {
+    get not() {
+      return makePageAssertions(page, !negate, soft);
+    },
+    toHaveURL: (urlOrRegExp, opts) => {
+      const resolved = typeof urlOrRegExp === "string" && page.baseURL && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlOrRegExp) ? new URL(urlOrRegExp, page.baseURL).toString() : urlOrRegExp;
+      return runAssert({ assert: "to_have_url", expected: toStringMatcher(resolved, true) }, opts?.timeout);
+    },
+    toHaveTitle: (titleOrRegExp, opts) => runAssert({
+      assert: "to_have_title",
+      expected: toStringMatcher(titleOrRegExp, true)
+    }, opts?.timeout),
+    toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft),
+    toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft)
+  };
+}
+async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeOpts, negate = false, soft = false) {
+  const ctx = getActiveExpectContext();
+  let rawName;
+  let opts;
+  if (typeof nameOrOpts === "string") {
+    rawName = nameOrOpts;
+    opts = maybeOpts;
+  } else {
+    opts = nameOrOpts ?? maybeOpts;
+    const seq = ctx ? ctx.screenshotSeq = (ctx.screenshotSeq ?? 0) + 1 : 1;
+    const baseTitle = ctx?.testInfo.titlePath.join("-") || "snapshot";
+    rawName = `${baseTitle}-${seq}`;
+  }
+  const specFile = ctx?.testInfo.file ?? "default.spec.ts";
+  const specDir = path2.dirname(specFile);
+  const specBase = path2.basename(specFile);
+  const engine = ctx?.engine ?? "chromium";
+  const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
+  const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const baselinePath = path2.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+  const artifactDir = ctx?.testInfo.outputDir ?? path2.join(process.cwd(), "test-results", safeName);
+  const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
+  try {
+    await client.send(sessionId, "match_screenshot", {
+      locator: locator?.chain,
+      baseline_path: baselinePath,
+      artifact_dir: artifactDir,
+      update_snapshots: !!ctx?.updateSnapshots,
+      threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
+      max_diff_pixels: opts?.maxDiffPixels ?? ctx?.defaultVisualOpts?.maxDiffPixels,
+      max_diff_pixel_ratio: opts?.maxDiffPixelRatio ?? ctx?.defaultVisualOpts?.maxDiffPixelRatio,
+      mask: maskChains,
+      disable_animations: opts?.animations !== "allow",
+      full_page: !!opts?.fullPage,
+      negate
+    });
+  } catch (err) {
+    try {
+      recordErrorMeta(err, locator ? locator.describe() : "page.toMatchScreenshot");
+    } catch (recorded) {
+      handleSoftOrThrow(recorded, soft);
+    }
+  }
+}
+function makeValueAssertions(actual, negate, soft = false) {
+  const check = (cond, message) => {
+    const ok = negate ? !cond : cond;
+    if (!ok) {
+      const ctx = getActiveExpectContext();
+      if (ctx) {
+        ctx.lastActual = JSON.stringify(actual);
+      }
+      const err = new Error(negate ? `Expected NOT: ${message}` : message);
+      handleSoftOrThrow(err, soft);
+    }
+  };
+  return {
+    get not() {
+      return makeValueAssertions(actual, !negate, soft);
+    },
+    toBe(expected) {
+      try {
+        if (!negate) {
+          assert.strictEqual(actual, expected);
+        } else {
+          assert.notStrictEqual(actual, expected);
+        }
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+      }
+    },
+    toEqual(expected) {
+      try {
+        if (!negate) {
+          assert.deepEqual(actual, expected);
+        } else {
+          assert.notDeepEqual(actual, expected);
+        }
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+      }
+    },
+    toStrictEqual(expected) {
+      try {
+        if (!negate) {
+          assert.deepStrictEqual(actual, expected);
+        } else {
+          assert.notDeepStrictEqual(actual, expected);
+        }
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+      }
+    },
+    toContain(expected) {
+      const has = typeof actual === "string" ? actual.includes(String(expected)) : Array.isArray(actual) ? actual.includes(expected) : false;
+      check(has, `Expected ${JSON.stringify(actual)} to contain ${JSON.stringify(expected)}`);
+    },
+    toMatch(expected) {
+      const str = String(actual);
+      const ok = expected instanceof RegExp ? expected.test(str) : str.includes(expected);
+      check(ok, `Expected ${JSON.stringify(str)} to match ${String(expected)}`);
+    },
+    toBeTruthy() {
+      check(Boolean(actual), `Expected ${JSON.stringify(actual)} to be truthy`);
+    },
+    toBeFalsy() {
+      check(!actual, `Expected ${JSON.stringify(actual)} to be falsy`);
+    },
+    toBeNull() {
+      check(actual === null, `Expected ${JSON.stringify(actual)} to be null`);
+    },
+    toBeUndefined() {
+      check(actual === undefined, `Expected ${JSON.stringify(actual)} to be undefined`);
+    },
+    toBeDefined() {
+      check(actual !== undefined, "Expected value to be defined");
+    },
+    toBeGreaterThan(n) {
+      check(Number(actual) > n, `Expected ${actual} > ${n}`);
+    },
+    toBeLessThan(n) {
+      check(Number(actual) < n, `Expected ${actual} < ${n}`);
+    },
+    toHaveLength(len) {
+      const actualLen = actual?.length;
+      check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
+    },
+    toThrow(expected) {
+      if (typeof actual !== "function") {
+        throw new Error("expect(fn).toThrow() requires a function");
+      }
+      let threw = undefined;
+      let didThrow = false;
+      try {
+        actual();
+      } catch (e) {
+        didThrow = true;
+        threw = e;
+      }
+      if (!negate && !didThrow) {
+        throw new Error("Expected function to throw, but it did not");
+      }
+      if (negate && didThrow) {
+        throw new Error(`Expected function not to throw, but threw ${String(threw)}`);
+      }
+      if (!negate && expected !== undefined) {
+        const msg = threw instanceof Error ? threw.message : String(threw);
+        const ok = expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
+        if (!ok) {
+          throw new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`);
+        }
+      }
+    }
+  };
+}
+function makePollAssertions(fn, negate, options) {
+  const pollRun = async (op) => {
+    const timeout = options?.timeout ?? getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+    const intervals = options?.intervals ?? [50, 100, 150];
+    const deadline = Date.now() + timeout;
+    let attempt = 0;
+    let lastErr;
+    while (true) {
+      try {
+        const val = await fn();
+        const assertions = makeValueAssertions(val, negate, false);
+        op(assertions);
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
+      if (Date.now() >= deadline) {
+        if (options?.message) {
+          throw new Error(`${options.message}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+        }
+        throw lastErr;
+      }
+      const waitMs = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
+      await new Promise((r) => setTimeout(r, Math.min(waitMs, Math.max(1, deadline - Date.now()))));
+    }
+  };
+  return {
+    get not() {
+      return makePollAssertions(fn, !negate, options);
+    },
+    toBe: (expected) => pollRun((v) => v.toBe(expected)),
+    toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
+    toStrictEqual: (expected) => pollRun((v) => v.toStrictEqual(expected)),
+    toContain: (expected) => pollRun((v) => v.toContain(expected)),
+    toMatch: (expected) => pollRun((v) => v.toMatch(expected)),
+    toBeTruthy: () => pollRun((v) => v.toBeTruthy()),
+    toBeFalsy: () => pollRun((v) => v.toBeFalsy()),
+    toBeNull: () => pollRun((v) => v.toBeNull()),
+    toBeUndefined: () => pollRun((v) => v.toBeUndefined()),
+    toBeDefined: () => pollRun((v) => v.toBeDefined()),
+    toBeGreaterThan: (n) => pollRun((v) => v.toBeGreaterThan(n)),
+    toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
+    toHaveLength: (len) => pollRun((v) => v.toHaveLength(len))
+  };
+}
+function expectImpl(actual, soft = false) {
+  if (isLocatorLike(actual)) {
+    return makeLocatorAssertions(actual, false, soft);
+  }
+  if (isPageLike(actual)) {
+    return makePageAssertions(actual, false, soft);
+  }
+  return makeValueAssertions(actual, false, soft);
+}
+var expect = Object.assign((actual) => expectImpl(actual, false), {
+  soft: (actual) => expectImpl(actual, true),
+  poll: (fn, options) => makePollAssertions(fn, false, options)
+});
+// src/runner.ts
+function resetRegistry(file) {
+  const reg = {
+    currentFile: file,
+    nextId: 1,
+    nextScopeId: 2,
+    tests: [],
+    scopeStack: [
+      {
+        scopeId: 1,
+        titlePath: [],
+        useOptions: {},
+        beforeEachHooks: [],
+        afterEachHooks: [],
+        beforeAllHooks: [],
+        afterAllHooks: []
+      }
+    ]
+  };
+  globalThis.__playrightRegistry = reg;
+  return reg;
+}
+function getRegistry() {
+  const g = globalThis;
+  if (!g.__playrightRegistry) {
+    return resetRegistry("unknown.spec.ts");
+  }
+  return g.__playrightRegistry;
+}
+function topScope() {
+  const reg = getRegistry();
+  return reg.scopeStack[reg.scopeStack.length - 1];
+}
+function mergedUseOptions() {
+  const reg = getRegistry();
+  let merged = {};
+  for (const s of reg.scopeStack) {
+    merged = { ...merged, ...s.useOptions };
+  }
+  return merged;
+}
+function mergedTimeoutMs() {
+  const reg = getRegistry();
+  let timeoutMs;
+  for (const s of reg.scopeStack) {
+    if (s.timeoutMs !== undefined) {
+      timeoutMs = s.timeoutMs;
+    }
+  }
+  return timeoutMs;
+}
+function callerLine() {
+  const stack = new Error().stack ?? "";
+  const lines = stack.split(`
+`);
+  for (const line of lines) {
+    if (line.includes("runner.ts") || line.includes("worker.ts") || line.includes("worker.js") || line.includes("index.ts") || line.includes("index.js") || line.includes("expect.ts") || line.includes("page.ts") || line.includes("locator.ts") || line.includes("ipc.ts") || line.includes("@playright/test") || line.includes("packages/test/src") || line.includes("packages/test/dist") || line.includes("node_modules") || line.includes("node:internal")) {
+      continue;
+    }
+    const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+    if (m)
+      return parseInt(m[1], 10);
+  }
+  return 1;
+}
+function buildTestFn(customFixtures, mode = {}) {
+  const register = (titleOrCond, fnOrReason) => {
+    const reg = getRegistry();
+    const scope = topScope();
+    if (typeof titleOrCond === "boolean" || titleOrCond === undefined) {
+      if (titleOrCond === true) {
+        throw new Error(`__PR_SKIP__:${typeof fnOrReason === "string" ? fnOrReason : ""}`);
+      }
+      return;
+    }
+    if (typeof fnOrReason !== "function") {
+      throw new Error("test(title, fn) requires a test body function");
+    }
+    const allBeforeEach = reg.scopeStack.flatMap((s) => s.beforeEachHooks);
+    const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
+    const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
+    const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
+    const scopeFixme = reg.scopeStack.some((s) => !!s.fixme);
+    const scopeOnly = reg.scopeStack.some((s) => !!s.only);
+    const scopes = reg.scopeStack.map((s) => ({
+      id: s.scopeId,
+      beforeAllHooks: s.beforeAllHooks,
+      afterAllHooks: s.afterAllHooks
+    }));
+    reg.tests.push({
+      id: reg.nextId++,
+      title: titleOrCond,
+      titlePath: [...scope.titlePath, titleOrCond],
+      file: reg.currentFile,
+      line: callerLine(),
+      skip: !!mode.skip || !!mode.fixme || scopeSkip,
+      only: !!mode.only || scopeOnly,
+      fixme: !!mode.fixme || scopeFixme,
+      timeoutMs: mergedTimeoutMs(),
+      useOptions: mergedUseOptions(),
+      customFixtures,
+      beforeEachHooks: allBeforeEach,
+      afterEachHooks: allAfterEach,
+      beforeAllHooks: allBeforeAll,
+      afterAllHooks: allAfterAll,
+      scopes,
+      fn: fnOrReason
+    });
+  };
+  const fnObj = register;
+  const pushDescribe = (title, body, dMode) => {
+    const reg = getRegistry();
+    const parent = topScope();
+    reg.scopeStack.push({
+      scopeId: reg.nextScopeId++,
+      titlePath: [...parent.titlePath, title],
+      useOptions: {},
+      beforeEachHooks: [],
+      afterEachHooks: [],
+      beforeAllHooks: [],
+      afterAllHooks: [],
+      skip: !!mode.skip || !!dMode.skip,
+      only: !!mode.only || !!dMode.only,
+      fixme: !!mode.fixme || !!dMode.fixme
+    });
+    try {
+      body();
+    } finally {
+      reg.scopeStack.pop();
+    }
+  };
+  const describeFn = (title, body) => pushDescribe(title, body, {});
+  describeFn.skip = (title, body) => pushDescribe(title, body, { skip: true });
+  describeFn.only = (title, body) => pushDescribe(title, body, { only: true });
+  describeFn.fixme = (title, body) => pushDescribe(title, body, { fixme: true });
+  fnObj.describe = describeFn;
+  fnObj.beforeAll = (fn) => {
+    topScope().beforeAllHooks.push(fn);
+  };
+  fnObj.afterAll = (fn) => {
+    topScope().afterAllHooks.push(fn);
+  };
+  fnObj.beforeEach = (fn) => {
+    topScope().beforeEachHooks.push(fn);
+  };
+  fnObj.afterEach = (fn) => {
+    topScope().afterEachHooks.push(fn);
+  };
+  fnObj.use = (options) => {
+    const scope = topScope();
+    scope.useOptions = { ...scope.useOptions, ...options };
+  };
+  fnObj.setTimeout = (ms) => {
+    const setter = globalThis.__playrightSetActiveTestTimeout;
+    if (setter) {
+      setter(ms);
+    } else {
+      topScope().timeoutMs = ms;
+    }
+  };
+  fnObj.step = async (_title, body) => {
+    return await body();
+  };
+  fnObj.extend = (fixtures) => {
+    return buildTestFn({
+      ...customFixtures,
+      ...fixtures
+    }, mode);
+  };
+  if (!mode.skip) {
+    fnObj.skip = buildTestFn(customFixtures, { ...mode, skip: true });
+  }
+  if (!mode.only) {
+    fnObj.only = buildTestFn(customFixtures, { ...mode, only: true });
+  }
+  if (!mode.fixme) {
+    fnObj.fixme = buildTestFn(customFixtures, { ...mode, fixme: true });
+  }
+  return fnObj;
+}
+var test = buildTestFn({});
+
+// src/index.ts
+function defineConfig(config) {
+  return config;
+}
+export {
+  test,
+  expect,
+  defineConfig
+};
