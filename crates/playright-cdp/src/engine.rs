@@ -1,0 +1,1624 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use playright_engine::{
+    ActionPointResult, BrowserEngine, CaptureOptions, ContextOptions, CookieRecord,
+    EngineCapabilities, EngineContext, EngineError, EngineHealth, EnginePage, EngineRawEvent,
+    FormFieldDraft, InteractiveElementRaw, LifecycleState, NavigationOutcome,
+    OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+};
+use playright_protocol::{
+    EngineKind, ErrorCode, MouseButton, TelemetryEventKind, ViewportConfig,
+};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tracing::warn;
+
+use crate::launcher::{process_tree_rss_bytes, ChromiumLaunchConfig};
+use crate::scripts::{
+    build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
+    build_storage_init_script, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
+    EXTRACT_OVERLAY_JS, INIT_BOOTSTRAP_JS,
+};
+use crate::transport::{CdpConnection, CdpEvent};
+
+#[derive(Debug)]
+struct TrackedRequest {
+    method: String,
+    url: String,
+    resource_type: String,
+    failed_status: Option<u16>,
+}
+
+#[derive(Debug)]
+struct PageTelemetryState {
+    in_flight: HashMap<String, TrackedRequest>,
+    pending_error_bodies: HashMap<String, (String, String, u16)>,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+}
+
+impl PageTelemetryState {
+    fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(512);
+        Self {
+            in_flight: HashMap::new(),
+            pending_error_bodies: HashMap::new(),
+            events_tx,
+        }
+    }
+}
+
+struct PrewarmedSlot {
+    browser_context_id: String,
+    target_id: String,
+    cdp_session_id: String,
+    telemetry: Arc<Mutex<PageTelemetryState>>,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+}
+
+pub struct ChromiumEngine {
+    launch_cfg: ChromiumLaunchConfig,
+    conn: Arc<CdpConnection>,
+    prewarmed: Arc<Mutex<VecDeque<PrewarmedSlot>>>,
+    prewarmed_target: usize,
+    page_dispatchers: Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl ChromiumEngine {
+    pub async fn launch(
+        launch_cfg: ChromiumLaunchConfig,
+        prewarmed_target: usize,
+    ) -> Result<Arc<Self>, EngineError> {
+        let conn = CdpConnection::spawn(&launch_cfg)?;
+
+        // Verify CDP handshake
+        let _ver = conn.call(None, "Browser.getVersion", None).await?;
+        let page_dispatchers = Arc::new(RwLock::new(HashMap::new()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+
+        let engine = Arc::new(Self {
+            launch_cfg,
+            conn: conn.clone(),
+            prewarmed: Arc::new(Mutex::new(VecDeque::new())),
+            prewarmed_target: prewarmed_target.max(1),
+            page_dispatchers: page_dispatchers.clone(),
+            shutting_down: shutting_down.clone(),
+        });
+
+        tokio::spawn(cdp_event_router(conn, page_dispatchers, shutting_down));
+        engine.replenish_prewarmed_sync().await?;
+        Ok(engine)
+    }
+
+    pub fn launch_config(&self) -> &ChromiumLaunchConfig {
+        &self.launch_cfg
+    }
+
+    async fn create_raw_slot(&self) -> Result<PrewarmedSlot, EngineError> {
+        let ctx_res = self
+            .conn
+            .call(
+                None,
+                "Target.createBrowserContext",
+                Some(json!({ "disposeOnDetach": true })),
+            )
+            .await?;
+        let browser_context_id = ctx_res["browserContextId"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing browserContextId".into()))?
+            .to_string();
+
+        let target_res = self
+            .conn
+            .call(
+                None,
+                "Target.createTarget",
+                Some(json!({
+                    "url": "about:blank",
+                    "browserContextId": browser_context_id,
+                })),
+            )
+            .await?;
+        let target_id = target_res["targetId"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
+            .to_string();
+
+        let attach_res = self
+            .conn
+            .call(
+                None,
+                "Target.attachToTarget",
+                Some(json!({
+                    "targetId": target_id,
+                    "flatten": true,
+                })),
+            )
+            .await?;
+        let cdp_session_id = attach_res["sessionId"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing sessionId".into()))?
+            .to_string();
+
+        let telemetry_state = PageTelemetryState::new();
+        let events_tx = telemetry_state.events_tx.clone();
+        let telemetry = Arc::new(Mutex::new(telemetry_state));
+        self.page_dispatchers
+            .write()
+            .await
+            .insert(cdp_session_id.clone(), telemetry.clone());
+
+        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
+            self.conn
+                .call(Some(&cdp_session_id), domain, None)
+                .await?;
+        }
+        self.conn
+            .call(
+                Some(&cdp_session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": INIT_BOOTSTRAP_JS })),
+            )
+            .await?;
+
+        Ok(PrewarmedSlot {
+            browser_context_id,
+            target_id,
+            cdp_session_id,
+            telemetry,
+            events_tx,
+        })
+    }
+
+    async fn replenish_prewarmed_sync(&self) -> Result<(), EngineError> {
+        let current = self.prewarmed.lock().await.len();
+        for _ in current..self.prewarmed_target {
+            if !self.conn.is_alive() || self.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            let slot = self.create_raw_slot().await?;
+            self.prewarmed.lock().await.push_back(slot);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BrowserEngine for ChromiumEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::Chromium
+    }
+
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            supports_backend_node_id: true,
+            supports_freeze_lifecycle: true,
+            supports_network_body: true,
+        }
+    }
+
+    async fn health_check(&self) -> Result<EngineHealth, EngineError> {
+        let alive = self.conn.is_alive();
+        let pid = Some(self.conn.pid());
+        let tree_rss_bytes = if alive {
+            process_tree_rss_bytes(self.conn.pid())
+        } else {
+            0
+        };
+        let prewarmed_count = self.prewarmed.lock().await.len();
+        Ok(EngineHealth {
+            alive,
+            pid,
+            tree_rss_bytes,
+            prewarmed_count,
+        })
+    }
+
+    async fn claim_context(
+        &self,
+        opts: ContextOptions,
+    ) -> Result<Box<dyn EngineContext>, EngineError> {
+        let slot = {
+            let mut guard = self.prewarmed.lock().await;
+            guard.pop_front()
+        };
+        let slot = match slot {
+            Some(s) => s,
+            None => self.create_raw_slot().await?,
+        };
+
+        // Trigger async replenishment
+        {
+            let conn = self.conn.clone();
+            let prewarmed = self.prewarmed.clone();
+            let target = self.prewarmed_target;
+            let dispatchers = self.page_dispatchers.clone();
+            let shutting_down = self.shutting_down.clone();
+            tokio::spawn(async move {
+                let len = prewarmed.lock().await.len();
+                if len < target && conn.is_alive() && !shutting_down.load(Ordering::Relaxed) {
+                    if let Ok(new_slot) =
+                        create_slot_standalone(&conn, &dispatchers).await
+                    {
+                        prewarmed.lock().await.push_back(new_slot);
+                    }
+                }
+            });
+        }
+
+        let ctx = ChromiumContext {
+            conn: self.conn.clone(),
+            browser_context_id: slot.browser_context_id,
+            target_id: slot.target_id,
+            cdp_session_id: slot.cdp_session_id,
+            telemetry: slot.telemetry,
+            events_tx: slot.events_tx,
+            page_dispatchers: self.page_dispatchers.clone(),
+            viewport: Arc::new(Mutex::new(opts.viewport.clone())),
+        };
+
+        ctx.apply_viewport(&opts.viewport).await?;
+        if !opts.extra_headers.is_empty() {
+            ctx.set_extra_headers(opts.extra_headers).await?;
+        }
+
+        Ok(Box::new(ctx))
+    }
+
+    async fn shutdown(&self) -> Result<(), EngineError> {
+        self.shutting_down.store(true, Ordering::Relaxed);
+        let _ = self.conn.call(None, "Browser.close", None).await;
+        self.conn.shutdown().await;
+        Ok(())
+    }
+}
+
+async fn create_slot_standalone(
+    conn: &Arc<CdpConnection>,
+    dispatchers: &Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+) -> Result<PrewarmedSlot, EngineError> {
+    let ctx_res = conn
+        .call(
+            None,
+            "Target.createBrowserContext",
+            Some(json!({ "disposeOnDetach": true })),
+        )
+        .await?;
+    let browser_context_id = ctx_res["browserContextId"]
+        .as_str()
+        .ok_or_else(|| EngineError::Internal("missing browserContextId".into()))?
+        .to_string();
+
+    let target_res = conn
+        .call(
+            None,
+            "Target.createTarget",
+            Some(json!({
+                "url": "about:blank",
+                "browserContextId": browser_context_id,
+            })),
+        )
+        .await?;
+    let target_id = target_res["targetId"]
+        .as_str()
+        .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
+        .to_string();
+
+    let attach_res = conn
+        .call(
+            None,
+            "Target.attachToTarget",
+            Some(json!({
+                "targetId": target_id,
+                "flatten": true,
+            })),
+        )
+        .await?;
+    let cdp_session_id = attach_res["sessionId"]
+        .as_str()
+        .ok_or_else(|| EngineError::Internal("missing sessionId".into()))?
+        .to_string();
+
+    let telemetry_state = PageTelemetryState::new();
+    let events_tx = telemetry_state.events_tx.clone();
+    let telemetry = Arc::new(Mutex::new(telemetry_state));
+    dispatchers
+        .write()
+        .await
+        .insert(cdp_session_id.clone(), telemetry.clone());
+
+    for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
+        conn.call(Some(&cdp_session_id), domain, None).await?;
+    }
+    conn.call(
+        Some(&cdp_session_id),
+        "Page.addScriptToEvaluateOnNewDocument",
+        Some(json!({ "source": INIT_BOOTSTRAP_JS })),
+    )
+    .await?;
+
+    Ok(PrewarmedSlot {
+        browser_context_id,
+        target_id,
+        cdp_session_id,
+        telemetry,
+        events_tx,
+    })
+}
+
+pub struct ChromiumContext {
+    conn: Arc<CdpConnection>,
+    browser_context_id: String,
+    target_id: String,
+    cdp_session_id: String,
+    telemetry: Arc<Mutex<PageTelemetryState>>,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    page_dispatchers: Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    viewport: Arc<Mutex<ViewportConfig>>,
+}
+
+impl ChromiumContext {
+    async fn apply_viewport(&self, vp: &ViewportConfig) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Emulation.setDeviceMetricsOverride",
+                Some(json!({
+                    "width": vp.width,
+                    "height": vp.height,
+                    "deviceScaleFactor": vp.device_scale_factor,
+                    "mobile": false,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl EngineContext for ChromiumContext {
+    fn context_id(&self) -> &str {
+        &self.browser_context_id
+    }
+
+    async fn primary_page(&self) -> Result<Box<dyn EnginePage>, EngineError> {
+        Ok(Box::new(ChromiumPage {
+            conn: self.conn.clone(),
+            target_id: self.target_id.clone(),
+            cdp_session_id: self.cdp_session_id.clone(),
+            telemetry: self.telemetry.clone(),
+            events_tx: self.events_tx.clone(),
+            viewport: self.viewport.clone(),
+        }))
+    }
+
+    async fn set_cookies(&self, cookies: Vec<CookieRecord>) -> Result<(), EngineError> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let cdp_cookies: Vec<Value> = cookies
+            .into_iter()
+            .map(|c| {
+                let mut obj = json!({
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "path": c.path,
+                    "httpOnly": c.http_only,
+                    "secure": c.secure,
+                });
+                if let Some(exp) = c.expires {
+                    obj["expires"] = json!(exp);
+                }
+                if let Some(ss) = c.same_site {
+                    obj["sameSite"] = json!(ss);
+                }
+                obj
+            })
+            .collect();
+
+        self.conn
+            .call(
+                None,
+                "Storage.setCookies",
+                Some(json!({
+                    "browserContextId": self.browser_context_id,
+                    "cookies": cdp_cookies,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_cookies(&self) -> Result<Vec<CookieRecord>, EngineError> {
+        let res = self
+            .conn
+            .call(
+                None,
+                "Storage.getCookies",
+                Some(json!({ "browserContextId": self.browser_context_id })),
+            )
+            .await?;
+        let Some(arr) = res["cookies"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for c in arr {
+            out.push(CookieRecord {
+                name: c["name"].as_str().unwrap_or_default().to_string(),
+                value: c["value"].as_str().unwrap_or_default().to_string(),
+                domain: c["domain"].as_str().unwrap_or_default().to_string(),
+                path: c["path"].as_str().unwrap_or("/").to_string(),
+                expires: c["expires"].as_f64().filter(|&e| e > 0.0),
+                http_only: c["httpOnly"].as_bool().unwrap_or(false),
+                secure: c["secure"].as_bool().unwrap_or(false),
+                same_site: c["sameSite"].as_str().map(ToString::to_string),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn add_init_script(&self, script: &str) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": script })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Network.setExtraHTTPHeaders",
+                Some(json!({ "headers": headers })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn dispose(&self) -> Result<(), EngineError> {
+        self.page_dispatchers
+            .write()
+            .await
+            .remove(&self.cdp_session_id);
+        let _ = self
+            .conn
+            .call(
+                None,
+                "Target.closeTarget",
+                Some(json!({ "targetId": self.target_id })),
+            )
+            .await;
+        let _ = self
+            .conn
+            .call(
+                None,
+                "Target.disposeBrowserContext",
+                Some(json!({ "browserContextId": self.browser_context_id })),
+            )
+            .await;
+        Ok(())
+    }
+}
+
+pub struct ChromiumPage {
+    conn: Arc<CdpConnection>,
+    target_id: String,
+    cdp_session_id: String,
+    telemetry: Arc<Mutex<PageTelemetryState>>,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    viewport: Arc<Mutex<ViewportConfig>>,
+}
+
+impl ChromiumPage {
+    async fn wait_load_event(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let state = self.eval_json("document.readyState", false).await?;
+            if matches!(
+                state.as_str(),
+                Some("interactive") | Some("complete")
+            ) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    "timed out waiting for document.readyState",
+                    true,
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    async fn resolve_node_object_id(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        role_name: Option<(&str, &str)>,
+        text_query: Option<&str>,
+    ) -> Result<Option<(String, Option<i64>)>, EngineError> {
+        // Tier 1: exact backendNodeId resolution
+        if let Some(bnid) = backend_node_id {
+            if let Ok(res) = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "DOM.resolveNode",
+                    Some(json!({ "backendNodeId": bnid })),
+                )
+                .await
+            {
+                if let Some(obj_id) = res["object"]["objectId"].as_str() {
+                    // Verify node is still attached in document
+                    let connected = self
+                        .conn
+                        .call(
+                            Some(&self.cdp_session_id),
+                            "Runtime.callFunctionOn",
+                            Some(json!({
+                                "objectId": obj_id,
+                                "functionDeclaration": "function() { return !!this.isConnected; }",
+                                "returnByValue": true,
+                            })),
+                        )
+                        .await;
+                    if connected
+                        .ok()
+                        .and_then(|v| v["result"]["value"].as_bool())
+                        .unwrap_or(false)
+                    {
+                        return Ok(Some((obj_id.to_string(), Some(bnid))));
+                    }
+                }
+            }
+        }
+
+        // Tier 2 & 3: role+name -> fallback_css -> text query
+        let expr = build_resolve_selector_js(fallback_css, role_name, text_query);
+        let eval_res = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "returnByValue": false,
+                })),
+            )
+            .await?;
+
+        if eval_res["result"]["subtype"].as_str() == Some("null")
+            || eval_res["result"]["type"].as_str() == Some("undefined")
+        {
+            return Ok(None);
+        }
+
+        let Some(obj_id) = eval_res["result"]["objectId"].as_str() else {
+            return Ok(None);
+        };
+
+        let described_bnid = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.describeNode",
+                Some(json!({ "objectId": obj_id })),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["node"]["backendNodeId"].as_i64());
+
+        Ok(Some((obj_id.to_string(), described_bnid)))
+    }
+}
+
+#[async_trait]
+impl EnginePage for ChromiumPage {
+    fn page_id(&self) -> &str {
+        &self.target_id
+    }
+
+    async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        let res = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.conn.call(
+                Some(&self.cdp_session_id),
+                "Page.navigate",
+                Some(json!({ "url": url })),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            EngineError::coded(
+                ErrorCode::NavigationTimeout,
+                format!("navigation to {url} timed out after {timeout_ms}ms"),
+                true,
+            )
+        })??;
+
+        if let Some(err_text) = res["errorText"].as_str() {
+            return Err(EngineError::coded(
+                ErrorCode::NavigationFailed,
+                format!("failed to navigate to {url}: {err_text}"),
+                true,
+            ));
+        }
+
+        self.wait_load_event(timeout_ms).await?;
+        let final_url = self.current_url().await.unwrap_or_else(|_| url.to_string());
+        let title = self.current_title().await.unwrap_or_default();
+        Ok(NavigationOutcome { final_url, title })
+    }
+
+    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.eval_json("history.back()", false).await?;
+        let _ = tokio::time::sleep(Duration::from_millis(50)).await;
+        self.wait_load_event(timeout_ms).await
+    }
+
+    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.eval_json("history.forward()", false).await?;
+        let _ = tokio::time::sleep(Duration::from_millis(50)).await;
+        self.wait_load_event(timeout_ms).await
+    }
+
+    async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.conn
+            .call(Some(&self.cdp_session_id), "Page.reload", None)
+            .await?;
+        self.wait_load_event(timeout_ms).await
+    }
+
+    async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError> {
+        *self.viewport.lock().await = viewport.clone();
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Emulation.setDeviceMetricsOverride",
+                Some(json!({
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "deviceScaleFactor": viewport.device_scale_factor,
+                    "mobile": false,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError> {
+        let s = match state {
+            LifecycleState::Active => "active",
+            LifecycleState::Frozen => "frozen",
+        };
+        let _ = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.setWebLifecycleState",
+                Some(json!({ "state": s })),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn current_url(&self) -> Result<String, EngineError> {
+        let v = self.eval_json("window.location.href", false).await?;
+        Ok(v.as_str().unwrap_or("about:blank").to_string())
+    }
+
+    async fn current_title(&self) -> Result<String, EngineError> {
+        let v = self.eval_json("document.title", false).await?;
+        Ok(v.as_str().unwrap_or_default().to_string())
+    }
+
+    async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
+        let res = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": script,
+                    "awaitPromise": await_promise,
+                    "returnByValue": true,
+                })),
+            )
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        Ok(res["result"]["value"].clone())
+    }
+
+    async fn extract_interactive(
+        &self,
+        full_page: bool,
+        max_badges: usize,
+    ) -> Result<Vec<InteractiveElementRaw>, EngineError> {
+        let expr = build_extract_interactive_js(full_page, max_badges);
+        let val = self.eval_json(&expr, false).await?;
+        let mut elements: Vec<InteractiveElementRaw> = serde_json::from_value(val)
+            .map_err(|e| EngineError::Internal(format!("failed to decode interactive refs: {e}")))?;
+
+        // Bind backendNodeId for extracted elements stored in window.__pr_last_nodes
+        if let Ok(nodes_arr) = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": "window.__pr_last_nodes || []",
+                    "returnByValue": false,
+                })),
+            )
+            .await
+        {
+            if let Some(arr_obj_id) = nodes_arr["result"]["objectId"].as_str() {
+                if let Ok(props) = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Runtime.getProperties",
+                        Some(json!({
+                            "objectId": arr_obj_id,
+                            "ownProperties": true,
+                        })),
+                    )
+                    .await
+                {
+                    if let Some(prop_list) = props["result"].as_array() {
+                        for prop in prop_list {
+                            let Some(idx_str) = prop["name"].as_str() else {
+                                continue;
+                            };
+                            let Ok(idx) = idx_str.parse::<usize>() else {
+                                continue;
+                            };
+                            if idx >= elements.len() {
+                                continue;
+                            }
+                            if let Some(el_obj_id) = prop["value"]["objectId"].as_str() {
+                                if let Ok(desc) = self
+                                    .conn
+                                    .call(
+                                        Some(&self.cdp_session_id),
+                                        "DOM.describeNode",
+                                        Some(json!({ "objectId": el_obj_id })),
+                                    )
+                                    .await
+                                {
+                                    elements[idx].backend_node_id =
+                                        desc["node"]["backendNodeId"].as_i64();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(elements)
+    }
+
+    async fn check_actionability(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        role_name: Option<(&str, &str)>,
+        text_query: Option<&str>,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<ActionPointResult, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_result = ActionPointResult::NotFound;
+
+        loop {
+            let resolved = self
+                .resolve_node_object_id(backend_node_id, fallback_css, role_name, text_query)
+                .await?;
+            if let Some((obj_id, resolved_bnid)) = resolved {
+                let res = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": obj_id,
+                            "functionDeclaration": CHECK_ACTIONABILITY_FN_JS,
+                            "arguments": [{ "value": force }],
+                            "awaitPromise": true,
+                            "returnByValue": true,
+                        })),
+                    )
+                    .await?;
+
+                if let Ok(mut parsed) =
+                    serde_json::from_value::<ActionPointResult>(res["result"]["value"].clone())
+                {
+                    if let ActionPointResult::Ready {
+                        backend_node_id: ref mut bn,
+                        ..
+                    } = parsed
+                    {
+                        *bn = resolved_bnid.or(backend_node_id);
+                        return Ok(parsed);
+                    }
+                    last_result = parsed;
+                }
+            } else {
+                last_result = ActionPointResult::NotFound;
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(last_result);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mouse_click(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+    ) -> Result<(), EngineError> {
+        let btn = match button {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        };
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mousePressed",
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "clickCount": count,
+                    })),
+                )
+                .await?;
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "clickCount": count,
+                    })),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn fill_target(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+    ) -> Result<(), EngineError> {
+        self.mouse_click(x, y, MouseButton::Left, 1).await?;
+
+        if let Some((obj_id, _)) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        {
+            if clear {
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": obj_id,
+                            "functionDeclaration": r#"function() {
+                              this.focus();
+                              if (typeof this.select === 'function') this.select();
+                              else if (this.isContentEditable) {
+                                const r = document.createRange();
+                                r.selectNodeContents(this);
+                                const s = window.getSelection();
+                                s.removeAllRanges();
+                                s.addRange(r);
+                              }
+                            }"#,
+                        })),
+                    )
+                    .await;
+                if value.is_empty() {
+                    self.key_press("Backspace").await?;
+                }
+            }
+        }
+
+        if !value.is_empty() {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.insertText",
+                    Some(json!({ "text": value })),
+                )
+                .await?;
+        }
+
+        // Verify value settled on input/textarea (fallback to native descriptor for special inputs)
+        if let Some((obj_id, _)) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Runtime.callFunctionOn",
+                    Some(json!({
+                        "objectId": obj_id,
+                        "functionDeclaration": r#"function(expected) {
+                          if ('value' in this && this.value !== expected && !this.isContentEditable) {
+                            const proto = this.tagName === 'TEXTAREA'
+                              ? HTMLTextAreaElement.prototype
+                              : HTMLInputElement.prototype;
+                            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                            if (desc && desc.set) desc.set.call(this, expected);
+                            else this.value = expected;
+                            this.dispatchEvent(new Event('input', { bubbles: true }));
+                          }
+                          this.dispatchEvent(new Event('change', { bubbles: true }));
+                        }"#,
+                        "arguments": [{ "value": value }],
+                    })),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError> {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchKeyEvent",
+                    Some(json!({ "type": "keyDown", "text": s })),
+                )
+                .await?;
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchKeyEvent",
+                    Some(json!({ "type": "keyUp", "text": s })),
+                )
+                .await?;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
+        let parts: Vec<&str> = key_chord.split('+').collect();
+        let mut modifiers = 0u32;
+        let key_token = *parts.last().unwrap_or(&"");
+        for &m in &parts[..parts.len().saturating_sub(1)] {
+            match m.to_lowercase().as_str() {
+                "alt" | "option" => modifiers |= 1,
+                "control" | "ctrl" => modifiers |= 2,
+                "meta" | "cmd" | "command" => modifiers |= 4,
+                "shift" => modifiers |= 8,
+                _ => {}
+            }
+        }
+
+        let (key, code, vk, text) = map_key_descriptor(key_token);
+        let mut down_params = json!({
+            "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "modifiers": modifiers,
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        });
+        if let Some(t) = text {
+            down_params["text"] = json!(t);
+            down_params["unmodifiedText"] = json!(t);
+        }
+
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchKeyEvent",
+                Some(down_params),
+            )
+            .await?;
+
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchKeyEvent",
+                Some(json!({
+                    "type": "keyUp",
+                    "modifiers": modifiers,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn select_option(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value_or_label: &str,
+    ) -> Result<(), EngineError> {
+        let Some((obj_id, _)) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        else {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "select element not found",
+                false,
+            ));
+        };
+
+        let res = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": obj_id,
+                    "functionDeclaration": r#"function(target) {
+                      const opts = Array.from(this.options || []);
+                      const match = opts.find(o => o.value === target) || opts.find(o => o.text.trim() === target);
+                      if (!match) return false;
+                      this.value = match.value;
+                      this.dispatchEvent(new Event('input', { bubbles: true }));
+                      this.dispatchEvent(new Event('change', { bubbles: true }));
+                      return true;
+                    }"#,
+                    "arguments": [{ "value": value_or_label }],
+                    "returnByValue": true,
+                })),
+            )
+            .await?;
+
+        if !res["result"]["value"].as_bool().unwrap_or(false) {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                format!("option '{value_or_label}' not found in select"),
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn set_checked(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        checked: bool,
+    ) -> Result<(), EngineError> {
+        let Some((obj_id, _)) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        else {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "checkbox/switch element not found",
+                false,
+            ));
+        };
+
+        let res = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": obj_id,
+                    "functionDeclaration": r#"function() {
+                      if (typeof this.checked === 'boolean') return this.checked;
+                      return this.getAttribute('aria-checked') === 'true';
+                    }"#,
+                    "returnByValue": true,
+                })),
+            )
+            .await?;
+        let current = res["result"]["value"].as_bool().unwrap_or(false);
+        if current != checked {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_input_files(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        files: Vec<PathBuf>,
+    ) -> Result<(), EngineError> {
+        let Some((_, Some(bnid))) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        else {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "file input element not found",
+                false,
+            ));
+        };
+        let paths: Vec<String> = files
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.setFileInputFiles",
+                Some(json!({
+                    "backendNodeId": bnid,
+                    "files": paths,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn capture_png(&self, opts: CaptureOptions) -> Result<(Vec<u8>, u32, u32), EngineError> {
+        let vp = self.viewport.lock().await.clone();
+        let mut params = json!({
+            "format": "png",
+            "fromSurface": true,
+        });
+        if opts.full_page {
+            params["captureBeyondViewport"] = json!(true);
+        }
+        let res = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.captureScreenshot", Some(params))
+            .await?;
+        let b64 = res["data"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing screenshot base64 payload".into()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| EngineError::Internal(format!("screenshot base64 decode error: {e}")))?;
+        Ok((bytes, vp.width, vp.height))
+    }
+
+    async fn capture_page_state(
+        &self,
+    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
+    {
+        let val = self.eval_json(CAPTURE_PAGE_STATE_JS, false).await?;
+        let origin = val["origin"].as_str().unwrap_or_default().to_string();
+        let local_storage: BTreeMap<String, String> =
+            serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
+        let session_storage: BTreeMap<String, String> =
+            serde_json::from_value(val["session_storage"].clone()).unwrap_or_default();
+
+        let mut origins = Vec::new();
+        if !origin.is_empty() && origin != "null" && (!local_storage.is_empty() || !session_storage.is_empty()) {
+            origins.push(OriginStorageSnapshot {
+                origin,
+                local_storage,
+                session_storage,
+            });
+        }
+
+        let scroll = ScrollSnapshot {
+            window_x: val["window_x"].as_f64().unwrap_or(0.0),
+            window_y: val["window_y"].as_f64().unwrap_or(0.0),
+        };
+        let drafts: Vec<FormFieldDraft> =
+            serde_json::from_value(val["form_drafts"].clone()).unwrap_or_default();
+        let dirty_warn = val["dirty_live_state_warning"].as_bool().unwrap_or(false);
+        Ok((origins, scroll, drafts, dirty_warn))
+    }
+
+    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
+        let val = self.eval_json(EXTRACT_OVERLAY_JS, false).await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let framework = val["framework"].as_str().unwrap_or("unknown").to_string();
+        let message = val["message"].as_str().unwrap_or_default().to_string();
+        if message.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((framework, message)))
+        }
+    }
+
+    async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
+        let js = format!(
+            "new Promise(resolve => {{ let n = {count}; const tick = () => {{ if (--n <= 0) resolve(true); else requestAnimationFrame(tick); }}; requestAnimationFrame(tick); }})"
+        );
+        let _ = self.eval_json(&js, true).await?;
+        Ok(())
+    }
+
+    async fn settle_probe(
+        &self,
+        ignore_patterns: &[String],
+    ) -> Result<SettleStateSnapshot, EngineError> {
+        let mut builder = GlobSetBuilder::new();
+        for pat in ignore_patterns {
+            if let Ok(g) = Glob::new(pat) {
+                builder.add(g);
+            }
+        }
+        let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
+
+        let pending_descriptions = {
+            let guard = self.telemetry.lock().await;
+            guard
+                .in_flight
+                .values()
+                .filter(|req| {
+                    let rt = req.resource_type.as_str();
+                    if rt == "WebSocket" || rt == "EventSource" {
+                        return false;
+                    }
+                    !globset.is_match(&req.url)
+                })
+                .map(|req| format!("{} {}", req.method, req.url))
+                .collect::<Vec<_>>()
+        };
+
+        let val = self
+            .eval_json(
+                "({ last: window.__pr_last_mutation || 0, now: performance.now() })",
+                false,
+            )
+            .await
+            .unwrap_or_else(|_| json!({ "last": 0.0, "now": 1000.0 }));
+
+        Ok(SettleStateSnapshot {
+            tracked_in_flight: pending_descriptions.len(),
+            last_dom_mutation_ms: val["last"].as_f64().unwrap_or(0.0),
+            now_ms: val["now"].as_f64().unwrap_or(1000.0),
+            pending_descriptions,
+        })
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent> {
+        self.events_tx.subscribe()
+    }
+}
+
+pub fn build_hibernation_init_script(snapshots: &[OriginStorageSnapshot]) -> String {
+    build_storage_init_script(snapshots)
+}
+
+pub fn build_hibernation_restore_dom_js(
+    scroll_x: f64,
+    scroll_y: f64,
+    drafts: &[FormFieldDraft],
+) -> String {
+    build_restore_drafts_js(scroll_x, scroll_y, drafts)
+}
+
+async fn cdp_event_router(
+    conn: Arc<CdpConnection>,
+    dispatchers: Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    let mut rx = conn.subscribe_events();
+    loop {
+        let ev: CdpEvent = match rx.recv().await {
+            Ok(ev) => ev,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                warn!("CDP event router lagged by {n} events");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        if shutting_down.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(sid) = ev.session_id.clone() else {
+            continue;
+        };
+        let state_opt = { dispatchers.read().await.get(&sid).cloned() };
+        let Some(state_arc) = state_opt else {
+            continue;
+        };
+
+        match ev.method.as_str() {
+            "Network.requestWillBeSent" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
+                let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
+                let resource_type = ev.params["type"].as_str().unwrap_or("Other").to_string();
+                if !req_id.is_empty() {
+                    state_arc.lock().await.in_flight.insert(
+                        req_id,
+                        TrackedRequest {
+                            method,
+                            url,
+                            resource_type,
+                            failed_status: None,
+                        },
+                    );
+                }
+            }
+            "Network.responseReceived" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let status = ev.params["response"]["status"].as_u64().unwrap_or(0) as u16;
+                let url = ev.params["response"]["url"].as_str().unwrap_or_default().to_string();
+                let mut guard = state_arc.lock().await;
+                let method = guard
+                    .in_flight
+                    .get(&req_id)
+                    .map(|r| r.method.clone())
+                    .unwrap_or_else(|| "GET".to_string());
+                if status >= 400 {
+                    if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                        req.failed_status = Some(status);
+                    }
+                    guard
+                        .pending_error_bodies
+                        .insert(req_id, (method, url, status));
+                } else {
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::HttpRequest {
+                            method,
+                            url,
+                            status,
+                        },
+                    ));
+                }
+            }
+            "Network.loadingFinished" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let maybe_err = {
+                    let mut guard = state_arc.lock().await;
+                    let err_info = guard.pending_error_bodies.remove(&req_id);
+                    if err_info.is_none() {
+                        guard.in_flight.remove(&req_id);
+                    }
+                    err_info
+                };
+                if let Some((method, url, status)) = maybe_err {
+                    let conn_clone = conn.clone();
+                    let sid_clone = sid.clone();
+                    let state_clone = state_arc.clone();
+                    tokio::spawn(async move {
+                        let body_preview = match tokio::time::timeout(
+                            Duration::from_millis(500),
+                            conn_clone.call(
+                                Some(&sid_clone),
+                                "Network.getResponseBody",
+                                Some(json!({ "requestId": req_id })),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(v)) if !v["base64Encoded"].as_bool().unwrap_or(false) => v["body"]
+                                .as_str()
+                                .map(|s| s.chars().take(512).collect::<String>()),
+                            _ => None,
+                        };
+                        let mut guard = state_clone.lock().await;
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::HttpFailure {
+                                method,
+                                url,
+                                status,
+                                body_preview,
+                            },
+                        ));
+                        guard.in_flight.remove(&req_id);
+                    });
+                }
+            }
+            "Network.loadingFailed" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let error_text = ev.params["errorText"]
+                    .as_str()
+                    .unwrap_or("net::ERR_FAILED")
+                    .to_string();
+                let mut guard = state_arc.lock().await;
+                let removed = guard.in_flight.remove(&req_id);
+                let maybe_err = guard.pending_error_bodies.remove(&req_id);
+                if let Some((method, url, status)) = maybe_err {
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::HttpFailure {
+                            method,
+                            url,
+                            status,
+                            body_preview: None,
+                        },
+                    ));
+                } else if let Some(req) = removed {
+                    if !ev.params["canceled"].as_bool().unwrap_or(false) {
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::RequestFailed {
+                                method: req.method,
+                                url: req.url,
+                                error_text,
+                            },
+                        ));
+                    }
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                let level = ev.params["type"].as_str().unwrap_or("log").to_string();
+                let args_txt = ev.params["args"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| {
+                                a["value"]
+                                    .as_str()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| {
+                                        a["description"]
+                                            .as_str()
+                                            .map(ToString::to_string)
+                                            .unwrap_or_else(|| a["value"].to_string())
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let kind = match level.as_str() {
+                    "error" => TelemetryEventKind::ConsoleError { message: args_txt },
+                    "warning" => TelemetryEventKind::ConsoleWarn { message: args_txt },
+                    _ => TelemetryEventKind::ConsoleInfo {
+                        level,
+                        message: args_txt,
+                    },
+                };
+                let _ = state_arc
+                    .lock()
+                    .await
+                    .events_tx
+                    .send(EngineRawEvent::Telemetry(kind));
+            }
+            "Runtime.exceptionThrown" => {
+                let desc = ev.params["exceptionDetails"]["exception"]["description"]
+                    .as_str()
+                    .or_else(|| ev.params["exceptionDetails"]["text"].as_str())
+                    .unwrap_or("Uncaught exception")
+                    .chars()
+                    .take(512)
+                    .collect::<String>();
+                let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
+                    TelemetryEventKind::UncaughtError { message: desc },
+                ));
+            }
+            "Page.javascriptDialogOpening" => {
+                let dialog_type = ev.params["type"].as_str().unwrap_or("alert").to_string();
+                let message = ev.params["message"].as_str().unwrap_or_default().to_string();
+                let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
+                    TelemetryEventKind::Dialog {
+                        dialog_type,
+                        message,
+                    },
+                ));
+                let conn_clone = conn.clone();
+                let sid_clone = sid.clone();
+                tokio::spawn(async move {
+                    let _ = conn_clone
+                        .call(
+                            Some(&sid_clone),
+                            "Page.handleJavaScriptDialog",
+                            Some(json!({ "accept": true })),
+                        )
+                        .await;
+                });
+            }
+            "Page.frameNavigated" => {
+                if ev.params["frame"]["parentId"].is_null() {
+                    if let Some(url) = ev.params["frame"]["url"].as_str() {
+                        let _ = state_arc.lock().await.events_tx.send(
+                            EngineRawEvent::FrameNavigated {
+                                url: url.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            "Target.targetCrashed" => {
+                let reason = ev.params["status"].as_str().unwrap_or("crashed").to_string();
+                let _ = state_arc
+                    .lock()
+                    .await
+                    .events_tx
+                    .send(EngineRawEvent::TargetCrashed { reason });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
+    match token {
+        "Enter" => ("Enter".into(), "Enter".into(), 13, Some("\r".into())),
+        "Tab" => ("Tab".into(), "Tab".into(), 9, None),
+        "Escape" | "Esc" => ("Escape".into(), "Escape".into(), 27, None),
+        "Backspace" => ("Backspace".into(), "Backspace".into(), 8, None),
+        "Delete" => ("Delete".into(), "Delete".into(), 46, None),
+        "Space" | " " => (" ".into(), "Space".into(), 32, Some(" ".into())),
+        "ArrowUp" => ("ArrowUp".into(), "ArrowUp".into(), 38, None),
+        "ArrowDown" => ("ArrowDown".into(), "ArrowDown".into(), 40, None),
+        "ArrowLeft" => ("ArrowLeft".into(), "ArrowLeft".into(), 37, None),
+        "ArrowRight" => ("ArrowRight".into(), "ArrowRight".into(), 39, None),
+        "Home" => ("Home".into(), "Home".into(), 36, None),
+        "End" => ("End".into(), "End".into(), 35, None),
+        "PageUp" => ("PageUp".into(), "PageUp".into(), 33, None),
+        "PageDown" => ("PageDown".into(), "PageDown".into(), 34, None),
+        other => {
+            if other.len() == 1 {
+                let ch = other.chars().next().unwrap();
+                let vk = ch.to_ascii_uppercase() as u32;
+                (other.to_string(), other.to_string(), vk, Some(other.to_string()))
+            } else {
+                (other.to_string(), other.to_string(), 0, None)
+            }
+        }
+    }
+}

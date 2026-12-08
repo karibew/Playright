@@ -1,0 +1,19 @@
+[package]
+name = "playright-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+globset = { workspace = true }
+libc = { workspace = true }
+playright-cdp = { path = "../playright-cdp" }
+playright-engine = { path = "../playright-engine" }
+playright-protocol = { path = "../playright-protocol" }
+playright-vision = { path = "../playright-vision" }
+rmp-serde = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }

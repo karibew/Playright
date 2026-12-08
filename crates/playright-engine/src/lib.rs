@@ -1,0 +1,300 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use playright_protocol::{
+    EngineKind, ErrorCode, MouseButton, TelemetryEventKind, ViewportConfig,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LifecycleState {
+    Active,
+    Frozen,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineCapabilities {
+    pub supports_backend_node_id: bool,
+    pub supports_freeze_lifecycle: bool,
+    pub supports_network_body: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineHealth {
+    pub alive: bool,
+    pub pid: Option<u32>,
+    pub tree_rss_bytes: u64,
+    pub prewarmed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextOptions {
+    pub viewport: ViewportConfig,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CookieRecord {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    #[serde(default)]
+    pub expires: Option<f64>,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub same_site: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OriginStorageSnapshot {
+    pub origin: String,
+    pub local_storage: BTreeMap<String, String>,
+    pub session_storage: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScrollSnapshot {
+    pub window_x: f64,
+    pub window_y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormFieldDraft {
+    pub selector: String,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HibernatedTabState {
+    pub schema_version: u16,
+    pub session_id: String,
+    pub tab_id: String,
+    pub engine: EngineKind,
+    pub url: String,
+    pub title: String,
+    pub viewport: ViewportConfig,
+    pub auth_profile: Option<String>,
+    pub cookies: Vec<CookieRecord>,
+    pub origin_storage: Vec<OriginStorageSnapshot>,
+    pub scroll_state: ScrollSnapshot,
+    pub form_drafts: Vec<FormFieldDraft>,
+    pub extra_headers: BTreeMap<String, String>,
+    pub last_raw_screenshot_path: Option<String>,
+    pub last_som_screenshot_path: Option<String>,
+    pub dirty_live_state_warning: bool,
+    pub hibernated_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InteractiveElementRaw {
+    pub role: String,
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    pub disabled: bool,
+    #[serde(default)]
+    pub checked: Option<bool>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub fallback_css: String,
+    #[serde(default)]
+    pub backend_node_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActionPointResult {
+    Ready {
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+    },
+    NotFound,
+    NotVisible,
+    Disabled,
+    NotStable,
+    Obscured {
+        blocker: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureOptions {
+    pub full_page: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NavigationOutcome {
+    pub final_url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettleStateSnapshot {
+    pub tracked_in_flight: usize,
+    pub last_dom_mutation_ms: f64,
+    pub now_ms: f64,
+    pub pending_descriptions: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineRawEvent {
+    Telemetry(TelemetryEventKind),
+    FrameNavigated { url: String },
+    TargetCrashed { reason: String },
+}
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("{code:?}: {message}")]
+    Coded {
+        code: ErrorCode,
+        message: String,
+        retryable: bool,
+    },
+    #[error("engine disconnected: {0}")]
+    Disconnected(String),
+    #[error("engine internal error: {0}")]
+    Internal(String),
+}
+
+impl EngineError {
+    pub fn coded(code: ErrorCode, message: impl Into<String>, retryable: bool) -> Self {
+        Self::Coded {
+            code,
+            message: message.into(),
+            retryable,
+        }
+    }
+
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Coded { code, .. } => *code,
+            Self::Disconnected(_) => ErrorCode::EngineDisconnected,
+            Self::Internal(_) => ErrorCode::EngineUnavailable,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        match self {
+            Self::Coded { retryable, .. } => *retryable,
+            Self::Disconnected(_) => true,
+            Self::Internal(_) => false,
+        }
+    }
+}
+
+#[async_trait]
+pub trait BrowserEngine: Send + Sync {
+    fn kind(&self) -> EngineKind;
+    fn capabilities(&self) -> EngineCapabilities;
+    async fn health_check(&self) -> Result<EngineHealth, EngineError>;
+    async fn claim_context(&self, opts: ContextOptions) -> Result<Box<dyn EngineContext>, EngineError>;
+    async fn shutdown(&self) -> Result<(), EngineError>;
+}
+
+#[async_trait]
+pub trait EngineContext: Send + Sync {
+    fn context_id(&self) -> &str;
+    async fn primary_page(&self) -> Result<Box<dyn EnginePage>, EngineError>;
+    async fn set_cookies(&self, cookies: Vec<CookieRecord>) -> Result<(), EngineError>;
+    async fn get_cookies(&self) -> Result<Vec<CookieRecord>, EngineError>;
+    async fn add_init_script(&self, script: &str) -> Result<(), EngineError>;
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
+    async fn dispose(&self) -> Result<(), EngineError>;
+}
+
+#[async_trait]
+pub trait EnginePage: Send + Sync {
+    fn page_id(&self) -> &str;
+    async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError>;
+    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError>;
+    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError>;
+    async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError>;
+    async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError>;
+    async fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError>;
+
+    async fn current_url(&self) -> Result<String, EngineError>;
+    async fn current_title(&self) -> Result<String, EngineError>;
+    async fn eval_json(&self, script: &str, await_promise: bool) -> Result<serde_json::Value, EngineError>;
+
+    async fn extract_interactive(
+        &self,
+        full_page: bool,
+        max_badges: usize,
+    ) -> Result<Vec<InteractiveElementRaw>, EngineError>;
+
+    async fn check_actionability(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        role_name: Option<(&str, &str)>,
+        text_query: Option<&str>,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<ActionPointResult, EngineError>;
+
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError>;
+    async fn mouse_click(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+    ) -> Result<(), EngineError>;
+
+    async fn fill_target(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+    ) -> Result<(), EngineError>;
+
+    async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
+    async fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
+
+    async fn select_option(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value_or_label: &str,
+    ) -> Result<(), EngineError>;
+
+    async fn set_checked(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        checked: bool,
+    ) -> Result<(), EngineError>;
+
+    async fn set_input_files(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        files: Vec<PathBuf>,
+    ) -> Result<(), EngineError>;
+
+    async fn capture_png(&self, opts: CaptureOptions) -> Result<(Vec<u8>, u32, u32), EngineError>;
+    async fn capture_page_state(&self) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>;
+    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError>;
+    async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
+    async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
+    fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
+}

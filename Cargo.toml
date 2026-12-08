@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/playright-protocol",
+    "crates/playright-engine",
+    "crates/playright-cdp",
+    "crates/playright-vision",
+    "crates/playright-daemon",
+    "crates/playright-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/karibew/PlayRight"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+globset = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+libc = "0.2"
+rmp-serde = "1.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+shell-words = "1.1"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,121 @@
+use std::fs::OpenOptions;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Command as StdCommand, Stdio};
+use std::time::Duration;
+
+use playright_daemon::config::RuntimePaths;
+use playright_protocol::framing::{
+    read_frame, send_handshake, write_frame, WireFormat,
+};
+use playright_protocol::{Command, RpcRequest, RpcResponse, PROTOCOL_VERSION};
+use tokio::net::UnixStream;
+
+pub async fn send_command(
+    paths: &RuntimePaths,
+    session_id: &str,
+    command: Command,
+    auto_spawn: bool,
+) -> anyhow::Result<RpcResponse> {
+    let mut stream = connect(paths, auto_spawn).await?;
+    send_handshake(&mut stream, WireFormat::MsgPack).await?;
+
+    let req = RpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: 1,
+        session_id: session_id.to_string(),
+        client_pid: Some(std::process::id()),
+        command,
+    };
+    write_frame(&mut stream, WireFormat::MsgPack, &req).await?;
+    let resp: Option<RpcResponse> = read_frame(&mut stream, WireFormat::MsgPack).await?;
+    resp.ok_or_else(|| anyhow::anyhow!("playrightd closed connection without response"))
+}
+
+pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<UnixStream> {
+    if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+        return Ok(stream);
+    }
+    if !auto_spawn {
+        anyhow::bail!(
+            "playrightd is not running (no socket at {})",
+            paths.socket_path.display()
+        );
+    }
+
+    paths.ensure_dirs()?;
+
+    // Acquire exclusive flock so 10 concurrent cold starts boot only ONE daemon.
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&paths.lock_path)?;
+
+    let lock_fd = lock_file.as_raw_fd();
+    tokio::task::spawn_blocking(move || unsafe {
+        if libc::flock(lock_fd, libc::LOCK_EX) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })
+    .await??;
+
+    // Re-check inside lock in case a sibling just booted playrightd.
+    if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+        return Ok(stream);
+    }
+
+    if paths.socket_path.exists() {
+        let _ = std::fs::remove_file(&paths.socket_path);
+    }
+
+    spawn_detached_daemon(paths)?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut delay = 10u64;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+            return Ok(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        delay = (delay * 2).min(50);
+    }
+
+    anyhow::bail!(
+        "timed out waiting for playrightd to bind {} (check {})",
+        paths.socket_path.display(),
+        paths.log_path.display()
+    )
+}
+
+fn spawn_detached_daemon(paths: &RuntimePaths) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log_path)?;
+    let log_err = log_file.try_clone()?;
+
+    let mut cmd = StdCommand::new(exe);
+    cmd.args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let max_fd = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 4096) as libc::c_int;
+            for fd in 3..max_fd {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn()?;
+    Ok(())
+}

@@ -1,0 +1,25 @@
+[package]
+name = "playright-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "playright"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+playright-daemon = { path = "../playright-daemon" }
+playright-protocol = { path = "../playright-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
+playright-cdp = { path = "../playright-cdp" }

@@ -1,0 +1,640 @@
+mod client;
+mod format;
+mod mcp;
+mod session_id;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use playright_daemon::config::RuntimePaths;
+use playright_protocol::{
+    parse_batch_step, CheckOpts, ClickOpts, Command, EvalOpts, FillOpts, HistoryDirection,
+    HoverOpts, MouseButton, OpenOpts, PressOpts, ResponseStatus, ScrollDirection, ScrollOpts,
+    SelectOpts, SnapOpts, TypeOpts, UploadOpts, ViewportConfig, WaitOpts,
+};
+
+use crate::client::{connect, send_command};
+use crate::format::format_response_human;
+use crate::session_id::resolve_session_id;
+
+#[derive(Parser)]
+#[command(
+    name = "playright",
+    version,
+    about = "PlayRight — Ultra-lightweight, agent-native browser automation runtime"
+)]
+struct Cli {
+    #[arg(long, global = true, help = "Explicit session ID")]
+    session: Option<String>,
+
+    #[arg(long, global = true, help = "Output machine-readable JSON")]
+    json: bool,
+
+    #[arg(long, global = true, help = "Suppress standard output on success")]
+    quiet: bool,
+
+    #[arg(long, global = true, help = "Override command/settle timeout in ms")]
+    timeout: Option<u64>,
+
+    #[arg(long, global = true, help = "Fail on settle timeout instead of returning partial capsule")]
+    strict_settle: bool,
+
+    #[command(subcommand)]
+    command: Subcommands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ButtonArg {
+    Left,
+    Right,
+    Middle,
+}
+
+impl From<ButtonArg> for MouseButton {
+    fn from(b: ButtonArg) -> Self {
+        match b {
+            ButtonArg::Left => MouseButton::Left,
+            ButtonArg::Right => MouseButton::Right,
+            ButtonArg::Middle => MouseButton::Middle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScrollDirArg {
+    Down,
+    Up,
+    Left,
+    Right,
+}
+
+impl From<ScrollDirArg> for ScrollDirection {
+    fn from(d: ScrollDirArg) -> Self {
+        match d {
+            ScrollDirArg::Down => ScrollDirection::Down,
+            ScrollDirArg::Up => ScrollDirection::Up,
+            ScrollDirArg::Left => ScrollDirection::Left,
+            ScrollDirArg::Right => ScrollDirection::Right,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Subcommands {
+    /// Open URL in isolated session and capture initial Context Capsule
+    Open {
+        url: String,
+        #[arg(long = "as")]
+        as_profile: Option<String>,
+        #[arg(long)]
+        viewport: Option<String>,
+        #[arg(long)]
+        no_snap: bool,
+    },
+    /// Capture annotated WebP screenshot, interactive @refs, and telemetry delta
+    Snap {
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        cached: bool,
+        #[arg(long)]
+        no_som: bool,
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Click @ref, text=..., role=..., or CSS selector
+    Click {
+        target: String,
+        #[arg(long, value_enum, default_value = "left")]
+        button: ButtonArg,
+        #[arg(long)]
+        dbl: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Fill input/textarea cleanly
+    Fill {
+        target: String,
+        value: String,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        clear: bool,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Type text character-by-character with optional delay
+    Type {
+        target: String,
+        text: String,
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Press a key or shortcut (e.g. Enter, Escape, Meta+k)
+    Press {
+        key: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Select option in native <select>
+    Select {
+        target: String,
+        value: String,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Check checkbox/switch
+    Check {
+        target: String,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Uncheck checkbox/switch
+    Uncheck {
+        target: String,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Hover over element
+    Hover {
+        target: String,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Scroll viewport or scroll element into view
+    Scroll {
+        #[arg(long, value_enum, default_value = "down")]
+        dir: ScrollDirArg,
+        #[arg(long, default_value_t = 480)]
+        px: i32,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Attach files to <input type="file">
+    Upload {
+        target: String,
+        #[arg(required = true)]
+        files: Vec<String>,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Wait for text, URL glob, element, or duration
+    Wait {
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        ms: Option<u64>,
+    },
+    /// Evaluate JavaScript in the active page
+    Eval { expression: String },
+    /// Navigate back in browser history
+    Back {
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Navigate forward in browser history
+    Forward {
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Reload the active page
+    Reload {
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Execute multiple actions in a single daemon round-trip
+    Do {
+        #[arg(required = true)]
+        steps: Vec<String>,
+        #[arg(long)]
+        snap: bool,
+    },
+    /// Manage saved authentication profiles
+    Auth {
+        #[command(subcommand)]
+        action: AuthSubcommand,
+    },
+    /// Inspect session console logs
+    Console {
+        #[arg(long)]
+        errors: bool,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Inspect session network logs
+    Network {
+        #[arg(long)]
+        errors: bool,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// List, pin, unpin, or close sessions
+    Sessions {
+        #[command(subcommand)]
+        action: SessionsSubcommand,
+    },
+    /// Show playrightd status, RAM RSS, and tab pool metrics
+    Status,
+    /// Manage background playrightd daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonSubcommand,
+    },
+    /// Run built-in MCP server over stdio
+    Mcp {
+        #[arg(long)]
+        stdio: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthSubcommand {
+    Save { name: String },
+    Use { name: String },
+    List,
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum SessionsSubcommand {
+    List,
+    Pin,
+    Unpin,
+    Close {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonSubcommand {
+    Start,
+    Run,
+    Stop,
+    Restart,
+    Logs,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = real_main().await {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+async fn real_main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let paths = RuntimePaths::resolve()?;
+
+    if let Subcommands::Daemon { action } = cli.command {
+        return handle_daemon_cmd(&paths, action, cli.json).await;
+    }
+
+    if let Subcommands::Mcp { .. } = cli.command {
+        return mcp::run_mcp_stdio(paths).await;
+    }
+
+    let session_id = resolve_session_id(cli.session.as_deref())?;
+    let timeout = cli.timeout;
+    let strict_settle = cli.strict_settle;
+
+    let cmd = match cli.command {
+        Subcommands::Open {
+            url,
+            as_profile,
+            viewport,
+            no_snap,
+        } => {
+            let vp = viewport.as_deref().map(parse_viewport).transpose()?;
+            Command::Open(OpenOpts {
+                url,
+                as_profile,
+                viewport: vp,
+                snap: !no_snap,
+                strict_settle,
+                timeout_ms: timeout,
+            })
+        }
+        Subcommands::Snap {
+            full,
+            raw,
+            cached,
+            no_som,
+            out,
+        } => Command::Snap(SnapOpts {
+            full_page: full,
+            raw_only: raw || no_som,
+            cached,
+            out_path: out,
+        }),
+        Subcommands::Click {
+            target,
+            button,
+            dbl,
+            force,
+            snap,
+        } => Command::Click(ClickOpts {
+            target,
+            button: button.into(),
+            click_count: if dbl { 2 } else { 1 },
+            force,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Fill {
+            target,
+            value,
+            clear,
+            snap,
+        } => Command::Fill(FillOpts {
+            target,
+            value,
+            clear,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Type {
+            target,
+            text,
+            delay,
+            snap,
+        } => Command::Type(TypeOpts {
+            target,
+            text,
+            delay_ms: delay,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Press { key, target, snap } => Command::Press(PressOpts {
+            key,
+            target,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Select {
+            target,
+            value,
+            snap,
+        } => Command::Select(SelectOpts {
+            target,
+            value,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Check { target, snap } => Command::Check(CheckOpts {
+            target,
+            checked: true,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Uncheck { target, snap } => Command::Check(CheckOpts {
+            target,
+            checked: false,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Hover { target, snap } => Command::Hover(HoverOpts {
+            target,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Scroll { dir, px, to, snap } => Command::Scroll(ScrollOpts {
+            direction: dir.into(),
+            pixels: px,
+            to_target: to,
+            snap,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Upload {
+            target,
+            files,
+            snap,
+        } => Command::Upload(UploadOpts {
+            target,
+            files,
+            snap,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Wait {
+            text,
+            url,
+            selector,
+            ms,
+        } => Command::Wait(WaitOpts {
+            text,
+            url,
+            selector,
+            ms,
+            timeout_ms: timeout,
+        }),
+        Subcommands::Eval { expression } => Command::Eval(EvalOpts { expression }),
+        Subcommands::Back { snap } => Command::NavigateHistory {
+            direction: HistoryDirection::Back,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        },
+        Subcommands::Forward { snap } => Command::NavigateHistory {
+            direction: HistoryDirection::Forward,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        },
+        Subcommands::Reload { snap } => Command::NavigateHistory {
+            direction: HistoryDirection::Reload,
+            snap,
+            strict_settle,
+            timeout_ms: timeout,
+        },
+        Subcommands::Do { steps, snap } => {
+            let mut parsed = Vec::with_capacity(steps.len());
+            for s in steps {
+                parsed.push(parse_batch_step(&s).map_err(|e| anyhow::anyhow!(e))?);
+            }
+            Command::BatchDo {
+                steps: parsed,
+                snap,
+                strict_settle,
+                timeout_ms: timeout,
+            }
+        }
+        Subcommands::Auth { action } => match action {
+            AuthSubcommand::Save { name } => Command::AuthSave { name },
+            AuthSubcommand::Use { name } => Command::AuthUse { name },
+            AuthSubcommand::List => Command::AuthList,
+            AuthSubcommand::Rm { name } => Command::AuthRemove { name },
+        },
+        Subcommands::Console {
+            errors,
+            clear,
+            limit,
+        } => Command::GetConsole {
+            errors_only: errors,
+            clear,
+            limit,
+        },
+        Subcommands::Network {
+            errors,
+            clear,
+            limit,
+        } => Command::GetNetwork {
+            errors_only: errors,
+            clear,
+            limit,
+        },
+        Subcommands::Sessions { action } => match action {
+            SessionsSubcommand::List => Command::ListSessions,
+            SessionsSubcommand::Pin => Command::SetPinned { pinned: true },
+            SessionsSubcommand::Unpin => Command::SetPinned { pinned: false },
+            SessionsSubcommand::Close { id, all } => Command::CloseSession {
+                target_session: id,
+                all,
+            },
+        },
+        Subcommands::Status => Command::Status,
+        Subcommands::Daemon { .. } | Subcommands::Mcp { .. } => unreachable!(),
+    };
+
+    let resp = send_command(&paths, &session_id, cmd, true).await?;
+
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if !cli.quiet || resp.status == ResponseStatus::Error {
+        let rendered = format_response_human(&resp);
+        if resp.status == ResponseStatus::Error {
+            eprintln!("{rendered}");
+        } else {
+            println!("{rendered}");
+        }
+    }
+
+    if resp.status == ResponseStatus::Error {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn handle_daemon_cmd(
+    paths: &RuntimePaths,
+    action: DaemonSubcommand,
+    json: bool,
+) -> anyhow::Result<()> {
+    match action {
+        DaemonSubcommand::Run => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .with_ansi(false)
+                .init();
+            playright_daemon::run_daemon().await
+        }
+        DaemonSubcommand::Start => {
+            let _ = connect(paths, true).await?;
+            let resp = send_command(paths, "default", Command::Status, false).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{}", format_response_human(&resp));
+            }
+            Ok(())
+        }
+        DaemonSubcommand::Stop => {
+            if !paths.socket_path.exists() {
+                if !json {
+                    println!("playrightd is not running.");
+                }
+                return Ok(());
+            }
+            match send_command(paths, "default", Command::Shutdown, false).await {
+                Ok(resp) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!("{}", format_response_human(&resp));
+                    }
+                    // Wait briefly for socket cleanup
+                    for _ in 0..40 {
+                        if !paths.socket_path.exists() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&paths.socket_path);
+                }
+            }
+            Ok(())
+        }
+        DaemonSubcommand::Restart => {
+            if paths.socket_path.exists() {
+                let _ = send_command(paths, "default", Command::Shutdown, false).await;
+                for _ in 0..40 {
+                    if !paths.socket_path.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            let _ = connect(paths, true).await?;
+            let resp = send_command(paths, "default", Command::Status, false).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{}", format_response_human(&resp));
+            }
+            Ok(())
+        }
+        DaemonSubcommand::Logs => {
+            if !paths.log_path.exists() {
+                println!("No daemon log file yet at {}", paths.log_path.display());
+            } else {
+                let txt = std::fs::read_to_string(&paths.log_path)?;
+                let lines: Vec<&str> = txt.lines().collect();
+                let start = lines.len().saturating_sub(100);
+                println!("{}", lines[start..].join("\n"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_viewport(s: &str) -> anyhow::Result<ViewportConfig> {
+    let (w_str, h_str) = s
+        .split_once('x')
+        .or_else(|| s.split_once('X'))
+        .ok_or_else(|| anyhow::anyhow!("invalid viewport '{s}', expected WxH (e.g. 1280x800)"))?;
+    let width: u32 = w_str.parse()?;
+    let height: u32 = h_str.parse()?;
+    Ok(ViewportConfig {
+        width,
+        height,
+        device_scale_factor: 1.0,
+    })
+}

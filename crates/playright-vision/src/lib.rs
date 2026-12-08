@@ -1,0 +1,434 @@
+use std::io::Cursor;
+
+use image::codecs::webp::WebPEncoder;
+use image::{ImageEncoder, ImageFormat, Rgba, RgbaImage};
+use playright_engine::InteractiveElementRaw;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum VisionError {
+    #[error("failed to decode image frame: {0}")]
+    Decode(#[from] image::ImageError),
+    #[error("dimension mismatch: expected {expected_w}x{expected_h}, got {actual_w}x{actual_h}")]
+    DimensionMismatch {
+        expected_w: u32,
+        expected_h: u32,
+        actual_w: u32,
+        actual_h: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnotatedFrame {
+    pub webp_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisualDiffReport {
+    pub total_pixels: u64,
+    pub diff_pixels: u64,
+    pub diff_ratio: f64,
+    pub diff_webp_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Rect {
+    fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.x + other.w
+            && self.x + self.w > other.x
+            && self.y < other.y + other.h
+            && self.y + self.h > other.y
+    }
+}
+
+/// 5x7 crisp bitmap font for digits 0-9 (5 columns wide, 7 rows tall).
+const DIGITS_5X7: [[u8; 7]; 10] = [
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
+    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
+    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
+    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
+    [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110], // 6
+    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
+    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110], // 9
+];
+
+fn role_color(role: &str) -> Rgba<u8> {
+    match role {
+        "textbox" | "searchbox" | "spinbutton" | "input" | "textarea" => Rgba([5, 150, 105, 255]), // Emerald #059669
+        "link" | "a" => Rgba([217, 119, 6, 255]), // Amber #D97706
+        "checkbox" | "radio" | "combobox" | "switch" | "select" | "option" => {
+            Rgba([124, 58, 237, 255]) // Violet #7C3AED
+        }
+        _ => Rgba([37, 99, 235, 255]), // Cobalt #2563EB (buttons/actions)
+    }
+}
+
+pub fn annotate_and_encode_webp(
+    png_bytes: &[u8],
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<AnnotatedFrame, VisionError> {
+    let mut img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    let (width, height) = img.dimensions();
+
+    if draw_som {
+        let mut placed_badges: Vec<Rect> = Vec::with_capacity(elements.len());
+        for (idx, elem) in elements.iter().enumerate() {
+            let ref_num = idx + 1;
+            let color = role_color(&elem.role);
+
+            let ex = elem.x.round() as i32;
+            let ey = elem.y.round() as i32;
+            let ew = (elem.width.round() as i32).max(2);
+            let eh = (elem.height.round() as i32).max(2);
+
+            draw_rect_outline(&mut img, ex, ey, ew, eh, blend_alpha(color, 180));
+
+            let label = ref_num.to_string();
+            let scale = 2i32;
+            let digit_w = 5 * scale;
+            let digit_h = 7 * scale;
+            let gap = 2i32;
+            let pad_x = 5i32;
+            let pad_y = 3i32;
+            let text_w = (label.len() as i32) * digit_w + ((label.len() as i32 - 1).max(0)) * gap;
+            let badge_w = text_w + pad_x * 2 + 2; // +2 for 1px outline
+            let badge_h = digit_h + pad_y * 2 + 2;
+
+            let badge_rect = choose_badge_rect(
+                ex,
+                ey,
+                ew,
+                eh,
+                badge_w,
+                badge_h,
+                width as i32,
+                height as i32,
+                &placed_badges,
+            );
+            draw_pill_badge(&mut img, badge_rect, &label, color, scale, pad_x, pad_y, gap);
+            placed_badges.push(badge_rect);
+        }
+    }
+
+    let webp_bytes = encode_lossless_webp(&img)?;
+    Ok(AnnotatedFrame {
+        webp_bytes,
+        width,
+        height,
+    })
+}
+
+fn encode_lossless_webp(img: &RgbaImage) -> Result<Vec<u8>, VisionError> {
+    let mut out = Cursor::new(Vec::new());
+    let encoder = WebPEncoder::new_lossless(&mut out);
+    encoder.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(out.into_inner())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_badge_rect(
+    ex: i32,
+    ey: i32,
+    ew: i32,
+    eh: i32,
+    bw: i32,
+    bh: i32,
+    canvas_w: i32,
+    canvas_h: i32,
+    placed: &[Rect],
+) -> Rect {
+    let clamp = |x: i32, y: i32| -> Rect {
+        Rect {
+            x: x.clamp(0, (canvas_w - bw).max(0)),
+            y: y.clamp(0, (canvas_h - bh).max(0)),
+            w: bw,
+            h: bh,
+        }
+    };
+
+    let candidates = [
+        clamp(ex - 2, ey - bh + 2),      // top-left outside
+        clamp(ex + 2, ey + 2),           // top-left inside
+        clamp(ex + ew - bw, ey - bh + 2), // top-right outside
+        clamp(ex - 2, ey + eh - 2),      // bottom-left outside
+        clamp(ex + ew - bw, ey + eh - bh), // bottom-right inside
+    ];
+
+    for cand in candidates {
+        if !placed.iter().any(|p| p.intersects(&cand)) {
+            return cand;
+        }
+    }
+
+    // Nudge downward slightly if densely stacked
+    for step in 1..=6 {
+        let nudged = clamp(ex + 2, ey + 2 + step * (bh + 2));
+        if !placed.iter().any(|p| p.intersects(&nudged)) {
+            return nudged;
+        }
+    }
+
+    candidates[0]
+}
+
+fn blend_alpha(c: Rgba<u8>, alpha: u8) -> Rgba<u8> {
+    Rgba([c.0[0], c.0[1], c.0[2], alpha])
+}
+
+fn put_blended_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (ux, uy) = (x as u32, y as u32);
+    if ux >= img.width() || uy >= img.height() {
+        return;
+    }
+    let a = src.0[3] as u32;
+    if a == 255 {
+        img.put_pixel(ux, uy, src);
+        return;
+    }
+    if a == 0 {
+        return;
+    }
+    let dst = img.get_pixel(ux, uy);
+    let inv = 255 - a;
+    let r = ((src.0[0] as u32 * a + dst.0[0] as u32 * inv) / 255) as u8;
+    let g = ((src.0[1] as u32 * a + dst.0[1] as u32 * inv) / 255) as u8;
+    let b = ((src.0[2] as u32 * a + dst.0[2] as u32 * inv) / 255) as u8;
+    img.put_pixel(ux, uy, Rgba([r, g, b, 255]));
+}
+
+fn draw_rect_outline(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: Rgba<u8>) {
+    for px in x..x + w {
+        put_blended_pixel(img, px, y, color);
+        put_blended_pixel(img, px, y + h - 1, color);
+    }
+    for py in y..y + h {
+        put_blended_pixel(img, x, py, color);
+        put_blended_pixel(img, x + w - 1, py, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_badge(
+    img: &mut RgbaImage,
+    rect: Rect,
+    label: &str,
+    bg: Rgba<u8>,
+    scale: i32,
+    pad_x: i32,
+    pad_y: i32,
+    gap: i32,
+) {
+    let white = Rgba([255, 255, 255, 255]);
+    // Outer 1px white outline (skip corners for rounded pill feel)
+    for dy in 0..rect.h {
+        for dx in 0..rect.w {
+            let corner = (dx == 0 || dx == rect.w - 1) && (dy == 0 || dy == rect.h - 1);
+            if corner {
+                continue;
+            }
+            let border = dx == 0 || dx == rect.w - 1 || dy == 0 || dy == rect.h - 1;
+            let color = if border { white } else { bg };
+            put_blended_pixel(img, rect.x + dx, rect.y + dy, color);
+        }
+    }
+
+    let mut cursor_x = rect.x + 1 + pad_x;
+    let cursor_y = rect.y + 1 + pad_y;
+    for ch in label.bytes() {
+        if let Some(digit_idx) = ch.checked_sub(b'0').filter(|&d| d < 10) {
+            let glyph = DIGITS_5X7[digit_idx as usize];
+            for (row_idx, &row_bits) in glyph.iter().enumerate() {
+                for col_idx in 0..5 {
+                    if (row_bits >> (4 - col_idx)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                put_blended_pixel(
+                                    img,
+                                    cursor_x + (col_idx as i32) * scale + sx,
+                                    cursor_y + (row_idx as i32) * scale + sy,
+                                    white,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            cursor_x += 5 * scale + gap;
+        }
+    }
+}
+
+/// Perceptual YIQ color difference between two WebP frames.
+pub fn diff_webp_images(
+    expected_webp: &[u8],
+    actual_webp: &[u8],
+    threshold: f64,
+) -> Result<VisualDiffReport, VisionError> {
+    let expected = image::load_from_memory_with_format(expected_webp, ImageFormat::WebP)?.to_rgba8();
+    let actual = image::load_from_memory_with_format(actual_webp, ImageFormat::WebP)?.to_rgba8();
+    if expected.dimensions() != actual.dimensions() {
+        return Err(VisionError::DimensionMismatch {
+            expected_w: expected.width(),
+            expected_h: expected.height(),
+            actual_w: actual.width(),
+            actual_h: actual.height(),
+        });
+    }
+
+    let (w, h) = expected.dimensions();
+    let mut diff_img = actual.clone();
+    let mut diff_pixels = 0u64;
+    let max_delta = 35215.0 * threshold.clamp(0.0, 1.0) * threshold.clamp(0.0, 1.0);
+
+    for y in 0..h {
+        for x in 0..w {
+            let p1 = expected.get_pixel(x, y);
+            let p2 = actual.get_pixel(x, y);
+            if p1 == p2 {
+                // Dim matching pixel slightly for high contrast diff output
+                diff_img.put_pixel(
+                    x,
+                    y,
+                    Rgba([p2.0[0] / 3, p2.0[1] / 3, p2.0[2] / 3, 255]),
+                );
+                continue;
+            }
+            let delta = yiq_delta_sq(p1, p2);
+            if delta > max_delta {
+                diff_pixels += 1;
+                diff_img.put_pixel(x, y, Rgba([239, 68, 68, 255]));
+            } else {
+                diff_img.put_pixel(
+                    x,
+                    y,
+                    Rgba([p2.0[0] / 3, p2.0[1] / 3, p2.0[2] / 3, 255]),
+                );
+            }
+        }
+    }
+
+    let total_pixels = (w as u64) * (h as u64);
+    let diff_ratio = if total_pixels == 0 {
+        0.0
+    } else {
+        diff_pixels as f64 / total_pixels as f64
+    };
+    let diff_webp_bytes = encode_lossless_webp(&diff_img)?;
+
+    Ok(VisualDiffReport {
+        total_pixels,
+        diff_pixels,
+        diff_ratio,
+        diff_webp_bytes,
+    })
+}
+
+fn yiq_delta_sq(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
+    let dr = (a.0[0] as f64) - (b.0[0] as f64);
+    let dg = (a.0[1] as f64) - (b.0[1] as f64);
+    let db = (a.0[2] as f64) - (b.0[2] as f64);
+    let y = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223;
+    let i = dr * 0.59597799 - dg * 0.27417610 - db * 0.32180189;
+    let q = dr * 0.21147017 - dg * 0.52261711 + db * 0.31114694;
+    0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::codecs::png::PngEncoder;
+
+    fn sample_png(w: u32, h: u32, bg: Rgba<u8>) -> Vec<u8> {
+        let img = RgbaImage::from_pixel(w, h, bg);
+        let mut bytes = Cursor::new(Vec::new());
+        PngEncoder::new(&mut bytes)
+            .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn renders_som_badges_and_decodable_webp() {
+        let png = sample_png(320, 200, Rgba([15, 23, 42, 255]));
+        let elements = vec![
+            InteractiveElementRaw {
+                role: "button".into(),
+                name: "Submit".into(),
+                value: None,
+                placeholder: None,
+                disabled: false,
+                checked: None,
+                x: 20.0,
+                y: 25.0,
+                width: 90.0,
+                height: 32.0,
+                fallback_css: "button".into(),
+                backend_node_id: Some(1),
+            },
+            InteractiveElementRaw {
+                role: "textbox".into(),
+                name: "Email".into(),
+                value: Some("a@b.com".into()),
+                placeholder: None,
+                disabled: false,
+                checked: None,
+                x: 22.0,
+                y: 26.0, // Stacked tightly near element 1 to verify overlap avoidance
+                width: 90.0,
+                height: 32.0,
+                fallback_css: "input".into(),
+                backend_node_id: Some(2),
+            },
+        ];
+
+        let frame = annotate_and_encode_webp(&png, &elements, true).unwrap();
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 200);
+        let decoded = image::load_from_memory_with_format(&frame.webp_bytes, ImageFormat::WebP)
+            .expect("must decode generated WebP");
+        assert_eq!(decoded.width(), 320);
+        assert_eq!(decoded.height(), 200);
+    }
+
+    #[test]
+    fn perceptual_yiq_diff_detects_change() {
+        let png_a = sample_png(64, 64, Rgba([20, 20, 20, 255]));
+        let frame_a = annotate_and_encode_webp(&png_a, &[], false).unwrap();
+
+        let mut img_b = RgbaImage::from_pixel(64, 64, Rgba([20, 20, 20, 255]));
+        for y in 10..20 {
+            for x in 10..20 {
+                img_b.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let mut png_b = Cursor::new(Vec::new());
+        PngEncoder::new(&mut png_b)
+            .write_image(img_b.as_raw(), 64, 64, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let frame_b = annotate_and_encode_webp(&png_b.into_inner(), &[], false).unwrap();
+
+        let diff = diff_webp_images(&frame_a.webp_bytes, &frame_b.webp_bytes, 0.1).unwrap();
+        assert_eq!(diff.diff_pixels, 100);
+    }
+}

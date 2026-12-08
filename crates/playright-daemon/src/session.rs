@@ -1,0 +1,1583 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use globset::Glob;
+use playright_cdp::{
+    build_hibernation_init_script, build_hibernation_restore_dom_js, discover_chrome_binary,
+    single_process_rss_bytes, ChromiumEngine, ChromiumLaunchConfig,
+};
+use playright_engine::{
+    ActionPointResult, BrowserEngine, CaptureOptions, ContextOptions, EngineContext, EngineError,
+    EnginePage, EngineRawEvent, HibernatedTabState, InteractiveElementRaw, LifecycleState,
+    ScrollSnapshot,
+};
+use playright_protocol::{
+    BatchStep, ContextCapsule, DaemonStatus, ElementRefSummary, EngineKind, ErrorCode,
+    HistoryDirection, MouseButton, RpcError, ScrollDirection, SessionSummary, TabLifecycleState,
+    TelemetryDelta, TelemetryEvent, TelemetryEventKind, ViewportConfig,
+};
+use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::auth::{load_profile, now_unix_ms, save_profile, AuthProfile};
+use crate::config::{PlayRightConfig, RuntimePaths};
+use crate::settle::wait_for_smart_settle;
+
+const TELEMETRY_RING_CAPACITY: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct RefTarget {
+    pub ref_id: u32,
+    pub backend_node_id: Option<i64>,
+    pub role: String,
+    pub name: String,
+    pub fallback_css: String,
+    pub last_center: (f64, f64),
+}
+
+#[derive(Debug)]
+pub struct TelemetryBuffer {
+    pub events: VecDeque<TelemetryEvent>,
+    pub next_seq: u64,
+    pub last_delivered_seq: u64,
+    pub total_dropped: u64,
+    pub current_url: Option<String>,
+    pub crashed: bool,
+}
+
+impl TelemetryBuffer {
+    pub fn new() -> Self {
+        Self {
+            events: VecDeque::with_capacity(TELEMETRY_RING_CAPACITY),
+            next_seq: 1,
+            last_delivered_seq: 0,
+            total_dropped: 0,
+            current_url: None,
+            crashed: false,
+        }
+    }
+
+    pub fn push(&mut self, kind: TelemetryEventKind) {
+        if self.events.len() >= TELEMETRY_RING_CAPACITY {
+            self.events.pop_front();
+            self.total_dropped += 1;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.events.push_back(TelemetryEvent {
+            seq,
+            timestamp_ms: now_unix_ms(),
+            kind,
+        });
+    }
+
+    pub fn drain_delta(&mut self) -> TelemetryDelta {
+        let mut out = Vec::new();
+        for ev in &self.events {
+            if ev.seq > self.last_delivered_seq {
+                // Only surface notable delta events automatically (errors, warnings, >=400 HTTP, overlays, dialogs)
+                let notable = matches!(
+                    ev.kind,
+                    TelemetryEventKind::ConsoleError { .. }
+                        | TelemetryEventKind::ConsoleWarn { .. }
+                        | TelemetryEventKind::UncaughtError { .. }
+                        | TelemetryEventKind::HttpFailure { .. }
+                        | TelemetryEventKind::RequestFailed { .. }
+                        | TelemetryEventKind::FrameworkErrorOverlay { .. }
+                        | TelemetryEventKind::Dialog { .. }
+                );
+                if notable {
+                    out.push(ev.clone());
+                }
+            }
+        }
+        if let Some(last) = self.events.back() {
+            self.last_delivered_seq = last.seq;
+        }
+        TelemetryDelta {
+            events: out,
+            total_dropped: self.total_dropped,
+        }
+    }
+}
+
+pub struct LiveSessionHandles {
+    pub context: Box<dyn EngineContext>,
+    pub page: Box<dyn EnginePage>,
+    pub _event_task: JoinHandle<()>,
+}
+
+pub struct SessionEntry {
+    pub session_id: String,
+    pub engine_kind: EngineKind,
+    pub state: TabLifecycleState,
+    pub pinned: bool,
+    pub last_used: Instant,
+    pub auth_profile: Option<String>,
+    pub viewport: ViewportConfig,
+    pub url: String,
+    pub title: String,
+    pub ref_map: HashMap<u32, RefTarget>,
+    pub last_elements: Vec<InteractiveElementRaw>,
+    pub telemetry: Arc<Mutex<TelemetryBuffer>>,
+    pub frame_counter: u64,
+    pub last_frame_path: Option<String>,
+    pub last_frame_w: Option<u32>,
+    pub last_frame_h: Option<u32>,
+    pub last_frame_bytes: Option<u64>,
+    pub dirty_live_state_warning: bool,
+    pub hibernated_file: PathBuf,
+    pub live: Option<LiveSessionHandles>,
+}
+
+impl SessionEntry {
+    pub fn new(session_id: String, paths: &RuntimePaths, viewport: ViewportConfig) -> Self {
+        Self {
+            hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
+            session_id,
+            engine_kind: EngineKind::Chromium,
+            state: TabLifecycleState::Cold,
+            pinned: false,
+            last_used: Instant::now(),
+            auth_profile: None,
+            viewport,
+            url: "about:blank".to_string(),
+            title: String::new(),
+            ref_map: HashMap::new(),
+            last_elements: Vec::new(),
+            telemetry: Arc::new(Mutex::new(TelemetryBuffer::new())),
+            frame_counter: 0,
+            last_frame_path: None,
+            last_frame_w: None,
+            last_frame_h: None,
+            last_frame_bytes: None,
+            dirty_live_state_warning: false,
+            live: None,
+        }
+    }
+}
+
+pub struct DaemonState {
+    pub paths: RuntimePaths,
+    pub config: PlayRightConfig,
+    pub engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
+    pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
+    pub capacity_lock: Mutex<()>,
+    pub start_time: Instant,
+    pub last_activity: Arc<Mutex<Instant>>,
+    pub shutdown_notify: Arc<Notify>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodedAppError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub failed_step_index: Option<usize>,
+    pub near_matches: Option<Vec<ElementRefSummary>>,
+    pub snapshot_path: Option<String>,
+    pub retryable: bool,
+}
+
+impl CodedAppError {
+    pub fn from_engine(err: EngineError) -> Self {
+        Self {
+            code: err.code(),
+            message: err.to_string(),
+            failed_step_index: None,
+            near_matches: None,
+            snapshot_path: None,
+            retryable: err.retryable(),
+        }
+    }
+
+    pub fn simple(code: ErrorCode, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            failed_step_index: None,
+            near_matches: None,
+            snapshot_path: None,
+            retryable,
+        }
+    }
+
+    pub fn into_rpc(self) -> RpcError {
+        RpcError {
+            code: self.code,
+            message: self.message,
+            failed_step_index: self.failed_step_index,
+            near_matches: self.near_matches,
+            snapshot_path: self.snapshot_path,
+            retryable: self.retryable,
+        }
+    }
+}
+
+impl DaemonState {
+    pub fn new(paths: RuntimePaths, config: PlayRightConfig) -> Self {
+        Self {
+            paths,
+            config,
+            engine: Arc::new(RwLock::new(None)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            capacity_lock: Mutex::new(()),
+            start_time: Instant::now(),
+            last_activity: Arc::new(Mutex::new(Instant::now())),
+            shutdown_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub async fn touch_activity(&self) {
+        *self.last_activity.lock().await = Instant::now();
+    }
+
+    pub async fn ensure_engine(&self) -> Result<Arc<ChromiumEngine>, CodedAppError> {
+        // Fast path under read lock
+        {
+            let guard = self.engine.read().await;
+            if let Some(eng) = guard.as_ref() {
+                if let Ok(h) = eng.health_check().await {
+                    if h.alive {
+                        return Ok(Arc::clone(eng));
+                    }
+                }
+            }
+        }
+
+        let mut guard = self.engine.write().await;
+        if let Some(eng) = guard.as_ref() {
+            if let Ok(h) = eng.health_check().await {
+                if h.alive {
+                    return Ok(Arc::clone(eng));
+                }
+            }
+            warn!("Chromium engine is no longer alive; restarting and demoting active sessions to COLD");
+            self.demote_all_live_to_cold().await;
+            let _ = eng.shutdown().await;
+            *guard = None;
+        }
+
+        let bin = discover_chrome_binary(
+            &self.paths.runtime_dir,
+            &self.config.engines.chromium.binary_path,
+        )
+        .map_err(CodedAppError::from_engine)?;
+
+        let launch_cfg = ChromiumLaunchConfig {
+            binary_path: bin,
+            user_data_dir: self.paths.chrome_profile_dir.clone(),
+            headless: self.config.engines.chromium.headless,
+            renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
+            js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
+            gpu_mem_available_mb: self.config.engines.chromium.gpu_mem_available_mb,
+        };
+
+        let eng = ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        info!("Chromium engine started (pid={})", eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0));
+        *guard = Some(Arc::clone(&eng));
+        Ok(eng)
+    }
+
+    async fn demote_all_live_to_cold(&self) {
+        let arcs: Vec<Arc<Mutex<SessionEntry>>> = {
+            self.sessions.lock().await.values().cloned().collect()
+        };
+        for arc in arcs {
+            let mut entry = arc.lock().await;
+            if entry.live.is_some() {
+                entry.live = None;
+                entry.state = TabLifecycleState::Cold;
+            }
+        }
+    }
+
+    pub fn effective_max_hot_tabs(&self) -> usize {
+        let base = self.config.memory.max_hot_tabs.max(1);
+        if !self.config.memory.respect_macos_memory_pressure {
+            return base;
+        }
+        match macos_vm_pressure_level() {
+            2 => base.min((base / 2).max(2)), // WARN
+            4 => 1,                           // CRITICAL
+            _ => base,
+        }
+    }
+
+    pub async fn get_or_create_session(&self, session_id: &str) -> Arc<Mutex<SessionEntry>> {
+        let mut map = self.sessions.lock().await;
+        if let Some(existing) = map.get(session_id) {
+            return Arc::clone(existing);
+        }
+        let mut entry = SessionEntry::new(
+            session_id.to_string(),
+            &self.paths,
+            self.config.engines.chromium.default_viewport.clone(),
+        );
+        // Check if an orphaned cold state checkpoint exists on disk
+        if entry.hibernated_file.exists() {
+            if let Ok(bytes) = std::fs::read(&entry.hibernated_file) {
+                if let Ok(state) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
+                    entry.url = state.url;
+                    entry.title = state.title;
+                    entry.viewport = state.viewport;
+                    entry.auth_profile = state.auth_profile;
+                    entry.last_frame_path = state.last_som_screenshot_path;
+                    entry.dirty_live_state_warning = state.dirty_live_state_warning;
+                    entry.state = TabLifecycleState::Cold;
+                }
+            }
+        }
+        let arc = Arc::new(Mutex::new(entry));
+        map.insert(session_id.to_string(), Arc::clone(&arc));
+        arc
+    }
+
+    /// Evicts oldest non-pinned Frozen/Hot sessions to Cold until live count < effective_max_hot_tabs.
+    pub async fn ensure_hot_capacity(&self, exclude_session: &str) -> Result<(), CodedAppError> {
+        let cap = self.effective_max_hot_tabs();
+
+        loop {
+            let candidates: Vec<(String, Arc<Mutex<SessionEntry>>)> = {
+                let map = self.sessions.lock().await;
+                map.iter()
+                    .filter(|(sid, _)| sid.as_str() != exclude_session)
+                    .map(|(sid, arc)| (sid.clone(), Arc::clone(arc)))
+                    .collect()
+            };
+
+            let mut busy_active_count = 0usize;
+            let mut live_meta: Vec<(String, bool, bool, Instant, Arc<Mutex<SessionEntry>>)> =
+                Vec::new();
+            for (sid, arc) in candidates {
+                let Ok(entry) = arc.try_lock() else {
+                    busy_active_count += 1;
+                    continue;
+                };
+                if matches!(
+                    entry.state,
+                    TabLifecycleState::Hot | TabLifecycleState::Frozen
+                ) && entry.live.is_some()
+                {
+                    let is_frozen = entry.state == TabLifecycleState::Frozen;
+                    live_meta.push((
+                        sid,
+                        entry.pinned,
+                        is_frozen,
+                        entry.last_used,
+                        Arc::clone(&arc),
+                    ));
+                }
+            }
+
+            if (busy_active_count + live_meta.len()) < cap {
+                return Ok(());
+            }
+
+            // Prefer evicting non-pinned Frozen tabs first, then oldest non-pinned Hot tabs.
+            let victim = live_meta
+                .into_iter()
+                .filter(|(_, pinned, _, _, _)| !*pinned)
+                .min_by_key(|(_, _, is_frozen, last_used, _)| (!*is_frozen, *last_used));
+
+            let Some((victim_id, _, _, _, victim_arc)) = victim else {
+                // All live sessions are either pinned or mid-command busy; allow burst overflow.
+                return Ok(());
+            };
+
+            let Ok(mut victim_entry) = victim_arc.try_lock() else {
+                continue;
+            };
+            debug!("LRU evicting session '{victim_id}' to COLD");
+            self.dehydrate_entry(&mut victim_entry).await;
+        }
+    }
+
+    pub async fn dehydrate_entry(&self, entry: &mut SessionEntry) {
+        if let Some(live) = entry.live.take() {
+            let cookies = live.context.get_cookies().await.unwrap_or_default();
+            let (origin_storage, scroll_state, form_drafts, dirty_warn) = live
+                .page
+                .capture_page_state()
+                .await
+                .unwrap_or_else(|_| (Vec::new(), ScrollSnapshot::default(), Vec::new(), false));
+            let url = live
+                .page
+                .current_url()
+                .await
+                .unwrap_or_else(|_| entry.url.clone());
+            let title = live
+                .page
+                .current_title()
+                .await
+                .unwrap_or_else(|_| entry.title.clone());
+
+            entry.url = url.clone();
+            entry.title = title.clone();
+            entry.dirty_live_state_warning = dirty_warn;
+
+            let state = HibernatedTabState {
+                schema_version: 1,
+                session_id: entry.session_id.clone(),
+                tab_id: live.page.page_id().to_string(),
+                engine: entry.engine_kind,
+                url,
+                title,
+                viewport: entry.viewport.clone(),
+                auth_profile: entry.auth_profile.clone(),
+                cookies,
+                origin_storage,
+                scroll_state,
+                form_drafts,
+                extra_headers: BTreeMap::new(),
+                last_raw_screenshot_path: None,
+                last_som_screenshot_path: entry.last_frame_path.clone(),
+                dirty_live_state_warning: dirty_warn,
+                hibernated_at_unix_ms: now_unix_ms(),
+            };
+
+            if let Ok(bytes) = rmp_serde::to_vec_named(&state) {
+                let tmp = entry.hibernated_file.with_extension("tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &entry.hibernated_file);
+                }
+            }
+
+            live._event_task.abort();
+            let _ = live.context.dispose().await;
+        }
+        entry.state = TabLifecycleState::Cold;
+    }
+
+    async fn spawn_live_handles(
+        ctx: Box<dyn EngineContext>,
+        telemetry: Arc<Mutex<TelemetryBuffer>>,
+    ) -> Result<LiveSessionHandles, CodedAppError> {
+        let page = ctx
+            .primary_page()
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let mut rx = page.subscribe_events();
+        let tel = telemetry.clone();
+        let event_task = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(EngineRawEvent::Telemetry(kind)) => {
+                        tel.lock().await.push(kind);
+                    }
+                    Ok(EngineRawEvent::FrameNavigated { url }) => {
+                        tel.lock().await.current_url = Some(url);
+                    }
+                    Ok(EngineRawEvent::TargetCrashed { reason }) => {
+                        let mut guard = tel.lock().await;
+                        guard.crashed = true;
+                        guard.push(TelemetryEventKind::UncaughtError {
+                            message: format!("Target crashed: {reason}"),
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(LiveSessionHandles {
+            context: ctx,
+            page,
+            _event_task: event_task,
+        })
+    }
+
+    /// Ensures the given SessionEntry has a live HOT page, waking Frozen or rehydrating Cold state.
+    /// Returns `(rehydrated: bool)`.
+    pub async fn ensure_session_hot(
+        &self,
+        entry: &mut SessionEntry,
+        override_profile: Option<&str>,
+        override_viewport: Option<&ViewportConfig>,
+        skip_saved_url_navigation: bool,
+    ) -> Result<bool, CodedAppError> {
+        entry.last_used = Instant::now();
+        if let Some(vp) = override_viewport {
+            entry.viewport = vp.clone();
+        }
+        if let Some(prof) = override_profile {
+            entry.auth_profile = Some(prof.to_string());
+        }
+
+        if let Some(ref live) = entry.live {
+            if entry.state == TabLifecycleState::Frozen {
+                let _ = live.page.set_lifecycle_state(LifecycleState::Active).await;
+                entry.state = TabLifecycleState::Hot;
+            }
+            if let Some(vp) = override_viewport {
+                let _ = live.page.set_viewport(vp.clone()).await;
+            }
+            if let Some(prof_name) = override_profile {
+                let prof = load_profile(&self.paths.profiles_dir, prof_name)
+                    .map_err(CodedAppError::from_engine)?;
+                inject_profile_into_context(live.context.as_ref(), &prof).await?;
+            }
+            return Ok(false);
+        }
+
+        // Session is COLD (either newly created or hibernated). Claim capacity & engine.
+        let cap_guard = self.capacity_lock.lock().await;
+        self.ensure_hot_capacity(&entry.session_id).await?;
+        let engine = self.ensure_engine().await?;
+
+        let ctx = engine
+            .claim_context(ContextOptions {
+                viewport: entry.viewport.clone(),
+                extra_headers: BTreeMap::new(),
+            })
+            .await
+            .map_err(CodedAppError::from_engine)?;
+
+        let saved_state: Option<HibernatedTabState> = if entry.hibernated_file.exists() {
+            std::fs::read(&entry.hibernated_file)
+                .ok()
+                .and_then(|b| rmp_serde::from_slice(&b).ok())
+        } else {
+            None
+        };
+
+        let is_rehydration = saved_state.is_some();
+
+        if let Some(ref state) = saved_state {
+            if !state.cookies.is_empty() {
+                let _ = ctx.set_cookies(state.cookies.clone()).await;
+            }
+            if !state.origin_storage.is_empty() {
+                let script = build_hibernation_init_script(&state.origin_storage);
+                let _ = ctx.add_init_script(&script).await;
+            }
+            entry.dirty_live_state_warning = state.dirty_live_state_warning;
+        }
+
+        // Apply auth profile override or persisted session auth profile
+        let active_profile_name = override_profile
+            .map(ToString::to_string)
+            .or_else(|| entry.auth_profile.clone());
+        if let Some(ref prof_name) = active_profile_name {
+            let prof = load_profile(&self.paths.profiles_dir, prof_name)
+                .map_err(CodedAppError::from_engine)?;
+            inject_profile_into_context(ctx.as_ref(), &prof).await?;
+        }
+
+        let live = Self::spawn_live_handles(ctx, entry.telemetry.clone()).await?;
+        entry.state = TabLifecycleState::Hot;
+        entry.live = Some(live);
+        drop(cap_guard);
+
+        if !skip_saved_url_navigation {
+            if let Some(ref state) = saved_state {
+                if !state.url.is_empty() && state.url != "about:blank" {
+                    let live_ref = entry.live.as_ref().unwrap();
+                    let nav = live_ref
+                        .page
+                        .navigate(&state.url, self.config.settle.default_timeout_ms)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let _ = wait_for_smart_settle(
+                        live_ref.page.as_ref(),
+                        &self.config.settle.ignore_url_patterns,
+                        self.config.settle.quiet_window_ms,
+                        self.config.settle.default_timeout_ms,
+                        false,
+                    )
+                    .await;
+                    if state.scroll_state.window_x != 0.0
+                        || state.scroll_state.window_y != 0.0
+                        || !state.form_drafts.is_empty()
+                    {
+                        let restore_js = build_hibernation_restore_dom_js(
+                            state.scroll_state.window_x,
+                            state.scroll_state.window_y,
+                            &state.form_drafts,
+                        );
+                        let _ = live_ref.page.eval_json(&restore_js, false).await;
+                    }
+                    entry.url = nav.final_url;
+                    entry.title = nav.title;
+                }
+            }
+        }
+
+        Ok(is_rehydration)
+    }
+
+    pub async fn refresh_refs_for_entry(
+        &self,
+        entry: &mut SessionEntry,
+        full_page: bool,
+    ) -> Result<Vec<ElementRefSummary>, CodedAppError> {
+        let Some(ref live) = entry.live else {
+            return Ok(Vec::new());
+        };
+        let raw = live
+            .page
+            .extract_interactive(full_page, self.config.vision.max_som_badges)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+
+        entry.ref_map.clear();
+        let mut summaries = Vec::with_capacity(raw.len());
+        for (idx, item) in raw.iter().enumerate() {
+            let ref_id = (idx + 1) as u32;
+            entry.ref_map.insert(
+                ref_id,
+                RefTarget {
+                    ref_id,
+                    backend_node_id: item.backend_node_id,
+                    role: item.role.clone(),
+                    name: item.name.clone(),
+                    fallback_css: item.fallback_css.clone(),
+                    last_center: (item.x + item.width * 0.5, item.y + item.height * 0.5),
+                },
+            );
+            summaries.push(ElementRefSummary {
+                ref_id,
+                role: item.role.clone(),
+                name: item.name.clone(),
+                value: item.value.clone(),
+                placeholder: item.placeholder.clone(),
+                disabled: item.disabled,
+                checked: item.checked,
+                x: item.x,
+                y: item.y,
+                width: item.width,
+                height: item.height,
+            });
+        }
+        entry.last_elements = raw;
+        Ok(summaries)
+    }
+
+    pub async fn build_capsule(
+        &self,
+        entry: &mut SessionEntry,
+        capture_frame: bool,
+        full_page: bool,
+        raw_only: bool,
+        out_path: Option<&str>,
+        rehydrated: bool,
+        settled: bool,
+        settle_warning: Option<String>,
+        elapsed_ms: u64,
+        batch_steps_completed: Option<usize>,
+    ) -> Result<ContextCapsule, CodedAppError> {
+        let Some(ref live) = entry.live else {
+            return Err(CodedAppError::simple(
+                ErrorCode::SessionNotFound,
+                "session has no live page",
+                true,
+            ));
+        };
+
+        if let Ok(url) = live.page.current_url().await {
+            entry.url = url;
+        }
+        if let Ok(title) = live.page.current_title().await {
+            entry.title = title;
+        }
+        if let Ok(Some((framework, message))) = live.page.extract_framework_overlay().await {
+            entry
+                .telemetry
+                .lock()
+                .await
+                .push(TelemetryEventKind::FrameworkErrorOverlay { framework, message });
+        }
+
+        let refs = self.refresh_refs_for_entry(entry, full_page).await?;
+
+        if capture_frame {
+            let live = entry.live.as_ref().unwrap();
+            let (png, _, _) = live
+                .page
+                .capture_png(CaptureOptions { full_page })
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            let annotated =
+                playright_vision::annotate_and_encode_webp(&png, &entry.last_elements, !raw_only)
+                    .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+
+            entry.frame_counter += 1;
+            let dest = if let Some(custom) = out_path {
+                PathBuf::from(custom)
+            } else {
+                let dir = self.paths.frames_dir.join(&entry.session_id);
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join(format!("{:04}.webp", entry.frame_counter))
+            };
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&dest, &annotated.webp_bytes).map_err(|e| {
+                CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    format!("failed to write screenshot {}: {e}", dest.display()),
+                    false,
+                )
+            })?;
+
+            entry.last_frame_path = Some(dest.to_string_lossy().to_string());
+            entry.last_frame_w = Some(annotated.width);
+            entry.last_frame_h = Some(annotated.height);
+            entry.last_frame_bytes = Some(annotated.webp_bytes.len() as u64);
+        }
+
+        Ok(ContextCapsule {
+            session_id: entry.session_id.clone(),
+            engine: entry.engine_kind,
+            state: entry.state,
+            elapsed_ms,
+            rehydrated,
+            dirty_live_state_warning: entry.dirty_live_state_warning,
+            settled,
+            settle_warning,
+            url: entry.url.clone(),
+            title: entry.title.clone(),
+            frame_path: entry.last_frame_path.clone(),
+            frame_width: entry.last_frame_w,
+            frame_height: entry.last_frame_h,
+            frame_bytes: entry.last_frame_bytes,
+            refs,
+            batch_steps_completed,
+        })
+    }
+
+    pub async fn resolve_action_target(
+        &self,
+        entry: &mut SessionEntry,
+        target: &str,
+        force: bool,
+        timeout_ms: u64,
+    ) -> Result<(f64, f64, Option<i64>, Option<String>), CodedAppError> {
+        let parsed = parse_target_descriptor(entry, target)?;
+
+        let (ap_res, near_matches) = {
+            let Some(ref live) = entry.live else {
+                return Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session is not live",
+                    true,
+                ));
+            };
+            let role_pair = parsed
+                .role_name
+                .as_ref()
+                .map(|(r, n)| (r.as_str(), n.as_str()));
+            let res = live
+                .page
+                .check_actionability(
+                    parsed.backend_node_id,
+                    parsed.fallback_css.as_deref(),
+                    role_pair,
+                    parsed.text_query.as_deref(),
+                    force,
+                    timeout_ms,
+                )
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            (res, compute_near_matches(&entry.last_elements, target))
+        };
+
+        match ap_res {
+            ActionPointResult::Ready {
+                x,
+                y,
+                backend_node_id,
+            } => Ok((x, y, backend_node_id.or(parsed.backend_node_id), parsed.fallback_css)),
+            ActionPointResult::NotFound => {
+                let code = if target.starts_with('@') {
+                    ErrorCode::StaleRef
+                } else {
+                    ErrorCode::ElementNotFound
+                };
+                Err(CodedAppError {
+                    code,
+                    message: format!("target '{target}' not found on page"),
+                    failed_step_index: None,
+                    near_matches: if near_matches.is_empty() {
+                        None
+                    } else {
+                        Some(near_matches)
+                    },
+                    snapshot_path: entry.last_frame_path.clone(),
+                    retryable: true,
+                })
+            }
+            ActionPointResult::NotVisible => Err(CodedAppError::simple(
+                ErrorCode::ElementNotVisible,
+                format!("target '{target}' is not visible"),
+                true,
+            )),
+            ActionPointResult::Disabled => Err(CodedAppError::simple(
+                ErrorCode::ElementDisabled,
+                format!("target '{target}' is disabled"),
+                false,
+            )),
+            ActionPointResult::NotStable => Err(CodedAppError::simple(
+                ErrorCode::ElementNotStable,
+                format!("target '{target}' did not stabilize across 2 animation frames"),
+                true,
+            )),
+            ActionPointResult::Obscured { blocker } => Err(CodedAppError::simple(
+                ErrorCode::ElementObscured,
+                format!("target '{target}' is obscured by {blocker}"),
+                false,
+            )),
+        }
+    }
+
+    pub async fn run_wait_step(
+        &self,
+        entry: &mut SessionEntry,
+        text: Option<&str>,
+        url_glob: Option<&str>,
+        selector: Option<&str>,
+        ms: Option<u64>,
+        timeout_ms: u64,
+    ) -> Result<(), CodedAppError> {
+        if let Some(delay) = ms {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if text.is_none() && url_glob.is_none() && selector.is_none() {
+            return Ok(());
+        }
+
+        let glob_matcher = url_glob
+            .map(|pat| Glob::new(pat).map(|g| g.compile_matcher()))
+            .transpose()
+            .map_err(|e| CodedAppError::simple(ErrorCode::InvalidRequest, format!("invalid --url glob: {e}"), false))?;
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let live = entry.live.as_ref().ok_or_else(|| {
+                CodedAppError::simple(ErrorCode::SessionNotFound, "session not live", true)
+            })?;
+
+            let mut satisfied = true;
+
+            if let Some(ref matcher) = glob_matcher {
+                let current = live
+                    .page
+                    .current_url()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                if !matcher.is_match(&current) {
+                    satisfied = false;
+                }
+            }
+
+            if satisfied {
+                if let Some(needle) = text {
+                    let needle_json = serde_json::to_string(needle).unwrap();
+                    let found = live
+                        .page
+                        .eval_json(
+                            &format!(
+                                "document.body ? (document.body.innerText || '').includes({needle_json}) : false"
+                            ),
+                            false,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !found {
+                        satisfied = false;
+                    }
+                }
+            }
+
+            if satisfied {
+                if let Some(sel) = selector {
+                    let res = self
+                        .resolve_action_target(entry, sel, false, 150)
+                        .await;
+                    if res.is_err() {
+                        satisfied = false;
+                    }
+                }
+            }
+
+            if satisfied {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                return Err(CodedAppError::simple(
+                    ErrorCode::NavigationTimeout,
+                    format!("wait condition timed out after {timeout_ms}ms"),
+                    true,
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub async fn execute_batch_step(
+        &self,
+        entry: &mut SessionEntry,
+        step: &BatchStep,
+        default_timeout: u64,
+        strict_settle: bool,
+    ) -> Result<(bool, Option<String>), CodedAppError> {
+        match step {
+            BatchStep::Open(opts) => {
+                if let Some(ref prof_name) = opts.as_profile {
+                    let prof = load_profile(&self.paths.profiles_dir, prof_name)
+                        .map_err(CodedAppError::from_engine)?;
+                    if let Some(ref live) = entry.live {
+                        inject_profile_into_context(live.context.as_ref(), &prof).await?;
+                    }
+                    entry.auth_profile = Some(prof_name.clone());
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let live = entry.live.as_ref().unwrap();
+                let outcome = live
+                    .page
+                    .navigate(&opts.url, timeout)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                entry.url = outcome.final_url;
+                entry.title = outcome.title;
+                let settle = wait_for_smart_settle(
+                    live.page.as_ref(),
+                    &self.config.settle.ignore_url_patterns,
+                    self.config.settle.quiet_window_ms,
+                    timeout,
+                    strict_settle || opts.strict_settle,
+                )
+                .await
+                .map_err(CodedAppError::from_engine)?;
+                self.refresh_refs_for_entry(entry, false).await?;
+                Ok((settle.settled, settle.warning))
+            }
+            BatchStep::Click(opts) => {
+                if opts.target.starts_with('@') && entry.ref_map.is_empty() {
+                    self.refresh_refs_for_entry(entry, false).await?;
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let (x, y, _, _) = self
+                    .resolve_action_target(entry, &opts.target, opts.force, timeout)
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_click(x, y, opts.button, opts.click_count)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let settle = wait_for_smart_settle(
+                    live.page.as_ref(),
+                    &self.config.settle.ignore_url_patterns,
+                    self.config.settle.quiet_window_ms,
+                    timeout,
+                    strict_settle || opts.strict_settle,
+                )
+                .await
+                .map_err(CodedAppError::from_engine)?;
+                Ok((settle.settled, settle.warning))
+            }
+            BatchStep::Fill(opts) => {
+                if opts.target.starts_with('@') && entry.ref_map.is_empty() {
+                    self.refresh_refs_for_entry(entry, false).await?;
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let (x, y, bnid, css) = self
+                    .resolve_action_target(entry, &opts.target, false, timeout)
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok((true, None))
+            }
+            BatchStep::Type(opts) => {
+                if opts.target.starts_with('@') && entry.ref_map.is_empty() {
+                    self.refresh_refs_for_entry(entry, false).await?;
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let (x, y, _, _) = self
+                    .resolve_action_target(entry, &opts.target, false, timeout)
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_click(x, y, MouseButton::Left, 1)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                live.page
+                    .type_text(&opts.text, opts.delay_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok((true, None))
+            }
+            BatchStep::Press(opts) => {
+                if let Some(ref t) = opts.target {
+                    let (x, y, _, _) = self
+                        .resolve_action_target(entry, t, false, default_timeout)
+                        .await?;
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .mouse_click(x, y, MouseButton::Left, 1)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .key_press(&opts.key)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let settle = wait_for_smart_settle(
+                    live.page.as_ref(),
+                    &self.config.settle.ignore_url_patterns,
+                    self.config.settle.quiet_window_ms,
+                    opts.timeout_ms.unwrap_or(default_timeout),
+                    strict_settle || opts.strict_settle,
+                )
+                .await
+                .map_err(CodedAppError::from_engine)?;
+                Ok((settle.settled, settle.warning))
+            }
+            BatchStep::Select(opts) => {
+                if opts.target.starts_with('@') && entry.ref_map.is_empty() {
+                    self.refresh_refs_for_entry(entry, false).await?;
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let (_, _, bnid, css) = self
+                    .resolve_action_target(entry, &opts.target, false, timeout)
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .select_option(bnid, css.as_deref(), &opts.value)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok((true, None))
+            }
+            BatchStep::Check(opts) => {
+                if opts.target.starts_with('@') && entry.ref_map.is_empty() {
+                    self.refresh_refs_for_entry(entry, false).await?;
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let (x, y, bnid, css) = self
+                    .resolve_action_target(entry, &opts.target, false, timeout)
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .set_checked(x, y, bnid, css.as_deref(), opts.checked)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok((true, None))
+            }
+            BatchStep::Hover(opts) => {
+                if opts.target.starts_with('@') && entry.ref_map.is_empty() {
+                    self.refresh_refs_for_entry(entry, false).await?;
+                }
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let (x, y, _, _) = self
+                    .resolve_action_target(entry, &opts.target, false, timeout)
+                    .await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_move(x, y)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok((true, None))
+            }
+            BatchStep::Scroll(opts) => {
+                if let Some(ref target) = opts.to_target {
+                    let (_, _, _, _) = self
+                        .resolve_action_target(entry, target, true, default_timeout)
+                        .await?;
+                } else {
+                    let (dx, dy) = match opts.direction {
+                        ScrollDirection::Down => (0, opts.pixels),
+                        ScrollDirection::Up => (0, -opts.pixels),
+                        ScrollDirection::Right => (opts.pixels, 0),
+                        ScrollDirection::Left => (-opts.pixels, 0),
+                    };
+                    let live = entry.live.as_ref().unwrap();
+                    let _ = live
+                        .page
+                        .eval_json(&format!("window.scrollBy({dx}, {dy})"), false)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                Ok((true, None))
+            }
+            BatchStep::Wait(opts) => {
+                let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                self.run_wait_step(
+                    entry,
+                    opts.text.as_deref(),
+                    opts.url.as_deref(),
+                    opts.selector.as_deref(),
+                    opts.ms,
+                    timeout,
+                )
+                .await?;
+                Ok((true, None))
+            }
+            BatchStep::AuthUse { name } => {
+                let prof = load_profile(&self.paths.profiles_dir, name)
+                    .map_err(CodedAppError::from_engine)?;
+                let live = entry.live.as_ref().unwrap();
+                inject_profile_into_context(live.context.as_ref(), &prof).await?;
+                entry.auth_profile = Some(name.clone());
+                Ok((true, None))
+            }
+            BatchStep::Eval(opts) => {
+                let live = entry.live.as_ref().unwrap();
+                let _ = live
+                    .page
+                    .eval_json(&opts.expression, true)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok((true, None))
+            }
+        }
+    }
+
+    pub async fn save_auth_profile(
+        &self,
+        entry: &mut SessionEntry,
+        name: &str,
+    ) -> Result<playright_protocol::AuthProfileSummary, CodedAppError> {
+        let Some(ref live) = entry.live else {
+            return Err(CodedAppError::simple(
+                ErrorCode::SessionNotFound,
+                "cannot capture auth profile from a cold session without page state; open a page first",
+                false,
+            ));
+        };
+        let cookies = live
+            .context
+            .get_cookies()
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let (origin_storage, _, _, _) = live
+            .page
+            .capture_page_state()
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let summary = save_profile(
+            &self.paths.profiles_dir,
+            name,
+            entry.url.clone(),
+            cookies,
+            origin_storage,
+        )
+        .map_err(CodedAppError::from_engine)?;
+        Ok(summary)
+    }
+
+    pub async fn daemon_status(&self) -> DaemonStatus {
+        let engine_opt = { self.engine.read().await.clone() };
+        let health = if let Some(eng) = engine_opt {
+            eng.health_check().await.ok()
+        } else {
+            None
+        };
+
+        let mut hot_tabs = 0;
+        let mut frozen_tabs = 0;
+        let mut cold_tabs = 0;
+        let arcs: Vec<Arc<Mutex<SessionEntry>>> =
+            { self.sessions.lock().await.values().cloned().collect() };
+        for arc in arcs {
+            let s = arc.lock().await;
+            match s.state {
+                TabLifecycleState::Hot => hot_tabs += 1,
+                TabLifecycleState::Frozen => frozen_tabs += 1,
+                TabLifecycleState::Cold => cold_tabs += 1,
+                TabLifecycleState::Prewarmed => {}
+            }
+        }
+
+        let daemon_rss = single_process_rss_bytes(std::process::id());
+        let chromium_pid = health.as_ref().and_then(|h| h.pid);
+        let chromium_rss = health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
+        let prewarmed = health.as_ref().map(|h| h.prewarmed_count).unwrap_or(0);
+
+        DaemonStatus {
+            daemon_pid: std::process::id(),
+            uptime_secs: self.start_time.elapsed().as_secs(),
+            daemon_rss_bytes: daemon_rss,
+            chromium_pid,
+            chromium_tree_rss_bytes: chromium_rss,
+            total_rss_bytes: daemon_rss + chromium_rss,
+            hot_tabs,
+            frozen_tabs,
+            cold_tabs,
+            prewarmed_contexts: prewarmed,
+            max_hot_tabs: self.effective_max_hot_tabs(),
+        }
+    }
+
+    pub async fn list_sessions(&self) -> Vec<SessionSummary> {
+        let arcs: Vec<Arc<Mutex<SessionEntry>>> =
+            { self.sessions.lock().await.values().cloned().collect() };
+        let mut out = Vec::with_capacity(arcs.len());
+        for arc in arcs {
+            let s = arc.lock().await;
+            out.push(SessionSummary {
+                session_id: s.session_id.clone(),
+                engine: s.engine_kind,
+                state: s.state,
+                pinned: s.pinned,
+                url: s.url.clone(),
+                title: s.title.clone(),
+                idle_secs: s.last_used.elapsed().as_secs(),
+                auth_profile: s.auth_profile.clone(),
+            });
+        }
+        out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        out
+    }
+
+    pub async fn close_session(&self, target_id: &str) -> bool {
+        let removed = self.sessions.lock().await.remove(target_id);
+        if let Some(arc) = removed {
+            let mut entry = arc.lock().await;
+            if let Some(live) = entry.live.take() {
+                live._event_task.abort();
+                let _ = live.context.dispose().await;
+            }
+            let _ = std::fs::remove_file(&entry.hibernated_file);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn close_all_sessions(&self) -> usize {
+        let drained: Vec<Arc<Mutex<SessionEntry>>> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        let count = drained.len();
+        for arc in drained {
+            let mut entry = arc.lock().await;
+            if let Some(live) = entry.live.take() {
+                live._event_task.abort();
+                let _ = live.context.dispose().await;
+            }
+            let _ = std::fs::remove_file(&entry.hibernated_file);
+        }
+        count
+    }
+
+    pub async fn navigate_history(
+        &self,
+        entry: &mut SessionEntry,
+        direction: HistoryDirection,
+        timeout_ms: u64,
+        strict_settle: bool,
+    ) -> Result<(bool, Option<String>), CodedAppError> {
+        let live = entry.live.as_ref().unwrap();
+        match direction {
+            HistoryDirection::Back => live
+                .page
+                .go_back(timeout_ms)
+                .await
+                .map_err(CodedAppError::from_engine)?,
+            HistoryDirection::Forward => live
+                .page
+                .go_forward(timeout_ms)
+                .await
+                .map_err(CodedAppError::from_engine)?,
+            HistoryDirection::Reload => live
+                .page
+                .reload(timeout_ms)
+                .await
+                .map_err(CodedAppError::from_engine)?,
+        }
+        let settle = wait_for_smart_settle(
+            live.page.as_ref(),
+            &self.config.settle.ignore_url_patterns,
+            self.config.settle.quiet_window_ms,
+            timeout_ms,
+            strict_settle,
+        )
+        .await
+        .map_err(CodedAppError::from_engine)?;
+        Ok((settle.settled, settle.warning))
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.close_all_sessions().await;
+        if let Some(eng) = self.engine.write().await.take() {
+            let _ = eng.shutdown().await;
+        }
+        let _ = std::fs::remove_file(&self.paths.socket_path);
+        let _ = std::fs::remove_file(&self.paths.pid_path);
+        self.shutdown_notify.notify_waiters();
+    }
+}
+
+pub async fn sweeper_loop(state: Arc<DaemonState>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = state.shutdown_notify.notified() => break,
+        }
+
+        let arcs: Vec<Arc<Mutex<SessionEntry>>> =
+            { state.sessions.lock().await.values().cloned().collect() };
+
+        if arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
+            let idle = state.last_activity.lock().await.elapsed().as_secs();
+            if idle >= state.config.daemon.idle_timeout_secs {
+                info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");
+                state.shutdown().await;
+                break;
+            }
+        }
+
+        let freeze_after = state.config.memory.freeze_after_secs;
+        let hibernate_after = state.config.memory.hibernate_after_secs;
+
+        for arc in arcs {
+            let Ok(mut entry) = arc.try_lock() else {
+                continue;
+            };
+            let idle_secs = entry.last_used.elapsed().as_secs();
+
+            if !entry.pinned
+                && hibernate_after > 0
+                && idle_secs >= hibernate_after
+                && matches!(
+                    entry.state,
+                    TabLifecycleState::Hot | TabLifecycleState::Frozen
+                )
+            {
+                debug!("Idle timeout hibernating session '{}' to COLD", entry.session_id);
+                state.dehydrate_entry(&mut entry).await;
+                continue;
+            }
+
+            if !entry.pinned
+                && freeze_after > 0
+                && idle_secs >= freeze_after
+                && entry.state == TabLifecycleState::Hot
+            {
+                if let Some(ref live) = entry.live {
+                    let _ = live.page.set_lifecycle_state(LifecycleState::Frozen).await;
+                    entry.state = TabLifecycleState::Frozen;
+                    debug!("Froze idle session '{}'", entry.session_id);
+                }
+            }
+        }
+
+        prune_frame_cache(&state.paths.frames_dir, state.config.daemon.frame_cache_max_mb);
+    }
+}
+
+fn prune_frame_cache(frames_dir: &Path, max_mb: usize) {
+    if max_mb == 0 {
+        return;
+    }
+    let max_bytes = (max_mb as u64) * 1024 * 1024;
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    if let Ok(sessions) = std::fs::read_dir(frames_dir) {
+        for s_entry in sessions.flatten() {
+            if let Ok(frames) = std::fs::read_dir(s_entry.path()) {
+                for f in frames.flatten() {
+                    if let Ok(meta) = f.metadata() {
+                        if meta.is_file() {
+                            let len = meta.len();
+                            total_bytes += len;
+                            let modified = meta
+                                .modified()
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                            files.push((modified, len, f.path()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(m, _, _)| *m);
+    for (_, len, path) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+async fn inject_profile_into_context(
+    ctx: &dyn EngineContext,
+    prof: &AuthProfile,
+) -> Result<(), CodedAppError> {
+    if !prof.cookies.is_empty() {
+        ctx.set_cookies(prof.cookies.clone())
+            .await
+            .map_err(CodedAppError::from_engine)?;
+    }
+    if !prof.origin_storage.is_empty() {
+        let init_js = build_hibernation_init_script(&prof.origin_storage);
+        ctx.add_init_script(&init_js)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        // Also populate immediately if context is already on matching origin
+        if let Ok(page) = ctx.primary_page().await {
+            let _ = page.eval_json(&init_js, false).await;
+        }
+    }
+    Ok(())
+}
+
+struct ParsedTarget {
+    backend_node_id: Option<i64>,
+    fallback_css: Option<String>,
+    role_name: Option<(String, String)>,
+    text_query: Option<String>,
+}
+
+fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedTarget, CodedAppError> {
+    if let Some(stripped) = target.strip_prefix('@') {
+        let ref_id = stripped.parse::<u32>().map_err(|_| {
+            CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("invalid ref syntax '{target}', expected @<number>"),
+                false,
+            )
+        })?;
+        let Some(rt) = entry.ref_map.get(&ref_id) else {
+            return Err(CodedAppError {
+                code: ErrorCode::StaleRef,
+                message: format!("unknown ref '{target}' (run `playright snap` to refresh refs)"),
+                failed_step_index: None,
+                near_matches: {
+                    let m = compute_near_matches(&entry.last_elements, target);
+                    if m.is_empty() { None } else { Some(m) }
+                },
+                snapshot_path: entry.last_frame_path.clone(),
+                retryable: true,
+            });
+        };
+        let role_name = if !rt.name.is_empty() {
+            Some((rt.role.clone(), rt.name.clone()))
+        } else {
+            None
+        };
+        return Ok(ParsedTarget {
+            backend_node_id: rt.backend_node_id,
+            fallback_css: Some(rt.fallback_css.clone()),
+            role_name,
+            text_query: None,
+        });
+    }
+
+    if let Some(txt) = target.strip_prefix("text=") {
+        return Ok(ParsedTarget {
+            backend_node_id: None,
+            fallback_css: None,
+            role_name: None,
+            text_query: Some(txt.to_string()),
+        });
+    }
+
+    if let Some(role_spec) = target.strip_prefix("role=") {
+        if let Some((role, name)) = role_spec.split_once(':') {
+            return Ok(ParsedTarget {
+                backend_node_id: None,
+                fallback_css: None,
+                role_name: Some((role.trim().to_string(), name.trim().to_string())),
+                text_query: None,
+            });
+        }
+    }
+
+    Ok(ParsedTarget {
+        backend_node_id: None,
+        fallback_css: Some(target.to_string()),
+        role_name: None,
+        text_query: None,
+    })
+}
+
+fn compute_near_matches(elements: &[InteractiveElementRaw], query: &str) -> Vec<ElementRefSummary> {
+    let q = query.trim_start_matches('@').to_lowercase();
+    let mut scored: Vec<(i32, usize, &InteractiveElementRaw)> = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, el)| {
+            let name_l = el.name.to_lowercase();
+            let role_l = el.role.to_lowercase();
+            let mut score = 0i32;
+            if !q.is_empty() && (name_l.contains(&q) || role_l.contains(&q)) {
+                score += 10;
+            } else if !el.name.is_empty() {
+                score += 1;
+            }
+            if score > 0 {
+                Some((score, i, el))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, idx, el)| ElementRefSummary {
+            ref_id: (idx + 1) as u32,
+            role: el.role.clone(),
+            name: el.name.clone(),
+            value: el.value.clone(),
+            placeholder: el.placeholder.clone(),
+            disabled: el.disabled,
+            checked: el.checked,
+            x: el.x,
+            y: el.y,
+            width: el.width,
+            height: el.height,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_vm_pressure_level() -> i32 {
+    use std::ffi::CString;
+    let Ok(name) = CString::new("kern.memorystatus_vm_pressure_level") else {
+        return 1;
+    };
+    let mut level: i32 = 1;
+    let mut size = std::mem::size_of::<i32>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut level as *mut i32) as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        level
+    } else {
+        1
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_vm_pressure_level() -> i32 {
+    1
+}

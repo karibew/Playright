@@ -1,0 +1,9 @@
+[package]
+name = "playright-vision"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+image = { workspace = true }
+playright-engine = { path = "../playright-engine" }
+thiserror = { workspace = true }

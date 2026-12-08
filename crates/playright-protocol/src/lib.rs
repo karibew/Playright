@@ -1,0 +1,552 @@
+pub mod batch;
+pub mod framing;
+
+use serde::{Deserialize, Serialize};
+
+pub use batch::{parse_batch_step, BatchStep};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    #[default]
+    Chromium,
+    WebKit,
+}
+
+impl std::fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Chromium => write!(f, "chromium"),
+            Self::WebKit => write!(f, "webkit"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TabLifecycleState {
+    Prewarmed,
+    Hot,
+    Frozen,
+    Cold,
+}
+
+impl std::fmt::Display for TabLifecycleState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prewarmed => write!(f, "PREWARMED"),
+            Self::Hot => write!(f, "HOT"),
+            Self::Frozen => write!(f, "FROZEN"),
+            Self::Cold => write!(f, "COLD"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    #[default]
+    Down,
+    Up,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryDirection {
+    Back,
+    Forward,
+    Reload,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportConfig {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_scale_factor")]
+    pub device_scale_factor: f64,
+}
+
+fn default_scale_factor() -> f64 {
+    1.0
+}
+
+impl Default for ViewportConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 800,
+            device_scale_factor: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub protocol_version: u16,
+    pub request_id: u64,
+    pub session_id: String,
+    #[serde(default)]
+    pub client_pid: Option<u32>,
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseStatus {
+    Ok,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub protocol_version: u16,
+    pub request_id: u64,
+    pub session_id: String,
+    pub status: ResponseStatus,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<ResponsePayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_delta: Option<TelemetryDelta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidRequest,
+    ProtocolVersionMismatch,
+    SessionNotFound,
+    SessionBusy,
+    EngineUnavailable,
+    EngineDisconnected,
+    NavigationFailed,
+    NavigationTimeout,
+    SettleTimeout,
+    ElementNotFound,
+    ElementNotVisible,
+    ElementDisabled,
+    ElementObscured,
+    ElementNotStable,
+    StaleRef,
+    StrictModeViolation,
+    AssertionFailed,
+    VisualDiffFailed,
+    ProfileNotFound,
+    HibernationRestoreFailed,
+    ScriptEvaluationError,
+    BatchStepFailed,
+    UnsupportedByEngine,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_step_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_matches: Option<Vec<ElementRefSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "args", rename_all = "snake_case")]
+pub enum Command {
+    Ping,
+    Status,
+    Shutdown,
+    Open(OpenOpts),
+    Snap(SnapOpts),
+    Click(ClickOpts),
+    Fill(FillOpts),
+    Type(TypeOpts),
+    Press(PressOpts),
+    Select(SelectOpts),
+    Check(CheckOpts),
+    Hover(HoverOpts),
+    Scroll(ScrollOpts),
+    Upload(UploadOpts),
+    Wait(WaitOpts),
+    Eval(EvalOpts),
+    NavigateHistory {
+        direction: HistoryDirection,
+        snap: bool,
+        strict_settle: bool,
+        timeout_ms: Option<u64>,
+    },
+    BatchDo {
+        steps: Vec<BatchStep>,
+        snap: bool,
+        strict_settle: bool,
+        timeout_ms: Option<u64>,
+    },
+    AuthSave {
+        name: String,
+    },
+    AuthUse {
+        name: String,
+    },
+    AuthList,
+    AuthRemove {
+        name: String,
+    },
+    GetConsole {
+        errors_only: bool,
+        clear: bool,
+        limit: usize,
+    },
+    GetNetwork {
+        errors_only: bool,
+        clear: bool,
+        limit: usize,
+    },
+    ListSessions,
+    CloseSession {
+        target_session: Option<String>,
+        all: bool,
+    },
+    SetPinned {
+        pinned: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenOpts {
+    pub url: String,
+    #[serde(default)]
+    pub as_profile: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<ViewportConfig>,
+    #[serde(default = "default_true")]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SnapOpts {
+    #[serde(default)]
+    pub full_page: bool,
+    #[serde(default)]
+    pub raw_only: bool,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub out_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClickOpts {
+    pub target: String,
+    #[serde(default)]
+    pub button: MouseButton,
+    #[serde(default = "default_click_count")]
+    pub click_count: u8,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_click_count() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FillOpts {
+    pub target: String,
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub clear: bool,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TypeOpts {
+    pub target: String,
+    pub text: String,
+    #[serde(default)]
+    pub delay_ms: u64,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PressOpts {
+    pub key: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectOpts {
+    pub target: String,
+    pub value: String,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckOpts {
+    pub target: String,
+    #[serde(default = "default_true")]
+    pub checked: bool,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HoverOpts {
+    pub target: String,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub strict_settle: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScrollOpts {
+    #[serde(default)]
+    pub direction: ScrollDirection,
+    #[serde(default = "default_scroll_px")]
+    pub pixels: i32,
+    #[serde(default)]
+    pub to_target: Option<String>,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_scroll_px() -> i32 {
+    480
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UploadOpts {
+    pub target: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub snap: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaitOpts {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EvalOpts {
+    pub expression: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum ResponsePayload {
+    Pong,
+    Status(DaemonStatus),
+    Capsule(ContextCapsule),
+    EvalResult(serde_json::Value),
+    AuthList(Vec<AuthProfileSummary>),
+    TelemetryList(Vec<TelemetryEvent>),
+    Sessions(Vec<SessionSummary>),
+    Ack { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextCapsule {
+    pub session_id: String,
+    pub engine: EngineKind,
+    pub state: TabLifecycleState,
+    pub elapsed_ms: u64,
+    pub rehydrated: bool,
+    pub dirty_live_state_warning: bool,
+    pub settled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settle_warning: Option<String>,
+    pub url: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_bytes: Option<u64>,
+    pub refs: Vec<ElementRefSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_steps_completed: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElementRefSummary {
+    pub ref_id: u32,
+    pub role: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    pub disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetryDelta {
+    pub events: Vec<TelemetryEvent>,
+    pub total_dropped: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: TelemetryEventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TelemetryEventKind {
+    ConsoleError {
+        message: String,
+    },
+    ConsoleWarn {
+        message: String,
+    },
+    ConsoleInfo {
+        level: String,
+        message: String,
+    },
+    UncaughtError {
+        message: String,
+    },
+    HttpFailure {
+        method: String,
+        url: String,
+        status: u16,
+        body_preview: Option<String>,
+    },
+    HttpRequest {
+        method: String,
+        url: String,
+        status: u16,
+    },
+    RequestFailed {
+        method: String,
+        url: String,
+        error_text: String,
+    },
+    FrameworkErrorOverlay {
+        framework: String,
+        message: String,
+    },
+    Dialog {
+        dialog_type: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProfileSummary {
+    pub name: String,
+    pub origin_hint: String,
+    pub created_at_unix_ms: u64,
+    pub cookie_count: usize,
+    pub origin_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub engine: EngineKind,
+    pub state: TabLifecycleState,
+    pub pinned: bool,
+    pub url: String,
+    pub title: String,
+    pub idle_secs: u64,
+    pub auth_profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub daemon_pid: u32,
+    pub uptime_secs: u64,
+    pub daemon_rss_bytes: u64,
+    pub chromium_pid: Option<u32>,
+    pub chromium_tree_rss_bytes: u64,
+    pub total_rss_bytes: u64,
+    pub hot_tabs: usize,
+    pub frozen_tabs: usize,
+    pub cold_tabs: usize,
+    pub prewarmed_contexts: usize,
+    pub max_hot_tabs: usize,
+}
