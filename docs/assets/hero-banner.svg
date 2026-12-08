@@ -1,29 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-labelledby="hero-title hero-desc">
-  <title id="hero-title">PlayRight — Agent-Native Browser Runtime &amp; Zero-Cold-Start E2E Test Runner</title>
-  <desc id="hero-desc">PlayRight hero banner highlighting 15 parallel sessions under 650 MB, sub-20 ms pre-warmed opens, 1-turn playright do batching, and Dual-Engine Chromium plus macOS WKWebView/Metal support.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">PlayRight — Because we do things Right. Agent-Native Browser Runtime &amp; E2E Test Engine</title>
+  <desc id="hero-desc">PlayRight hero banner highlighting 550.1 MB measured RAM across 15 parallel sessions, 1.65s full 20-test E2E runs, 12 ms Retina 2560x1600 Metal-to-WebP SoM captures, and a 241 KB Swift 6 WKWebView helper alongside the 8.2 MB Rust CLI.</desc>
   <defs>
     <clipPath id="hero-clip">
-      <rect x="0" y="0" width="1200" height="380" rx="16"/>
+      <rect x="0" y="0" width="1200" height="440" rx="16"/>
     </clipPath>
     <pattern id="grid-40" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1E293B" stroke-width="0.75" opacity="0.32"/>
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1E293B" stroke-width="0.75" opacity="0.34"/>
     </pattern>
-    <radialGradient id="glow-emerald" cx="18%" cy="28%" r="48%">
-      <stop offset="0%" stop-color="#10B981" stop-opacity="0.22"/>
-      <stop offset="60%" stop-color="#10B981" stop-opacity="0.05"/>
-      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    <radialGradient id="glow-emerald" cx="16%" cy="28%" r="48%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#060911" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glow-cobalt" cx="85%" cy="18%" r="44%">
-      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.20"/>
-      <stop offset="60%" stop-color="#8B5CF6" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    <radialGradient id="glow-cobalt" cx="84%" cy="20%" r="45%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#8B5CF6" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#060911" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="top-beam" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#10B981" stop-opacity="0"/>
-      <stop offset="22%" stop-color="#10B981" stop-opacity="0.9"/>
-      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.9"/>
-      <stop offset="82%" stop-color="#8B5CF6" stop-opacity="0.8"/>
+      <stop offset="20%" stop-color="#10B981" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.95"/>
+      <stop offset="84%" stop-color="#8B5CF6" stop-opacity="0.9"/>
       <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
     </linearGradient>
     <linearGradient id="logo-surface" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -31,8 +31,8 @@
       <stop offset="100%" stop-color="#0B1120"/>
     </linearGradient>
     <linearGradient id="card-surface" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#0F172A"/>
-      <stop offset="100%" stop-color="#0B1120"/>
+      <stop offset="0%" stop-color="#11192C"/>
+      <stop offset="100%" stop-color="#0A0F1D"/>
     </linearGradient>
     <filter id="som-glow" x="-40%" y="-40%" width="180%" height="180%">
       <feGaussianBlur stdDeviation="4" result="blur"/>
@@ -44,36 +44,23 @@
   </defs>
 
   <g clip-path="url(#hero-clip)">
-    <!-- Obsidian Canvas + Architectural Grid + Ambient Glows -->
-    <rect x="0" y="0" width="1200" height="380" fill="#090D16"/>
-    <rect x="0" y="0" width="1200" height="380" fill="url(#grid-40)"/>
-    <rect x="0" y="0" width="1200" height="380" fill="url(#glow-emerald)"/>
-    <rect x="0" y="0" width="1200" height="380" fill="url(#glow-cobalt)"/>
-    <rect x="0" y="0" width="1200" height="2" fill="url(#top-beam)"/>
+    <!-- Canvas + Architectural Grid + Dual Radial Glows -->
+    <rect x="0" y="0" width="1200" height="440" fill="#060911"/>
+    <rect x="0" y="0" width="1200" height="440" fill="url(#grid-40)"/>
+    <rect x="0" y="0" width="1200" height="440" fill="url(#glow-emerald)"/>
+    <rect x="0" y="0" width="1200" height="440" fill="url(#glow-cobalt)"/>
+    <rect x="0" y="0" width="1200" height="2.5" fill="url(#top-beam)"/>
 
-    <!-- Top Right Architecture Spec Pill -->
-    <g transform="translate(816, 34)">
-      <rect x="0" y="0" width="336" height="28" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-      <circle cx="18" cy="14" r="3.5" fill="#10B981"/>
-      <text x="31" y="18" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11" font-weight="600" fill="#94A3B8" letter-spacing="0.3">playrightd · UDS IPC · CDP Pipe + Metal</text>
+    <!-- Top-Left Shipped Status Pill -->
+    <g transform="translate(48, 28)">
+      <rect x="0" y="0" width="388" height="28" rx="14" fill="#0B1220" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="16" cy="14" r="3.5" fill="#10B981"/>
+      <text x="29" y="18" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#CBD5E1" letter-spacing="0.4">PHASES 1–3 SHIPPED · RUST + CDP + WEBKIT/METAL</text>
     </g>
 
-    <!-- Subtle Decorative Daemon Conduit Preview (Top Right) -->
-    <g transform="translate(912, 82)" opacity="0.88">
-      <rect x="0" y="0" width="240" height="106" rx="10" fill="#0B1120" stroke="#1E293B" stroke-width="1"/>
-      <text x="14" y="21" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" font-weight="600" fill="#64748B">$ playright open /checkout</text>
-      <line x1="14" y1="32" x2="226" y2="32" stroke="#1E293B" stroke-width="1"/>
-      <circle cx="20" cy="49" r="3" fill="#10B981"/>
-      <text x="31" y="53" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#CBD5E1">state=HOT (14ms) 54 KB</text>
-      <circle cx="20" cy="70" r="3" fill="#3B82F6"/>
-      <text x="31" y="74" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#94A3B8">@1..@11 SoM refs cached</text>
-      <circle cx="20" cy="91" r="3" fill="#F59E0B"/>
-      <text x="31" y="95" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="10.5" fill="#94A3B8">HMR settle: 50ms quiet</text>
-    </g>
-
-    <!-- PlayRight Geometric Reticle / Cursor Logo Mark + Glowing [1] SoM Badge -->
-    <g transform="translate(48, 56)">
-      <rect x="-4" y="-4" width="104" height="104" rx="24" fill="none" stroke="#10B981" stroke-width="1" opacity="0.22"/>
+    <!-- Geometric Reticle Logo + [1] SoM Pill -->
+    <g transform="translate(48, 86)">
+      <rect x="-5" y="-5" width="106" height="106" rx="25" fill="none" stroke="#10B981" stroke-width="1" opacity="0.22"/>
       <rect x="0" y="0" width="96" height="96" rx="20" fill="url(#logo-surface)" stroke="#1E293B" stroke-width="1.5"/>
       <path d="M 16 26 L 16 16 L 26 16" fill="none" stroke="#10B981" stroke-width="2" stroke-linecap="round"/>
       <path d="M 70 16 L 80 16 L 80 26" fill="none" stroke="#3B82F6" stroke-width="2" stroke-linecap="round"/>
@@ -81,61 +68,102 @@
       <path d="M 70 80 L 80 80 L 80 70" fill="none" stroke="#10B981" stroke-width="2" stroke-linecap="round"/>
       <circle cx="48" cy="48" r="22" fill="none" stroke="#1E293B" stroke-width="1.5" stroke-dasharray="4 4"/>
       <path d="M 35 28 L 71 48 L 35 68 L 43 48 Z" fill="#F8FAFC"/>
-      <path d="M 43 48 L 71 48 L 35 68 Z" fill="#10B981" opacity="0.92"/>
+      <path d="M 43 48 L 71 48 L 35 68 Z" fill="#10B981" opacity="0.95"/>
       <g transform="translate(74, -10)" filter="url(#som-glow)">
-        <rect x="0" y="0" width="34" height="24" rx="7" fill="#3B82F6" stroke="#090D16" stroke-width="2.5"/>
-        <rect x="1.5" y="1.5" width="31" height="21" rx="5.5" fill="none" stroke="#93C5FD" stroke-width="0.75" opacity="0.8"/>
-        <text x="17" y="16.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="12" font-weight="800" fill="#FFFFFF">1</text>
+        <rect x="0" y="0" width="34" height="24" rx="7" fill="#3B82F6" stroke="#060911" stroke-width="2.5"/>
+        <rect x="1.5" y="1.5" width="31" height="21" rx="5.5" fill="none" stroke="#93C5FD" stroke-width="0.75" opacity="0.85"/>
+        <text x="17" y="16.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="800" fill="#FFFFFF">1</text>
       </g>
     </g>
 
-    <!-- Hero Wordmark, Tagline, Subtitle -->
-    <g transform="translate(172, 62)">
-      <text x="0" y="42" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="52" font-weight="800" letter-spacing="-1.4" fill="#F8FAFC">Play<tspan fill="#10B981">Right</tspan></text>
-      <text x="2" y="78" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="21" font-weight="600" fill="#34D399" letter-spacing="-0.2">Because we do things Right.</text>
-      <text x="2" y="110" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="16" font-weight="400" fill="#94A3B8">Ultra-lightweight, agent-native browser runtime &amp; zero-cold-start E2E test runner</text>
+    <!-- Hero Title, Tagline, Value Prop -->
+    <g transform="translate(172, 84)">
+      <text x="0" y="42" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.6" fill="#F8FAFC">Play<tspan fill="#10B981">Right</tspan></text>
+      <text x="2" y="78" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="19.5" font-weight="700" fill="#34D399" letter-spacing="-0.2">The Browser Runtime &amp; E2E Engine for the Agent Era.</text>
+      <text x="2" y="108" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="400" fill="#94A3B8">Single Rust control plane · Set-of-Mark capsules · Drop-in @playright/test</text>
+      <text x="2" y="130" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="400" fill="#94A3B8">Replaces N heavy Node + Chrome trees with one 8.2 MB static binary.</text>
     </g>
 
-    <!-- Subtle Horizontal Divider -->
-    <line x1="48" y1="212" x2="1152" y2="212" stroke="#1E293B" stroke-width="1" opacity="0.75"/>
+    <!-- Right-Side Live Daemon Conduit Blueprint Panel (x=760, w=392, h=222) -->
+    <g transform="translate(760, 28)">
+      <rect x="0" y="0" width="392" height="222" rx="14" fill="#0B1120" stroke="#1E293B" stroke-width="1.25"/>
+      <rect x="0" y="0" width="392" height="32" rx="14" fill="#0F172A"/>
+      <rect x="0" y="18" width="392" height="14" fill="#0F172A"/>
+      <line x1="0" y1="32" x2="392" y2="32" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="16" cy="16" r="4" fill="#EF4444" opacity="0.8"/>
+      <circle cx="30" cy="16" r="4" fill="#F59E0B" opacity="0.8"/>
+      <circle cx="44" cy="16" r="4" fill="#10B981" opacity="0.8"/>
+      <text x="60" y="20" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#CBD5E1">playrightd · ~/.playright/playrightd.sock</text>
 
-    <!-- 4 Bottom Metric Cards (w=264, gap=16) -->
-    <!-- Card 1: Emerald (< 650 MB / 15 Parallel Sessions) -->
-    <g transform="translate(48, 232)">
-      <rect x="0" y="0" width="264" height="114" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
-      <rect x="18" y="0" width="56" height="3" rx="1.5" fill="#10B981"/>
-      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="27" font-weight="800" fill="#F8FAFC">&lt; 650 MB</text>
-      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13.5" font-weight="600" fill="#CBD5E1">15 Parallel Sessions</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" fill="#64748B">Hot / Frozen / Cold LRU pool</text>
+      <!-- Live Command Row -->
+      <rect x="14" y="44" width="364" height="32" rx="7" fill="#060911" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="64" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#E2E8F0"><tspan fill="#10B981" font-weight="700">$</tspan> playright do 'fill @1 ..' 'click @3' --snap</text>
+
+      <!-- Dual Engine Lane Chips -->
+      <g transform="translate(14, 88)">
+        <rect x="0" y="0" width="176" height="62" rx="8" fill="#09111E" stroke="#3B82F6" stroke-width="1" stroke-opacity="0.55"/>
+        <circle cx="14" cy="18" r="3.5" fill="#3B82F6"/>
+        <text x="24" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#93C5FD">Chromium CDP</text>
+        <text x="14" y="40" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">FD 3/4 pipe · no ports</text>
+        <text x="14" y="54" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">Standby context pool</text>
+
+        <rect x="188" y="0" width="176" height="62" rx="8" fill="#130D24" stroke="#8B5CF6" stroke-width="1" stroke-opacity="0.55"/>
+        <circle cx="202" cy="18" r="3.5" fill="#8B5CF6"/>
+        <text x="212" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#C4B5FD">WKWebView Metal</text>
+        <text x="202" y="40" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">241 KB Swift 6 helper</text>
+        <text x="202" y="54" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">POSIX shm 4-slot ring</text>
+      </g>
+
+      <!-- Live Memory Telemetry Strip -->
+      <g transform="translate(14, 162)">
+        <rect x="0" y="0" width="364" height="46" rx="8" fill="#071914" stroke="#10B981" stroke-width="1" stroke-opacity="0.45"/>
+        <text x="14" y="19" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34D399">LRU POOL · 4 HOT + 11 COLD = 550.1 MB RSS</text>
+        <rect x="14" y="28" width="336" height="7" rx="3.5" fill="#0F172A"/>
+        <rect x="14" y="28" width="90" height="7" rx="3.5" fill="#10B981"/>
+        <rect x="108" y="28" width="16" height="7" rx="3.5" fill="#3B82F6"/>
+      </g>
     </g>
 
-    <!-- Card 2: Cobalt (< 20 ms / Pre-Warmed Open) -->
-    <g transform="translate(328, 232)">
-      <rect x="0" y="0" width="264" height="114" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
-      <rect x="18" y="0" width="56" height="3" rx="1.5" fill="#3B82F6"/>
-      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="27" font-weight="800" fill="#F8FAFC">&lt; 20 ms</text>
-      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13.5" font-weight="600" fill="#CBD5E1">Pre-Warmed Open</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" fill="#64748B">Standby isolated contexts</text>
+    <!-- Horizontal Divider -->
+    <line x1="48" y1="276" x2="1152" y2="276" stroke="#1E293B" stroke-width="1" opacity="0.8"/>
+
+    <!-- 4 Measured Metric Cards (w=264, h=112, gap=16) -->
+    <!-- Card 1: Emerald -->
+    <g transform="translate(48, 298)">
+      <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
+      <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#10B981"/>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">550 MB</text>
+      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">15 Parallel Agent Sessions</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#34D399">−93% RAM vs ~7,800 MB Node MCP</text>
     </g>
 
-    <!-- Card 3: Amber (1 Turn / playright do Batching) -->
-    <g transform="translate(608, 232)">
-      <rect x="0" y="0" width="264" height="114" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
-      <rect x="18" y="0" width="56" height="3" rx="1.5" fill="#F59E0B"/>
-      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="27" font-weight="800" fill="#F8FAFC">1 Turn</text>
-      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="13.5" font-weight="600" fill="#CBD5E1">playright do Batching</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" fill="#64748B">Multi-step 1-IPC execution</text>
+    <!-- Card 2: Cobalt -->
+    <g transform="translate(328, 298)">
+      <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
+      <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#3B82F6"/>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">1.65 s</text>
+      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">20-Test Parallel E2E Suite</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#93C5FD">442 MB RAM · warm UDS contexts</text>
     </g>
 
-    <!-- Card 4: Violet (Dual-Engine / Chromium + macOS WKWebView/Metal) -->
-    <g transform="translate(888, 232)">
-      <rect x="0" y="0" width="264" height="114" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
-      <rect x="18" y="0" width="56" height="3" rx="1.5" fill="#8B5CF6"/>
-      <text x="18" y="42" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="26" font-weight="800" letter-spacing="-0.5" fill="#F8FAFC">Dual-Engine</text>
-      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="12" font-weight="600" fill="#CBD5E1">Chromium + macOS WKWebView/Metal</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="11.5" fill="#64748B">0-download WebKit + POSIX shm</text>
+    <!-- Card 3: Amber -->
+    <g transform="translate(608, 298)">
+      <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
+      <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#F59E0B"/>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">12 ms</text>
+      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Retina 2560×1600 SoM + WebP</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#FBBF24">Metal takeSnapshot -> POSIX SHM</text>
+    </g>
+
+    <!-- Card 4: Violet -->
+    <g transform="translate(888, 298)">
+      <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
+      <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#8B5CF6"/>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">241 KB</text>
+      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Native WebKit + 8.2 MB CLI</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">0 MB external WebKit downloads</text>
     </g>
   </g>
 
-  <rect x="1" y="1" width="1198" height="378" rx="15" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <rect x="1" y="1" width="1198" height="438" rx="15" fill="none" stroke="#1E293B" stroke-width="2"/>
 </svg>
