@@ -23,6 +23,14 @@ pub enum BatchStep {
 }
 
 pub fn parse_batch_step(input: &str) -> Result<BatchStep, String> {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("eval")
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        return parse_eval_raw(rest);
+    }
+
     let tokens = split_batch_tokens(input)?;
     if tokens.is_empty() {
         return Err("empty batch step".to_string());
@@ -45,7 +53,6 @@ pub fn parse_batch_step(input: &str) -> Result<BatchStep, String> {
         "scroll" => parse_scroll(args),
         "wait" => parse_wait(args),
         "auth" => parse_auth(args),
-        "eval" => parse_eval(args),
         other => Err(format!("unsupported batch step verb: '{other}'")),
     }
 }
@@ -135,11 +142,23 @@ fn parse_click(args: &[String], dbl_default: bool) -> Result<BatchStep, String> 
 fn parse_fill(args: &[String]) -> Result<BatchStep, String> {
     let mut positionals = Vec::new();
     let mut clear = true;
+    let mut after_double_dash = false;
     for arg in args {
+        if after_double_dash {
+            positionals.push(arg.clone());
+            continue;
+        }
         match arg.as_str() {
+            "--" => after_double_dash = true,
             "--no-clear" | "--clear=false" => clear = false,
             "--clear" | "--clear=true" => clear = true,
-            flag if flag.starts_with("--") => return Err(format!("unknown flag for fill: {flag}")),
+            flag if flag.starts_with("--") => {
+                if positionals.len() == 1 {
+                    positionals.push(flag.to_string());
+                } else {
+                    return Err(format!("unknown flag for fill: {flag}"));
+                }
+            }
             val => positionals.push(val.to_string()),
         }
     }
@@ -159,15 +178,28 @@ fn parse_fill(args: &[String]) -> Result<BatchStep, String> {
 fn parse_type(args: &[String]) -> Result<BatchStep, String> {
     let mut positionals = Vec::new();
     let mut delay_ms = 0u64;
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
+        if after_double_dash {
+            positionals.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => after_double_dash = true,
             "--delay" => {
                 i += 1;
                 let v = args.get(i).ok_or("--delay requires ms")?;
                 delay_ms = v.parse().map_err(|_| format!("invalid --delay '{v}'"))?;
             }
-            flag if flag.starts_with("--") => return Err(format!("unknown flag for type: {flag}")),
+            flag if flag.starts_with("--") => {
+                if positionals.len() == 1 {
+                    positionals.push(flag.to_string());
+                } else {
+                    return Err(format!("unknown flag for type: {flag}"));
+                }
+            }
             val => positionals.push(val.to_string()),
         }
         i += 1;
@@ -215,12 +247,24 @@ fn parse_press(args: &[String]) -> Result<BatchStep, String> {
 }
 
 fn parse_select(args: &[String]) -> Result<BatchStep, String> {
-    if args.len() != 2 {
+    let mut positionals = Vec::new();
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && positionals.is_empty() && arg.starts_with("--") {
+            return Err(format!("unknown flag for select: {arg}"));
+        }
+        positionals.push(arg.clone());
+    }
+    if positionals.len() != 2 {
         return Err("select requires <target> <value_or_label>".to_string());
     }
     Ok(BatchStep::Select(SelectOpts {
-        target: args[0].clone(),
-        value: args[1].clone(),
+        target: positionals.remove(0),
+        value: positionals.remove(0),
         snap: false,
         strict_settle: false,
         timeout_ms: None,
@@ -343,13 +387,45 @@ fn parse_auth(args: &[String]) -> Result<BatchStep, String> {
     }
 }
 
-fn parse_eval(args: &[String]) -> Result<BatchStep, String> {
-    if args.is_empty() {
+fn parse_eval_raw(raw_rest: &str) -> Result<BatchStep, String> {
+    let trimmed = raw_rest.trim();
+    if trimmed.is_empty() {
         return Err("eval requires <js_expression>".to_string());
     }
     Ok(BatchStep::Eval(EvalOpts {
-        expression: args.join(" "),
+        expression: unquote_outer_eval(trimmed),
     }))
+}
+
+fn unquote_outer_eval(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    if bytes.len() >= 2 && (bytes[0] == b'\'' || bytes[0] == b'"') {
+        let quote = bytes[0];
+        let mut out = String::with_capacity(expr.len() - 2);
+        let mut chars = expr[1..].char_indices();
+        while let Some((idx, c)) = chars.next() {
+            if c as u32 == quote as u32 {
+                // Only strip outer wrapper if this closing quote is the final character.
+                if 1 + idx + c.len_utf8() == expr.len() {
+                    return out;
+                }
+                return expr.to_string();
+            }
+            if c == '\\' && quote == b'"' {
+                if let Some((_, next)) = chars.next() {
+                    if matches!(next, '"' | '\\') {
+                        out.push(next);
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                    continue;
+                }
+            }
+            out.push(c);
+        }
+    }
+    expr.to_string()
 }
 
 fn split_batch_tokens(input: &str) -> Result<Vec<String>, String> {
@@ -479,6 +555,44 @@ mod tests {
                 value,
                 ..
             }) if target == "#code" && value == "SAVE20"
+        ));
+
+        let s6 = parse_batch_step(r##"eval document.querySelector("#id").textContent"##).unwrap();
+        assert!(matches!(
+            s6,
+            BatchStep::Eval(EvalOpts { expression })
+                if expression == r##"document.querySelector("#id").textContent"##
+        ));
+
+        let s7 = parse_batch_step(r##"eval 'document.querySelector("#id").textContent'"##).unwrap();
+        assert!(matches!(
+            s7,
+            BatchStep::Eval(EvalOpts { expression })
+                if expression == r##"document.querySelector("#id").textContent"##
+        ));
+
+        let s8 = parse_batch_step(r#"eval "a" + "b""#).unwrap();
+        assert!(matches!(
+            s8,
+            BatchStep::Eval(EvalOpts { expression }) if expression == r#""a" + "b""#
+        ));
+
+        let s9 = parse_batch_step("fill @1 --css-var").unwrap();
+        assert!(matches!(
+            s9,
+            BatchStep::Fill(FillOpts { target, value, .. }) if target == "@1" && value == "--css-var"
+        ));
+
+        let s10 = parse_batch_step("type @1 -- --delay").unwrap();
+        assert!(matches!(
+            s10,
+            BatchStep::Type(TypeOpts { target, text, .. }) if target == "@1" && text == "--delay"
+        ));
+
+        let s11 = parse_batch_step("select @1 -- --opt").unwrap();
+        assert!(matches!(
+            s11,
+            BatchStep::Select(SelectOpts { target, value, .. }) if target == "@1" && value == "--opt"
         ));
     }
 }

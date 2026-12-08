@@ -8,7 +8,7 @@ pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
     InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
     LocatorChain, LocatorQueryKind, LocatorStep, PageAssertionKind, RouteResolution,
-    StringMatcher,
+    SelectOptionSpec, StringMatcher,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -287,6 +287,29 @@ pub enum Command {
         disable_animations: bool,
         #[serde(default)]
         full_page: bool,
+        #[serde(default)]
+        negate: bool,
+    },
+    SetViewport {
+        width: u32,
+        height: u32,
+    },
+    MouseMove {
+        x: f64,
+        y: f64,
+    },
+    MouseClickAt {
+        x: f64,
+        y: f64,
+        #[serde(default = "default_click_count")]
+        click_count: u8,
+        #[serde(default)]
+        button: MouseButton,
+    },
+    KeyboardType {
+        text: String,
+        #[serde(default)]
+        delay_ms: u64,
     },
     SetNetworkRoutes {
         patterns: Vec<String>,
@@ -307,6 +330,9 @@ pub enum Command {
         include_assertions: bool,
     },
     DiffEngines(DiffEnginesOpts),
+    SetEngine {
+        engine: EngineKind,
+    },
 }
 
 fn default_diff_threshold() -> f64 {
@@ -704,4 +730,41 @@ pub struct DaemonStatus {
     pub cold_tabs: usize,
     pub prewarmed_contexts: usize,
     pub max_hot_tabs: usize,
+}
+
+/// Validates a session identifier against path traversal and control characters.
+pub fn validate_session_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("session_id must be 1..=64 ASCII characters".to_string());
+    }
+    if id == "." || id == ".." || id.contains("..") {
+        return Err(format!("invalid session_id '{id}': '..' is not allowed"));
+    }
+    let mut chars = id.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "invalid session_id '{id}': must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod protocol_validation_tests {
+    use super::*;
+
+    #[test]
+    fn validates_session_ids() {
+        assert!(validate_session_id("default").is_ok());
+        assert!(validate_session_id("tty-123_abc.v2").is_ok());
+        assert!(validate_session_id("").is_err());
+        assert!(validate_session_id(".hidden").is_err());
+        assert!(validate_session_id("..").is_err());
+        assert!(validate_session_id("foo/../bar").is_err());
+        assert!(validate_session_id("foo/bar").is_err());
+        assert!(validate_session_id("a..b").is_err());
+        assert!(validate_session_id(&"a".repeat(65)).is_err());
+    }
 }

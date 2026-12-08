@@ -8,6 +8,8 @@ pub enum RecordedActionKind {
     Press { locator_ts: Option<String>, key: String },
     Select { locator_ts: String, value: String },
     Check { locator_ts: String, checked: bool },
+    Upload { locator_ts: String, files: Vec<String> },
+    NavigateHistory { action: &'static str },
     WaitText { text: String },
     WaitUrl { url_glob: String },
 }
@@ -112,6 +114,13 @@ pub fn compile_exported_test(
                 let method = if *checked { "check" } else { "uncheck" };
                 out.push_str(&format!("  await {locator_ts}.{method}();\n"));
             }
+            RecordedActionKind::Upload { locator_ts, files } => {
+                let json_files = serde_json::to_string(files).unwrap_or_else(|_| "[]".to_string());
+                out.push_str(&format!("  await {locator_ts}.setInputFiles({json_files});\n"));
+            }
+            RecordedActionKind::NavigateHistory { action } => {
+                out.push_str(&format!("  await page.{action}();\n"));
+            }
             RecordedActionKind::WaitText { text } => {
                 out.push_str(&format!(
                     "  await expect(page.getByText({}).first()).toBeVisible();\n",
@@ -184,7 +193,10 @@ fn glob_to_regex_literal(glob: &str) -> String {
     let chars: Vec<char> = glob.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '*' && chars.get(i + 1) == Some(&'*') {
+        if chars[i] == '*' && chars.get(i + 1) == Some(&'*') && chars.get(i + 2) == Some(&'/') {
+            out.push_str(r"(?:.*\/)?");
+            i += 3;
+        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'*') {
             out.push_str(".*");
             i += 2;
         } else if chars[i] == '*' {
@@ -205,7 +217,7 @@ fn glob_to_regex_literal(glob: &str) -> String {
             i += 1;
         }
     }
-    format!("/{out}/")
+    format!("/^{out}$/")
 }
 
 fn escape_regex_slashes(s: &str) -> String {
@@ -220,4 +232,18 @@ fn escape_regex_slashes(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_regex_handles_double_star_slash_and_anchors() {
+        assert_eq!(glob_to_regex_literal("**/dashboard"), r"/^(?:.*\/)?dashboard$/");
+        assert_eq!(
+            glob_to_regex_literal("http://localhost:3000/**"),
+            r"/^http:\/\/localhost:3000\/.*$/"
+        );
+    }
 }

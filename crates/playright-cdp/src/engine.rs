@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +15,14 @@ use playright_engine::{
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, TelemetryEventKind,
-    ViewportConfig,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
+    TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 use tracing::warn;
 
-use crate::launcher::{process_tree_rss_bytes, ChromiumLaunchConfig};
+use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
 use crate::locator_js::{
     build_assert_locator_js, build_assert_page_js, build_bounding_boxes_js,
     build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
@@ -30,9 +30,11 @@ use crate::locator_js::{
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
     build_storage_init_script, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
-    EXTRACT_OVERLAY_JS, INIT_BOOTSTRAP_JS,
+    EXTRACT_OVERLAY_JS, INIT_BOOTSTRAP_JS, SELECT_OPTIONS_FN_JS,
 };
 use crate::transport::{CdpConnection, CdpEvent};
+
+type TelemetryMap = Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>;
 
 #[derive(Debug)]
 struct TrackedRequest {
@@ -77,7 +79,8 @@ pub struct ChromiumEngine {
     conn: Arc<CdpConnection>,
     prewarmed: Arc<Mutex<VecDeque<PrewarmedSlot>>>,
     prewarmed_target: usize,
-    page_dispatchers: Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    inflight_replenishing: Arc<AtomicUsize>,
+    page_dispatchers: TelemetryMap,
     shutting_down: Arc<AtomicBool>,
 }
 
@@ -90,7 +93,7 @@ impl ChromiumEngine {
 
         // Verify CDP handshake
         let _ver = conn.call(None, "Browser.getVersion", None).await?;
-        let page_dispatchers = Arc::new(RwLock::new(HashMap::new()));
+        let page_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
         let shutting_down = Arc::new(AtomicBool::new(false));
 
         let engine = Arc::new(Self {
@@ -98,6 +101,7 @@ impl ChromiumEngine {
             conn: conn.clone(),
             prewarmed: Arc::new(Mutex::new(VecDeque::new())),
             prewarmed_target: prewarmed_target.max(1),
+            inflight_replenishing: Arc::new(AtomicUsize::new(0)),
             page_dispatchers: page_dispatchers.clone(),
             shutting_down: shutting_down.clone(),
         });
@@ -112,79 +116,7 @@ impl ChromiumEngine {
     }
 
     async fn create_raw_slot(&self) -> Result<PrewarmedSlot, EngineError> {
-        let ctx_res = self
-            .conn
-            .call(
-                None,
-                "Target.createBrowserContext",
-                Some(json!({ "disposeOnDetach": true })),
-            )
-            .await?;
-        let browser_context_id = ctx_res["browserContextId"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing browserContextId".into()))?
-            .to_string();
-
-        let target_res = self
-            .conn
-            .call(
-                None,
-                "Target.createTarget",
-                Some(json!({
-                    "url": "about:blank",
-                    "browserContextId": browser_context_id,
-                })),
-            )
-            .await?;
-        let target_id = target_res["targetId"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
-            .to_string();
-
-        let attach_res = self
-            .conn
-            .call(
-                None,
-                "Target.attachToTarget",
-                Some(json!({
-                    "targetId": target_id,
-                    "flatten": true,
-                })),
-            )
-            .await?;
-        let cdp_session_id = attach_res["sessionId"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing sessionId".into()))?
-            .to_string();
-
-        let telemetry_state = PageTelemetryState::new();
-        let events_tx = telemetry_state.events_tx.clone();
-        let telemetry = Arc::new(Mutex::new(telemetry_state));
-        self.page_dispatchers
-            .write()
-            .await
-            .insert(cdp_session_id.clone(), telemetry.clone());
-
-        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
-            self.conn
-                .call(Some(&cdp_session_id), domain, None)
-                .await?;
-        }
-        self.conn
-            .call(
-                Some(&cdp_session_id),
-                "Page.addScriptToEvaluateOnNewDocument",
-                Some(json!({ "source": INIT_BOOTSTRAP_JS })),
-            )
-            .await?;
-
-        Ok(PrewarmedSlot {
-            browser_context_id,
-            target_id,
-            cdp_session_id,
-            telemetry,
-            events_tx,
-        })
+        create_slot_standalone(&self.conn, &self.page_dispatchers).await
     }
 
     async fn replenish_prewarmed_sync(&self) -> Result<(), EngineError> {
@@ -219,7 +151,7 @@ impl BrowserEngine for ChromiumEngine {
         let alive = self.conn.is_alive();
         let pid = Some(self.conn.pid());
         let tree_rss_bytes = if alive {
-            process_tree_rss_bytes(self.conn.pid())
+            process_tree_rss_bytes_async(self.conn.pid()).await
         } else {
             0
         };
@@ -245,23 +177,42 @@ impl BrowserEngine for ChromiumEngine {
             None => self.create_raw_slot().await?,
         };
 
-        // Trigger async replenishment
+        // Trigger bounded async replenishment without over-provisioning on burst claims.
         {
-            let conn = self.conn.clone();
-            let prewarmed = self.prewarmed.clone();
             let target = self.prewarmed_target;
-            let dispatchers = self.page_dispatchers.clone();
-            let shutting_down = self.shutting_down.clone();
-            tokio::spawn(async move {
-                let len = prewarmed.lock().await.len();
-                if len < target && conn.is_alive() && !shutting_down.load(Ordering::Relaxed) {
-                    if let Ok(new_slot) =
-                        create_slot_standalone(&conn, &dispatchers).await
-                    {
-                        prewarmed.lock().await.push_back(new_slot);
+            let current_len = self.prewarmed.lock().await.len();
+            let mut inflight_cur = self.inflight_replenishing.load(Ordering::Acquire);
+            while current_len + inflight_cur < target {
+                match self.inflight_replenishing.compare_exchange(
+                    inflight_cur,
+                    inflight_cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let conn = self.conn.clone();
+                        let prewarmed = self.prewarmed.clone();
+                        let inflight = self.inflight_replenishing.clone();
+                        let dispatchers = self.page_dispatchers.clone();
+                        let shutting_down = self.shutting_down.clone();
+                        tokio::spawn(async move {
+                            if prewarmed.lock().await.len() < target
+                                && conn.is_alive()
+                                && !shutting_down.load(Ordering::Relaxed)
+                            {
+                                if let Ok(new_slot) =
+                                    create_slot_standalone(&conn, &dispatchers).await
+                                {
+                                    prewarmed.lock().await.push_back(new_slot);
+                                }
+                            }
+                            inflight.fetch_sub(1, Ordering::AcqRel);
+                        });
+                        break;
                     }
+                    Err(actual) => inflight_cur = actual,
                 }
-            });
+            }
         }
 
         let ctx = ChromiumContext {
@@ -293,7 +244,7 @@ impl BrowserEngine for ChromiumEngine {
 
 async fn create_slot_standalone(
     conn: &Arc<CdpConnection>,
-    dispatchers: &Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    dispatchers: &TelemetryMap,
 ) -> Result<PrewarmedSlot, EngineError> {
     let ctx_res = conn
         .call(
@@ -371,7 +322,7 @@ pub struct ChromiumContext {
     cdp_session_id: String,
     telemetry: Arc<Mutex<PageTelemetryState>>,
     events_tx: broadcast::Sender<EngineRawEvent>,
-    page_dispatchers: Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    page_dispatchers: TelemetryMap,
     viewport: Arc<Mutex<ViewportConfig>>,
 }
 
@@ -429,7 +380,9 @@ impl EngineContext for ChromiumContext {
                     obj["expires"] = json!(exp);
                 }
                 if let Some(ss) = c.same_site {
-                    obj["sameSite"] = json!(ss);
+                    if !ss.eq_ignore_ascii_case("none") || c.secure {
+                        obj["sameSite"] = json!(ss);
+                    }
                 }
                 obj
             })
@@ -554,6 +507,59 @@ impl ChromiumPage {
         }
     }
 
+    async fn release_object(&self, obj_id: &str) {
+        let _ = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": obj_id })),
+            )
+            .await;
+    }
+
+    async fn wait_nav_transition(
+        &self,
+        prev_url: Option<&str>,
+        mut ev_rx: broadcast::Receiver<EngineRawEvent>,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
+        let start = tokio::time::Instant::now();
+        let commit_deadline = start + Duration::from_millis(timeout_ms.min(2000));
+        loop {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, EngineRawEvent::FrameNavigated { .. }) {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                    return self.wait_load_event(rem).await;
+                }
+            }
+            if let Ok(marker_alive) = self.eval_json("window.__pr_nav_marker === true", false).await {
+                if marker_alive.as_bool() != Some(true) {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                    return self.wait_load_event(rem).await;
+                }
+            }
+            if let Some(prev) = prev_url {
+                if let Ok(now) = self.current_url().await {
+                    if now != prev {
+                        let elapsed = start.elapsed().as_millis() as u64;
+                        let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                        return self.wait_load_event(rem).await;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= commit_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let elapsed = start.elapsed().as_millis() as u64;
+        let rem = timeout_ms.saturating_sub(elapsed).max(200);
+        self.wait_load_event(rem).await
+    }
+
     async fn resolve_node_object_id(
         &self,
         backend_node_id: Option<i64>,
@@ -593,6 +599,7 @@ impl ChromiumPage {
                     {
                         return Ok(Some((obj_id.to_string(), Some(bnid))));
                     }
+                    self.release_object(obj_id).await;
                 }
             }
         }
@@ -675,22 +682,47 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let hist = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.getNavigationHistory", None)
+            .await?;
+        let idx = hist["currentIndex"].as_u64().unwrap_or(0) as usize;
+        if idx == 0 {
+            return Ok(());
+        }
+        let prev_url = self.current_url().await.ok();
+        let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
+        let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         self.eval_json("history.back()", false).await?;
-        let _ = tokio::time::sleep(Duration::from_millis(50)).await;
-        self.wait_load_event(timeout_ms).await
+        self.wait_nav_transition(prev_url.as_deref(), ev_rx, timeout_ms)
+            .await
     }
 
     async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let hist = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.getNavigationHistory", None)
+            .await?;
+        let idx = hist["currentIndex"].as_u64().unwrap_or(0) as usize;
+        let count = hist["entries"].as_array().map(|a| a.len()).unwrap_or(0);
+        if idx + 1 >= count {
+            return Ok(());
+        }
+        let prev_url = self.current_url().await.ok();
+        let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
+        let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         self.eval_json("history.forward()", false).await?;
-        let _ = tokio::time::sleep(Duration::from_millis(50)).await;
-        self.wait_load_event(timeout_ms).await
+        self.wait_nav_transition(prev_url.as_deref(), ev_rx, timeout_ms)
+            .await
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
+        let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         self.conn
             .call(Some(&self.cdp_session_id), "Page.reload", None)
             .await?;
-        self.wait_load_event(timeout_ms).await
+        self.wait_nav_transition(None, ev_rx, timeout_ms).await
     }
 
     async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError> {
@@ -825,10 +857,12 @@ impl EnginePage for ChromiumPage {
                                     elements[idx].backend_node_id =
                                         desc["node"]["backendNodeId"].as_i64();
                                 }
+                                self.release_object(el_obj_id).await;
                             }
                         }
                     }
                 }
+                self.release_object(arr_obj_id).await;
             }
         }
 
@@ -865,7 +899,9 @@ impl EnginePage for ChromiumPage {
                             "returnByValue": true,
                         })),
                     )
-                    .await?;
+                    .await;
+                self.release_object(&obj_id).await;
+                let res = res?;
 
                 if let Ok(mut parsed) =
                     serde_json::from_value::<ActionPointResult>(res["result"]["value"].clone())
@@ -991,6 +1027,7 @@ impl EnginePage for ChromiumPage {
                     self.key_press("Backspace").await?;
                 }
             }
+            self.release_object(&obj_id).await;
         }
 
         if !value.is_empty() {
@@ -1031,6 +1068,7 @@ impl EnginePage for ChromiumPage {
                     })),
                 )
                 .await;
+            self.release_object(&obj_id).await;
         }
         Ok(())
     }
@@ -1112,12 +1150,13 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
-    async fn select_option(
+    async fn select_options(
         &self,
         backend_node_id: Option<i64>,
         fallback_css: Option<&str>,
-        value_or_label: &str,
-    ) -> Result<(), EngineError> {
+        specs: &[SelectOptionSpec],
+        fallback_values: &[String],
+    ) -> Result<Vec<String>, EngineError> {
         let Some((obj_id, _)) = self
             .resolve_node_object_id(backend_node_id, fallback_css, None, None)
             .await?
@@ -1136,29 +1175,35 @@ impl EnginePage for ChromiumPage {
                 "Runtime.callFunctionOn",
                 Some(json!({
                     "objectId": obj_id,
-                    "functionDeclaration": r#"function(target) {
-                      const opts = Array.from(this.options || []);
-                      const match = opts.find(o => o.value === target) || opts.find(o => o.text.trim() === target);
-                      if (!match) return false;
-                      this.value = match.value;
-                      this.dispatchEvent(new Event('input', { bubbles: true }));
-                      this.dispatchEvent(new Event('change', { bubbles: true }));
-                      return true;
-                    }"#,
-                    "arguments": [{ "value": value_or_label }],
+                    "functionDeclaration": SELECT_OPTIONS_FN_JS,
+                    "arguments": [
+                        { "value": specs },
+                        { "value": fallback_values },
+                    ],
                     "returnByValue": true,
                 })),
             )
-            .await?;
+            .await;
+        self.release_object(&obj_id).await;
+        let res = res?;
 
-        if !res["result"]["value"].as_bool().unwrap_or(false) {
-            return Err(EngineError::coded(
-                ErrorCode::ElementNotFound,
-                format!("option '{value_or_label}' not found in select"),
-                false,
-            ));
+        if let Some(exc) = res.get("exceptionDetails").filter(|v| !v.is_null()) {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("selectOption failed");
+            return Err(EngineError::coded(ErrorCode::ElementNotFound, msg, false));
         }
-        Ok(())
+
+        let selected: Vec<String> = serde_json::from_value(res["result"]["value"].clone())
+            .map_err(|_| {
+                EngineError::coded(
+                    ErrorCode::ElementNotFound,
+                    "selectOption did not return selected options",
+                    false,
+                )
+            })?;
+        Ok(selected)
     }
 
     async fn set_checked(
@@ -1194,8 +1239,9 @@ impl EnginePage for ChromiumPage {
                     "returnByValue": true,
                 })),
             )
-            .await?;
-        let current = res["result"]["value"].as_bool().unwrap_or(false);
+            .await;
+        self.release_object(&obj_id).await;
+        let current = res?["result"]["value"].as_bool().unwrap_or(false);
         if current != checked {
             self.mouse_click(x, y, MouseButton::Left, 1).await?;
         }
@@ -1208,7 +1254,7 @@ impl EnginePage for ChromiumPage {
         fallback_css: Option<&str>,
         files: Vec<PathBuf>,
     ) -> Result<(), EngineError> {
-        let Some((_, Some(bnid))) = self
+        let Some((obj_id, Some(bnid))) = self
             .resolve_node_object_id(backend_node_id, fallback_css, None, None)
             .await?
         else {
@@ -1218,6 +1264,7 @@ impl EnginePage for ChromiumPage {
                 false,
             ));
         };
+        self.release_object(&obj_id).await;
         let paths: Vec<String> = files
             .into_iter()
             .map(|p| p.to_string_lossy().to_string())
@@ -1237,6 +1284,21 @@ impl EnginePage for ChromiumPage {
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
         let vp = self.viewport.lock().await.clone();
+        let (mut css_width, mut css_height) = (vp.width, vp.height);
+        if opts.full_page {
+            if let Ok(metrics) = self
+                .conn
+                .call(Some(&self.cdp_session_id), "Page.getLayoutMetrics", None)
+                .await
+            {
+                let cw = metrics["cssContentSize"]["width"].as_f64().unwrap_or(0.0);
+                let ch = metrics["cssContentSize"]["height"].as_f64().unwrap_or(0.0);
+                if cw > 0.0 && ch > 0.0 {
+                    css_width = cw.ceil() as u32;
+                    css_height = ch.ceil() as u32;
+                }
+            }
+        }
         let mut params = json!({
             "format": "png",
             "fromSurface": true,
@@ -1254,13 +1316,22 @@ impl EnginePage for ChromiumPage {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| EngineError::Internal(format!("screenshot base64 decode error: {e}")))?;
-        let (width, height) = png_ihdr_dimensions(&bytes).unwrap_or((vp.width, vp.height));
+        let (width, height) = png_ihdr_dimensions(&bytes).unwrap_or((css_width, css_height));
+        if opts.full_page && css_height == vp.height && height > width {
+            let dpr = if vp.device_scale_factor > 0.0 {
+                vp.device_scale_factor
+            } else {
+                (width as f64 / vp.width.max(1) as f64).max(1.0)
+            };
+            css_width = (width as f64 / dpr).round().max(1.0) as u32;
+            css_height = (height as f64 / dpr).round().max(1.0) as u32;
+        }
         Ok(CapturedFrame::Png {
             bytes,
             width,
             height,
-            css_width: vp.width,
-            css_height: vp.height,
+            css_width,
+            css_height,
         })
     }
 
@@ -1597,13 +1668,29 @@ impl EnginePage for ChromiumPage {
                     "returnByValue": true,
                 })),
             )
-            .await?;
+            .await;
+        self.release_object(&obj_id).await;
+        let res = res?;
 
         Ok(res["result"]["value"].as_str().map(ToString::to_string))
     }
 
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
         if patterns.is_empty() {
+            let drained: Vec<InterceptedRequestPayload> = {
+                let mut guard = self.telemetry.lock().await;
+                guard.intercept_queue.drain(..).collect()
+            };
+            for item in drained {
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Fetch.continueRequest",
+                        Some(json!({ "requestId": item.intercept_id })),
+                    )
+                    .await;
+            }
             let _ = self
                 .conn
                 .call(Some(&self.cdp_session_id), "Fetch.disable", None)
@@ -1730,7 +1817,7 @@ pub fn build_hibernation_restore_dom_js(
 
 async fn cdp_event_router(
     conn: Arc<CdpConnection>,
-    dispatchers: Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>,
+    dispatchers: TelemetryMap,
     shutting_down: Arc<AtomicBool>,
 ) {
     let mut rx = conn.subscribe_events();
@@ -1824,9 +1911,25 @@ async fn cdp_event_router(
                         )
                         .await
                         {
-                            Ok(Ok(v)) if !v["base64Encoded"].as_bool().unwrap_or(false) => v["body"]
-                                .as_str()
-                                .map(|s| s.chars().take(512).collect::<String>()),
+                            Ok(Ok(v)) => {
+                                if v["base64Encoded"].as_bool().unwrap_or(false) {
+                                    v["body"].as_str().and_then(|s| {
+                                        base64::engine::general_purpose::STANDARD
+                                            .decode(s)
+                                            .ok()
+                                            .map(|raw| {
+                                                String::from_utf8_lossy(&raw)
+                                                    .chars()
+                                                    .take(512)
+                                                    .collect::<String>()
+                                            })
+                                    })
+                                } else {
+                                    v["body"]
+                                        .as_str()
+                                        .map(|s| s.chars().take(512).collect::<String>())
+                                }
+                            }
                             _ => None,
                         };
                         let mut guard = state_clone.lock().await;
@@ -1921,6 +2024,7 @@ async fn cdp_event_router(
             }
             "Page.javascriptDialogOpening" => {
                 let dialog_type = ev.params["type"].as_str().unwrap_or("alert").to_string();
+                let accept = matches!(dialog_type.as_str(), "alert" | "beforeunload");
                 let message = ev.params["message"].as_str().unwrap_or_default().to_string();
                 let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
                     TelemetryEventKind::Dialog {
@@ -1935,20 +2039,18 @@ async fn cdp_event_router(
                         .call(
                             Some(&sid_clone),
                             "Page.handleJavaScriptDialog",
-                            Some(json!({ "accept": true })),
+                            Some(json!({ "accept": accept })),
                         )
                         .await;
                 });
             }
-            "Page.frameNavigated" => {
-                if ev.params["frame"]["parentId"].is_null() {
-                    if let Some(url) = ev.params["frame"]["url"].as_str() {
-                        let _ = state_arc.lock().await.events_tx.send(
-                            EngineRawEvent::FrameNavigated {
-                                url: url.to_string(),
-                            },
-                        );
-                    }
+            "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+                if let Some(url) = ev.params["frame"]["url"].as_str() {
+                    let _ = state_arc.lock().await.events_tx.send(
+                        EngineRawEvent::FrameNavigated {
+                            url: url.to_string(),
+                        },
+                    );
                 }
             }
             "Target.targetCrashed" => {

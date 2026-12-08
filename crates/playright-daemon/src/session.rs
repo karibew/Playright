@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use globset::Glob;
@@ -53,6 +53,12 @@ pub struct TelemetryBuffer {
     pub crashed: bool,
 }
 
+impl Default for TelemetryBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TelemetryBuffer {
     pub fn new() -> Self {
         Self {
@@ -79,6 +85,10 @@ impl TelemetryBuffer {
         });
     }
 
+    pub fn reset_dropped(&mut self) {
+        self.total_dropped = 0;
+    }
+
     pub fn drain_delta(&mut self) -> TelemetryDelta {
         let mut out = Vec::new();
         for ev in &self.events {
@@ -102,9 +112,10 @@ impl TelemetryBuffer {
         if let Some(last) = self.events.back() {
             self.last_delivered_seq = last.seq;
         }
+        let dropped = std::mem::take(&mut self.total_dropped);
         TelemetryDelta {
             events: out,
-            total_dropped: self.total_dropped,
+            total_dropped: dropped,
         }
     }
 }
@@ -113,6 +124,25 @@ pub struct LiveSessionHandles {
     pub context: Box<dyn EngineContext>,
     pub page: Arc<dyn EnginePage>,
     pub _event_task: JoinHandle<()>,
+    pub engine_epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionMetaSnapshot {
+    pub session_id: String,
+    pub engine: EngineKind,
+    pub state: TabLifecycleState,
+    pub pinned: bool,
+    pub url: String,
+    pub title: String,
+    pub last_used: Instant,
+    pub auth_profile: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct SessionFastHandle {
+    pub meta: Arc<StdRwLock<SessionMetaSnapshot>>,
+    pub telemetry: Arc<Mutex<TelemetryBuffer>>,
 }
 
 pub struct SessionEntry {
@@ -128,6 +158,7 @@ pub struct SessionEntry {
     pub ref_map: HashMap<u32, RefTarget>,
     pub last_elements: Vec<InteractiveElementRaw>,
     pub telemetry: Arc<Mutex<TelemetryBuffer>>,
+    pub meta: Arc<StdRwLock<SessionMetaSnapshot>>,
     pub action_log: Vec<ActionLogEntry>,
     pub frame_counter: u64,
     pub last_frame_path: Option<String>,
@@ -141,6 +172,16 @@ pub struct SessionEntry {
 
 impl SessionEntry {
     pub fn new(session_id: String, paths: &RuntimePaths, viewport: ViewportConfig) -> Self {
+        let meta = Arc::new(StdRwLock::new(SessionMetaSnapshot {
+            session_id: session_id.clone(),
+            engine: EngineKind::Chromium,
+            state: TabLifecycleState::Cold,
+            pinned: false,
+            url: "about:blank".to_string(),
+            title: String::new(),
+            last_used: Instant::now(),
+            auth_profile: None,
+        }));
         Self {
             hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
             session_id,
@@ -155,6 +196,7 @@ impl SessionEntry {
             ref_map: HashMap::new(),
             last_elements: Vec::new(),
             telemetry: Arc::new(Mutex::new(TelemetryBuffer::new())),
+            meta,
             action_log: Vec::new(),
             frame_counter: 0,
             last_frame_path: None,
@@ -163,6 +205,25 @@ impl SessionEntry {
             last_frame_bytes: None,
             dirty_live_state_warning: false,
             live: None,
+        }
+    }
+
+    pub fn fast_handle(&self) -> SessionFastHandle {
+        SessionFastHandle {
+            meta: Arc::clone(&self.meta),
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    pub fn sync_meta(&self) {
+        if let Ok(mut m) = self.meta.write() {
+            m.engine = self.engine_kind;
+            m.state = self.state;
+            m.pinned = self.pinned;
+            m.url = self.url.clone();
+            m.title = self.title.clone();
+            m.last_used = self.last_used;
+            m.auth_profile = self.auth_profile.clone();
         }
     }
 
@@ -182,7 +243,10 @@ pub struct DaemonState {
     pub config: PlayRightConfig,
     pub chromium_engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
     pub webkit_engine: Arc<RwLock<Option<Arc<WebKitEngine>>>>,
+    pub chromium_epoch: AtomicU64,
+    pub webkit_epoch: AtomicU64,
     pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
+    pub fast_sessions: Arc<RwLock<HashMap<String, SessionFastHandle>>>,
     pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
     pub next_lease_id: AtomicU64,
     pub capacity_lock: Mutex<()>,
@@ -246,12 +310,51 @@ impl CodedAppError {
 
 impl DaemonState {
     pub fn new(paths: RuntimePaths, config: PlayRightConfig) -> Self {
+        let mut initial_sessions = HashMap::new();
+        let mut initial_fast = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(&paths.hibernated_dir) {
+            for item in entries.flatten() {
+                let p = item.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("msgpack") {
+                    continue;
+                }
+                let Some(sid) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if playright_protocol::validate_session_id(sid).is_err() {
+                    continue;
+                }
+                let mut entry = SessionEntry::new(
+                    sid.to_string(),
+                    &paths,
+                    config.engines.chromium.default_viewport.clone(),
+                );
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if let Ok(st) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
+                        entry.url = st.url;
+                        entry.title = st.title;
+                        entry.engine_kind = st.engine;
+                        entry.viewport = st.viewport;
+                        entry.auth_profile = st.auth_profile;
+                        entry.last_frame_path = st.last_som_screenshot_path;
+                        entry.dirty_live_state_warning = st.dirty_live_state_warning;
+                        entry.state = TabLifecycleState::Cold;
+                        entry.sync_meta();
+                        initial_fast.insert(sid.to_string(), entry.fast_handle());
+                        initial_sessions.insert(sid.to_string(), Arc::new(Mutex::new(entry)));
+                    }
+                }
+            }
+        }
         Self {
             paths,
             config,
             chromium_engine: Arc::new(RwLock::new(None)),
             webkit_engine: Arc::new(RwLock::new(None)),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            chromium_epoch: AtomicU64::new(1),
+            webkit_epoch: AtomicU64::new(1),
+            sessions: Arc::new(Mutex::new(initial_sessions)),
+            fast_sessions: Arc::new(RwLock::new(initial_fast)),
             route_pages: Arc::new(RwLock::new(HashMap::new())),
             next_lease_id: AtomicU64::new(1),
             capacity_lock: Mutex::new(()),
@@ -259,6 +362,17 @@ impl DaemonState {
             last_activity: Arc::new(Mutex::new(Instant::now())),
             shutdown_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn engine_epoch_for(&self, kind: EngineKind) -> u64 {
+        match kind {
+            EngineKind::Chromium => self.chromium_epoch.load(Ordering::Acquire),
+            EngineKind::WebKit => self.webkit_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    pub async fn get_fast_session(&self, session_id: &str) -> Option<SessionFastHandle> {
+        self.fast_sessions.read().await.get(session_id).cloned()
     }
 
     pub async fn touch_activity(&self) {
@@ -301,6 +415,7 @@ impl DaemonState {
                 }
             }
             warn!("Chromium engine is no longer alive; restarting and demoting active Chromium sessions to COLD");
+            self.chromium_epoch.fetch_add(1, Ordering::AcqRel);
             self.demote_live_for_engine(EngineKind::Chromium).await;
             let _ = eng.shutdown().await;
             *guard = None;
@@ -352,6 +467,7 @@ impl DaemonState {
                 }
             }
             warn!("WebKit engine is no longer alive; restarting and demoting active WebKit sessions to COLD");
+            self.webkit_epoch.fetch_add(1, Ordering::AcqRel);
             self.demote_live_for_engine(EngineKind::WebKit).await;
             let _ = eng.shutdown().await;
             *guard = None;
@@ -369,14 +485,28 @@ impl DaemonState {
     }
 
     async fn demote_live_for_engine(&self, kind: EngineKind) {
-        let arcs: Vec<Arc<Mutex<SessionEntry>>> = {
-            self.sessions.lock().await.values().cloned().collect()
+        let items: Vec<(String, Arc<Mutex<SessionEntry>>)> = {
+            self.sessions
+                .lock()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
-        for arc in arcs {
-            let mut entry = arc.lock().await;
-            if entry.engine_kind == kind && entry.live.is_some() {
-                entry.live = None;
+        for (sid, arc) in items {
+            // Non-blocking try_lock guarantees no deadlock if a caller already holds `entry` lock;
+            // callers re-check `live.engine_epoch != self.engine_epoch_for(...)` when re-entering.
+            let Ok(mut entry) = arc.try_lock() else {
+                self.route_pages.write().await.remove(&sid);
+                continue;
+            };
+            if entry.engine_kind == kind {
+                if let Some(live) = entry.live.take() {
+                    live._event_task.abort();
+                }
+                self.route_pages.write().await.remove(&sid);
                 entry.state = TabLifecycleState::Cold;
+                entry.sync_meta();
             }
         }
     }
@@ -418,13 +548,46 @@ impl DaemonState {
                 }
             }
         }
+        entry.sync_meta();
+        let fast = entry.fast_handle();
         let arc = Arc::new(Mutex::new(entry));
         map.insert(session_id.to_string(), Arc::clone(&arc));
+        self.fast_sessions
+            .write()
+            .await
+            .insert(session_id.to_string(), fast);
         arc
+    }
+
+    pub async fn get_or_create_session_checked(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<SessionEntry>>, CodedAppError> {
+        {
+            let map = self.sessions.lock().await;
+            if let Some(existing) = map.get(session_id) {
+                return Ok(Arc::clone(existing));
+            }
+            if self.config.daemon.max_sessions > 0
+                && map.len() >= self.config.daemon.max_sessions
+            {
+                return Err(CodedAppError::simple(
+                    ErrorCode::EngineUnavailable,
+                    format!(
+                        "max_sessions limit ({}) reached; close an existing session first",
+                        self.config.daemon.max_sessions
+                    ),
+                    true,
+                ));
+            }
+        }
+        Ok(self.get_or_create_session(session_id).await)
     }
 
     /// Evicts oldest non-pinned Frozen/Hot sessions to Cold until live count < effective_max_hot_tabs.
     pub async fn ensure_hot_capacity(&self, exclude_session: &str) -> Result<(), CodedAppError> {
+        let critical_pressure = self.config.memory.respect_macos_memory_pressure
+            && macos_vm_pressure_level() == 4;
         let cap = self.effective_max_hot_tabs();
 
         loop {
@@ -437,11 +600,19 @@ impl DaemonState {
             };
 
             let mut busy_active_count = 0usize;
-            let mut live_meta: Vec<(String, bool, bool, Instant, Arc<Mutex<SessionEntry>>)> =
-                Vec::new();
+            type VictimCandidate = (String, bool, bool, Instant, Arc<Mutex<SessionEntry>>);
+            let mut live_meta: Vec<VictimCandidate> = Vec::new();
             for (sid, arc) in candidates {
                 let Ok(entry) = arc.try_lock() else {
-                    busy_active_count += 1;
+                    // Only count busy sessions that ALREADY hold a live Hot/Frozen browser context,
+                    // never Cold sessions concurrently waiting to enter `capacity_lock`.
+                    if let Some(fast) = self.fast_sessions.read().await.get(&sid) {
+                        if let Ok(m) = fast.meta.read() {
+                            if matches!(m.state, TabLifecycleState::Hot | TabLifecycleState::Frozen) {
+                                busy_active_count += 1;
+                            }
+                        }
+                    }
                     continue;
                 };
                 if matches!(
@@ -464,14 +635,25 @@ impl DaemonState {
                 return Ok(());
             }
 
-            // Prefer evicting non-pinned Frozen tabs first, then oldest non-pinned Hot tabs.
+            // Prefer evicting non-pinned Frozen tabs first, then oldest non-pinned Hot tabs;
+            // under CRITICAL VM pressure, also allow evicting idle non-test pinned tabs.
             let victim = live_meta
-                .into_iter()
+                .iter()
                 .filter(|(_, pinned, _, _, _)| !*pinned)
-                .min_by_key(|(_, _, is_frozen, last_used, _)| (!*is_frozen, *last_used));
+                .min_by_key(|(_, _, is_frozen, last_used, _)| (!*is_frozen, *last_used))
+                .cloned()
+                .or_else(|| {
+                    if critical_pressure {
+                        live_meta
+                            .into_iter()
+                            .filter(|(sid, _, _, _, _)| !sid.starts_with("test-"))
+                            .min_by_key(|(_, _, is_frozen, last_used, _)| (!*is_frozen, *last_used))
+                    } else {
+                        None
+                    }
+                });
 
             let Some((victim_id, _, _, _, victim_arc)) = victim else {
-                // All live sessions are either pinned or mid-command busy; allow burst overflow.
                 return Ok(());
             };
 
@@ -528,7 +710,8 @@ impl DaemonState {
 
             if let Ok(bytes) = rmp_serde::to_vec_named(&state) {
                 let tmp = entry.hibernated_file.with_extension("tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
+                let wrote = write_private_file(&tmp, &bytes).is_ok();
+                if wrote {
                     let _ = std::fs::rename(&tmp, &entry.hibernated_file);
                 }
             }
@@ -538,11 +721,13 @@ impl DaemonState {
         }
         self.route_pages.write().await.remove(&entry.session_id);
         entry.state = TabLifecycleState::Cold;
+        entry.sync_meta();
     }
 
     async fn spawn_live_handles(
         ctx: Box<dyn EngineContext>,
         telemetry: Arc<Mutex<TelemetryBuffer>>,
+        engine_epoch: u64,
     ) -> Result<LiveSessionHandles, CodedAppError> {
         let page: Arc<dyn EnginePage> = Arc::from(
             ctx.primary_page()
@@ -576,6 +761,7 @@ impl DaemonState {
             context: ctx,
             page,
             _event_task: event_task,
+            engine_epoch,
         })
     }
 
@@ -609,6 +795,17 @@ impl DaemonState {
         }
 
         if let Some(ref live) = entry.live {
+            if live.engine_epoch != self.engine_epoch_for(entry.engine_kind) {
+                if let Some(stale) = entry.live.take() {
+                    stale._event_task.abort();
+                }
+                self.route_pages.write().await.remove(&entry.session_id);
+                entry.state = TabLifecycleState::Cold;
+                entry.sync_meta();
+            }
+        }
+
+        if let Some(ref live) = entry.live {
             if entry.state == TabLifecycleState::Frozen {
                 let _ = live.page.set_lifecycle_state(LifecycleState::Active).await;
                 entry.state = TabLifecycleState::Hot;
@@ -621,6 +818,7 @@ impl DaemonState {
                     .map_err(CodedAppError::from_engine)?;
                 inject_profile_into_context(live.context.as_ref(), &prof).await?;
             }
+            entry.sync_meta();
             return Ok(false);
         }
 
@@ -628,6 +826,7 @@ impl DaemonState {
         let cap_guard = self.capacity_lock.lock().await;
         self.ensure_hot_capacity(&entry.session_id).await?;
         let engine = self.ensure_engine_for(entry.engine_kind).await?;
+        let engine_epoch = self.engine_epoch_for(entry.engine_kind);
 
         let ctx = engine
             .claim_context(ContextOptions {
@@ -668,13 +867,15 @@ impl DaemonState {
             inject_profile_into_context(ctx.as_ref(), &prof).await?;
         }
 
-        let live = Self::spawn_live_handles(ctx, entry.telemetry.clone()).await?;
+        let live = Self::spawn_live_handles(ctx, entry.telemetry.clone(), engine_epoch).await?;
         self.route_pages
             .write()
             .await
             .insert(entry.session_id.clone(), Arc::clone(&live.page));
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
+        entry.sync_meta();
+        let _ = std::fs::remove_file(&entry.hibernated_file);
         drop(cap_guard);
 
         if !skip_saved_url_navigation {
@@ -707,6 +908,7 @@ impl DaemonState {
                     }
                     entry.url = nav.final_url;
                     entry.title = nav.title;
+                    entry.sync_meta();
                 }
             }
         }
@@ -761,6 +963,7 @@ impl DaemonState {
         Ok(summaries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn build_capsule(
         &self,
         entry: &mut SessionEntry,
@@ -837,6 +1040,7 @@ impl DaemonState {
             entry.last_frame_bytes = Some(annotated.webp_bytes.len() as u64);
         }
 
+        entry.sync_meta();
         Ok(ContextCapsule {
             session_id: entry.session_id.clone(),
             engine: entry.engine_kind,
@@ -864,7 +1068,7 @@ impl DaemonState {
         force: bool,
         timeout_ms: u64,
     ) -> Result<(f64, f64, Option<i64>, Option<String>), CodedAppError> {
-        let parsed = parse_target_descriptor(entry, target)?;
+        let parsed = parse_target_descriptor(entry, target).map_err(|e| *e)?;
 
         let (ap_res, near_matches) = {
             let Some(ref live) = entry.live else {
@@ -1260,7 +1464,7 @@ impl DaemonState {
                     .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
-                    .select_option(bnid, css.as_deref(), &opts.value)
+                    .select_options(bnid, css.as_deref(), &[], std::slice::from_ref(&opts.value))
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 entry.record_action(
@@ -1434,19 +1638,24 @@ impl DaemonState {
         let mut hot_tabs = 0;
         let mut frozen_tabs = 0;
         let mut cold_tabs = 0;
-        let arcs: Vec<Arc<Mutex<SessionEntry>>> =
-            { self.sessions.lock().await.values().cloned().collect() };
-        for arc in arcs {
-            let s = arc.lock().await;
-            match s.state {
-                TabLifecycleState::Hot => hot_tabs += 1,
-                TabLifecycleState::Frozen => frozen_tabs += 1,
-                TabLifecycleState::Cold => cold_tabs += 1,
-                TabLifecycleState::Prewarmed => {}
+        {
+            let fast_map = self.fast_sessions.read().await;
+            for fast in fast_map.values() {
+                if let Ok(m) = fast.meta.read() {
+                    match m.state {
+                        TabLifecycleState::Hot => hot_tabs += 1,
+                        TabLifecycleState::Frozen => frozen_tabs += 1,
+                        TabLifecycleState::Cold => cold_tabs += 1,
+                        TabLifecycleState::Prewarmed => {}
+                    }
+                }
             }
         }
 
-        let daemon_rss = single_process_rss_bytes(std::process::id());
+        let pid = std::process::id();
+        let daemon_rss = tokio::task::spawn_blocking(move || single_process_rss_bytes(pid))
+            .await
+            .unwrap_or(0);
         let chromium_pid = chrom_health.as_ref().and_then(|h| h.pid);
         let chromium_rss = chrom_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
         let webkit_pid = wk_health.as_ref().and_then(|h| h.pid);
@@ -1471,21 +1680,21 @@ impl DaemonState {
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionSummary> {
-        let arcs: Vec<Arc<Mutex<SessionEntry>>> =
-            { self.sessions.lock().await.values().cloned().collect() };
-        let mut out = Vec::with_capacity(arcs.len());
-        for arc in arcs {
-            let s = arc.lock().await;
-            out.push(SessionSummary {
-                session_id: s.session_id.clone(),
-                engine: s.engine_kind,
-                state: s.state,
-                pinned: s.pinned,
-                url: s.url.clone(),
-                title: s.title.clone(),
-                idle_secs: s.last_used.elapsed().as_secs(),
-                auth_profile: s.auth_profile.clone(),
-            });
+        let fast_map = self.fast_sessions.read().await;
+        let mut out = Vec::with_capacity(fast_map.len());
+        for fast in fast_map.values() {
+            if let Ok(m) = fast.meta.read() {
+                out.push(SessionSummary {
+                    session_id: m.session_id.clone(),
+                    engine: m.engine,
+                    state: m.state,
+                    pinned: m.pinned,
+                    url: m.url.clone(),
+                    title: m.title.clone(),
+                    idle_secs: m.last_used.elapsed().as_secs(),
+                    auth_profile: m.auth_profile.clone(),
+                });
+            }
         }
         out.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         out
@@ -1493,6 +1702,7 @@ impl DaemonState {
 
     pub async fn close_session(&self, target_id: &str) -> bool {
         self.route_pages.write().await.remove(target_id);
+        self.fast_sessions.write().await.remove(target_id);
         let removed = self.sessions.lock().await.remove(target_id);
         if let Some(arc) = removed {
             let mut entry = arc.lock().await;
@@ -1501,6 +1711,7 @@ impl DaemonState {
                 let _ = live.context.dispose().await;
             }
             let _ = std::fs::remove_file(&entry.hibernated_file);
+            let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(target_id));
             true
         } else {
             false
@@ -1509,6 +1720,7 @@ impl DaemonState {
 
     pub async fn close_all_sessions(&self) -> usize {
         self.route_pages.write().await.clear();
+        self.fast_sessions.write().await.clear();
         let drained: Vec<Arc<Mutex<SessionEntry>>> = {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, v)| v).collect()
@@ -1521,6 +1733,7 @@ impl DaemonState {
                 let _ = live.context.dispose().await;
             }
             let _ = std::fs::remove_file(&entry.hibernated_file);
+            let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(&entry.session_id));
         }
         count
     }
@@ -1622,10 +1835,13 @@ impl DaemonState {
             None => None,
         };
 
+        let cap_guard = self.capacity_lock.lock().await;
+        let _ = self.ensure_hot_capacity(session_id).await;
         let (chrom_eng, wk_eng) = tokio::try_join!(
             self.ensure_engine_for(EngineKind::Chromium),
             self.ensure_engine_for(EngineKind::WebKit)
         )?;
+        drop(cap_guard);
 
         let (chrom_res, wk_res) = tokio::try_join!(
             capture_engine_for_diff(
@@ -1719,7 +1935,27 @@ impl DaemonState {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.close_all_sessions().await;
+        self.route_pages.write().await.clear();
+        self.fast_sessions.write().await.clear();
+        let drained: Vec<Arc<Mutex<SessionEntry>>> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for arc in drained {
+            let mut entry = arc.lock().await;
+            if entry.pinned && entry.session_id.starts_with("test-") {
+                if let Some(live) = entry.live.take() {
+                    live._event_task.abort();
+                    let _ = live.context.dispose().await;
+                }
+                let _ = std::fs::remove_file(&entry.hibernated_file);
+                let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(&entry.session_id));
+            } else if entry.live.is_some() {
+                // Persist non-test live tabs to 0600 msgpack checkpoints before shutting down engines.
+                self.dehydrate_entry(&mut entry).await;
+            }
+            // Existing Cold sessions keep their `.msgpack` checkpoint intact on disk.
+        }
         if let Some(eng) = self.chromium_engine.write().await.take() {
             let _ = eng.shutdown().await;
         }
@@ -1739,6 +1975,8 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
             _ = interval.tick() => {}
             _ = state.shutdown_notify.notified() => break,
         }
+
+        let _ = state.ensure_hot_capacity("").await;
 
         let arcs: Vec<Arc<Mutex<SessionEntry>>> =
             { state.sessions.lock().await.values().cloned().collect() };
@@ -1782,12 +2020,35 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
                 if let Some(ref live) = entry.live {
                     let _ = live.page.set_lifecycle_state(LifecycleState::Frozen).await;
                     entry.state = TabLifecycleState::Frozen;
+                    entry.sync_meta();
                     debug!("Froze idle session '{}'", entry.session_id);
                 }
             }
         }
 
         prune_frame_cache(&state.paths.frames_dir, state.config.daemon.frame_cache_max_mb);
+    }
+}
+
+fn collect_files_recursive(dir: &Path, files: &mut Vec<(std::time::SystemTime, u64, PathBuf)>, total: &mut u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_files_recursive(&path, files, total);
+        } else if meta.is_file() {
+            let len = meta.len();
+            *total += len;
+            let modified = meta
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            files.push((modified, len, path));
+        }
     }
 }
 
@@ -1799,24 +2060,7 @@ fn prune_frame_cache(frames_dir: &Path, max_mb: usize) {
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
     let mut total_bytes = 0u64;
 
-    if let Ok(sessions) = std::fs::read_dir(frames_dir) {
-        for s_entry in sessions.flatten() {
-            if let Ok(frames) = std::fs::read_dir(s_entry.path()) {
-                for f in frames.flatten() {
-                    if let Ok(meta) = f.metadata() {
-                        if meta.is_file() {
-                            let len = meta.len();
-                            total_bytes += len;
-                            let modified = meta
-                                .modified()
-                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                            files.push((modified, len, f.path()));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    collect_files_recursive(frames_dir, &mut files, &mut total_bytes);
 
     if total_bytes <= max_bytes {
         return;
@@ -1829,6 +2073,26 @@ fn prune_frame_cache(frames_dir: &Path, max_mb: usize) {
         if std::fs::remove_file(&path).is_ok() {
             total_bytes = total_bytes.saturating_sub(len);
         }
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
     }
 }
 
@@ -1861,17 +2125,17 @@ struct ParsedTarget {
     text_query: Option<String>,
 }
 
-fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedTarget, CodedAppError> {
+fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedTarget, Box<CodedAppError>> {
     if let Some(stripped) = target.strip_prefix('@') {
         let ref_id = stripped.parse::<u32>().map_err(|_| {
-            CodedAppError::simple(
+            Box::new(CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("invalid ref syntax '{target}', expected @<number>"),
                 false,
-            )
+            ))
         })?;
         let Some(rt) = entry.ref_map.get(&ref_id) else {
-            return Err(CodedAppError {
+            return Err(Box::new(CodedAppError {
                 code: ErrorCode::StaleRef,
                 message: format!("unknown ref '{target}' (run `playright snap` to refresh refs)"),
                 failed_step_index: None,
@@ -1883,7 +2147,7 @@ fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedT
                 expected: None,
                 actual: None,
                 retryable: true,
-            });
+            }));
         };
         let role_name = if !rt.name.is_empty() {
             Some((rt.role.clone(), rt.name.clone()))

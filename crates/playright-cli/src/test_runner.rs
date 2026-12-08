@@ -1,12 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 
 use playright_daemon::config::RuntimePaths;
-use playright_protocol::{Command, ResponsePayload};
+use playright_protocol::{Command, EngineKind, ResponsePayload};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 
 use crate::client::{connect, send_command};
@@ -21,6 +21,7 @@ pub struct TestCmdOpts {
     pub reporter: Option<String>,
     pub update_snapshots: bool,
     pub retries: Option<usize>,
+    pub engine_override: Option<EngineKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -68,11 +69,44 @@ struct WorkerJobPayload {
     spec_files: Vec<String>,
     grep: Option<String>,
     line_filter: Option<u32>,
+    line_filters: HashMap<String, u32>,
     project_name: Option<String>,
     project_use: Option<serde_json::Value>,
+    engine_override: Option<EngineKind>,
     update_snapshots: bool,
     retries: usize,
     results_dir: String,
+}
+
+struct ManagedWebServer {
+    #[cfg(unix)]
+    pgid: libc::pid_t,
+    child: tokio::process::Child,
+}
+
+impl ManagedWebServer {
+    async fn shutdown(&mut self) {
+        #[cfg(unix)]
+        if self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for ManagedWebServer {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.start_kill();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,31 +166,40 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     // Ensure warm playrightd is already running before spawning worker processes
     let _ = connect(paths, true).await?;
 
-    // Optional webServer lifecycle
-    let mut managed_server: Option<tokio::process::Child> = None;
+    // Optional webServer lifecycle with dedicated PGID & RAII cleanup on all exit/error paths
+    let mut managed_server: Option<ManagedWebServer> = None;
     if let Some(ref ws) = cfg_meta.web_server {
         let already_up = ws.reuse_existing_server && check_http_reachable(&ws.url).await;
         if !already_up {
-            let child = TokioCommand::new("sh")
+            let mut ws_cmd = TokioCommand::new("sh");
+            ws_cmd
                 .args(["-c", &ws.command])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            managed_server = Some(child);
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            ws_cmd.process_group(0);
+            let child = ws_cmd.spawn()?;
+            #[cfg(unix)]
+            let pgid = child.id().unwrap_or(0) as libc::pid_t;
+            managed_server = Some(ManagedWebServer {
+                #[cfg(unix)]
+                pgid,
+                child,
+            });
             wait_for_http_ready(&ws.url, ws.timeout).await?;
         }
     }
 
-    let (spec_files, line_filter) = discover_specs(&cwd, &opts.targets, cfg_meta.test_dir.as_deref())?;
+    let (spec_files, line_filters) = discover_specs(&cwd, &opts.targets, cfg_meta.test_dir.as_deref())?;
     if spec_files.is_empty() {
         eprintln!("No test files found matching *.spec.ts / *.test.ts");
         if let Some(mut s) = managed_server {
-            let _ = s.kill().await;
+            s.shutdown().await;
         }
         return Ok(1);
     }
 
-    let reporter_kind = choose_reporter(opts.reporter.as_deref(), cfg_meta.reporter.as_ref());
+    let reporters = choose_reporters(opts.reporter.as_deref(), cfg_meta.reporter.as_ref());
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
     let results_dir = cwd.join("test-results");
 
@@ -183,6 +226,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         .unwrap_or_else(|| spec_files.len().clamp(1, 4));
 
     let mut all_results: Vec<TestResultEvent> = Vec::new();
+    let mut worker_crashed = false;
     let worker_script = pkg_dir.join("src").join("worker.ts");
 
     for (project_name, project_use) in projects {
@@ -197,14 +241,21 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if chunk.is_empty() {
                 continue;
             }
+            let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
+                line_filters.get(&chunk[0]).copied()
+            } else {
+                None
+            };
             let job = WorkerJobPayload {
                 socket_path: paths.socket_path.to_string_lossy().to_string(),
                 config_path: config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
                 spec_files: chunk,
                 grep: opts.grep.clone(),
-                line_filter,
+                line_filter: single_line,
+                line_filters: line_filters.clone(),
                 project_name: project_name.clone(),
                 project_use: project_use.clone(),
+                engine_override: opts.engine_override,
                 update_snapshots: opts.update_snapshots,
                 retries,
                 results_dir: results_dir.to_string_lossy().to_string(),
@@ -220,13 +271,17 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
 
         for h in join_handles {
-            let chunk_res = h.await??;
+            let (chunk_res, crashed_msg) = h.await??;
             all_results.extend(chunk_res);
+            if let Some(msg) = crashed_msg {
+                worker_crashed = true;
+                eprintln!("{msg}");
+            }
         }
     }
 
     if let Some(mut s) = managed_server {
-        let _ = s.kill().await;
+        s.shutdown().await;
     }
 
     let elapsed_ms = suite_started.elapsed().as_millis() as u64;
@@ -238,9 +293,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         Err(_) => None,
     };
 
-    render_report(&reporter_kind, &all_results, elapsed_ms, total_rss_mb, &results_dir)?;
+    for reporter_kind in &reporters {
+        render_report(reporter_kind, &all_results, elapsed_ms, total_rss_mb, &results_dir)?;
+    }
 
-    let any_failed = all_results.iter().any(|r| r.status == "failed");
+    let any_failed = worker_crashed || all_results.iter().any(|r| r.status == "failed");
     Ok(if any_failed { 1 } else { 0 })
 }
 
@@ -251,7 +308,7 @@ async fn run_single_worker(
     node_modules_root: &Path,
     pkg_dir: &Path,
     job: &WorkerJobPayload,
-) -> anyhow::Result<Vec<TestResultEvent>> {
+) -> anyhow::Result<(Vec<TestResultEvent>, Option<String>)> {
     let mut cmd = TokioCommand::new(runtime_bin);
     let node_path_val = match std::env::var("NODE_PATH") {
         Ok(existing) if !existing.is_empty() => {
@@ -308,13 +365,15 @@ async fn run_single_worker(
 
     let status = child.wait().await?;
     let err_out = stderr_task.await.unwrap_or_default();
-    if !status.success() && events.is_empty() {
-        anyhow::bail!("test worker failed ({status}):\n{err_out}");
+    if !status.success() {
+        let crash_msg = if err_out.trim().is_empty() {
+            format!("test worker exited abnormally ({status})")
+        } else {
+            format!("test worker failed ({status}):\n{err_out}")
+        };
+        return Ok((events, Some(crash_msg)));
     }
-    if !err_out.trim().is_empty() && !status.success() {
-        eprintln!("{err_out}");
-    }
-    Ok(events)
+    Ok((events, None))
 }
 
 fn resolve_test_package_dir() -> anyhow::Result<PathBuf> {
@@ -436,7 +495,7 @@ async fn load_config_metadata(
         ));
     }
     let script = format!(
-        "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); console.log(JSON.stringify(m.default ?? m));",
+        "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); console.log('__PR_CONFIG__:' + JSON.stringify(m.default ?? m));",
         config_path.to_string_lossy()
     );
     cmd.args(["-e", &script]);
@@ -448,7 +507,20 @@ async fn load_config_metadata(
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let meta = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("__PR_CONFIG__:"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "config loader did not emit __PR_CONFIG__ marker for {}",
+                config_path.display()
+            )
+        })?;
+    let meta: LoadedConfigMeta = serde_json::from_str(json_line).map_err(|e| {
+        anyhow::anyhow!("invalid config JSON in {}: {e}", config_path.display())
+    })?;
     Ok(meta)
 }
 
@@ -456,9 +528,9 @@ fn discover_specs(
     cwd: &Path,
     targets: &[String],
     config_test_dir: Option<&str>,
-) -> anyhow::Result<(Vec<PathBuf>, Option<u32>)> {
+) -> anyhow::Result<(Vec<PathBuf>, HashMap<String, u32>)> {
     let mut files = Vec::new();
-    let mut line_filter: Option<u32> = None;
+    let mut line_filters: HashMap<String, u32> = HashMap::new();
     let mut seen = HashSet::new();
 
     if targets.is_empty() {
@@ -480,15 +552,15 @@ fn discover_specs(
                 }
                 _ => (raw.as_str(), None),
             };
-            if line_opt.is_some() {
-                line_filter = line_opt;
-            }
             let p = PathBuf::from(path_str);
             let abs = if p.is_absolute() { p } else { cwd.join(p) };
             if abs.is_dir() {
                 walk_specs(&abs, &mut files, &mut seen);
             } else if abs.exists() {
                 let canon = abs.canonicalize().unwrap_or(abs);
+                if let Some(ln) = line_opt {
+                    line_filters.insert(canon.to_string_lossy().to_string(), ln);
+                }
                 if seen.insert(canon.clone()) {
                     files.push(canon);
                 }
@@ -497,7 +569,7 @@ fn discover_specs(
     }
 
     files.sort();
-    Ok((files, line_filter))
+    Ok((files, line_filters))
 }
 
 fn walk_specs(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
@@ -531,21 +603,35 @@ fn is_spec_file(name: &str) -> bool {
         || name.ends_with(".test.mts")
 }
 
-fn choose_reporter(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) -> String {
+fn choose_reporters(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) -> Vec<String> {
     if let Some(r) = cli_arg {
-        return r.to_lowercase();
+        return vec![r.to_lowercase()];
     }
     if let Some(v) = cfg_val {
         if let Some(s) = v.as_str() {
-            return s.to_lowercase();
+            return vec![s.to_lowercase()];
         }
         if let Some(arr) = v.as_array() {
-            if let Some(first) = arr.first().and_then(|x| x.as_str()) {
-                return first.to_lowercase();
+            let mut list: Vec<String> = arr
+                .iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .map(|s| s.to_lowercase())
+                        .or_else(|| {
+                            x.as_array()
+                                .and_then(|pair| pair.first())
+                                .and_then(|n| n.as_str())
+                                .map(|s| s.to_lowercase())
+                        })
+                })
+                .collect();
+            if !list.is_empty() {
+                list.dedup();
+                return list;
             }
         }
     }
-    "terminal".to_string()
+    vec!["terminal".to_string()]
 }
 
 fn render_report(
@@ -743,24 +829,93 @@ impl TestResultEvent {
     }
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
+    strip_ansi(s)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 async fn check_http_reachable(url: &str) -> bool {
-    let Ok(addr_part) = url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .ok_or(())
-    else {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, url)
+    };
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host_port_raw = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port_raw.is_empty() {
+        return false;
+    }
+
+    let default_port = if is_https { 443 } else { 80 };
+    let has_port = if host_port_raw.starts_with('[') {
+        host_port_raw.contains("]:")
+    } else {
+        host_port_raw.contains(':')
+    };
+    let addr = if has_port {
+        host_port_raw.to_string()
+    } else {
+        format!("{host_port_raw}:{default_port}")
+    };
+
+    let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await else {
         return false;
     };
-    tokio::net::TcpStream::connect(addr_part).await.is_ok()
+    if is_https {
+        return true;
+    }
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host_port_raw}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.read(&mut buf),
+    )
+    .await
+    {
+        Ok(Ok(n)) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/")
+        }
+        _ => false,
+    }
 }
 
 async fn wait_for_http_ready(url: &str, timeout_ms: u64) -> anyhow::Result<()> {

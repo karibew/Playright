@@ -341,6 +341,15 @@ enum DaemonSubcommand {
     Logs,
 }
 
+fn resolve_caller_path(raw: &str) -> anyhow::Result<String> {
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        Ok(raw.to_string())
+    } else {
+        Ok(std::env::current_dir()?.join(p).to_string_lossy().to_string())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = real_main().await {
@@ -372,6 +381,11 @@ async fn real_main() -> anyhow::Result<()> {
         retries,
     } = cli.command
     {
+        let engine_override = match cli.engine {
+            Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+            Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+            _ => None,
+        };
         let code = test_runner::run_test_command(
             &paths,
             test_runner::TestCmdOpts {
@@ -387,6 +401,7 @@ async fn real_main() -> anyhow::Result<()> {
                 },
                 update_snapshots,
                 retries,
+                engine_override,
             },
         )
         .await?;
@@ -400,7 +415,14 @@ async fn real_main() -> anyhow::Result<()> {
     let timeout = cli.timeout;
     let strict_settle = cli.strict_settle;
     let selected_engine = cli.engine;
+    let mut pre_cmds: Vec<Command> = Vec::new();
+    let explicit_single_engine = match selected_engine {
+        Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+        Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+        _ => None,
+    };
 
+    let mut is_session_scoped_action = true;
     let cmd = match cli.command {
         Subcommands::Open {
             url,
@@ -408,8 +430,18 @@ async fn real_main() -> anyhow::Result<()> {
             viewport,
             no_snap,
         } => {
+            is_session_scoped_action = false;
             let vp = viewport.as_deref().map(parse_viewport).transpose()?;
             if selected_engine == Some(EngineArg::Both) {
+                pre_cmds.push(Command::Open(OpenOpts {
+                    url: url.clone(),
+                    engine: Some(EngineKind::Chromium),
+                    as_profile: as_profile.clone(),
+                    viewport: vp.clone(),
+                    snap: !no_snap,
+                    strict_settle,
+                    timeout_ms: timeout,
+                }));
                 Command::DiffEngines(DiffEnginesOpts {
                     url: Some(url),
                     as_profile,
@@ -419,14 +451,9 @@ async fn real_main() -> anyhow::Result<()> {
                     timeout_ms: timeout,
                 })
             } else {
-                let engine = match selected_engine {
-                    Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
-                    Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
-                    _ => None,
-                };
                 Command::Open(OpenOpts {
                     url,
-                    engine,
+                    engine: explicit_single_engine,
                     as_profile,
                     viewport: vp,
                     snap: !no_snap,
@@ -445,7 +472,7 @@ async fn real_main() -> anyhow::Result<()> {
             full_page: full,
             raw_only: raw || no_som,
             cached,
-            out_path: out,
+            out_path: out.as_deref().map(resolve_caller_path).transpose()?,
         }),
         Subcommands::Click {
             target,
@@ -537,12 +564,18 @@ async fn real_main() -> anyhow::Result<()> {
             target,
             files,
             snap,
-        } => Command::Upload(UploadOpts {
-            target,
-            files,
-            snap,
-            timeout_ms: timeout,
-        }),
+        } => {
+            let resolved_files = files
+                .iter()
+                .map(|f| resolve_caller_path(f))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Command::Upload(UploadOpts {
+                target,
+                files: resolved_files,
+                snap,
+                timeout_ms: timeout,
+            })
+        }
         Subcommands::Wait {
             text,
             url,
@@ -577,7 +610,17 @@ async fn real_main() -> anyhow::Result<()> {
         Subcommands::Do { steps, snap } => {
             let mut parsed = Vec::with_capacity(steps.len());
             for s in steps {
-                parsed.push(parse_batch_step(&s).map_err(|e| anyhow::anyhow!(e))?);
+                let mut step = parse_batch_step(&s).map_err(|e| anyhow::anyhow!(e))?;
+                if let (
+                    playright_protocol::BatchStep::Open(ref mut o),
+                    Some(eng),
+                ) = (&mut step, explicit_single_engine)
+                {
+                    if o.engine.is_none() {
+                        o.engine = Some(eng);
+                    }
+                }
+                parsed.push(step);
             }
             Command::BatchDo {
                 steps: parsed,
@@ -586,49 +629,79 @@ async fn real_main() -> anyhow::Result<()> {
                 timeout_ms: timeout,
             }
         }
-        Subcommands::Auth { action } => match action {
-            AuthSubcommand::Save { name } => Command::AuthSave { name },
-            AuthSubcommand::Use { name } => Command::AuthUse { name },
-            AuthSubcommand::List => Command::AuthList,
-            AuthSubcommand::Rm { name } => Command::AuthRemove { name },
-        },
+        Subcommands::Auth { action } => {
+            is_session_scoped_action = false;
+            match action {
+                AuthSubcommand::Save { name } => {
+                    is_session_scoped_action = true;
+                    Command::AuthSave { name }
+                }
+                AuthSubcommand::Use { name } => {
+                    is_session_scoped_action = true;
+                    Command::AuthUse { name }
+                }
+                AuthSubcommand::List => Command::AuthList,
+                AuthSubcommand::Rm { name } => Command::AuthRemove { name },
+            }
+        }
         Subcommands::Console {
             errors,
             clear,
             limit,
-        } => Command::GetConsole {
-            errors_only: errors,
-            clear,
-            limit,
-        },
+        } => {
+            is_session_scoped_action = false;
+            Command::GetConsole {
+                errors_only: errors,
+                clear,
+                limit,
+            }
+        }
         Subcommands::Network {
             errors,
             clear,
             limit,
-        } => Command::GetNetwork {
-            errors_only: errors,
-            clear,
-            limit,
-        },
-        Subcommands::Sessions { action } => match action {
-            SessionsSubcommand::List => Command::ListSessions,
-            SessionsSubcommand::Pin => Command::SetPinned { pinned: true },
-            SessionsSubcommand::Unpin => Command::SetPinned { pinned: false },
-            SessionsSubcommand::Close { id, all } => Command::CloseSession {
-                target_session: id,
-                all,
-            },
-        },
-        Subcommands::Status => Command::Status,
+        } => {
+            is_session_scoped_action = false;
+            Command::GetNetwork {
+                errors_only: errors,
+                clear,
+                limit,
+            }
+        }
+        Subcommands::Sessions { action } => {
+            is_session_scoped_action = false;
+            match action {
+                SessionsSubcommand::List => Command::ListSessions,
+                SessionsSubcommand::Pin => Command::SetPinned { pinned: true },
+                SessionsSubcommand::Unpin => Command::SetPinned { pinned: false },
+                SessionsSubcommand::Close { id, all } => {
+                    if let Some(ref target) = id {
+                        playright_protocol::validate_session_id(target)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    Command::CloseSession {
+                        target_session: id,
+                        all,
+                    }
+                }
+            }
+        }
+        Subcommands::Status => {
+            is_session_scoped_action = false;
+            Command::Status
+        }
         Subcommands::ExportTest {
             output,
             name,
             no_assertions,
-        } => Command::ExportTest {
-            output_path: output,
-            test_name: name,
-            include_assertions: !no_assertions,
-        },
+        } => {
+            is_session_scoped_action = false;
+            Command::ExportTest {
+                output_path: output.as_deref().map(resolve_caller_path).transpose()?,
+                test_name: name,
+                include_assertions: !no_assertions,
+            }
+        }
         Subcommands::DiffEngines {
             url,
             as_profile,
@@ -636,13 +709,14 @@ async fn real_main() -> anyhow::Result<()> {
             threshold,
             out_dir,
         } => {
+            is_session_scoped_action = false;
             let vp = viewport.as_deref().map(parse_viewport).transpose()?;
             Command::DiffEngines(DiffEnginesOpts {
                 url,
                 as_profile,
                 viewport: vp,
                 threshold,
-                out_dir,
+                out_dir: out_dir.as_deref().map(resolve_caller_path).transpose()?,
                 timeout_ms: timeout,
             })
         }
@@ -650,6 +724,21 @@ async fn real_main() -> anyhow::Result<()> {
             unreachable!()
         }
     };
+
+    if is_session_scoped_action {
+        if let Some(eng) = explicit_single_engine {
+            pre_cmds.insert(0, Command::SetEngine { engine: eng });
+        }
+    }
+
+    for pre in pre_cmds {
+        let pre_resp = send_command(&paths, &session_id, pre, true).await?;
+        if pre_resp.status == ResponseStatus::Error {
+            let rendered = format_response_human(&pre_resp);
+            eprintln!("{rendered}");
+            std::process::exit(1);
+        }
+    }
 
     let resp = send_command(&paths, &session_id, cmd, true).await?;
 

@@ -184,13 +184,14 @@ export class LocatorImpl implements Locator {
     return this.append({ kind: 'nth', index });
   }
 
-  private async runAction(action: unknown, timeout?: number): Promise<void> {
-    await this.client.send(this.sessionId, 'locator_action', {
+  private async runAction(action: unknown, timeout?: number): Promise<unknown> {
+    const resp = await this.client.send(this.sessionId, 'locator_action', {
       locator: this.chain,
       action,
       timeout_ms: timeout ?? this.defaultTimeout,
       settle_mode: this.settleMode,
     });
+    return resp.data?.payload;
   }
 
   private async runQuery<T>(query: unknown, timeout?: number): Promise<T> {
@@ -249,22 +250,35 @@ export class LocatorImpl implements Locator {
   }
 
   async selectOption(
-    values: string | string[] | { label?: string; value?: string; index?: number },
+    values:
+      | string
+      | string[]
+      | { label?: string; value?: string; index?: number }
+      | Array<{ label?: string; value?: string; index?: number }>,
     options?: TimeoutOption
   ): Promise<string[]> {
-    let normalized: string[];
-    if (typeof values === 'string') {
-      normalized = [values];
-    } else if (Array.isArray(values)) {
-      normalized = values;
-    } else {
-      normalized = [values.value ?? values.label ?? ''];
+    const rawArr = Array.isArray(values) ? values : [values];
+    const stringValues: string[] = [];
+    const specs: Array<{ label?: string; value?: string; index?: number }> = [];
+    for (const item of rawArr) {
+      if (typeof item === 'string') {
+        stringValues.push(item);
+      } else if (item && typeof item === 'object') {
+        specs.push({
+          value: item.value,
+          label: item.label,
+          index: item.index,
+        });
+      }
     }
-    await this.runAction(
-      { action: 'select_option', values: normalized },
+    const payload = await this.runAction(
+      { action: 'select_option', values: stringValues, specs },
       options?.timeout
     );
-    return normalized;
+    if (Array.isArray(payload)) {
+      return payload.map((x) => String(x));
+    }
+    return stringValues;
   }
 
   async check(options?: ForceTimeoutOptions): Promise<void> {
@@ -360,7 +374,7 @@ export class LocatorImpl implements Locator {
     );
   }
 
-  async screenshot(options?: ScreenshotOptions): Promise<Buffer> {
+  async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
     const res = await this.runQuery<{ base64: string }>({
       query: 'screenshot',
       full_page: !!options?.fullPage,

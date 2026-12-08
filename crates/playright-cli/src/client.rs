@@ -2,6 +2,7 @@ use std::fs::OpenOptions;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use playright_daemon::config::RuntimePaths;
@@ -46,15 +47,18 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<U
     paths.ensure_dirs()?;
 
     // Acquire exclusive flock so 10 concurrent cold starts boot only ONE daemon.
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&paths.lock_path)?;
+    let lock_file = Arc::new(
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.lock_path)?,
+    );
 
-    let lock_fd = lock_file.as_raw_fd();
+    let lock_clone = Arc::clone(&lock_file);
     tokio::task::spawn_blocking(move || unsafe {
-        if libc::flock(lock_fd, libc::LOCK_EX) != 0 {
+        if libc::flock(lock_clone.as_raw_fd(), libc::LOCK_EX) != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
@@ -76,12 +80,14 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<U
     let mut delay = 10u64;
     while tokio::time::Instant::now() < deadline {
         if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+            drop(lock_file);
             return Ok(stream);
         }
         tokio::time::sleep(Duration::from_millis(delay)).await;
         delay = (delay * 2).min(50);
     }
 
+    drop(lock_file);
     anyhow::bail!(
         "timed out waiting for playrightd to bind {} (check {})",
         paths.socket_path.display(),
@@ -103,12 +109,20 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> anyhow::Result<()> {
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
 
+    let max_fd = unsafe {
+        let mut rlim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 && rlim.rlim_cur > 0 {
+            rlim.rlim_cur.clamp(256, 4096) as libc::c_int
+        } else {
+            1024
+        }
+    };
+
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let max_fd = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 4096) as libc::c_int;
             for fd in 3..max_fd {
                 let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }

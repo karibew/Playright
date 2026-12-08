@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, TelemetryEventKind,
-    ViewportConfig,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
+    TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -310,12 +310,13 @@ pub trait EnginePage: Send + Sync {
     async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
 
-    async fn select_option(
+    async fn select_options(
         &self,
         backend_node_id: Option<i64>,
         fallback_css: Option<&str>,
-        value_or_label: &str,
-    ) -> Result<(), EngineError>;
+        specs: &[SelectOptionSpec],
+        fallback_values: &[String],
+    ) -> Result<Vec<String>, EngineError>;
 
     async fn set_checked(
         &self,

@@ -14,6 +14,12 @@ export type FixtureDefinitions<Base, Custom> = {
   [K in keyof Custom]: FixtureDef<Base & Custom, Custom[K]>;
 };
 
+export interface TestScopeHooks {
+  id: number;
+  beforeAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
+  afterAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
+}
+
 export interface RegisteredTest {
   id: number;
   title: string;
@@ -24,27 +30,35 @@ export interface RegisteredTest {
   skipReason?: string;
   only: boolean;
   fixme: boolean;
+  timeoutMs?: number;
   useOptions: PlayRightUseOptions;
   customFixtures: Record<string, FixtureDef<Record<string, unknown>, unknown>>;
   beforeEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
   afterEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
   beforeAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
   afterAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
+  scopes: TestScopeHooks[];
   fn: (fixtures: Record<string, unknown>, testInfo: TestInfo) => Promise<void> | void;
 }
 
 interface DescribeScope {
+  scopeId: number;
   titlePath: string[];
   useOptions: PlayRightUseOptions;
   beforeEachHooks: RegisteredTest['beforeEachHooks'];
   afterEachHooks: RegisteredTest['afterEachHooks'];
   beforeAllHooks: RegisteredTest['beforeAllHooks'];
   afterAllHooks: RegisteredTest['afterAllHooks'];
+  skip?: boolean;
+  only?: boolean;
+  fixme?: boolean;
+  timeoutMs?: number;
 }
 
 export interface SuiteRegistry {
   currentFile: string;
   nextId: number;
+  nextScopeId: number;
   tests: RegisteredTest[];
   scopeStack: DescribeScope[];
 }
@@ -53,9 +67,11 @@ export function resetRegistry(file: string): SuiteRegistry {
   const reg: SuiteRegistry = {
     currentFile: file,
     nextId: 1,
+    nextScopeId: 2,
     tests: [],
     scopeStack: [
       {
+        scopeId: 1,
         titlePath: [],
         useOptions: {},
         beforeEachHooks: [],
@@ -91,6 +107,17 @@ function mergedUseOptions(): PlayRightUseOptions {
   return merged;
 }
 
+function mergedTimeoutMs(): number | undefined {
+  const reg = getRegistry();
+  let timeoutMs: number | undefined;
+  for (const s of reg.scopeStack) {
+    if (s.timeoutMs !== undefined) {
+      timeoutMs = s.timeoutMs;
+    }
+  }
+  return timeoutMs;
+}
+
 function callerLine(): number {
   const stack = new Error().stack ?? '';
   const lines = stack.split('\n');
@@ -98,14 +125,26 @@ function callerLine(): number {
     if (
       line.includes('runner.ts') ||
       line.includes('worker.ts') ||
+      line.includes('expect.ts') ||
+      line.includes('page.ts') ||
+      line.includes('locator.ts') ||
+      line.includes('ipc.ts') ||
+      line.includes('node_modules') ||
       line.includes('node:internal')
     ) {
       continue;
     }
-    const m = line.match(/:(\d+):\d+\)?$/);
+    const m = line.match(/:(\d+)(?::\d+)?\)?$/);
     if (m) return parseInt(m[1], 10);
   }
   return 1;
+}
+
+export interface DescribeFn {
+  (title: string, fn: () => void): void;
+  skip(title: string, fn: () => void): void;
+  only(title: string, fn: () => void): void;
+  fixme(title: string, fn: () => void): void;
 }
 
 export interface TestType<Fixtures = BuiltinFixtures> {
@@ -113,7 +152,7 @@ export interface TestType<Fixtures = BuiltinFixtures> {
     title: string,
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ): void;
-  describe(title: string, fn: () => void): void;
+  describe: DescribeFn;
   beforeAll(
     fn: (fixtures: Omit<Fixtures, 'page' | 'context'>) => Promise<void> | void
   ): void;
@@ -131,6 +170,7 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   fixme: TestType<Fixtures>;
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
   use(options: PlayRightUseOptions): void;
+  setTimeout(timeout: number): void;
   extend<Custom extends Record<string, unknown>>(
     fixtures: FixtureDefinitions<Fixtures, Custom>
   ): TestType<Fixtures & Custom>;
@@ -163,6 +203,14 @@ function buildTestFn<Fixtures>(
     const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
     const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
     const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
+    const scopeFixme = reg.scopeStack.some((s) => !!s.fixme);
+    const scopeOnly = reg.scopeStack.some((s) => !!s.only);
+    const scopes: TestScopeHooks[] = reg.scopeStack.map((s) => ({
+      id: s.scopeId,
+      beforeAllHooks: s.beforeAllHooks,
+      afterAllHooks: s.afterAllHooks,
+    }));
 
     reg.tests.push({
       id: reg.nextId++,
@@ -170,31 +218,41 @@ function buildTestFn<Fixtures>(
       titlePath: [...scope.titlePath, titleOrCond],
       file: reg.currentFile,
       line: callerLine(),
-      skip: !!mode.skip || !!mode.fixme,
-      only: !!mode.only,
-      fixme: !!mode.fixme,
+      skip: !!mode.skip || !!mode.fixme || scopeSkip,
+      only: !!mode.only || scopeOnly,
+      fixme: !!mode.fixme || scopeFixme,
+      timeoutMs: mergedTimeoutMs(),
       useOptions: mergedUseOptions(),
       customFixtures,
       beforeEachHooks: allBeforeEach,
       afterEachHooks: allAfterEach,
       beforeAllHooks: allBeforeAll,
       afterAllHooks: allAfterAll,
+      scopes,
       fn: fnOrReason as RegisteredTest['fn'],
     });
   };
 
   const fnObj = register as unknown as TestType<Fixtures>;
 
-  fnObj.describe = (title: string, body: () => void) => {
+  const pushDescribe = (
+    title: string,
+    body: () => void,
+    dMode: { skip?: boolean; only?: boolean; fixme?: boolean }
+  ) => {
     const reg = getRegistry();
     const parent = topScope();
     reg.scopeStack.push({
+      scopeId: reg.nextScopeId++,
       titlePath: [...parent.titlePath, title],
       useOptions: {},
       beforeEachHooks: [],
       afterEachHooks: [],
       beforeAllHooks: [],
       afterAllHooks: [],
+      skip: !!mode.skip || !!dMode.skip,
+      only: !!mode.only || !!dMode.only,
+      fixme: !!mode.fixme || !!dMode.fixme,
     });
     try {
       body();
@@ -202,6 +260,16 @@ function buildTestFn<Fixtures>(
       reg.scopeStack.pop();
     }
   };
+
+  const describeFn = ((title: string, body: () => void) =>
+    pushDescribe(title, body, {})) as DescribeFn;
+  describeFn.skip = (title: string, body: () => void) =>
+    pushDescribe(title, body, { skip: true });
+  describeFn.only = (title: string, body: () => void) =>
+    pushDescribe(title, body, { only: true });
+  describeFn.fixme = (title: string, body: () => void) =>
+    pushDescribe(title, body, { fixme: true });
+  fnObj.describe = describeFn;
 
   fnObj.beforeAll = (fn) => {
     topScope().beforeAllHooks.push(fn as RegisteredTest['beforeAllHooks'][number]);
@@ -222,6 +290,17 @@ function buildTestFn<Fixtures>(
   fnObj.use = (options) => {
     const scope = topScope();
     scope.useOptions = { ...scope.useOptions, ...options };
+  };
+
+  fnObj.setTimeout = (ms: number) => {
+    const setter = (globalThis as Record<string, unknown>).__playrightSetActiveTestTimeout as
+      | ((timeout: number) => void)
+      | undefined;
+    if (setter) {
+      setter(ms);
+    } else {
+      topScope().timeoutMs = ms;
+    }
   };
 
   fnObj.step = async <T>(_title: string, body: () => Promise<T>): Promise<T> => {

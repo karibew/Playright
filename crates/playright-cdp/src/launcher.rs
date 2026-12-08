@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use playright_engine::EngineError;
-pub use playright_engine::process_mem::{process_tree_rss_bytes, single_process_rss_bytes};
+pub use playright_engine::process_mem::{
+    process_tree_rss_bytes, process_tree_rss_bytes_async, single_process_rss_bytes,
+};
 use playright_protocol::ErrorCode;
 
 #[derive(Debug, Clone)]

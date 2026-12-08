@@ -13,7 +13,6 @@ private let kShmSlotBytes = 32 * 1024 * 1024 // 32 MB per slot (handles 4K/Retin
 final class ShmRing {
     struct Slot {
         let name: String
-        let fd: Int32
         let ptr: UnsafeMutableRawPointer
     }
 
@@ -25,7 +24,7 @@ final class ShmRing {
         for i in 0..<kShmSlotCount {
             let name = "\(prefix)_\(i)"
             _ = pr_shm_unlink(name)
-            let fd = pr_shm_open(name, O_CREAT | O_RDWR, 0o600)
+            let fd = pr_shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0o600)
             if fd < 0 {
                 let err = errno
                 cleanup()
@@ -46,10 +45,10 @@ final class ShmRing {
                     userInfo: [NSLocalizedDescriptionKey: "ftruncate(\(name)) failed with errno=\(err)"]
                 )
             }
-            guard let ptr = mmap(nil, kShmSlotBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
-                  ptr != MAP_FAILED else {
+            let ptrOpt = mmap(nil, kShmSlotBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+            close(fd)
+            guard let ptr = ptrOpt, ptr != MAP_FAILED else {
                 let err = errno
-                close(fd)
                 _ = pr_shm_unlink(name)
                 cleanup()
                 throw NSError(
@@ -58,7 +57,7 @@ final class ShmRing {
                     userInfo: [NSLocalizedDescriptionKey: "mmap(\(name)) failed with errno=\(err)"]
                 )
             }
-            slots.append(Slot(name: name, fd: fd, ptr: ptr))
+            slots.append(Slot(name: name, ptr: ptr))
         }
     }
 
@@ -69,18 +68,22 @@ final class ShmRing {
     func cleanup() {
         for s in slots {
             munmap(s.ptr, kShmSlotBytes)
-            close(s.fd)
             _ = pr_shm_unlink(s.name)
         }
         slots.removeAll()
     }
 
-    func writeCGImage(_ cgImage: CGImage, targetWidth: Int, targetHeight: Int) throws -> (Int, String, Int, Int, Int) {
+    func writeCGImage(_ cgImage: CGImage, slotIdx requestedSlot: Int?, targetWidth: Int, targetHeight: Int) throws -> (Int, String, Int, Int, Int) {
         guard !slots.isEmpty else {
             throw NSError(domain: "ShmRing", code: 1, userInfo: [NSLocalizedDescriptionKey: "shm ring uninitialized"])
         }
-        let slotIdx = cursor
-        cursor = (cursor + 1) % slots.count
+        let slotIdx: Int
+        if let req = requestedSlot, req >= 0, req < slots.count {
+            slotIdx = req
+        } else {
+            slotIdx = cursor
+            cursor = (cursor + 1) % slots.count
+        }
         let slot = slots[slotIdx]
 
         let w = max(1, targetWidth)
@@ -104,6 +107,8 @@ final class ShmRing {
         }
 
         ctx.interpolationQuality = .high
+        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
         return (slotIdx, slot.name, w, h, stride)
     }
@@ -252,6 +257,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func updateRoutePatterns(_ patterns: [String]) {
         routePatterns = patterns
+        if patterns.isEmpty {
+            for (_, pending) in pendingRoutes {
+                pending.replyHandler(["resolution": "continue"], nil)
+            }
+            pendingRoutes.removeAll()
+        }
         rebuildUserScripts()
         let patJson = encodeJsonString(patterns) ?? "[]"
         webView.evaluateJavaScript("window.__pr_set_routes && window.__pr_set_routes(\(patJson));", in: nil, in: .page, completionHandler: nil)
@@ -377,45 +388,60 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
               }
             }
 
-            let postData = null;
-            if (init && typeof init.body === 'string') postData = init.body;
+            let extractPostData = (body) => {
+              if (typeof body === 'string') return body;
+              if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+                try { return new TextDecoder().decode(body); } catch (_) { return null; }
+              }
+              return null;
+            };
+            let postData = init ? extractPostData(init.body) : null;
 
             if (matchesRoute(resolvedUrl)) {
+              let routeRes = null;
               try {
-                const res = await window.webkit.messageHandlers.prRoute.postMessage({
+                routeRes = await window.webkit.messageHandlers.prRoute.postMessage({
                   url: resolvedUrl,
                   method,
                   headers: hdrs,
-                  post_data: postData
+                  post_data: postData,
+                  resource_type: 'fetch'
                 });
-                if (res && res.resolution === 'fulfill') {
-                  const bytes = res.body_base64 ? b64ToBytes(res.body_base64) : new Uint8Array(0);
-                  const rHdrs = new Headers(res.headers || {});
-                  const resp = new Response(bytes, { status: Number(res.status || 200), headers: rHdrs });
-                  if (resp.status >= 400) {
-                    const txt = res.body_base64 ? new TextDecoder().decode(bytes).slice(0, 512) : null;
-                    postTel({ type: 'http_failure', method, url: resolvedUrl, status: resp.status, body_preview: txt });
-                  } else {
-                    postTel({ type: 'http_request', method, url: resolvedUrl, status: resp.status });
-                  }
-                  return resp;
+              } catch (bridgeErr) {
+                throw new TypeError(bridgeErr?.message || 'Route bridge failed');
+              }
+              if (routeRes && routeRes.resolution === 'fulfill') {
+                const bytes = routeRes.body_base64 ? b64ToBytes(routeRes.body_base64) : new Uint8Array(0);
+                const rHdrs = new Headers(routeRes.headers || {});
+                const resp = new Response(bytes, { status: Number(routeRes.status || 200), headers: rHdrs });
+                if (resp.status >= 400) {
+                  const txt = routeRes.body_base64 ? new TextDecoder().decode(bytes).slice(0, 512) : null;
+                  postTel({ type: 'http_failure', method, url: resolvedUrl, status: resp.status, body_preview: txt });
+                } else {
+                  postTel({ type: 'http_request', method, url: resolvedUrl, status: resp.status });
                 }
-                if (res && res.resolution === 'abort') {
-                  postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: res.error_reason || 'Aborted' });
-                  throw new TypeError(res.error_reason || 'Aborted');
+                return resp;
+              }
+              if (routeRes && routeRes.resolution === 'abort') {
+                postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: routeRes.error_reason || 'Aborted' });
+                throw new TypeError(routeRes.error_reason || 'Aborted');
+              }
+              if (routeRes && routeRes.resolution === 'continue') {
+                const nextUrl = routeRes.url || resolvedUrl;
+                const nextInit = {
+                  ...(init || {}),
+                  method: routeRes.method || method,
+                  headers: routeRes.headers || hdrs
+                };
+                if (routeRes.post_data_base64) {
+                  nextInit.body = b64ToBytes(routeRes.post_data_base64);
                 }
-                if (res && res.resolution === 'continue') {
-                  const nextUrl = res.url || resolvedUrl;
-                  const nextInit = { ...(init || {}), method: res.method || method, headers: res.headers || hdrs };
-                  return origFetch(nextUrl, nextInit);
-                }
-              } catch (err) {
-                if (err instanceof TypeError) throw err;
+                return await origFetch(nextUrl, nextInit);
               }
             }
 
             const finalInit = { ...(init || {}) };
-            if (Object.keys(extra).length > 0 && !finalInit.headers && (!input || !input.headers)) {
+            if (Object.keys(hdrs).length > 0) {
               finalInit.headers = hdrs;
             }
             postTel({ type: 'fetch_start', id, method, url: resolvedUrl });
@@ -440,8 +466,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
           const OrigXHR = window.XMLHttpRequest;
           const origOpen = OrigXHR.prototype.open;
           const origSend = OrigXHR.prototype.send;
+          const origSetReqHeader = OrigXHR.prototype.setRequestHeader;
+          OrigXHR.prototype.setRequestHeader = function(name, value) {
+            if (!this.__pr_req_headers) this.__pr_req_headers = {};
+            this.__pr_req_headers[String(name)] = String(value);
+            return origSetReqHeader.call(this, name, value);
+          };
           OrigXHR.prototype.open = function(method, url, ...rest) {
             this.__pr_method = String(method || 'GET').toUpperCase();
+            this.__pr_async = rest.length === 0 ? true : rest[0] !== false;
+            this.__pr_req_headers = {};
             try { this.__pr_url = new URL(String(url), window.location.href).href; }
             catch (_) { this.__pr_url = String(url); }
             return origOpen.call(this, method, url, ...rest);
@@ -450,6 +484,96 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             const id = 'x-' + (reqSeq++);
             const method = this.__pr_method || 'GET';
             const url = this.__pr_url || '';
+            const extra = window.__pr_extra_headers || {};
+            const reqHeaders = { ...extra, ...(this.__pr_req_headers || {}) };
+            const postData = typeof body === 'string' ? body : null;
+
+            if (this.__pr_async !== false && matchesRoute(url)) {
+              const xhr = this;
+              const emitEvt = (name) => {
+                try { xhr.dispatchEvent(new Event(name)); } catch (_) {}
+                const handler = xhr['on' + name];
+                if (typeof handler === 'function') {
+                  try { handler.call(xhr, new Event(name)); } catch (_) {}
+                }
+              };
+              window.webkit.messageHandlers.prRoute.postMessage({
+                url,
+                method,
+                headers: reqHeaders,
+                post_data: postData,
+                resource_type: 'xhr'
+              }).then((routeRes) => {
+                if (routeRes && routeRes.resolution === 'fulfill') {
+                  const bytes = routeRes.body_base64 ? b64ToBytes(routeRes.body_base64) : new Uint8Array(0);
+                  const txt = new TextDecoder().decode(bytes);
+                  const status = Number(routeRes.status || 200);
+                  const hdrObj = routeRes.headers || {};
+                  const rawHeaders = Object.entries(hdrObj).map(([k, v]) => `${k}: ${v}`).join('\\r\\n');
+                  let parsedResp = txt;
+                  if (xhr.responseType === 'arraybuffer') parsedResp = bytes.buffer;
+                  else if (xhr.responseType === 'blob') parsedResp = new Blob([bytes]);
+                  else if (xhr.responseType === 'json') { try { parsedResp = JSON.parse(txt); } catch (_) { parsedResp = null; } }
+                  Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
+                  Object.defineProperty(xhr, 'status', { configurable: true, value: status });
+                  Object.defineProperty(xhr, 'statusText', { configurable: true, value: String(status) });
+                  Object.defineProperty(xhr, 'responseText', { configurable: true, value: txt });
+                  Object.defineProperty(xhr, 'response', { configurable: true, value: parsedResp });
+                  xhr.getAllResponseHeaders = () => rawHeaders;
+                  xhr.getResponseHeader = (k) => {
+                    const lk = String(k).toLowerCase();
+                    for (const [hk, hv] of Object.entries(hdrObj)) {
+                      if (hk.toLowerCase() === lk) return String(hv);
+                    }
+                    return null;
+                  };
+                  if (status >= 400) {
+                    postTel({ type: 'http_failure', method, url, status, body_preview: txt.slice(0, 512) });
+                  } else {
+                    postTel({ type: 'http_request', method, url, status });
+                  }
+                  emitEvt('readystatechange');
+                  emitEvt('load');
+                  emitEvt('loadend');
+                  return;
+                }
+                if (routeRes && routeRes.resolution === 'abort') {
+                  postTel({ type: 'request_failed', method, url, error_text: routeRes.error_reason || 'Aborted' });
+                  Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
+                  Object.defineProperty(xhr, 'status', { configurable: true, value: 0 });
+                  emitEvt('readystatechange');
+                  emitEvt('error');
+                  emitEvt('loadend');
+                  return;
+                }
+                const nextUrl = routeRes?.url || url;
+                const nextMethod = routeRes?.method || method;
+                if (routeRes?.url || routeRes?.method) {
+                  origOpen.call(xhr, nextMethod, nextUrl, true);
+                }
+                const merged = routeRes?.headers || reqHeaders;
+                for (const [k, v] of Object.entries(merged)) {
+                  if (!xhr.__pr_req_headers || !(k in xhr.__pr_req_headers) || (routeRes?.headers && k in routeRes.headers)) {
+                    try { origSetReqHeader.call(xhr, k, String(v)); } catch (_) {}
+                  }
+                }
+                const nextBody = routeRes?.post_data_base64 ? b64ToBytes(routeRes.post_data_base64) : body;
+                origSend.call(xhr, nextBody);
+              }).catch(() => {
+                Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
+                Object.defineProperty(xhr, 'status', { configurable: true, value: 0 });
+                emitEvt('readystatechange');
+                emitEvt('error');
+                emitEvt('loadend');
+              });
+              return;
+            }
+
+            for (const [k, v] of Object.entries(extra)) {
+              if (!this.__pr_req_headers || !(k in this.__pr_req_headers)) {
+                try { origSetReqHeader.call(this, k, String(v)); } catch (_) {}
+              }
+            }
             postTel({ type: 'fetch_start', id, method, url });
             this.addEventListener('loadend', () => {
               postTel({ type: 'fetch_end', id });
@@ -700,7 +824,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             "intercept_id": iid,
             "url": dict["url"] as? String ?? "",
             "method": dict["method"] as? String ?? "GET",
-            "resource_type": "fetch",
+            "resource_type": dict["resource_type"] as? String ?? "fetch",
             "headers": dict["headers"] as? [String: String] ?? [:],
             "post_data": dict["post_data"] ?? NSNull()
         ]
@@ -714,6 +838,24 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     // MARK: - JavaScript Execution
 
+    private func formatJsError(_ err: Error) -> Error {
+        let ns = err as NSError
+        if let msg = ns.userInfo["WKJavaScriptExceptionMessage"] as? String, !msg.isEmpty {
+            let line = (ns.userInfo["WKJavaScriptExceptionLineNumber"] as? Int).map { " (line \($0))" } ?? ""
+            return NSError(domain: "WebKitJS", code: ns.code, userInfo: [NSLocalizedDescriptionKey: "\(msg)\(line)"])
+        }
+        return err
+    }
+
+    private func isJsSyntaxError(_ err: Error) -> Bool {
+        let ns = err as NSError
+        let msg = (ns.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? err.localizedDescription
+        return msg.contains("SyntaxError")
+            || msg.contains("Unexpected token")
+            || msg.contains("Unexpected identifier")
+            || msg.contains("Unexpected EOF")
+    }
+
     func evalScript(_ script: String, awaitPromise: Bool, worldName: String, completion: @escaping (Result<String, Error>) -> Void) {
         let world: WKContentWorld = (worldName == "playright") ? playrightWorld : .page
         if !awaitPromise {
@@ -722,7 +864,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 case .success(let val):
                     completion(.success(serializeAnyToJson(val)))
                 case .failure(let err):
-                    completion(.failure(err))
+                    completion(.failure(self.formatJsError(err)))
                 }
             }
             return
@@ -733,15 +875,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             switch res {
             case .success(let val):
                 completion(.success(serializeAnyToJson(val)))
-            case .failure:
-                // Fallback for statement blocks
-                self.webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { res2 in
-                    switch res2 {
-                    case .success(let val2):
-                        completion(.success(serializeAnyToJson(val2)))
-                    case .failure(let err2):
-                        completion(.failure(err2))
+            case .failure(let err):
+                if self.isJsSyntaxError(err) {
+                    self.webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { res2 in
+                        switch res2 {
+                        case .success(let val2):
+                            completion(.success(serializeAnyToJson(val2)))
+                        case .failure(let err2):
+                            completion(.failure(self.formatJsError(err2)))
+                        }
                     }
+                } else {
+                    completion(.failure(self.formatJsError(err)))
                 }
             }
         }
@@ -900,12 +1045,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     // MARK: - Snapshot Capture to POSIX SHM
 
-    func captureRgba(fullPage: Bool, ring: ShmRing, completion: @escaping (Result<[String: Any], Error>) -> Void) {
+    func captureRgba(fullPage: Bool, slotIdx: Int?, ring: ShmRing, completion: @escaping (Result<[String: Any], Error>) -> Void) {
         let baseW = viewportWidth
         let baseH = viewportHeight
         let dpr = deviceScaleFactor
 
-        let captureRect = { (capH: Int) in
+        let captureRect = { (capH: Int, onDone: (@MainActor () -> Void)?) in
             let maxCssH = min(capH, max(baseH, Int(Double(kShmSlotBytes / (Int(Double(baseW) * dpr) * 4)) / dpr)))
             let snapshotCfg = WKSnapshotConfiguration()
             snapshotCfg.rect = CGRect(x: 0, y: 0, width: baseW, height: maxCssH)
@@ -913,6 +1058,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             snapshotCfg.afterScreenUpdates = true
 
             self.webView.takeSnapshot(with: snapshotCfg) { image, error in
+                defer { onDone?() }
                 if let error = error {
                     completion(.failure(error))
                     return
@@ -925,9 +1071,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 let tw = Int((Double(baseW) * dpr).rounded())
                 let th = Int((Double(maxCssH) * dpr).rounded())
                 do {
-                    let (slotIdx, shmName, w, h, stride) = try ring.writeCGImage(cgImage, targetWidth: tw, targetHeight: th)
+                    let (actualSlot, shmName, w, h, stride) = try ring.writeCGImage(cgImage, slotIdx: slotIdx, targetWidth: tw, targetHeight: th)
                     completion(.success([
-                        "slot": slotIdx,
+                        "slot": actualSlot,
                         "shm_name": shmName,
                         "width": w,
                         "height": h,
@@ -949,21 +1095,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             ) { res in
                 let scrollH = (try? res.get() as? NSNumber)?.intValue ?? baseH
                 let targetH = max(baseH, scrollH)
-                if targetH > baseH {
+                let resized = targetH > baseH
+                if resized {
                     self.webView.frame = NSRect(x: 0, y: 0, width: baseW, height: targetH)
                     self.window.setContentSize(NSSize(width: baseW, height: targetH))
                     self.webView.layoutSubtreeIfNeeded()
                 }
-                captureRect(targetH)
-                if targetH > baseH {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                captureRect(targetH) {
+                    if resized {
                         self.webView.frame = NSRect(x: 0, y: 0, width: baseW, height: baseH)
                         self.window.setContentSize(NSSize(width: baseW, height: baseH))
                     }
                 }
             }
         } else {
-            captureRect(baseH)
+            captureRect(baseH, nil)
         }
     }
 }
@@ -1056,6 +1202,54 @@ private func encodeJsonString(_ value: Any) -> String? {
     return String(data: data, encoding: .utf8)
 }
 
+// MARK: - Thread-Safe Client Connection Wrapper
+
+final class ClientConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+    private var closed = false
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func sendFrame(_ data: Data) {
+        let len = UInt32(data.count)
+        var framed = Data(capacity: 4 + data.count)
+        framed.append(UInt8((len >> 24) & 0xff))
+        framed.append(UInt8((len >> 16) & 0xff))
+        framed.append(UInt8((len >> 8) & 0xff))
+        framed.append(UInt8(len & 0xff))
+        framed.append(data)
+
+        lock.lock()
+        defer { lock.unlock() }
+        if closed || fd < 0 { return }
+        framed.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < framed.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), framed.count - sent)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                sent += n
+            }
+        }
+    }
+
+    func closeOnce() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !closed && fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+            closed = true
+        }
+    }
+}
+
 // MARK: - Socket RPC Server
 
 @MainActor
@@ -1063,8 +1257,7 @@ final class WebKitServer {
     private let socketPath: String
     private let shmRing: ShmRing
     private var serverFd: Int32 = -1
-    private var activeClientFd: Int32 = -1
-    private let writeLock = NSLock()
+    private var activeClient: ClientConnection?
 
     private var contexts: [String: WebKitPageHost] = [:]
     private var pages: [String: WebKitPageHost] = [:]
@@ -1135,17 +1328,18 @@ final class WebKitServer {
             var sigpipe: Int32 = 1
             setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &sigpipe, socklen_t(MemoryLayout<Int32>.size))
 
+            let conn = ClientConnection(fd: clientFd)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self.activeClientFd = clientFd
+                    self.activeClient = conn
                 }
             }
-            readClientLoop(clientFd: clientFd)
-            close(clientFd)
+            readClientLoop(conn: conn, clientFd: clientFd)
+            conn.closeOnce()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    if self.activeClientFd == clientFd {
-                        self.activeClientFd = -1
+                    if self.activeClient === conn {
+                        self.activeClient = nil
                     }
                 }
             }
@@ -1169,62 +1363,35 @@ final class WebKitServer {
         return buf
     }
 
-    private nonisolated func readClientLoop(clientFd: Int32) {
+    private nonisolated func readClientLoop(conn: ClientConnection, clientFd: Int32) {
         while let hdr = readExact(fd: clientFd, count: 4) {
             let len = Int(hdr[0]) << 24 | Int(hdr[1]) << 16 | Int(hdr[2]) << 8 | Int(hdr[3])
             if len <= 0 || len > 64 * 1024 * 1024 { break }
             guard let payload = readExact(fd: clientFd, count: len) else { break }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self.handleFrame(payload, clientFd: clientFd)
+                    self.handleFrame(payload, client: conn)
                 }
             }
         }
     }
 
-    private nonisolated func sendFrame(_ data: Data, to fd: Int32) {
-        guard fd >= 0 else { return }
-        let len = UInt32(data.count)
-        var framed = Data(capacity: 4 + data.count)
-        framed.append(UInt8((len >> 24) & 0xff))
-        framed.append(UInt8((len >> 16) & 0xff))
-        framed.append(UInt8((len >> 8) & 0xff))
-        framed.append(UInt8(len & 0xff))
-        framed.append(data)
-
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        framed.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var sent = 0
-            while sent < framed.count {
-                let n = Darwin.write(fd, base.advanced(by: sent), framed.count - sent)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    break
-                }
-                sent += n
-            }
-        }
-    }
-
-    func sendOk(id: UInt64, result: Any, to fd: Int32) {
+    func sendOk(id: UInt64, result: Any, to conn: ClientConnection) {
         let msg: [String: Any] = ["id": id, "ok": true, "result": sanitizeForJson(result)]
         if let data = try? JSONSerialization.data(withJSONObject: msg) {
-            sendFrame(data, to: fd)
+            conn.sendFrame(data)
         }
     }
 
-    func sendErr(id: UInt64, message: String, to fd: Int32) {
+    func sendErr(id: UInt64, message: String, to conn: ClientConnection) {
         let msg: [String: Any] = ["id": id, "ok": false, "error": message]
         if let data = try? JSONSerialization.data(withJSONObject: msg) {
-            sendFrame(data, to: fd)
+            conn.sendFrame(data)
         }
     }
 
     func emitEvent(event: String, pageId: String, payload: [String: Any]) {
-        let fd = activeClientFd
-        guard fd >= 0 else { return }
+        guard let conn = activeClient else { return }
         let msg: [String: Any] = [
             "id": 0,
             "event": event,
@@ -1232,11 +1399,11 @@ final class WebKitServer {
             "payload": sanitizeForJson(payload)
         ]
         if let data = try? JSONSerialization.data(withJSONObject: msg) {
-            sendFrame(data, to: fd)
+            conn.sendFrame(data)
         }
     }
 
-    func handleFrame(_ data: Data, clientFd: Int32) {
+    func handleFrame(_ data: Data, client clientFd: ClientConnection) {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let op = obj["op"] as? String else {
             return
@@ -1326,6 +1493,7 @@ final class WebKitServer {
                     switch ss.lowercased() {
                     case "strict": props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
                     case "lax": props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
+                    case "none": props[.sameSitePolicy] = HTTPCookieStringPolicy(rawValue: "None")
                     default: break
                     }
                 }
@@ -1348,7 +1516,15 @@ final class WebKitServer {
                 let serialized: [[String: Any]] = list.map { c in
                     var ss: Any = NSNull()
                     if let pol = c.sameSitePolicy {
-                        ss = pol == .sameSiteStrict ? "Strict" : "Lax"
+                        switch pol.rawValue.lowercased() {
+                        case "strict": ss = "Strict"
+                        case "lax": ss = "Lax"
+                        case "none":
+                            if c.isSecure {
+                                ss = "None"
+                            }
+                        default: ss = pol.rawValue
+                        }
                     }
                     return [
                         "name": c.name,
@@ -1438,6 +1614,7 @@ final class WebKitServer {
             let state = params["state"] as? String ?? "active"
             let freeze = (state == "frozen")
             page.frozen = freeze
+            page.webView.isHidden = freeze
             if #available(macOS 12.0, *), freeze {
                 page.webView.pauseAllMediaPlayback(completionHandler: nil)
             }
@@ -1514,7 +1691,8 @@ final class WebKitServer {
         case "capture_rgba":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let fullPage = (params["full_page"] as? Bool) ?? false
-            page.captureRgba(fullPage: fullPage, ring: shmRing) { res in
+            let slotIdx = (params["slot"] as? NSNumber)?.intValue
+            page.captureRgba(fullPage: fullPage, slotIdx: slotIdx, ring: shmRing) { res in
                 switch res {
                 case .success(let info):
                     self.sendOk(id: reqId, result: info, to: clientFd)

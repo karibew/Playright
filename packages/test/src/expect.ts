@@ -28,6 +28,8 @@ export interface ActiveExpectContext {
   lastActual?: string;
   lastDiffPaths?: { expected: string; actual: string; diff?: string };
   lastNearMatches?: Array<{ ref_id: number; role: string; name: string }>;
+  softErrors?: Error[];
+  screenshotSeq?: number;
 }
 
 export function setActiveExpectContext(ctx: ActiveExpectContext | null): void {
@@ -60,6 +62,16 @@ function recordErrorMeta(err: unknown, locatorDesc?: string): never {
   throw err;
 }
 
+function handleSoftOrThrow(err: unknown, soft: boolean): never | void {
+  const ctx = getActiveExpectContext();
+  if (soft && ctx) {
+    if (!ctx.softErrors) ctx.softErrors = [];
+    ctx.softErrors.push(err instanceof Error ? err : new Error(String(err)));
+    return;
+  }
+  throw err;
+}
+
 export interface LocatorAssertions {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;
@@ -87,14 +99,28 @@ export interface LocatorAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
-  toMatchScreenshot(name: string, options?: VisualDiffOptions): Promise<void>;
+  toMatchScreenshot(
+    nameOrOptions?: string | VisualDiffOptions,
+    options?: VisualDiffOptions
+  ): Promise<void>;
+  toHaveScreenshot(
+    nameOrOptions?: string | VisualDiffOptions,
+    options?: VisualDiffOptions
+  ): Promise<void>;
 }
 
 export interface PageAssertions {
   readonly not: PageAssertions;
   toHaveURL(urlOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
-  toMatchScreenshot(name: string, options?: VisualDiffOptions): Promise<void>;
+  toMatchScreenshot(
+    nameOrOptions?: string | VisualDiffOptions,
+    options?: VisualDiffOptions
+  ): Promise<void>;
+  toHaveScreenshot(
+    nameOrOptions?: string | VisualDiffOptions,
+    options?: VisualDiffOptions
+  ): Promise<void>;
 }
 
 export interface ValueAssertions {
@@ -115,7 +141,28 @@ export interface ValueAssertions {
   toThrow(expected?: string | RegExp): void;
 }
 
-function makeLocatorAssertions(loc: LocatorImpl, negate: boolean): LocatorAssertions {
+export interface PollValueAssertions {
+  readonly not: PollValueAssertions;
+  toBe(expected: unknown): Promise<void>;
+  toEqual(expected: unknown): Promise<void>;
+  toStrictEqual(expected: unknown): Promise<void>;
+  toContain(expected: unknown): Promise<void>;
+  toMatch(expected: string | RegExp): Promise<void>;
+  toBeTruthy(): Promise<void>;
+  toBeFalsy(): Promise<void>;
+  toBeNull(): Promise<void>;
+  toBeUndefined(): Promise<void>;
+  toBeDefined(): Promise<void>;
+  toBeGreaterThan(n: number): Promise<void>;
+  toBeLessThan(n: number): Promise<void>;
+  toHaveLength(len: number): Promise<void>;
+}
+
+function makeLocatorAssertions(
+  loc: LocatorImpl,
+  negate: boolean,
+  soft = false
+): LocatorAssertions {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
   const runAssert = async (assertion: unknown, timeout?: number) => {
@@ -127,13 +174,17 @@ function makeLocatorAssertions(loc: LocatorImpl, negate: boolean): LocatorAssert
         timeout_ms: timeout ?? defaultTimeout,
       });
     } catch (err) {
-      recordErrorMeta(err, loc.describe());
+      try {
+        recordErrorMeta(err, loc.describe());
+      } catch (recorded) {
+        handleSoftOrThrow(recorded, soft);
+      }
     }
   };
 
   return {
     get not() {
-      return makeLocatorAssertions(loc, !negate);
+      return makeLocatorAssertions(loc, !negate, soft);
     },
     toBeVisible: (opts) => runAssert({ assert: 'to_be_visible' }, opts?.timeout),
     toBeHidden: (opts) => runAssert({ assert: 'to_be_hidden' }, opts?.timeout),
@@ -146,7 +197,8 @@ function makeLocatorAssertions(loc: LocatorImpl, negate: boolean): LocatorAssert
       ),
     toBeFocused: (opts) => runAssert({ assert: 'to_be_focused' }, opts?.timeout),
     toHaveText: (expected, opts) => {
-      const arr = Array.isArray(expected) ? expected : [expected];
+      const matchAll = Array.isArray(expected);
+      const arr = matchAll ? expected : [expected];
       const matchers: StringMatcherPayload[] = arr.map((x) =>
         toStringMatcher(x, true)
       );
@@ -156,12 +208,14 @@ function makeLocatorAssertions(loc: LocatorImpl, negate: boolean): LocatorAssert
           expected: matchers,
           use_inner_text: !!opts?.useInnerText,
           ignore_case: !!opts?.ignoreCase,
+          match_all: matchAll,
         },
         opts?.timeout
       );
     },
     toContainText: (expected, opts) => {
-      const arr = Array.isArray(expected) ? expected : [expected];
+      const matchAll = Array.isArray(expected);
+      const arr = matchAll ? expected : [expected];
       const matchers: StringMatcherPayload[] = arr.map((x) =>
         toStringMatcher(x, false)
       );
@@ -170,6 +224,7 @@ function makeLocatorAssertions(loc: LocatorImpl, negate: boolean): LocatorAssert
           assert: 'to_contain_text',
           expected: matchers,
           ignore_case: !!opts?.ignoreCase,
+          match_all: matchAll,
         },
         opts?.timeout
       );
@@ -190,23 +245,46 @@ function makeLocatorAssertions(loc: LocatorImpl, negate: boolean): LocatorAssert
         opts?.timeout
       ),
     toHaveClass: (expected, opts) => {
-      const arr = Array.isArray(expected) ? expected : [expected];
+      const matchAll = Array.isArray(expected);
+      const arr = matchAll ? expected : [expected];
       const matchers: StringMatcherPayload[] = arr.map((x) =>
         toStringMatcher(x, true)
       );
       return runAssert(
-        { assert: 'to_have_class', expected: matchers },
+        { assert: 'to_have_class', expected: matchers, match_all: matchAll },
         opts?.timeout
       );
     },
     toHaveCount: (count, opts) =>
       runAssert({ assert: 'to_have_count', count }, opts?.timeout),
-    toMatchScreenshot: (name, opts) =>
-      runMatchScreenshot(loc.client, loc.sessionId, loc, name, opts),
+    toMatchScreenshot: (nameOrOpts, opts) =>
+      runMatchScreenshot(
+        loc.client,
+        loc.sessionId,
+        loc,
+        nameOrOpts,
+        opts,
+        negate,
+        soft
+      ),
+    toHaveScreenshot: (nameOrOpts, opts) =>
+      runMatchScreenshot(
+        loc.client,
+        loc.sessionId,
+        loc,
+        nameOrOpts,
+        opts,
+        negate,
+        soft
+      ),
   };
 }
 
-function makePageAssertions(page: PageImpl, negate: boolean): PageAssertions {
+function makePageAssertions(
+  page: PageImpl,
+  negate: boolean,
+  soft = false
+): PageAssertions {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
   const runAssert = async (assertion: unknown, timeout?: number) => {
@@ -217,13 +295,17 @@ function makePageAssertions(page: PageImpl, negate: boolean): PageAssertions {
         timeout_ms: timeout ?? defaultTimeout,
       });
     } catch (err) {
-      recordErrorMeta(err, 'page');
+      try {
+        recordErrorMeta(err, 'page');
+      } catch (recorded) {
+        handleSoftOrThrow(recorded, soft);
+      }
     }
   };
 
   return {
     get not() {
-      return makePageAssertions(page, !negate);
+      return makePageAssertions(page, !negate, soft);
     },
     toHaveURL: (urlOrRegExp, opts) => {
       const resolved =
@@ -245,8 +327,26 @@ function makePageAssertions(page: PageImpl, negate: boolean): PageAssertions {
         },
         opts?.timeout
       ),
-    toMatchScreenshot: (name, opts) =>
-      runMatchScreenshot(page.client, page.sessionId, undefined, name, opts),
+    toMatchScreenshot: (nameOrOpts, opts) =>
+      runMatchScreenshot(
+        page.client,
+        page.sessionId,
+        undefined,
+        nameOrOpts,
+        opts,
+        negate,
+        soft
+      ),
+    toHaveScreenshot: (nameOrOpts, opts) =>
+      runMatchScreenshot(
+        page.client,
+        page.sessionId,
+        undefined,
+        nameOrOpts,
+        opts,
+        negate,
+        soft
+      ),
   };
 }
 
@@ -254,23 +354,40 @@ async function runMatchScreenshot(
   client: PageImpl['client'],
   sessionId: string,
   locator: LocatorImpl | undefined,
-  name: string,
-  opts?: VisualDiffOptions
+  nameOrOpts?: string | VisualDiffOptions,
+  maybeOpts?: VisualDiffOptions,
+  negate = false,
+  soft = false
 ): Promise<void> {
   const ctx = getActiveExpectContext();
+  let rawName: string;
+  let opts: VisualDiffOptions | undefined;
+  if (typeof nameOrOpts === 'string') {
+    rawName = nameOrOpts;
+    opts = maybeOpts;
+  } else {
+    opts = nameOrOpts ?? maybeOpts;
+    const seq = ctx ? (ctx.screenshotSeq = (ctx.screenshotSeq ?? 0) + 1) : 1;
+    const baseTitle = ctx?.testInfo.titlePath.join('-') || 'snapshot';
+    rawName = `${baseTitle}-${seq}`;
+  }
+
   const specFile = ctx?.testInfo.file ?? 'default.spec.ts';
   const specDir = path.dirname(specFile);
   const specBase = path.basename(specFile);
   const engine = ctx?.engine ?? 'chromium';
   const snapshotDir = ctx?.snapshotDir ?? '__screenshots__';
-  const safeName = name.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/\.webp$/i, '');
+  const safeName = rawName
+    .replace(/\.(png|webp)$/i, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-');
   const baselinePath = path.join(
     specDir,
     snapshotDir,
     specBase,
     `${engine}-${safeName}.webp`
   );
-  const artifactDir = ctx?.testInfo.outputDir ?? path.join(process.cwd(), 'test-results', safeName);
+  const artifactDir =
+    ctx?.testInfo.outputDir ?? path.join(process.cwd(), 'test-results', safeName);
   const maskChains = (opts?.mask ?? [])
     .filter((m): m is LocatorImpl => m instanceof LocatorImpl)
     .map((m) => m.chain);
@@ -289,13 +406,22 @@ async function runMatchScreenshot(
       mask: maskChains,
       disable_animations: opts?.animations !== 'allow',
       full_page: !!opts?.fullPage,
+      negate,
     });
   } catch (err) {
-    recordErrorMeta(err, locator ? locator.describe() : 'page.toMatchScreenshot');
+    try {
+      recordErrorMeta(err, locator ? locator.describe() : 'page.toMatchScreenshot');
+    } catch (recorded) {
+      handleSoftOrThrow(recorded, soft);
+    }
   }
 }
 
-function makeValueAssertions(actual: unknown, negate: boolean): ValueAssertions {
+function makeValueAssertions(
+  actual: unknown,
+  negate: boolean,
+  soft = false
+): ValueAssertions {
   const check = (cond: boolean, message: string) => {
     const ok = negate ? !cond : cond;
     if (!ok) {
@@ -303,33 +429,46 @@ function makeValueAssertions(actual: unknown, negate: boolean): ValueAssertions 
       if (ctx) {
         ctx.lastActual = JSON.stringify(actual);
       }
-      throw new Error(negate ? `Expected NOT: ${message}` : message);
+      const err = new Error(negate ? `Expected NOT: ${message}` : message);
+      handleSoftOrThrow(err, soft);
     }
   };
 
   return {
     get not() {
-      return makeValueAssertions(actual, !negate);
+      return makeValueAssertions(actual, !negate, soft);
     },
     toBe(expected) {
-      if (!negate) {
-        assert.strictEqual(actual, expected);
-      } else {
-        assert.notStrictEqual(actual, expected);
+      try {
+        if (!negate) {
+          assert.strictEqual(actual, expected);
+        } else {
+          assert.notStrictEqual(actual, expected);
+        }
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
       }
     },
     toEqual(expected) {
-      if (!negate) {
-        assert.deepEqual(actual, expected);
-      } else {
-        assert.notDeepEqual(actual, expected);
+      try {
+        if (!negate) {
+          assert.deepEqual(actual, expected);
+        } else {
+          assert.notDeepEqual(actual, expected);
+        }
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
       }
     },
     toStrictEqual(expected) {
-      if (!negate) {
-        assert.deepStrictEqual(actual, expected);
-      } else {
-        assert.notDeepStrictEqual(actual, expected);
+      try {
+        if (!negate) {
+          assert.deepStrictEqual(actual, expected);
+        } else {
+          assert.notDeepStrictEqual(actual, expected);
+        }
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
       }
     },
     toContain(expected) {
@@ -404,17 +543,92 @@ function makeValueAssertions(actual: unknown, negate: boolean): ValueAssertions 
   };
 }
 
-export function expect(actual: Locator): LocatorAssertions;
-export function expect(actual: Page): PageAssertions;
-export function expect(actual: unknown): ValueAssertions;
-export function expect(
-  actual: unknown
+export interface ExpectFn {
+  (actual: Locator): LocatorAssertions;
+  (actual: Page): PageAssertions;
+  (actual: unknown): ValueAssertions;
+  soft: {
+    (actual: Locator): LocatorAssertions;
+    (actual: Page): PageAssertions;
+    (actual: unknown): ValueAssertions;
+  };
+  poll: <T>(
+    fn: () => T | Promise<T>,
+    options?: { timeout?: number; intervals?: number[]; message?: string }
+  ) => PollValueAssertions;
+}
+
+function makePollAssertions<T>(
+  fn: () => T | Promise<T>,
+  negate: boolean,
+  options?: { timeout?: number; intervals?: number[]; message?: string }
+): PollValueAssertions {
+  const pollRun = async (op: (v: ValueAssertions) => void): Promise<void> => {
+    const timeout = options?.timeout ?? getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+    const intervals = options?.intervals ?? [50, 100, 150];
+    const deadline = Date.now() + timeout;
+    let attempt = 0;
+    let lastErr: unknown;
+    while (true) {
+      try {
+        const val = await fn();
+        const assertions = makeValueAssertions(val, negate, false);
+        op(assertions);
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
+      if (Date.now() >= deadline) {
+        if (options?.message) {
+          throw new Error(`${options.message}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+        }
+        throw lastErr;
+      }
+      const waitMs = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
+      await new Promise((r) => setTimeout(r, Math.min(waitMs, Math.max(1, deadline - Date.now()))));
+    }
+  };
+
+  return {
+    get not() {
+      return makePollAssertions(fn, !negate, options);
+    },
+    toBe: (expected) => pollRun((v) => v.toBe(expected)),
+    toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
+    toStrictEqual: (expected) => pollRun((v) => v.toStrictEqual(expected)),
+    toContain: (expected) => pollRun((v) => v.toContain(expected)),
+    toMatch: (expected) => pollRun((v) => v.toMatch(expected)),
+    toBeTruthy: () => pollRun((v) => v.toBeTruthy()),
+    toBeFalsy: () => pollRun((v) => v.toBeFalsy()),
+    toBeNull: () => pollRun((v) => v.toBeNull()),
+    toBeUndefined: () => pollRun((v) => v.toBeUndefined()),
+    toBeDefined: () => pollRun((v) => v.toBeDefined()),
+    toBeGreaterThan: (n) => pollRun((v) => v.toBeGreaterThan(n)),
+    toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
+    toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
+  };
+}
+
+function expectImpl(
+  actual: unknown,
+  soft = false
 ): LocatorAssertions | PageAssertions | ValueAssertions {
   if (actual instanceof LocatorImpl) {
-    return makeLocatorAssertions(actual, false);
+    return makeLocatorAssertions(actual, false, soft);
   }
   if (actual instanceof PageImpl) {
-    return makePageAssertions(actual, false);
+    return makePageAssertions(actual, false, soft);
   }
-  return makeValueAssertions(actual, false);
+  return makeValueAssertions(actual, false, soft);
 }
+
+export const expect: ExpectFn = Object.assign(
+  ((actual: unknown) => expectImpl(actual, false)) as ExpectFn,
+  {
+    soft: ((actual: unknown) => expectImpl(actual, true)) as ExpectFn['soft'],
+    poll: <T>(
+      fn: () => T | Promise<T>,
+      options?: { timeout?: number; intervals?: number[]; message?: string }
+    ) => makePollAssertions(fn, false, options),
+  }
+);

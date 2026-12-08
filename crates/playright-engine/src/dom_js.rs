@@ -31,7 +31,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   const VW = window.innerWidth || 1280;
   const VH = window.innerHeight || 800;
 
-  const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+  const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
   const INTERACTIVE_ROLES = new Set([
     'button', 'link', 'textbox', 'searchbox', 'spinbutton', 'checkbox',
     'radio', 'combobox', 'menuitem', 'tab', 'switch', 'option'
@@ -55,7 +55,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
     if (explicit) return explicit;
     const tag = el.tagName;
-    if (tag === 'A') return 'link';
+    if (tag === 'A' && el.hasAttribute('href')) return 'link';
     if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
     if (tag === 'SELECT') return 'combobox';
     if (tag === 'TEXTAREA') return 'textbox';
@@ -226,7 +226,9 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   }}
 
   if (document.body) {{
-    walkRoot(document.body, document, 0, 0);
+    const initOffsetX = FULL_PAGE ? (window.scrollX || 0) : 0;
+    const initOffsetY = FULL_PAGE ? (window.scrollY || 0) : 0;
+    walkRoot(document.body, document, initOffsetX, initOffsetY);
   }}
 
   items.sort((a, b) => {{
@@ -263,21 +265,59 @@ pub fn build_resolve_selector_js(
   function allElements(root = document.body) {{
     const out = [];
     if (!root) return out;
-    const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    const doc = root.ownerDocument || document;
+    const w = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let n = w.currentNode;
     while (n) {{
       out.push(n);
       if (n.shadowRoot) out.push(...allElements(n.shadowRoot));
+      if (n.tagName === 'IFRAME') {{
+        try {{
+          if (n.contentDocument && n.contentDocument.body) {{
+            out.push(...allElements(n.contentDocument.body));
+          }}
+        }} catch (_) {{}}
+      }}
       n = w.nextNode();
     }}
     return out;
   }}
 
+  function deepQuerySelector(selector, root = document) {{
+    try {{
+      const direct = root.querySelector(selector);
+      if (direct) return direct;
+    }} catch (_) {{
+      return null;
+    }}
+    const base = root === document ? document.documentElement : root;
+    if (!base) return null;
+    for (const el of allElements(base)) {{
+      if (el.shadowRoot) {{
+        const found = deepQuerySelector(selector, el.shadowRoot);
+        if (found) return found;
+      }}
+      if (el.tagName === 'IFRAME') {{
+        try {{
+          if (el.contentDocument) {{
+            const found = deepQuerySelector(selector, el.contentDocument);
+            if (found) return found;
+          }}
+        }} catch (_) {{}}
+      }}
+    }}
+    return null;
+  }}
+
   function getAccName(el) {{
+    const doc = el.ownerDocument || document;
     const al = el.getAttribute('aria-label');
     if (al) return al.trim();
     if (el.id) {{
-      const lbl = document.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+      const rootNode = el.getRootNode();
+      const esc = CSS.escape(el.id);
+      const localLbl = rootNode?.querySelector ? rootNode.querySelector(`label[for="${{esc}}"]`) : null;
+      const lbl = localLbl || doc.querySelector(`label[for="${{esc}}"]`);
       if (lbl) return lbl.innerText.trim();
     }}
     for (const a of ['placeholder', 'title', 'alt']) {{
@@ -290,7 +330,7 @@ pub fn build_resolve_selector_js(
   function inferRole(el) {{
     const r = (el.getAttribute('role') || '').trim().toLowerCase();
     if (r) return r;
-    if (el.tagName === 'A') return 'link';
+    if (el.tagName === 'A' && el.hasAttribute('href')) return 'link';
     if (el.tagName === 'BUTTON' || el.tagName === 'SUMMARY') return 'button';
     if (el.tagName === 'SELECT') return 'combobox';
     if (el.tagName === 'TEXTAREA') return 'textbox';
@@ -312,10 +352,8 @@ pub fn build_resolve_selector_js(
   }}
 
   if (css) {{
-    try {{
-      const el = document.querySelector(css);
-      if (el) return el;
-    }} catch (_) {{}}
+    const el = deepQuerySelector(css);
+    if (el) return el;
   }}
 
   if (textQuery) {{
@@ -371,11 +409,35 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     [r2.left + r2.width * 0.5, r2.top + r2.height * 0.75],
   ];
 
+  const deepElementFromPoint = (root, x, y) => {
+    const hit = root && root.elementFromPoint ? root.elementFromPoint(x, y) : null;
+    if (!hit) return null;
+    if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+      const inner = deepElementFromPoint(hit.shadowRoot, x, y);
+      if (inner && inner !== hit) return inner;
+    }
+    return hit;
+  };
+  const composedContains = (ancestor, desc) => {
+    let cur = desc;
+    while (cur) {
+      if (cur === ancestor) return true;
+      if (cur.assignedSlot) {
+        cur = cur.assignedSlot;
+        continue;
+      }
+      cur = cur.parentNode || cur.host || null;
+    }
+    return false;
+  };
+  const ownerDoc = el.ownerDocument || document;
+  const viewWin = ownerDoc.defaultView || window;
+
   let lastBlocker = 'unknown overlay';
   for (const [px, py] of points) {
-    if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
-    const hit = document.elementFromPoint(px, py);
-    if (force || (hit && (hit === el || el.contains(hit) || hit.contains(el)))) {
+    if (px < 0 || py < 0 || px > viewWin.innerWidth || py > viewWin.innerHeight) continue;
+    const hit = deepElementFromPoint(ownerDoc, px, py);
+    if (force || (hit && (hit === el || composedContains(el, hit) || composedContains(hit, el)))) {
       return { status: 'ready', x: px, y: py, backend_node_id: null };
     }
     if (hit) {
@@ -385,6 +447,61 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     }
   }
   return { status: 'obscured', blocker: lastBlocker };
+}"#;
+
+/// Shared `<select>` helper supporting structured `SelectOptionSpec` (`value`, `label`, `index`)
+/// as well as untyped CLI fallback strings.
+pub const SELECT_OPTIONS_FN_JS: &str = r#"function(specs, fallbackValues) {
+  const el = this;
+  if (!el || el.tagName !== 'SELECT') {
+    throw new Error('target element is not a <select>');
+  }
+  const opts = Array.from(el.options || []);
+  const matched = [];
+  const wantSpecs = Array.isArray(specs) && specs.length > 0;
+  const wantFallback = !wantSpecs && Array.isArray(fallbackValues) ? fallbackValues : [];
+
+  for (const opt of opts) {
+    let hit = false;
+    if (wantSpecs) {
+      hit = specs.some(s => {
+        if (s.index !== undefined && s.index !== null) {
+          return opt.index === s.index;
+        }
+        if (s.value !== undefined && s.value !== null && s.label !== undefined && s.label !== null) {
+          return opt.value === s.value && opt.text.trim() === s.label;
+        }
+        if (s.value !== undefined && s.value !== null) {
+          return opt.value === s.value;
+        }
+        if (s.label !== undefined && s.label !== null) {
+          return opt.text.trim() === s.label || opt.label === s.label;
+        }
+        return false;
+      });
+    } else {
+      hit = wantFallback.some(v => opt.value === v || opt.text.trim() === v || opt.label === v);
+    }
+    if (hit) matched.push(opt);
+  }
+
+  if (matched.length === 0) {
+    const requested = wantSpecs ? JSON.stringify(specs) : JSON.stringify(wantFallback);
+    throw new Error('did not find matching <option> for ' + requested);
+  }
+
+  if (el.multiple) {
+    const matchedSet = new Set(matched);
+    for (const opt of opts) {
+      opt.selected = matchedSet.has(opt);
+    }
+  } else {
+    el.selectedIndex = matched[0].index;
+    matched[0].selected = true;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return opts.filter(o => o.selected).map(o => o.value);
 }"#;
 
 pub const EXTRACT_OVERLAY_JS: &str = r#"(() => {

@@ -42,8 +42,13 @@ function globToRegex(glob: string): RegExp {
   for (let i = 0; i < glob.length; i++) {
     const ch = glob[i];
     if (ch === '*' && glob[i + 1] === '*') {
-      out += '.*';
-      i++;
+      if (glob[i + 2] === '/') {
+        out += '(?:.*/)?';
+        i += 2;
+      } else {
+        out += '.*';
+        i++;
+      }
     } else if (ch === '*') {
       out += '[^/]*';
     } else if (ch === '?') {
@@ -65,13 +70,49 @@ function matchesUrlPattern(url: string, pattern: string | RegExp): boolean {
   if (!pattern.includes('*') && !pattern.includes('?')) {
     return url.includes(pattern);
   }
-  return globToRegex(pattern).test(url);
+  const rx = globToRegex(pattern);
+  if (rx.test(url)) return true;
+  if (pattern.startsWith('/')) {
+    try {
+      const parsed = new URL(url);
+      return rx.test(`${parsed.pathname}${parsed.search}`);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function toCdpFetchPattern(pattern: string | RegExp): string {
   if (pattern instanceof RegExp) return '*';
-  // Convert '**/api/promo' -> '*api/promo' for CDP Fetch urlPattern matching
-  return pattern.replace(/\*\*\//g, '*');
+  const normalized = pattern.replace(/\*\*\//g, '*');
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
+    return normalized;
+  }
+  if (normalized.startsWith('/')) {
+    return `*://*${normalized}*`;
+  }
+  return `*${normalized}*`;
+}
+
+function normalizeFnSource(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    /^(?:async\s+)?function\b/.test(trimmed) ||
+    /^(?:async\s+)?\(/.test(trimmed) ||
+    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('async ')) {
+    const rest = trimmed.slice('async '.length).trimStart();
+    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest)) {
+      return `async function ${rest}`;
+    }
+  } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
+    return `function ${trimmed}`;
+  }
+  return trimmed;
 }
 
 export class PageImpl implements Page {
@@ -86,6 +127,10 @@ export class PageImpl implements Page {
   private routeClient: DaemonSocketClient | null = null;
   private routeLoopActive = false;
   private listeners: Map<string, Array<(...args: unknown[]) => void>> = new Map();
+  private lastWaitResponseSeq = 0;
+  private lastWaitRequestSeq = 0;
+  private claimedResponseSeqs = new Set<number>();
+  private claimedRequestSeqs = new Set<number>();
 
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
@@ -113,34 +158,53 @@ export class PageImpl implements Page {
         });
       },
       type: async (text: string, opts?: { delay?: number }) => {
-        await this.evaluate(
-          `(t) => { const el = document.activeElement; if (el && 'value' in el) { el.value += t; el.dispatchEvent(new Event('input', { bubbles: true })); } }`,
-          text
-        );
-        if (opts?.delay) {
-          await this.waitForTimeout(opts.delay);
-        }
+        await this.client.send(this.sessionId, 'keyboard_type', {
+          text,
+          delay_ms: opts?.delay ?? 0,
+        });
       },
     };
 
     this.mouse = {
       move: async (x: number, y: number) => {
-        await this.evaluate(
-          `([mx, my]) => { document.elementFromPoint(mx, my)?.dispatchEvent(new MouseEvent('mousemove', { clientX: mx, clientY: my, bubbles: true })); }`,
-          [x, y]
-        );
+        await this.client.send(this.sessionId, 'mouse_move', { x, y });
       },
       click: async (
         x: number,
         y: number,
         opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }
       ) => {
-        await this.evaluate(
-          `([mx, my, btn, cnt]) => { const el = document.elementFromPoint(mx, my); el?.dispatchEvent(new MouseEvent('click', { clientX: mx, clientY: my, detail: cnt, bubbles: true })); }`,
-          [x, y, opts?.button ?? 'left', opts?.clickCount ?? 1]
-        );
+        await this.client.send(this.sessionId, 'mouse_click_at', {
+          x,
+          y,
+          click_count: opts?.clickCount ?? 1,
+          button: opts?.button ?? 'left',
+        });
       },
     };
+  }
+
+  private async syncTelemetryWatermark(): Promise<void> {
+    try {
+      const resp = await this.client.send(this.sessionId, 'get_network', {
+        errors_only: false,
+        clear: false,
+        limit: 200,
+      });
+      const list = (resp.data?.payload as Array<{ seq?: number }>) ?? [];
+      let maxSeq = 0;
+      for (const ev of list) {
+        if (typeof ev.seq === 'number' && ev.seq > maxSeq) {
+          maxSeq = ev.seq;
+        }
+      }
+      this.lastWaitResponseSeq = maxSeq;
+      this.lastWaitRequestSeq = maxSeq;
+      this.claimedResponseSeqs.clear();
+      this.claimedRequestSeqs.clear();
+    } catch {
+      // Best-effort watermark reset before initial open
+    }
   }
 
   private resolveUrl(target: string): string {
@@ -153,6 +217,7 @@ export class PageImpl implements Page {
     url: string,
     options?: { waitUntil?: 'smart' | 'load' | 'domcontentloaded'; timeout?: number }
   ): Promise<Response | null> {
+    await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
     const resp = await this.client.send(this.sessionId, 'open', {
       url: resolved,
@@ -234,10 +299,10 @@ export class PageImpl implements Page {
   }
 
   async setViewportSize(size: { width: number; height: number }): Promise<void> {
-    await this.evaluate(
-      `([w, h]) => { window.resizeTo(w, h); }`,
-      [size.width, size.height]
-    );
+    await this.client.send(this.sessionId, 'set_viewport', {
+      width: size.width,
+      height: size.height,
+    });
   }
 
   async evaluate<R, Arg = unknown>(
@@ -246,12 +311,12 @@ export class PageImpl implements Page {
   ): Promise<R> {
     const expression =
       typeof fn === 'function'
-        ? `(${fn.toString()})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
         : arg !== undefined
           ? `(${fn})(${JSON.stringify(arg)})`
           : fn;
     const resp = await this.client.send(this.sessionId, 'eval', { expression });
-    return resp.data?.payload as R;
+    return (resp.data?.payload ?? undefined) as R;
   }
 
   async waitForURL(
@@ -297,39 +362,108 @@ export class PageImpl implements Page {
   }
 
   async waitForResponse(
-    predicate: string | RegExp | ((res: Response) => boolean),
+    predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Response> {
     const timeout = options?.timeout ?? 15000;
+    const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
     while (Date.now() - start < timeout) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
-        limit: 50,
+        limit: 200,
       });
-      const list = (resp.data?.payload as Array<{ kind: Record<string, unknown> }>) ?? [];
-      for (let i = list.length - 1; i >= 0; i--) {
-        const k = list[i].kind;
+      const list =
+        (resp.data?.payload as Array<{ seq?: number; kind: Record<string, unknown> }>) ?? [];
+      for (let i = 0; i < list.length; i++) {
+        const ev = list[i];
+        const seq = typeof ev.seq === 'number' ? ev.seq : 0;
+        if (seq <= startSeq || this.claimedResponseSeqs.has(seq)) continue;
+        const k = ev.kind;
+        if (k.type !== 'http_request' && k.type !== 'http_failure') continue;
         const reqUrl = String(k.url ?? '');
-        const status = Number(k.status ?? 200);
+        if (!reqUrl) continue;
+        const status = Number(k.status);
+        const bodyPreview = k.body_preview != null ? String(k.body_preview) : '';
         const resObj: Response = {
           url: () => reqUrl,
           status: () => status,
           ok: () => status >= 200 && status < 300,
           headers: () => ({}),
-          text: async () => String(k.body_preview ?? ''),
-          json: async () => JSON.parse(String(k.body_preview ?? 'null')),
+          text: async () => bodyPreview,
+          json: async () => JSON.parse(bodyPreview || 'null'),
         };
         const matched =
           typeof predicate === 'function'
-            ? predicate(resObj)
+            ? await predicate(resObj)
             : matchesUrlPattern(reqUrl, predicate);
-        if (matched && reqUrl) return resObj;
+        if (matched && !this.claimedResponseSeqs.has(seq)) {
+          this.claimedResponseSeqs.add(seq);
+          if (seq > this.lastWaitResponseSeq) {
+            this.lastWaitResponseSeq = seq;
+          }
+          return resObj;
+        }
       }
       await this.waitForTimeout(30);
     }
     throw new Error(`waitForResponse timed out after ${timeout}ms`);
+  }
+
+  async waitForRequest(
+    predicate: string | RegExp | ((req: Request) => boolean | Promise<boolean>),
+    options?: TimeoutOption
+  ): Promise<Request> {
+    const timeout = options?.timeout ?? 15000;
+    const startSeq = this.lastWaitRequestSeq;
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      const resp = await this.client.send(this.sessionId, 'get_network', {
+        errors_only: false,
+        clear: false,
+        limit: 200,
+      });
+      const list =
+        (resp.data?.payload as Array<{ seq?: number; kind: Record<string, unknown> }>) ?? [];
+      for (let i = 0; i < list.length; i++) {
+        const ev = list[i];
+        const seq = typeof ev.seq === 'number' ? ev.seq : 0;
+        if (seq <= startSeq || this.claimedRequestSeqs.has(seq)) continue;
+        const k = ev.kind;
+        if (
+          k.type !== 'http_request' &&
+          k.type !== 'http_failure' &&
+          k.type !== 'request_failed'
+        ) {
+          continue;
+        }
+        const reqUrl = String(k.url ?? '');
+        if (!reqUrl) continue;
+        const method = String(k.method ?? 'GET');
+        const reqObj: Request = {
+          url: () => reqUrl,
+          method: () => method,
+          headers: () => ({}),
+          postData: () => null,
+          postDataJSON: () => null,
+          resourceType: () => 'fetch',
+        };
+        const matched =
+          typeof predicate === 'function'
+            ? await predicate(reqObj)
+            : matchesUrlPattern(reqUrl, predicate);
+        if (matched && !this.claimedRequestSeqs.has(seq)) {
+          this.claimedRequestSeqs.add(seq);
+          if (seq > this.lastWaitRequestSeq) {
+            this.lastWaitRequestSeq = seq;
+          }
+          return reqObj;
+        }
+      }
+      await this.waitForTimeout(30);
+    }
+    throw new Error(`waitForRequest timed out after ${timeout}ms`);
   }
 
   async route(
@@ -365,9 +499,10 @@ export class PageImpl implements Page {
   }
 
   private async runRouteLoop(): Promise<void> {
-    while (this.routeLoopActive && this.routeClient) {
+    const routeClient = this.routeClient;
+    while (this.routeLoopActive && routeClient && this.routeClient === routeClient) {
       try {
-        const resp = await this.routeClient.send(this.sessionId, 'poll_route_intercept', {
+        const resp = await routeClient.send(this.sessionId, 'poll_route_intercept', {
           timeout_ms: 200,
         });
         const payload = resp.data?.payload as InterceptPayload | null | undefined;
@@ -383,30 +518,28 @@ export class PageImpl implements Page {
           resourceType: () => payload.resource_type,
         };
 
-        const routeClient = this.routeClient;
         const routeObj: Route = {
           request: () => reqObj,
           fulfill: async (opts?: RouteFulfillOptions) => {
             if (resolved) return;
             resolved = true;
             const headers: Record<string, string> = { ...(opts?.headers ?? {}) };
-            let bodyText = '';
+            let bodyBase64 = '';
             if (opts?.json !== undefined) {
-              bodyText = JSON.stringify(opts.json);
+              const jsonText = JSON.stringify(opts.json);
               if (!headers['content-type'] && !headers['Content-Type']) {
                 headers['content-type'] = 'application/json';
               }
+              bodyBase64 = Buffer.from(jsonText, 'utf8').toString('base64');
             } else if (opts?.body !== undefined) {
-              bodyText = Buffer.isBuffer(opts.body)
-                ? opts.body.toString('utf8')
-                : opts.body;
-              if (opts.contentType && !headers['content-type']) {
+              if (opts.contentType && !headers['content-type'] && !headers['Content-Type']) {
                 headers['content-type'] = opts.contentType;
               }
+              bodyBase64 =
+                opts.body instanceof Uint8Array
+                  ? Buffer.from(opts.body).toString('base64')
+                  : Buffer.from(opts.body, 'utf8').toString('base64');
             }
-            const bodyBase64 = Buffer.isBuffer(opts?.body)
-              ? opts.body.toString('base64')
-              : Buffer.from(bodyText, 'utf8').toString('base64');
             await routeClient.send(this.sessionId, 'resolve_route_intercept', {
               intercept_id: payload.intercept_id,
               resolution: {
@@ -431,6 +564,12 @@ export class PageImpl implements Page {
           continue: async (opts) => {
             if (resolved) return;
             resolved = true;
+            const postDataBase64 =
+              opts?.postData !== undefined
+                ? opts.postData instanceof Uint8Array
+                  ? Buffer.from(opts.postData).toString('base64')
+                  : Buffer.from(opts.postData, 'utf8').toString('base64')
+                : undefined;
             await routeClient.send(this.sessionId, 'resolve_route_intercept', {
               intercept_id: payload.intercept_id,
               resolution: {
@@ -438,25 +577,32 @@ export class PageImpl implements Page {
                 url: opts?.url,
                 method: opts?.method,
                 headers: opts?.headers,
-                post_data_base64:
-                  opts?.postData !== undefined
-                    ? Buffer.isBuffer(opts.postData)
-                      ? opts.postData.toString('base64')
-                      : Buffer.from(opts.postData, 'utf8').toString('base64')
-                    : undefined,
+                post_data_base64: postDataBase64,
               },
             });
           },
         };
 
-        const matching = this.routes.filter((r) => matchesUrlPattern(payload.url, r.matcher));
-        const handler = matching.at(-1)?.handler;
-        if (handler) {
-          await handler(routeObj, reqObj);
-        }
-        if (!resolved) {
-          await routeObj.continue();
-        }
+        void (async () => {
+          try {
+            const matching = this.routes.filter((r) => matchesUrlPattern(payload.url, r.matcher));
+            const handler = matching.at(-1)?.handler;
+            if (handler) {
+              await handler(routeObj, reqObj);
+            }
+            if (!resolved) {
+              await routeObj.continue();
+            }
+          } catch {
+            if (!resolved) {
+              try {
+                await routeObj.continue();
+              } catch {
+                // Ignore cleanup failure when session or socket is closing
+              }
+            }
+          }
+        })();
       } catch {
         break;
       }
@@ -465,28 +611,33 @@ export class PageImpl implements Page {
 
   async cleanup(): Promise<void> {
     this.routeLoopActive = false;
-    if (this.routeClient) {
+    const rc = this.routeClient;
+    this.routeClient = null;
+    if (rc) {
       try {
-        await this.routeClient.send(this.sessionId, 'set_network_routes', { patterns: [] });
+        await Promise.race([
+          rc.send(this.sessionId, 'set_network_routes', { patterns: [] }),
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ]);
       } catch {
         // Ignore cleanup failure when session is ending
+      } finally {
+        rc.close();
       }
-      this.routeClient.close();
-      this.routeClient = null;
     }
   }
 
-  async screenshot(options?: ScreenshotOptions): Promise<Buffer> {
+  async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
     const resp = await this.client.send(this.sessionId, 'locator_query', {
       query: { query: 'screenshot', full_page: !!options?.fullPage },
     });
     const res = resp.data?.payload as { base64: string };
-    const buf = Buffer.from(res.base64, 'base64');
+    const bytes = new Uint8Array(Buffer.from(res.base64, 'base64'));
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, buf);
+      await fs.writeFile(options.path, bytes);
     }
-    return buf;
+    return bytes;
   }
 
   on(event: string, listener: (...args: unknown[]) => void): void {

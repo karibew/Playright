@@ -1,21 +1,23 @@
-use std::io::{BufRead, Write};
+use std::path::Path;
 
 use playright_daemon::config::RuntimePaths;
 use playright_protocol::{
-    parse_batch_step, ClickOpts, Command, EvalOpts, FillOpts, MouseButton, OpenOpts, SnapOpts,
+    parse_batch_step, ClickOpts, Command, DiffEnginesOpts, EngineKind, EvalOpts, FillOpts,
+    MouseButton, OpenOpts, ResponseStatus, SnapOpts, ViewportConfig,
 };
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::client::send_command;
 use crate::format::format_response_human;
 use crate::session_id::resolve_session_id;
 
 pub async fn run_mcp_stdio(paths: RuntimePaths) -> anyhow::Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    let mut stdout = tokio::io::stdout();
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
+    while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -79,10 +81,42 @@ pub async fn run_mcp_stdio(paths: RuntimePaths) -> anyhow::Result<()> {
             }),
         };
 
-        writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-        stdout.flush()?;
+        let serialized = format!("{}\n", serde_json::to_string(&response)?);
+        stdout.write_all(serialized.as_bytes()).await?;
+        stdout.flush().await?;
     }
     Ok(())
+}
+
+fn resolve_mcp_path(raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let p = Path::new(s);
+            if p.is_absolute() {
+                Ok(Some(s.to_string()))
+            } else {
+                Ok(Some(
+                    std::env::current_dir()?
+                        .join(p)
+                        .to_string_lossy()
+                        .to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn parse_mcp_viewport(v: &Value) -> Option<ViewportConfig> {
+    if let Some(s) = v.as_str() {
+        let (w, h) = s.split_once('x')?;
+        return Some(ViewportConfig {
+            width: w.trim().parse().ok()?,
+            height: h.trim().parse().ok()?,
+            device_scale_factor: 1.0,
+        });
+    }
+    None
 }
 
 async fn handle_tool_call(
@@ -91,29 +125,39 @@ async fn handle_tool_call(
     args: &Value,
 ) -> anyhow::Result<String> {
     let session = resolve_session_id(args["session"].as_str())?;
+    let engine = match args["engine"].as_str() {
+        Some("webkit") => Some(EngineKind::WebKit),
+        Some("chromium") => Some(EngineKind::Chromium),
+        _ => None,
+    };
+
     let cmd = match name {
         "playright_open" => Command::Open(OpenOpts {
             url: args["url"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'url'"))?
                 .to_string(),
-            engine: match args["engine"].as_str() {
-                Some("webkit") => Some(playright_protocol::EngineKind::WebKit),
-                Some("chromium") => Some(playright_protocol::EngineKind::Chromium),
-                _ => None,
-            },
+            engine,
             as_profile: args["as"].as_str().map(ToString::to_string),
-            viewport: None,
+            viewport: parse_mcp_viewport(&args["viewport"]),
             snap: args["snap"].as_bool().unwrap_or(true),
-            strict_settle: false,
+            strict_settle: args["strict_settle"].as_bool().unwrap_or(false),
             timeout_ms: None,
         }),
-        "playright_snap" => Command::Snap(SnapOpts {
-            full_page: args["full"].as_bool().unwrap_or(false),
-            raw_only: args["raw"].as_bool().unwrap_or(false),
-            cached: args["cached"].as_bool().unwrap_or(false),
-            out_path: None,
-        }),
+        "playright_snap" => {
+            if let Some(eng) = engine {
+                let r = send_command(paths, &session, Command::SetEngine { engine: eng }, true).await?;
+                if r.status == ResponseStatus::Error {
+                    anyhow::bail!("{}", format_response_human(&r));
+                }
+            }
+            Command::Snap(SnapOpts {
+                full_page: args["full"].as_bool().unwrap_or(false),
+                raw_only: args["raw"].as_bool().unwrap_or(false),
+                cached: args["cached"].as_bool().unwrap_or(false),
+                out_path: resolve_mcp_path(args["out"].as_str())?,
+            })
+        }
         "playright_click" => Command::Click(ClickOpts {
             target: args["target"]
                 .as_str()
@@ -123,7 +167,7 @@ async fn handle_tool_call(
             click_count: 1,
             force: args["force"].as_bool().unwrap_or(false),
             snap: args["snap"].as_bool().unwrap_or(true),
-            strict_settle: false,
+            strict_settle: args["strict_settle"].as_bool().unwrap_or(false),
             timeout_ms: None,
         }),
         "playright_fill" => Command::Fill(FillOpts {
@@ -137,7 +181,7 @@ async fn handle_tool_call(
                 .to_string(),
             clear: true,
             snap: args["snap"].as_bool().unwrap_or(false),
-            strict_settle: false,
+            strict_settle: args["strict_settle"].as_bool().unwrap_or(false),
             timeout_ms: None,
         }),
         "playright_do" => {
@@ -149,12 +193,22 @@ async fn handle_tool_call(
                 let s = item
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("each step must be a string"))?;
-                steps.push(parse_batch_step(s).map_err(|e| anyhow::anyhow!(e))?);
+                let mut step = parse_batch_step(s).map_err(|e| anyhow::anyhow!(e))?;
+                if let (
+                    playright_protocol::BatchStep::Open(ref mut o),
+                    Some(eng),
+                ) = (&mut step, engine)
+                {
+                    if o.engine.is_none() {
+                        o.engine = Some(eng);
+                    }
+                }
+                steps.push(step);
             }
             Command::BatchDo {
                 steps,
                 snap: args["snap"].as_bool().unwrap_or(true),
-                strict_settle: false,
+                strict_settle: args["strict_settle"].as_bool().unwrap_or(false),
                 timeout_ms: None,
             }
         }
@@ -180,11 +234,38 @@ async fn handle_tool_call(
             _ => Command::AuthList,
         },
         "playright_sessions" => Command::ListSessions,
+        "playright_console" => Command::GetConsole {
+            errors_only: args["errors"].as_bool().unwrap_or(false),
+            clear: args["clear"].as_bool().unwrap_or(false),
+            limit: args["limit"].as_u64().unwrap_or(50) as usize,
+        },
+        "playright_network" => Command::GetNetwork {
+            errors_only: args["errors"].as_bool().unwrap_or(false),
+            clear: args["clear"].as_bool().unwrap_or(false),
+            limit: args["limit"].as_u64().unwrap_or(50) as usize,
+        },
+        "playright_export_test" => Command::ExportTest {
+            output_path: resolve_mcp_path(args["output"].as_str())?,
+            test_name: args["name"].as_str().map(ToString::to_string),
+            include_assertions: !args["no_assertions"].as_bool().unwrap_or(false),
+        },
+        "playright_diff_engines" => Command::DiffEngines(DiffEnginesOpts {
+            url: args["url"].as_str().map(ToString::to_string),
+            as_profile: args["as"].as_str().map(ToString::to_string),
+            viewport: parse_mcp_viewport(&args["viewport"]),
+            threshold: args["threshold"].as_f64().unwrap_or(0.15),
+            out_dir: resolve_mcp_path(args["out_dir"].as_str())?,
+            timeout_ms: None,
+        }),
         other => anyhow::bail!("unknown tool '{other}'"),
     };
 
     let resp = send_command(paths, &session, cmd, true).await?;
-    Ok(format_response_human(&resp))
+    let rendered = format_response_human(&resp);
+    if resp.status == ResponseStatus::Error {
+        anyhow::bail!("{rendered}");
+    }
+    Ok(rendered)
 }
 
 fn tool_definitions() -> Value {
@@ -196,9 +277,12 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["chromium", "webkit"] },
+                    "viewport": { "type": "string", "description": "e.g. 1280x800" },
                     "as": { "type": "string", "description": "Optional saved auth profile name" },
                     "session": { "type": "string" },
-                    "snap": { "type": "boolean" }
+                    "snap": { "type": "boolean" },
+                    "strict_settle": { "type": "boolean" }
                 },
                 "required": ["url"]
             }
@@ -210,8 +294,11 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["chromium", "webkit"] },
                     "full": { "type": "boolean" },
-                    "cached": { "type": "boolean" }
+                    "raw": { "type": "boolean" },
+                    "cached": { "type": "boolean" },
+                    "out": { "type": "string" }
                 }
             }
         },
@@ -222,7 +309,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "steps": { "type": "array", "items": { "type": "string" } },
+                    "engine": { "type": "string", "enum": ["chromium", "webkit"] },
                     "snap": { "type": "boolean" },
+                    "strict_settle": { "type": "boolean" },
                     "session": { "type": "string" }
                 },
                 "required": ["steps"]
@@ -235,7 +324,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string" },
+                    "force": { "type": "boolean" },
                     "snap": { "type": "boolean" },
+                    "strict_settle": { "type": "boolean" },
                     "session": { "type": "string" }
                 },
                 "required": ["target"]
@@ -250,6 +341,7 @@ fn tool_definitions() -> Value {
                     "target": { "type": "string" },
                     "value": { "type": "string" },
                     "snap": { "type": "boolean" },
+                    "strict_settle": { "type": "boolean" },
                     "session": { "type": "string" }
                 },
                 "required": ["target", "value"]
@@ -286,6 +378,60 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "playright_console",
+            "description": "Retrieve browser console logs and uncaught errors for a session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "errors": { "type": "boolean" },
+                    "clear": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "playright_network",
+            "description": "Retrieve HTTP request and failure telemetry for a session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "errors": { "type": "boolean" },
+                    "clear": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "playright_export_test",
+            "description": "Export recorded session actions as a @playright/test TypeScript spec file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "output": { "type": "string" },
+                    "name": { "type": "string" },
+                    "no_assertions": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "playright_diff_engines",
+            "description": "Visually compare Chromium vs native macOS WKWebView on a URL or open session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "url": { "type": "string" },
+                    "as": { "type": "string" },
+                    "viewport": { "type": "string" },
+                    "threshold": { "type": "number" },
+                    "out_dir": { "type": "string" }
+                }
             }
         }
     ])

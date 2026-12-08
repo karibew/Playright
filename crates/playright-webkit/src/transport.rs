@@ -35,14 +35,17 @@ pub struct PageEventDispatch {
     pub routes: Arc<Mutex<PageRouteSink>>,
 }
 
+type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 pub struct WebKitTransport {
     pid: u32,
     socket_path: PathBuf,
+    shm_prefix: String,
     child: Mutex<Option<Child>>,
     alive: Arc<AtomicBool>,
     next_id: AtomicU64,
     writer_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending: PendingRpcMap,
     page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>>,
 }
 
@@ -67,22 +70,23 @@ impl WebKitTransport {
         .stderr(Stdio::piped());
 
         #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                let mut rlim = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
-                    (rlim.rlim_cur as libc::c_int).min(1024)
+        {
+            let max_fd = unsafe {
+                let mut rlim: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 && rlim.rlim_cur > 0 {
+                    rlim.rlim_cur.clamp(256, 4096) as libc::c_int
                 } else {
-                    256
-                };
-                for fd in 3..max_fd {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    1024
                 }
-                Ok(())
-            });
+            };
+            unsafe {
+                cmd.pre_exec(move || {
+                    for fd in 3..max_fd {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -128,8 +132,7 @@ impl WebKitTransport {
         let (mut rd, mut wr) = stream.into_split();
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let alive = Arc::new(AtomicBool::new(true));
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -198,6 +201,7 @@ impl WebKitTransport {
         let transport = Arc::new(Self {
             pid,
             socket_path,
+            shm_prefix,
             child: Mutex::new(Some(child)),
             alive,
             next_id: AtomicU64::new(1),
@@ -301,6 +305,20 @@ impl WebKitTransport {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+        self.unlink_shm_slots();
+    }
+}
+
+impl WebKitTransport {
+    fn unlink_shm_slots(&self) {
+        #[cfg(unix)]
+        for i in 0..crate::shm::SHM_SLOT_COUNT {
+            if let Ok(cname) = std::ffi::CString::new(format!("{}_{i}", self.shm_prefix)) {
+                unsafe {
+                    libc::shm_unlink(cname.as_ptr());
+                }
+            }
+        }
     }
 }
 
@@ -316,6 +334,7 @@ impl Drop for WebKitTransport {
             }
         }
         let _ = std::fs::remove_file(&self.socket_path);
+        self.unlink_shm_slots();
     }
 }
 

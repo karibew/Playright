@@ -9,26 +9,31 @@ function __prNormWs(s) {
   return String(s ?? '').replace(/\s+/g, ' ').trim();
 }
 
-function __prMatches(actual, matcher, defaultExact) {
+function __prMatches(actual, matcher, defaultExact, ignoreCase = false) {
   if (!matcher) return true;
   const text = String(actual ?? '');
   if (matcher.match_kind === 'exact') {
-    return __prNormWs(text) === __prNormWs(matcher.value);
+    const a = __prNormWs(text);
+    const b = __prNormWs(matcher.value);
+    return ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b;
   }
   if (matcher.match_kind === 'substring') {
+    const a = __prNormWs(text);
+    const b = __prNormWs(matcher.value);
     if (defaultExact) {
-      return __prNormWs(text) === __prNormWs(matcher.value);
+      return ignoreCase ? a.toLowerCase() === b.toLowerCase() : a === b;
     }
-    return __prNormWs(text).toLowerCase().includes(__prNormWs(matcher.value).toLowerCase());
+    return ignoreCase ? a.toLowerCase().includes(b.toLowerCase()) : a.includes(b);
   }
   if (matcher.match_kind === 'regex') {
-    const flags = (matcher.flags || '').replace(/g/g, '');
+    let flags = (matcher.flags || '').replace(/g/g, '');
+    if (ignoreCase && !flags.includes('i')) flags += 'i';
     return new RegExp(matcher.source, flags).test(text);
   }
   return false;
 }
 
-function __prAllElements(root) {
+function __prAllElements(root, includeRoot = false) {
   const out = [];
   const start = root || document.documentElement;
   if (!start) return out;
@@ -41,8 +46,58 @@ function __prAllElements(root) {
       for (const c of node.children) walk(c);
     }
   };
-  walk(start);
+  if (includeRoot) {
+    walk(start);
+  } else {
+    if (start.shadowRoot) {
+      for (const c of start.shadowRoot.children) walk(c);
+    }
+    for (const c of start.children) walk(c);
+  }
   return out;
+}
+
+function __prDeepElementFromPoint(x, y, startRoot = document) {
+  const hit = startRoot && startRoot.elementFromPoint ? startRoot.elementFromPoint(x, y) : null;
+  if (!hit) return null;
+  if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+    const inner = __prDeepElementFromPoint(x, y, hit.shadowRoot);
+    if (inner && inner !== hit) return inner;
+  }
+  return hit;
+}
+
+function __prComposedContains(ancestor, desc) {
+  let cur = desc;
+  while (cur) {
+    if (cur === ancestor) return true;
+    if (cur.assignedSlot) {
+      cur = cur.assignedSlot;
+      continue;
+    }
+    cur = cur.parentNode || cur.host || null;
+  }
+  return false;
+}
+
+function __prDeepActiveElement() {
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
+function __prFindLabelTextFor(el) {
+  if (!el.id) return '';
+  const esc = CSS.escape(el.id);
+  const rootNode = el.getRootNode();
+  if (rootNode && rootNode.querySelector) {
+    const localLbl = rootNode.querySelector(`label[for="${esc}"]`);
+    if (localLbl && localLbl.innerText.trim()) return localLbl.innerText;
+  }
+  const docLbl = document.querySelector(`label[for="${esc}"]`);
+  return docLbl ? (docLbl.innerText || '') : '';
 }
 
 function __prGetRole(el) {
@@ -81,15 +136,17 @@ function __prGetRole(el) {
 function __prAccessibleName(el) {
   const labelledBy = el.getAttribute('aria-labelledby');
   if (labelledBy) {
-    const parts = labelledBy.split(/\s+/).map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean);
+    const rootNode = el.getRootNode();
+    const parts = labelledBy
+      .split(/\s+/)
+      .map(id => (rootNode?.getElementById?.(id) || document.getElementById(id))?.innerText?.trim())
+      .filter(Boolean);
     if (parts.length) return __prNormWs(parts.join(' '));
   }
   const ariaLabel = el.getAttribute('aria-label');
   if (ariaLabel && ariaLabel.trim()) return __prNormWs(ariaLabel);
-  if (el.id) {
-    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-    if (lbl && lbl.innerText.trim()) return __prNormWs(lbl.innerText);
-  }
+  const forLabel = __prFindLabelTextFor(el);
+  if (forLabel && forLabel.trim()) return __prNormWs(forLabel);
   const closestLbl = el.closest('label');
   if (closestLbl) {
     const clone = closestLbl.cloneNode(true);
@@ -124,7 +181,7 @@ function __prIsChecked(el) {
   return el.getAttribute('aria-checked') === 'true';
 }
 
-function __prEvalStep(roots, step) {
+function __prEvalStep(roots, step, scopeRoots) {
   const dedup = (arr) => {
     const seen = new Set();
     const out = [];
@@ -139,7 +196,7 @@ function __prEvalStep(roots, step) {
 
   const candidatesFromRoots = (rList) => {
     const all = [];
-    for (const r of rList) all.push(...__prAllElements(r));
+    for (const r of rList) all.push(...__prAllElements(r, false));
     return dedup(all);
   };
 
@@ -151,6 +208,13 @@ function __prEvalStep(roots, step) {
         try {
           host.querySelectorAll(step.selector).forEach(el => out.push(el));
         } catch (_) {}
+        for (const node of __prAllElements(r, true)) {
+          if (node.shadowRoot) {
+            try {
+              node.shadowRoot.querySelectorAll(step.selector).forEach(el => out.push(el));
+            } catch (_) {}
+          }
+        }
       }
       return dedup(out);
     }
@@ -158,7 +222,10 @@ function __prEvalStep(roots, step) {
       const out = [];
       for (const r of roots) {
         try {
-          const snap = document.evaluate(step.expression, r, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+          const expr = (r !== document.documentElement && step.expression.startsWith('//'))
+            ? '.' + step.expression
+            : step.expression;
+          const snap = document.evaluate(expr, r, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
           for (let i = 0; i < snap.snapshotLength; i++) {
             const node = snap.snapshotItem(i);
             if (node && node.nodeType === 1) out.push(node);
@@ -184,7 +251,7 @@ function __prEvalStep(roots, step) {
           if ((!__prIsEnabled(el)) !== step.disabled) return false;
         }
         if (step.name) {
-          if (!__prMatches(__prAccessibleName(el), step.name, !!step.exact)) return false;
+          if (!__prMatches(__prAccessibleName(el), step.name, !!step.exact, !step.exact)) return false;
         }
         return true;
       });
@@ -193,10 +260,10 @@ function __prEvalStep(roots, step) {
       const all = candidatesFromRoots(roots);
       const matching = all.filter(el => {
         if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName)) return false;
-        return __prMatches(el.innerText || el.textContent || '', step.matcher, !!step.exact);
+        return __prMatches(el.innerText || el.textContent || '', step.matcher, !!step.exact, !step.exact);
       });
-      // Leaf-most filter: omit ancestor if a descendant also matches the same text step
-      return matching.filter(el => !matching.some(other => other !== el && el.contains(other)));
+      // Leaf-most filter: omit ancestor if a composed/Shadow DOM descendant also matches
+      return matching.filter(el => !matching.some(other => other !== el && __prComposedContains(el, other)));
     }
     case 'label': {
       const all = candidatesFromRoots(roots);
@@ -204,10 +271,7 @@ function __prEvalStep(roots, step) {
       for (const el of all) {
         if (!['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName) && !el.hasAttribute('role')) continue;
         let lblText = el.getAttribute('aria-label') || '';
-        if (!lblText && el.id) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl) lblText = lbl.innerText;
-        }
+        if (!lblText) lblText = __prFindLabelTextFor(el);
         if (!lblText) {
           const cl = el.closest('label');
           if (cl) {
@@ -216,50 +280,50 @@ function __prEvalStep(roots, step) {
             lblText = clone.innerText || '';
           }
         }
-        if (lblText && __prMatches(lblText, step.matcher, !!step.exact)) out.push(el);
+        if (lblText && __prMatches(lblText, step.matcher, !!step.exact, !step.exact)) out.push(el);
       }
       return dedup(out);
     }
     case 'placeholder': {
       return candidatesFromRoots(roots).filter(el => {
         const ph = el.getAttribute('placeholder');
-        return ph !== null && __prMatches(ph, step.matcher, !!step.exact);
+        return ph !== null && __prMatches(ph, step.matcher, !!step.exact, !step.exact);
       });
     }
     case 'alt_text': {
       return candidatesFromRoots(roots).filter(el => {
         const alt = el.getAttribute('alt');
-        return alt !== null && __prMatches(alt, step.matcher, !!step.exact);
+        return alt !== null && __prMatches(alt, step.matcher, !!step.exact, !step.exact);
       });
     }
     case 'title': {
       return candidatesFromRoots(roots).filter(el => {
         const t = el.getAttribute('title');
-        return t !== null && __prMatches(t, step.matcher, !!step.exact);
+        return t !== null && __prMatches(t, step.matcher, !!step.exact, !step.exact);
       });
     }
     case 'test_id': {
       return candidatesFromRoots(roots).filter(el => {
         const tid = el.getAttribute('data-testid');
-        return tid !== null && __prMatches(tid, step.matcher, true);
+        return tid !== null && __prMatches(tid, step.matcher, true, false);
       });
     }
     case 'filter': {
       return roots.filter(el => {
         const txt = el.innerText || el.textContent || '';
-        if (step.has_text && !__prMatches(txt, step.has_text, false)) return false;
-        if (step.has_not_text && __prMatches(txt, step.has_not_text, false)) return false;
+        if (step.has_text && !__prMatches(txt, step.has_text, false, true)) return false;
+        if (step.has_not_text && __prMatches(txt, step.has_not_text, false, true)) return false;
         if (step.has && __prEvalChain([el], step.has).length === 0) return false;
         if (step.has_not && __prEvalChain([el], step.has_not).length > 0) return false;
         return true;
       });
     }
     case 'and': {
-      const otherSet = new Set(__prEvalChain([document.documentElement], step.other));
+      const otherSet = new Set(__prEvalChain(scopeRoots, step.other));
       return roots.filter(el => otherSet.has(el));
     }
     case 'or': {
-      const right = __prEvalChain([document.documentElement], step.other);
+      const right = __prEvalChain(scopeRoots, step.other);
       return dedup([...roots, ...right]);
     }
     case 'nth': {
@@ -274,9 +338,10 @@ function __prEvalStep(roots, step) {
 }
 
 function __prEvalChain(initialRoots, chain) {
+  const scopeRoots = initialRoots;
   let current = initialRoots;
   for (const step of (chain?.steps || [])) {
-    current = __prEvalStep(current, step);
+    current = __prEvalStep(current, step, scopeRoots);
   }
   return current;
 }
@@ -301,8 +366,9 @@ pub fn build_resolve_strict_locator_js(
   const CHAIN = {chain_json};
   const FORCE = {force};
   const TIMEOUT_MS = {timeout_ms};
+  const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
 
-  function probeOnce() {{
+  async function probeOnce() {{
     const matched = __prEvalChain([document.documentElement], CHAIN);
     if (matched.length === 0) return {{ status: 'not_found' }};
     if (matched.length > 1) {{
@@ -316,27 +382,60 @@ pub fn build_resolve_strict_locator_js(
     if (!el.isConnected) return {{ status: 'not_found' }};
     el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
     if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
-    if (!FORCE && !__prIsEnabled(el)) return {{ status: 'disabled' }};
-    const r = el.getBoundingClientRect();
-    const cx = r.left + r.width * 0.5;
-    const cy = r.top + r.height * 0.5;
     if (!FORCE) {{
-      const hit = document.elementFromPoint(cx, cy);
-      if (!hit || (hit !== el && !el.contains(hit) && !hit.contains(el))) {{
-        return {{ status: 'obscured', blocker: hit ? __prDescribeEl(hit) : 'outside viewport' }};
+      await nextFrame();
+      const r1 = el.getBoundingClientRect();
+      await nextFrame();
+      const r2 = el.getBoundingClientRect();
+      if (!el.isConnected) return {{ status: 'not_found' }};
+      if (r2.width <= 0 || r2.height <= 0 || !__prIsVisible(el)) return {{ status: 'not_visible' }};
+      if (
+        Math.abs(r1.left - r2.left) > 0.5 ||
+        Math.abs(r1.top - r2.top) > 0.5 ||
+        Math.abs(r1.width - r2.width) > 0.5 ||
+        Math.abs(r1.height - r2.height) > 0.5
+      ) {{
+        return {{ status: 'not_stable' }};
       }}
+      if (!__prIsEnabled(el)) return {{ status: 'disabled' }};
+
+      const points = [
+        [r2.left + r2.width * 0.5, r2.top + r2.height * 0.5],
+        [r2.left + r2.width * 0.25, r2.top + r2.height * 0.5],
+        [r2.left + r2.width * 0.75, r2.top + r2.height * 0.5],
+        [r2.left + r2.width * 0.5, r2.top + r2.height * 0.25],
+        [r2.left + r2.width * 0.5, r2.top + r2.height * 0.75],
+      ];
+      let lastBlocker = 'outside viewport';
+      let readyPt = null;
+      for (const [px, py] of points) {{
+        if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
+        const hit = __prDeepElementFromPoint(px, py);
+        if (hit && (hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
+          readyPt = {{ x: px, y: py }};
+          break;
+        }}
+        if (hit) lastBlocker = __prDescribeEl(hit);
+      }}
+      if (!readyPt) {{
+        return {{ status: 'obscured', blocker: lastBlocker }};
+      }}
+      window.__pr_loc_target = el;
+      return {{ status: 'ready', x: readyPt.x, y: readyPt.y }};
     }}
+    const r = el.getBoundingClientRect();
     window.__pr_loc_target = el;
-    return {{ status: 'ready', x: cx, y: cy }};
+    return {{ status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 }};
   }}
 
-  const first = probeOnce();
-  if (first.status === 'ready' || first.status === 'strict_violation' || first.status === 'disabled') {{
+  const first = await probeOnce();
+  if (first.status === 'ready' || TIMEOUT_MS === 0) {{
     return first;
   }}
 
   return await new Promise((resolve) => {{
     let done = false;
+    let checking = false;
     let lastRes = first;
     const finish = (res) => {{
       if (done) return;
@@ -346,18 +445,23 @@ pub fn build_resolve_strict_locator_js(
       clearTimeout(tm);
       resolve(res);
     }};
-    const check = () => {{
-      const res = probeOnce();
-      lastRes = res;
-      if (res.status === 'ready' || res.status === 'strict_violation' || res.status === 'disabled') {{
-        finish(res);
-      }}
+    const check = async () => {{
+      if (done || checking) return;
+      checking = true;
+      try {{
+        const res = await probeOnce();
+        lastRes = res;
+        if (res.status === 'ready') {{
+          finish(res);
+        }}
+      }} catch (_) {{}}
+      checking = false;
     }};
-    const obs = new MutationObserver(check);
+    const obs = new MutationObserver(() => {{ void check(); }});
     if (document.documentElement) {{
       obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
     }}
-    const iv = setInterval(check, 60);
+    const iv = setInterval(() => {{ void check(); }}, 60);
     const tm = setTimeout(() => finish(lastRes), TIMEOUT_MS);
   }});
 }})()"#
@@ -425,8 +529,10 @@ pub fn build_query_locator_js(
       resolve(v);
     }};
     const check = () => {{
-      const res = evalImmediate();
-      if (res.ok || res.strict_violation) finish(res);
+      try {{
+        const res = evalImmediate();
+        if (res.ok || res.strict_violation) finish(res);
+      }} catch (_) {{}}
     }};
     const obs = new MutationObserver(check);
     if (document.documentElement) {{
@@ -467,6 +573,29 @@ pub fn build_assert_locator_js(
         expected: String(ASSERT.count),
         actual: String(matched.length),
         message: passed ? '' : `expected count ${{NEGATE ? 'not ' : ''}}${{ASSERT.count}}, received ${{matched.length}}`,
+      }};
+    }}
+
+    const isMultiText = ASSERT.match_all || (Array.isArray(ASSERT.expected) && ASSERT.expected.length > 1);
+    if ((ASSERT.assert === 'to_have_text' || ASSERT.assert === 'to_contain_text' || ASSERT.assert === 'to_have_class') && isMultiText) {{
+      const expList = ASSERT.expected || [];
+      const actualList = matched.map(node => {{
+        if (ASSERT.assert === 'to_have_class') return node.getAttribute('class') || '';
+        return ASSERT.assert === 'to_have_text' && ASSERT.use_inner_text ? (node.innerText || '') : (node.textContent || node.innerText || '');
+      }});
+      const exactMode = ASSERT.assert !== 'to_contain_text';
+      const ignoreCase = !!ASSERT.ignore_case;
+      const rawOk = actualList.length === expList.length
+        && expList.every((m, idx) => __prMatches(actualList[idx], m, exactMode, ignoreCase));
+      const passed = NEGATE ? !rawOk : rawOk;
+      const expectedStr = JSON.stringify(expList.map(m => m?.value ?? `/${{m?.source}}/`));
+      const actualStr = JSON.stringify(actualList.map(__prNormWs));
+      return {{
+        passed,
+        strict_violation: false,
+        expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
+        actual: actualStr,
+        message: passed ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{expectedStr}}) failed`,
       }};
     }}
 
@@ -536,18 +665,14 @@ pub fn build_assert_locator_js(
         actualStr = String(__prIsChecked(el));
         break;
       case 'to_be_focused':
-        rawOk = document.activeElement === el;
+        rawOk = __prDeepActiveElement() === el;
         expectedStr = 'focused';
-        actualStr = rawOk ? 'focused' : __prDescribeEl(document.activeElement || document.body);
+        actualStr = rawOk ? 'focused' : __prDescribeEl(__prDeepActiveElement() || document.body);
         break;
       case 'to_have_text': {{
         const actual = ASSERT.use_inner_text ? (el.innerText || '') : (el.textContent || '');
         const m = ASSERT.expected[0];
-        const cmpActual = ASSERT.ignore_case ? actual.toLowerCase() : actual;
-        const cmpMatcher = ASSERT.ignore_case && m?.value
-          ? {{ ...m, value: m.value.toLowerCase() }}
-          : m;
-        rawOk = __prMatches(cmpActual, cmpMatcher, true);
+        rawOk = __prMatches(actual, m, true, !!ASSERT.ignore_case);
         expectedStr = m?.value ?? `/${{m?.source}}/`;
         actualStr = __prNormWs(actual);
         break;
@@ -555,11 +680,7 @@ pub fn build_assert_locator_js(
       case 'to_contain_text': {{
         const actual = el.innerText || el.textContent || '';
         const m = ASSERT.expected[0];
-        const cmpActual = ASSERT.ignore_case ? actual.toLowerCase() : actual;
-        const cmpMatcher = ASSERT.ignore_case && m?.value
-          ? {{ ...m, value: m.value.toLowerCase() }}
-          : m;
-        rawOk = __prMatches(cmpActual, cmpMatcher, false);
+        rawOk = __prMatches(actual, m, false, !!ASSERT.ignore_case);
         expectedStr = m?.value ?? `/${{m?.source}}/`;
         actualStr = __prNormWs(actual);
         break;
@@ -621,9 +742,11 @@ pub fn build_assert_locator_js(
       resolve(r);
     }};
     const check = () => {{
-      const r = evaluateOnce();
-      last = r;
-      if (r.passed || r.strict_violation) finish(r);
+      try {{
+        const r = evaluateOnce();
+        last = r;
+        if (r.passed || r.strict_violation) finish(r);
+      }} catch (_) {{}}
     }};
     const obs = new MutationObserver(check);
     if (document.documentElement) {{
@@ -683,9 +806,11 @@ pub fn build_assert_page_js(
       resolve(r);
     }};
     const check = () => {{
-      const r = evaluateOnce();
-      last = r;
-      if (r.passed) finish(r);
+      try {{
+        const r = evaluateOnce();
+        last = r;
+        if (r.passed) finish(r);
+      }} catch (_) {{}}
     }};
     const obs = new MutationObserver(check);
     if (document.documentElement) {{
@@ -724,8 +849,23 @@ pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
   const esc = (s) => JSON.stringify(String(s));
   const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
+  const allDeep = (root = document.documentElement) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node || node.nodeType !== 1) return;
+      out.push(node);
+      if (node.shadowRoot) {
+        for (const c of node.shadowRoot.children) walk(c);
+      }
+      for (const c of node.children) walk(c);
+    };
+    walk(root);
+    return out;
+  };
+  const allNodes = allDeep();
+
   const testId = el.getAttribute('data-testid');
-  if (testId && document.querySelectorAll(`[data-testid="${CSS.escape(testId)}"]`).length === 1) {
+  if (testId && allNodes.filter(n => n.getAttribute('data-testid') === testId).length === 1) {
     return `page.getByTestId(${esc(testId)})`;
   }
 
@@ -752,7 +892,10 @@ pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
     const al = n.getAttribute('aria-label');
     if (al && al.trim()) return norm(al);
     if (n.id) {
-      const lbl = document.querySelector(`label[for="${CSS.escape(n.id)}"]`);
+      const rootNode = n.getRootNode();
+      const escId = CSS.escape(n.id);
+      const lbl = (rootNode?.querySelector ? rootNode.querySelector(`label[for="${escId}"]`) : null)
+        || document.querySelector(`label[for="${escId}"]`);
       if (lbl && lbl.innerText.trim()) return norm(lbl.innerText);
     }
     const cl = n.closest('label');
@@ -781,7 +924,7 @@ pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
   const role = inferRole(el);
   const name = accName(el);
   if (role && name) {
-    const same = Array.from(document.querySelectorAll('*')).filter(n => inferRole(n) === role && accName(n) === name);
+    const same = allNodes.filter(n => inferRole(n) === role && accName(n) === name);
     if (same.length === 1) {
       return `page.getByRole(${esc(role)}, { name: ${esc(name)} })`;
     }
@@ -789,14 +932,14 @@ pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
 
   const label = getLabel(el);
   if (label) {
-    const same = Array.from(document.querySelectorAll('input,select,textarea')).filter(n => getLabel(n) === label);
+    const same = allNodes.filter(n => ['INPUT', 'SELECT', 'TEXTAREA'].includes(n.tagName) && getLabel(n) === label);
     if (same.length === 1) {
       return `page.getByLabel(${esc(label)})`;
     }
   }
 
   const ph = el.getAttribute('placeholder');
-  if (ph && document.querySelectorAll(`[placeholder="${CSS.escape(ph)}"]`).length === 1) {
+  if (ph && allNodes.filter(n => n.getAttribute('placeholder') === ph).length === 1) {
     return `page.getByPlaceholder(${esc(ph)})`;
   }
 

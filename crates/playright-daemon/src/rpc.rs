@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             return;
         }
     };
+
+    let mut leased_test_sessions: HashSet<String> = HashSet::new();
 
     loop {
         let req: RpcRequest = match read_frame(&mut reader, fmt).await {
@@ -70,7 +73,20 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         }
 
         let is_shutdown = matches!(req.command, Command::Shutdown);
+        let is_lease = matches!(req.command, Command::LeaseTestContext(_));
+        let is_release = matches!(req.command, Command::ReleaseTestContext { .. });
         let (result, telemetry_delta) = dispatch_command(&state, req, started).await;
+
+        if is_lease {
+            if let Ok(ResponsePayload::LeaseCreated {
+                session_id: ref leased_sid,
+            }) = result
+            {
+                leased_test_sessions.insert(leased_sid.clone());
+            }
+        } else if is_release {
+            leased_test_sessions.remove(&session_id);
+        }
 
         let resp = match result {
             Ok(payload) => RpcResponse {
@@ -109,14 +125,15 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             break;
         }
     }
+
+    for sid in leased_test_sessions {
+        state.close_session(&sid).await;
+    }
 }
 
 async fn drain_session_telemetry(state: &DaemonState, session_id: &str) -> Option<TelemetryDelta> {
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let entry_opt = { state.sessions.lock().await.get(session_id).cloned() };
-    if let Some(arc) = entry_opt {
-        let tel_arc = { arc.lock().await.telemetry.clone() };
-        let delta = tel_arc.lock().await.drain_delta();
+    if let Some(fast) = state.get_fast_session(session_id).await {
+        let delta = fast.telemetry.lock().await.drain_delta();
         if delta.events.is_empty() && delta.total_dropped == 0 {
             None
         } else {
@@ -133,6 +150,25 @@ async fn dispatch_command(
     started: Instant,
 ) -> (Result<ResponsePayload, CodedAppError>, Option<TelemetryDelta>) {
     let session_id = req.session_id.clone();
+    let requires_valid_sid = !matches!(
+        req.command,
+        Command::Ping
+            | Command::Status
+            | Command::Shutdown
+            | Command::ListSessions
+            | Command::CloseSession { all: true, .. }
+            | Command::AuthList
+            | Command::AuthRemove { .. }
+            | Command::LeaseTestContext(_)
+    );
+    if requires_valid_sid {
+        if let Err(msg) = playright_protocol::validate_session_id(&session_id) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+    }
 
     match req.command {
         Command::Ping => (Ok(ResponsePayload::Pong), None),
@@ -178,6 +214,12 @@ async fn dispatch_command(
                 );
             }
             let target = target_session.unwrap_or(session_id);
+            if let Err(msg) = playright_protocol::validate_session_id(&target) {
+                return (
+                    Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                    None,
+                );
+            }
             let removed = state.close_session(&target).await;
             if removed {
                 (
@@ -218,9 +260,10 @@ async fn dispatch_command(
             clear,
             limit,
         } => {
-            let arc = state.get_or_create_session(&session_id).await;
-            let tel_arc = { arc.lock().await.telemetry.clone() };
-            let mut tel = tel_arc.lock().await;
+            let Some(fast) = state.get_fast_session(&session_id).await else {
+                return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
+            };
+            let mut tel = fast.telemetry.lock().await;
             let mut list: Vec<_> = tel
                 .events
                 .iter()
@@ -256,9 +299,10 @@ async fn dispatch_command(
             clear,
             limit,
         } => {
-            let arc = state.get_or_create_session(&session_id).await;
-            let tel_arc = { arc.lock().await.telemetry.clone() };
-            let mut tel = tel_arc.lock().await;
+            let Some(fast) = state.get_fast_session(&session_id).await else {
+                return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
+            };
+            let mut tel = fast.telemetry.lock().await;
             let mut list: Vec<_> = tel
                 .events
                 .iter()
@@ -286,9 +330,13 @@ async fn dispatch_command(
             (Ok(ResponsePayload::TelemetryList(list)), None)
         }
         Command::Open(opts) => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
+                entry.telemetry.lock().await.reset_dropped();
                 let rehydrated = state
                     .ensure_session_hot(
                         &mut entry,
@@ -356,7 +404,7 @@ async fn dispatch_command(
             let mut entry = arc.lock().await;
 
             if opts.cached && entry.state == TabLifecycleState::Cold {
-                let cached_res = build_cached_cold_capsule(&entry, started.elapsed().as_millis() as u64);
+                let cached_res = Ok(build_cached_cold_capsule(&entry, started.elapsed().as_millis() as u64));
                 drop(entry);
                 let delta = drain_session_telemetry(state, &session_id).await;
                 return (cached_res.map(ResponsePayload::Capsule), delta);
@@ -506,7 +554,10 @@ async fn dispatch_command(
             (res, delta)
         }
         Command::Type(opts) => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -516,9 +567,13 @@ async fn dispatch_command(
                 if opts.target.starts_with('@') && entry.ref_map.is_empty() {
                     state.refresh_refs_for_entry(&mut entry, false).await?;
                 }
-                let (x, y, _, _) = state
+                let url_before = entry.url.clone();
+                let (x, y, bnid, css) = state
                     .resolve_action_target(&mut entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = state
+                    .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .mouse_click(x, y, MouseButton::Left, 1)
@@ -528,6 +583,14 @@ async fn dispatch_command(
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Type {
+                        locator_ts: loc_ts,
+                        text: opts.text.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -550,20 +613,30 @@ async fn dispatch_command(
             (res, delta)
         }
         Command::Press(opts) => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = opts
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
+                let url_before = entry.url.clone();
+                let mut loc_ts = None;
                 if let Some(ref target) = opts.target {
                     if target.starts_with('@') && entry.ref_map.is_empty() {
                         state.refresh_refs_for_entry(&mut entry, false).await?;
                     }
-                    let (x, y, _, _) = state
+                    let (x, y, bnid, css) = state
                         .resolve_action_target(&mut entry, target, false, timeout)
                         .await?;
+                    loc_ts = Some(
+                        state
+                            .compute_ts_locator(&entry, bnid, css.as_deref(), target)
+                            .await,
+                    );
                     let live = entry.live.as_ref().unwrap();
                     live.page
                         .mouse_click(x, y, MouseButton::Left, 1)
@@ -584,6 +657,19 @@ async fn dispatch_command(
                 )
                 .await
                 .map_err(CodedAppError::from_engine)?;
+                let url_after = live
+                    .page
+                    .current_url()
+                    .await
+                    .unwrap_or_else(|_| url_before.clone());
+                entry.record_action(
+                    RecordedActionKind::Press {
+                        locator_ts: loc_ts,
+                        key: opts.key.clone(),
+                    },
+                    url_before,
+                    url_after,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -606,7 +692,10 @@ async fn dispatch_command(
             (res, delta)
         }
         Command::Select(opts) => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -616,14 +705,26 @@ async fn dispatch_command(
                 if opts.target.starts_with('@') && entry.ref_map.is_empty() {
                     state.refresh_refs_for_entry(&mut entry, false).await?;
                 }
+                let url_before = entry.url.clone();
                 let (_, _, bnid, css) = state
                     .resolve_action_target(&mut entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = state
+                    .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
-                    .select_option(bnid, css.as_deref(), &opts.value)
+                    .select_options(bnid, css.as_deref(), &[], std::slice::from_ref(&opts.value))
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Select {
+                        locator_ts: loc_ts,
+                        value: opts.value.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -646,7 +747,10 @@ async fn dispatch_command(
             (res, delta)
         }
         Command::Check(opts) => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -656,14 +760,26 @@ async fn dispatch_command(
                 if opts.target.starts_with('@') && entry.ref_map.is_empty() {
                     state.refresh_refs_for_entry(&mut entry, false).await?;
                 }
+                let url_before = entry.url.clone();
                 let (x, y, bnid, css) = state
                     .resolve_action_target(&mut entry, &opts.target, false, timeout)
                     .await?;
+                let loc_ts = state
+                    .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .set_checked(x, y, bnid, css.as_deref(), opts.checked)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Check {
+                        locator_ts: loc_ts,
+                        checked: opts.checked,
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -773,7 +889,10 @@ async fn dispatch_command(
             (res, delta)
         }
         Command::Upload(opts) => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -783,15 +902,27 @@ async fn dispatch_command(
                 if opts.target.starts_with('@') && entry.ref_map.is_empty() {
                     state.refresh_refs_for_entry(&mut entry, false).await?;
                 }
+                let url_before = entry.url.clone();
                 let (_, _, bnid, css) = state
                     .resolve_action_target(&mut entry, &opts.target, true, timeout)
                     .await?;
+                let loc_ts = state
+                    .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
+                    .await;
                 let files: Vec<PathBuf> = opts.files.iter().map(PathBuf::from).collect();
                 let live = entry.live.as_ref().unwrap();
                 live.page
                     .set_input_files(bnid, css.as_deref(), files)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                entry.record_action(
+                    RecordedActionKind::Upload {
+                        locator_ts: loc_ts,
+                        files: opts.files.clone(),
+                    },
+                    url_before.clone(),
+                    url_before,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -892,14 +1023,35 @@ async fn dispatch_command(
             strict_settle,
             timeout_ms,
         } => {
-            let arc = state.get_or_create_session(&session_id).await;
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
+                let url_before = entry.url.clone();
                 let (settled, warning) = state
                     .navigate_history(&mut entry, direction, timeout, strict_settle)
                     .await?;
+                let url_after = if let Some(ref live) = entry.live {
+                    live.page.current_url().await.unwrap_or_else(|_| url_before.clone())
+                } else {
+                    url_before.clone()
+                };
+                let hist_action = match direction {
+                    playright_protocol::HistoryDirection::Back => "goBack",
+                    playright_protocol::HistoryDirection::Forward => "goForward",
+                    playright_protocol::HistoryDirection::Reload => "reload",
+                };
+                entry.record_action(
+                    RecordedActionKind::NavigateHistory {
+                        action: hist_action,
+                    },
+                    url_before,
+                    url_after,
+                );
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -1051,9 +1203,13 @@ async fn dispatch_command(
         Command::LeaseTestContext(opts) => {
             let lease_num = state.next_lease_id.fetch_add(1, Ordering::Relaxed);
             let test_sid = format!("test-{lease_num}");
-            let arc = state.get_or_create_session(&test_sid).await;
+            let arc = match state.get_or_create_session_checked(&test_sid).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
             let mut entry = arc.lock().await;
             entry.pinned = true;
+            entry.sync_meta();
             let res = async {
                 let _ = state
                     .ensure_session_hot(
@@ -1077,10 +1233,14 @@ async fn dispatch_command(
                     )
                     .await;
                 Ok(ResponsePayload::LeaseCreated {
-                    session_id: test_sid,
+                    session_id: test_sid.clone(),
                 })
             }
             .await;
+            drop(entry);
+            if res.is_err() {
+                state.close_session(&test_sid).await;
+            }
             (res, None)
         }
         Command::ReleaseTestContext {
@@ -1253,12 +1413,13 @@ async fn dispatch_command(
                             .await
                             .map_err(CodedAppError::from_engine)?;
                     }
-                    LocatorActionKind::SelectOption { values } => {
-                        let first = values.into_iter().next().unwrap_or_default();
-                        live.page
-                            .select_option(bnid, None, &first)
+                    LocatorActionKind::SelectOption { values, specs } => {
+                        let selected = live
+                            .page
+                            .select_options(bnid, None, &specs, &values)
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                        return Ok(ResponsePayload::QueryResult(serde_json::json!(selected)));
                     }
                     LocatorActionKind::Check { .. } => {
                         live.page
@@ -1495,6 +1656,7 @@ async fn dispatch_command(
             mask,
             disable_animations,
             full_page,
+            negate,
         } => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
@@ -1576,7 +1738,7 @@ async fn dispatch_command(
                 })?;
 
                 let baseline = Path::new(&baseline_path);
-                if update_snapshots || !baseline.exists() {
+                if !negate && (update_snapshots || !baseline.exists()) {
                     if let Some(p) = baseline.parent() {
                         let _ = std::fs::create_dir_all(p);
                     }
@@ -1607,14 +1769,31 @@ async fn dispatch_command(
 
                 match diff_webp_images(&expected_bytes, &actual.webp_bytes, threshold) {
                     Ok(report) => {
-                        let failed = if let Some(max_px) = max_diff_pixels {
+                        let raw_failed = if let Some(max_px) = max_diff_pixels {
                             report.diff_pixels > max_px
                         } else if let Some(max_ratio) = max_diff_pixel_ratio {
                             report.diff_ratio > max_ratio
                         } else {
                             report.diff_pixels > 0
                         };
-                        if failed {
+                        if negate {
+                            if !raw_failed {
+                                Err(CodedAppError {
+                                    code: ErrorCode::VisualDiffFailed,
+                                    message: "Screenshot unexpectedly matched baseline when negated".to_string(),
+                                    failed_step_index: None,
+                                    near_matches: None,
+                                    snapshot_path: None,
+                                    expected: Some(baseline_path),
+                                    actual: None,
+                                    retryable: false,
+                                })
+                            } else {
+                                Ok(ResponsePayload::Ack {
+                                    message: "screenshot differed from baseline as expected (negated)".to_string(),
+                                })
+                            }
+                        } else if raw_failed {
                             let _ = std::fs::create_dir_all(art_dir);
                             let _ = std::fs::write(&expected_out, &expected_bytes);
                             let _ = std::fs::write(&actual_out, &actual.webp_bytes);
@@ -1719,7 +1898,17 @@ async fn dispatch_command(
                 if let Some(ref live) = entry.live {
                     live.page
                         .eval_json(
-                            "document.querySelector('h1,h2,[role=\"heading\"],[role=\"status\"]')?.innerText?.trim() || null",
+                            r#"(() => {
+                              const els = Array.from(document.querySelectorAll('h1,h2,[role="heading"],[role="status"]'));
+                              for (const el of els) {
+                                const s = getComputedStyle(el);
+                                const r = el.getBoundingClientRect();
+                                if (s.display === 'none' || s.visibility === 'hidden' || r.width <= 0 || r.height <= 0) continue;
+                                const t = (el.innerText || '').trim();
+                                if (t) return t;
+                              }
+                              return null;
+                            })()"#,
                             false,
                         )
                         .await
@@ -1773,13 +1962,128 @@ async fn dispatch_command(
                 .map(ResponsePayload::EngineDiff);
             (res, None)
         }
+        Command::SetViewport { width, height } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                entry.viewport.width = width.max(1);
+                entry.viewport.height = height.max(1);
+                entry.sync_meta();
+                let vp = entry.viewport.clone();
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .set_viewport(vp)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "viewport updated".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::MouseMove { x, y } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_move(x, y)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "mouse moved".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::MouseClickAt {
+            x,
+            y,
+            click_count,
+            button,
+        } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_click(x, y, button, click_count.max(1))
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "mouse clicked".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::KeyboardType { text, delay_ms } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .type_text(&text, delay_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "keyboard typed".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::SetEngine { engine } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            if entry.engine_kind != engine {
+                if entry.live.is_some() {
+                    state.dehydrate_entry(&mut entry).await;
+                }
+                entry.engine_kind = engine;
+                entry.sync_meta();
+            }
+            (
+                Ok(ResponsePayload::Ack {
+                    message: format!("session engine set to {engine}"),
+                }),
+                None,
+            )
+        }
     }
 }
 
 fn build_cached_cold_capsule(
     entry: &crate::session::SessionEntry,
     elapsed_ms: u64,
-) -> Result<ContextCapsule, CodedAppError> {
+) -> ContextCapsule {
     let state_opt: Option<HibernatedTabState> = if entry.hibernated_file.exists() {
         std::fs::read(&entry.hibernated_file)
             .ok()
@@ -1804,7 +2108,7 @@ fn build_cached_cold_capsule(
         )
     };
 
-    Ok(ContextCapsule {
+    ContextCapsule {
         session_id: entry.session_id.clone(),
         engine: entry.engine_kind,
         state: TabLifecycleState::Cold,
@@ -1821,7 +2125,7 @@ fn build_cached_cold_capsule(
         frame_bytes: entry.last_frame_bytes,
         refs: Vec::new(),
         batch_steps_completed: None,
-    })
+    }
 }
 
 #[allow(dead_code)]

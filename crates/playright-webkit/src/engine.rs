@@ -4,17 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::dom_js::{
     build_extract_interactive_js, build_resolve_selector_js, CAPTURE_PAGE_STATE_JS,
-    CHECK_ACTIONABILITY_FN_JS, EXTRACT_OVERLAY_JS,
+    CHECK_ACTIONABILITY_FN_JS, EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
 };
 use playright_engine::locator_js::{
     build_assert_locator_js, build_assert_page_js, build_bounding_boxes_js,
     build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
 };
-use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes};
+use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
@@ -23,7 +22,8 @@ use playright_engine::{
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, ViewportConfig,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
+    ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -34,7 +34,7 @@ use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
 
 pub struct WebKitEngine {
     transport: Arc<WebKitTransport>,
-    shm_reader: Arc<Mutex<ShmRingReader>>,
+    shm_reader: Arc<ShmRingReader>,
     baseline_xpc_pids: HashSet<u32>,
 }
 
@@ -45,7 +45,7 @@ impl WebKitEngine {
         let transport = WebKitTransport::spawn(&binary, runtime_dir).await?;
         Ok(Arc::new(Self {
             transport,
-            shm_reader: Arc::new(Mutex::new(ShmRingReader::new())),
+            shm_reader: Arc::new(ShmRingReader::new()),
             baseline_xpc_pids,
         }))
     }
@@ -70,7 +70,7 @@ impl BrowserEngine for WebKitEngine {
         let alive = self.transport.is_alive();
         let pid = Some(self.transport.pid());
         let tree_rss_bytes = if alive {
-            webkit_footprint_bytes(self.transport.pid(), &self.baseline_xpc_pids)
+            webkit_footprint_bytes_async(self.transport.pid(), self.baseline_xpc_pids.clone()).await
         } else {
             0
         };
@@ -142,7 +142,7 @@ pub struct WebKitContext {
     page_id: String,
     viewport: Arc<Mutex<ViewportConfig>>,
     transport: Arc<WebKitTransport>,
-    shm_reader: Arc<Mutex<ShmRingReader>>,
+    shm_reader: Arc<ShmRingReader>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
 }
@@ -237,7 +237,7 @@ pub struct WebKitPage {
     page_id: String,
     viewport: Arc<Mutex<ViewportConfig>>,
     transport: Arc<WebKitTransport>,
-    shm_reader: Arc<Mutex<ShmRingReader>>,
+    shm_reader: Arc<ShmRingReader>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
 }
@@ -565,42 +565,35 @@ impl EnginePage for WebKitPage {
         Ok(())
     }
 
-    async fn select_option(
+    async fn select_options(
         &self,
         _backend_node_id: Option<i64>,
         fallback_css: Option<&str>,
-        value_or_label: &str,
-    ) -> Result<(), EngineError> {
+        specs: &[SelectOptionSpec],
+        fallback_values: &[String],
+    ) -> Result<Vec<String>, EngineError> {
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
-        let val_json = serde_json::to_string(value_or_label).unwrap_or("\"\"".into());
+        let specs_json = serde_json::to_string(specs).unwrap_or("[]".into());
+        let fallback_json = serde_json::to_string(fallback_values).unwrap_or("[]".into());
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const target = {val_json};
   const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
-  if (!el) return 'not_found';
-  const opts = Array.from(el.options || []);
-  const match = opts.find(o => o.value === target) || opts.find(o => o.text.trim() === target);
-  if (!match) return 'opt_not_found';
-  el.value = match.value;
-  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return 'ok';
+  if (!el) return {{ err: 'select element not found' }};
+  try {{
+    const selected = ({SELECT_OPTIONS_FN_JS}).call(el, {specs_json}, {fallback_json});
+    return {{ ok: true, selected }};
+  }} catch (e) {{
+    return {{ err: e?.message || String(e) }};
+  }}
 }})()"#
         );
         let res = self.eval_in_world("playright", &js, false).await?;
-        match res.as_str() {
-            Some("ok") => Ok(()),
-            Some("opt_not_found") => Err(EngineError::coded(
-                ErrorCode::ElementNotFound,
-                format!("option '{value_or_label}' not found in select"),
-                false,
-            )),
-            _ => Err(EngineError::coded(
-                ErrorCode::ElementNotFound,
-                "select element not found",
-                false,
-            )),
+        if res["ok"].as_bool().unwrap_or(false) {
+            Ok(serde_json::from_value(res["selected"].clone()).unwrap_or_default())
+        } else {
+            let msg = res["err"].as_str().unwrap_or("select element not found");
+            Err(EngineError::coded(ErrorCode::ElementNotFound, msg, false))
         }
     }
 
@@ -711,11 +704,17 @@ impl EnginePage for WebKitPage {
     }
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
+        let slot_idx = self.shm_reader.next_slot_index();
+        let mut slot_guard = self.shm_reader.lock_slot(slot_idx).await;
         let info = self
             .transport
             .call(
                 "capture_rgba",
-                json!({ "page_id": self.page_id, "full_page": opts.full_page }),
+                json!({
+                    "page_id": self.page_id,
+                    "full_page": opts.full_page,
+                    "slot": slot_idx,
+                }),
             )
             .await?;
         let shm_name = info["shm_name"]
@@ -728,10 +727,8 @@ impl EnginePage for WebKitPage {
         let css_height = info["css_height"].as_u64().unwrap_or(height as u64) as u32;
         let byte_len = (height as usize) * stride;
 
-        let pixels = {
-            let mut reader = self.shm_reader.lock().await;
-            reader.read_rgba(shm_name, byte_len)?
-        };
+        let pixels = ShmRingReader::read_locked_slot(&mut slot_guard, shm_name, byte_len)?;
+        drop(slot_guard);
         Ok(CapturedFrame::Rgba8 {
             pixels,
             width,
@@ -1034,6 +1031,25 @@ impl EnginePage for WebKitPage {
     }
 
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
+        if patterns.is_empty() {
+            let drained: Vec<InterceptedRequestPayload> = {
+                let mut guard = self.route_sink.lock().await;
+                guard.intercept_queue.drain(..).collect()
+            };
+            for item in drained {
+                let _ = self
+                    .resolve_route_intercept(
+                        &item.intercept_id,
+                        RouteResolution::Continue {
+                            url: None,
+                            method: None,
+                            headers: None,
+                            post_data_base64: None,
+                        },
+                    )
+                    .await;
+            }
+        }
         self.transport
             .call(
                 "set_fetch_patterns",
@@ -1085,15 +1101,13 @@ impl EnginePage for WebKitPage {
                 method,
                 headers,
                 post_data_base64,
-            } => {
-                let _ = post_data_base64;
-                json!({
-                    "resolution": "continue",
-                    "url": url,
-                    "method": method,
-                    "headers": headers,
-                })
-            }
+            } => json!({
+                "resolution": "continue",
+                "url": url,
+                "method": method,
+                "headers": headers,
+                "post_data_base64": post_data_base64,
+            }),
         };
 
         let _ = self
@@ -1109,9 +1123,4 @@ impl EnginePage for WebKitPage {
             .await;
         Ok(())
     }
-}
-
-#[allow(dead_code)]
-fn _decode_b64_helper(input: &str) -> Option<Vec<u8>> {
-    base64::engine::general_purpose::STANDARD.decode(input).ok()
 }

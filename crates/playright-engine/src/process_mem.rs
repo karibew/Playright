@@ -39,12 +39,18 @@ pub fn webkit_footprint_bytes(helper_pid: u32, baseline_xpc_pids: &HashSet<u32>)
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(p), Some(r), Some(comm)) = (parts.next(), parts.next(), parts.next()) else {
+        let trimmed = line.trim_start();
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((rss_str, comm)) = rest.split_once(char::is_whitespace) else {
             continue;
         };
         if comm.contains("com.apple.WebKit.") {
-            if let (Ok(pid), Ok(rss_kb)) = (p.parse::<u32>(), r.parse::<u64>()) {
+            if let (Ok(pid), Ok(rss_kb)) =
+                (pid_str.parse::<u32>(), rss_str.parse::<u64>())
+            {
                 if !baseline_xpc_pids.contains(&pid) {
                     total += pid_footprint_bytes(pid, rss_kb * 1024);
                 }
@@ -52,6 +58,23 @@ pub fn webkit_footprint_bytes(helper_pid: u32, baseline_xpc_pids: &HashSet<u32>)
         }
     }
     total
+}
+
+/// Non-blocking wrapper for collecting process-tree physical footprint without stalling Tokio.
+pub async fn process_tree_rss_bytes_async(root_pid: u32) -> u64 {
+    tokio::task::spawn_blocking(move || process_tree_rss_bytes(root_pid))
+        .await
+        .unwrap_or(0)
+}
+
+/// Non-blocking wrapper for collecting WebKit + new XPC physical footprint without stalling Tokio.
+pub async fn webkit_footprint_bytes_async(
+    helper_pid: u32,
+    baseline_xpc_pids: HashSet<u32>,
+) -> u64 {
+    tokio::task::spawn_blocking(move || webkit_footprint_bytes(helper_pid, &baseline_xpc_pids))
+        .await
+        .unwrap_or(0)
 }
 
 /// Computes total physical memory footprint (on macOS via `proc_pid_rusage`, falling back to RSS)

@@ -56,10 +56,12 @@ struct CdpOutgoing<'a> {
     session_id: Option<&'a str>,
 }
 
+pub type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>;
+
 pub struct CdpConnection {
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>,
+    pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
     alive: Arc<AtomicBool>,
     child_pid: u32,
@@ -86,6 +88,14 @@ impl CdpConnection {
 
         let child_in_raw = child_read_fd.as_raw_fd();
         let child_out_raw = child_write_fd.as_raw_fd();
+        let max_fd = unsafe {
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur > 0 {
+                rl.rlim_cur.clamp(256, 4096) as libc::c_int
+            } else {
+                1024
+            }
+        };
 
         // Safety: runs in forked child immediately before exec(). Only uses async-signal-safe syscalls.
         unsafe {
@@ -122,7 +132,6 @@ impl CdpConnection {
                 if w_fd != child_out_raw && w_fd > 4 {
                     libc::close(w_fd);
                 }
-                let max_fd = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 4096) as libc::c_int;
                 for fd in 5..max_fd {
                     let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
@@ -169,7 +178,12 @@ impl CdpConnection {
             child: Mutex::new(Some(child)),
         });
 
-        tokio::spawn(writer_loop(write_async, write_rx, alive.clone()));
+        tokio::spawn(writer_loop(
+            write_async,
+            write_rx,
+            pending.clone(),
+            alive.clone(),
+        ));
         tokio::spawn(reader_loop(read_async, pending, events_tx, alive));
 
         Ok(conn)
@@ -242,12 +256,26 @@ impl CdpConnection {
             })
             .await;
         }
+        fail_all_pending(&self.pending).await;
+    }
+}
+
+impl Drop for CdpConnection {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
 }
 
 async fn writer_loop(
     write_fd: AsyncFd<OwnedFd>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pending: PendingMap,
     alive: Arc<AtomicBool>,
 ) {
     while let Some(msg) = rx.recv().await {
@@ -257,6 +285,7 @@ async fn writer_loop(
                 Ok(g) => g,
                 Err(_) => {
                     alive.store(false, Ordering::Relaxed);
+                    fail_all_pending(&pending).await;
                     return;
                 }
             };
@@ -271,11 +300,15 @@ async fn writer_loop(
                 offset += n as usize;
             } else {
                 let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     guard.clear_ready();
                 } else {
                     warn!("CDP pipe write failed: {err}");
                     alive.store(false, Ordering::Relaxed);
+                    fail_all_pending(&pending).await;
                     return;
                 }
             }
@@ -285,7 +318,7 @@ async fn writer_loop(
 
 async fn reader_loop(
     read_fd: AsyncFd<OwnedFd>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>,
+    pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
     alive: Arc<AtomicBool>,
 ) {
@@ -322,6 +355,9 @@ async fn reader_loop(
                 return;
             } else {
                 let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     guard.clear_ready();
                     break;
@@ -337,9 +373,7 @@ async fn reader_loop(
     fail_all_pending(&pending).await;
 }
 
-async fn fail_all_pending(
-    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>,
-) {
+async fn fail_all_pending(pending: &PendingMap) {
     let mut map = pending.lock().await;
     for (_, tx) in map.drain() {
         let _ = tx.send(Err(EngineError::Disconnected(
@@ -350,7 +384,7 @@ async fn fail_all_pending(
 
 async fn dispatch_incoming(
     slice: &[u8],
-    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>,
+    pending: &PendingMap,
     events_tx: &broadcast::Sender<CdpEvent>,
 ) {
     let Ok(msg) = serde_json::from_slice::<CdpIncoming>(slice) else {

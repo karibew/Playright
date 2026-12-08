@@ -66,24 +66,24 @@ pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
 fn tty_session_signature() -> Option<String> {
     #[cfg(unix)]
     unsafe {
-        if libc::isatty(libc::STDIN_FILENO) != 1 && libc::isatty(libc::STDOUT_FILENO) != 1 {
-            return None;
-        }
         let fd = if libc::isatty(libc::STDIN_FILENO) == 1 {
             libc::STDIN_FILENO
-        } else {
+        } else if libc::isatty(libc::STDOUT_FILENO) == 1 {
             libc::STDOUT_FILENO
+        } else {
+            return None;
         };
-        let ptr = libc::ttyname(fd);
-        if ptr.is_null() {
+        let mut buf = [0 as libc::c_char; 256];
+        if libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) != 0 {
             return None;
         }
-        let tty = std::ffi::CStr::from_ptr(ptr).to_string_lossy();
-        let ppid = libc::getppid();
+        let tty = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy();
+        let raw_sid = libc::getsid(0);
+        let scope_id = if raw_sid > 0 { raw_sid } else { libc::getppid() };
         let mut hasher = Sha256::new();
         hasher.update(tty.as_bytes());
         hasher.update(b":");
-        hasher.update(ppid.to_string().as_bytes());
+        hasher.update(scope_id.to_string().as_bytes());
         let digest = hasher.finalize();
         let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
         Some(format!("tty-{hex}"))

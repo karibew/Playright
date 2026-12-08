@@ -219,6 +219,12 @@ export interface LocatorFilterOptions {
   hasNot?: Locator;
 }
 
+export interface SelectOptionInput {
+  label?: string;
+  value?: string;
+  index?: number;
+}
+
 export interface Locator {
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
@@ -242,7 +248,7 @@ export interface Locator {
   press(key: string, options?: TimeoutOption): Promise<void>;
   pressSequentially(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
   selectOption(
-    values: string | string[] | { label?: string; value?: string; index?: number },
+    values: string | string[] | SelectOptionInput | SelectOptionInput[],
     options?: TimeoutOption
   ): Promise<string[]>;
   check(options?: ForceTimeoutOptions): Promise<void>;
@@ -264,14 +270,14 @@ export interface Locator {
   boundingBox(
     options?: TimeoutOption
   ): Promise<{ x: number; y: number; width: number; height: number } | null>;
-  screenshot(options?: ScreenshotOptions): Promise<Buffer>;
+  screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
 }
 
 export interface RouteFulfillOptions {
   status?: number;
   headers?: Record<string, string>;
   contentType?: string;
-  body?: string | Buffer;
+  body?: string | Uint8Array;
   json?: unknown;
 }
 
@@ -283,7 +289,7 @@ export interface Route {
     url?: string;
     method?: string;
     headers?: Record<string, string>;
-    postData?: string | Buffer;
+    postData?: string | Uint8Array;
   }): Promise<void>;
 }
 
@@ -334,15 +340,19 @@ export interface Page {
   ): Promise<void>;
   waitForTimeout(timeout: number): Promise<void>;
   waitForResponse(
-    predicate: string | RegExp | ((res: Response) => boolean),
+    predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Response>;
+  waitForRequest(
+    predicate: string | RegExp | ((req: Request) => boolean | Promise<boolean>),
+    options?: TimeoutOption
+  ): Promise<Request>;
   route(
     url: string | RegExp,
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
   unroute(url: string | RegExp): Promise<void>;
-  screenshot(options?: ScreenshotOptions): Promise<Buffer>;
+  screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   on(event: string, listener: (...args: unknown[]) => void): void;
 
   locator(selector: string, options?: LocatorFilterOptions): Locator;

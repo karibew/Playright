@@ -22,6 +22,8 @@ pub enum VisionError {
         height: u32,
         len: usize,
     },
+    #[error("image dimensions {width}x{height} exceed WebP limit (16383x16383)")]
+    DimensionsExceedWebpLimit { width: u32, height: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -49,10 +51,15 @@ struct Rect {
 
 impl Rect {
     fn intersects(&self, other: &Rect) -> bool {
-        self.x < other.x + other.w
-            && self.x + self.w > other.x
-            && self.y < other.y + other.h
-            && self.y + self.h > other.y
+        let sx0 = self.x as i64;
+        let sy0 = self.y as i64;
+        let sx1 = sx0 + self.w as i64;
+        let sy1 = sy0 + self.h as i64;
+        let ox0 = other.x as i64;
+        let oy0 = other.y as i64;
+        let ox1 = ox0 + other.w as i64;
+        let oy1 = oy0 + other.h as i64;
+        sx0 < ox1 && sx1 > ox0 && sy0 < oy1 && sy1 > oy0
     }
 }
 
@@ -111,6 +118,13 @@ fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32),
             ..
         } => {
             let img = image::load_from_memory_with_format(bytes, ImageFormat::Png)?.to_rgba8();
+            if img.width() == 0 || img.height() == 0 {
+                return Err(VisionError::InvalidRawBuffer {
+                    width: img.width(),
+                    height: img.height(),
+                    len: bytes.len(),
+                });
+            }
             Ok((img, *css_width, *css_height))
         }
         CapturedFrame::Rgba8 {
@@ -121,6 +135,13 @@ fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32),
             css_height,
         } => {
             let len = pixels.len();
+            if *width == 0 || *height == 0 {
+                return Err(VisionError::InvalidRawBuffer {
+                    width: *width,
+                    height: *height,
+                    len,
+                });
+            }
             let img = RgbaImage::from_raw(*width, *height, pixels.clone()).ok_or(
                 VisionError::InvalidRawBuffer {
                     width: *width,
@@ -157,12 +178,17 @@ fn annotate_rgba_and_encode_webp(
             let ref_num = idx + 1;
             let color = role_color(&elem.role);
 
-            let ex = (elem.x * scale_x).round() as i32;
-            let ey = (elem.y * scale_y).round() as i32;
-            let ew = ((elem.width * scale_x).round() as i32).max(2);
-            let eh = ((elem.height * scale_y).round() as i32).max(2);
+            let ex64 = (elem.x * scale_x).round() as i64;
+            let ey64 = (elem.y * scale_y).round() as i64;
+            let ew64 = ((elem.width * scale_x).round() as i64).max(2);
+            let eh64 = ((elem.height * scale_y).round() as i64).max(2);
 
-            draw_rect_outline(&mut img, ex, ey, ew, eh, blend_alpha(color, 180));
+            draw_rect_outline(&mut img, ex64, ey64, ew64, eh64, blend_alpha(color, 180));
+
+            let ex = ex64.clamp(-(width as i64), width as i64 * 2) as i32;
+            let ey = ey64.clamp(-(height as i64), height as i64 * 2) as i32;
+            let ew = ew64.clamp(2, width as i64 * 2) as i32;
+            let eh = eh64.clamp(2, height as i64 * 2) as i32;
 
             let label = ref_num.to_string();
             let text_w = (label.len() as i32) * digit_w + ((label.len() as i32 - 1).max(0)) * gap;
@@ -193,13 +219,29 @@ fn annotate_rgba_and_encode_webp(
     })
 }
 
+const WEBP_MAX_DIM: u32 = 16_383;
+
 fn encode_lossless_webp(img: &RgbaImage) -> Result<Vec<u8>, VisionError> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(VisionError::InvalidRawBuffer {
+            width: w,
+            height: h,
+            len: img.as_raw().len(),
+        });
+    }
+    if w > WEBP_MAX_DIM || h > WEBP_MAX_DIM {
+        return Err(VisionError::DimensionsExceedWebpLimit {
+            width: w,
+            height: h,
+        });
+    }
     let mut out = Cursor::new(Vec::new());
     let encoder = WebPEncoder::new_lossless(&mut out);
     encoder.write_image(
         img.as_raw(),
-        img.width(),
-        img.height(),
+        w,
+        h,
         image::ExtendedColorType::Rgba8,
     )?;
     Ok(out.into_inner())
@@ -279,14 +321,43 @@ fn put_blended_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
     img.put_pixel(ux, uy, Rgba([r, g, b, 255]));
 }
 
-fn draw_rect_outline(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: Rgba<u8>) {
-    for px in x..x + w {
-        put_blended_pixel(img, px, y, color);
-        put_blended_pixel(img, px, y + h - 1, color);
+fn draw_rect_outline(img: &mut RgbaImage, x: i64, y: i64, w: i64, h: i64, color: Rgba<u8>) {
+    if w <= 0 || h <= 0 {
+        return;
     }
-    for py in y..y + h {
-        put_blended_pixel(img, x, py, color);
-        put_blended_pixel(img, x + w - 1, py, color);
+    let img_w = img.width() as i64;
+    let img_h = img.height() as i64;
+    let x0 = x;
+    let y0 = y;
+    let x1 = x.saturating_add(w);
+    let y1 = y.saturating_add(h);
+
+    let vis_x0 = x0.max(0).min(img_w);
+    let vis_x1 = x1.max(0).min(img_w);
+    let vis_y0 = y0.max(0).min(img_h);
+    let vis_y1 = y1.max(0).min(img_h);
+
+    if y0 >= 0 && y0 < img_h {
+        for px in vis_x0..vis_x1 {
+            put_blended_pixel(img, px as i32, y0 as i32, color);
+        }
+    }
+    let bottom_y = y1 - 1;
+    if h > 1 && bottom_y >= 0 && bottom_y < img_h {
+        for px in vis_x0..vis_x1 {
+            put_blended_pixel(img, px as i32, bottom_y as i32, color);
+        }
+    }
+    if x0 >= 0 && x0 < img_w {
+        for py in vis_y0..vis_y1 {
+            put_blended_pixel(img, x0 as i32, py as i32, color);
+        }
+    }
+    let right_x = x1 - 1;
+    if w > 1 && right_x >= 0 && right_x < img_w {
+        for py in vis_y0..vis_y1 {
+            put_blended_pixel(img, right_x as i32, py as i32, color);
+        }
     }
 }
 
@@ -327,7 +398,7 @@ fn draw_pill_badge(
                             for sx in 0..scale {
                                 put_blended_pixel(
                                     img,
-                                    cursor_x + (col_idx as i32) * scale + sx,
+                                    cursor_x + col_idx * scale + sx,
                                     cursor_y + (row_idx as i32) * scale + sy,
                                     white,
                                 );
@@ -478,7 +549,7 @@ fn diff_rgba_images(
 ) -> Result<VisualDiffReport, VisionError> {
 
     let (w, h) = expected.dimensions();
-    let mut diff_img = actual.clone();
+    let mut diff_img = RgbaImage::new(w, h);
     let mut diff_pixels = 0u64;
     let max_delta = 35215.0 * threshold.clamp(0.0, 1.0) * threshold.clamp(0.0, 1.0);
 
@@ -496,7 +567,10 @@ fn diff_rgba_images(
             }
             let delta = yiq_delta_sq(p1, p2);
             if delta > max_delta {
-                if ignore_antialiasing && (is_antialiased(&expected, x, y) || is_antialiased(&actual, x, y)) {
+                if ignore_antialiasing
+                    && (is_antialiased(expected, actual, x, y)
+                        || is_antialiased(actual, expected, x, y))
+                {
                     diff_img.put_pixel(
                         x,
                         y,
@@ -532,7 +606,7 @@ fn diff_rgba_images(
     })
 }
 
-fn is_antialiased(img: &RgbaImage, x: u32, y: u32) -> bool {
+fn is_antialiased(img: &RgbaImage, img2: &RgbaImage, x: u32, y: u32) -> bool {
     let (w, h) = img.dimensions();
     if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
         return false;
@@ -540,8 +614,9 @@ fn is_antialiased(img: &RgbaImage, x: u32, y: u32) -> bool {
     let center = img.get_pixel(x, y);
     let mut min_lum_diff = 0.0f64;
     let mut max_lum_diff = 0.0f64;
+    let mut min_coord = (x, y);
+    let mut max_coord = (x, y);
     let mut zero_count = 0u8;
-    let mut has_high_contrast_pair = false;
 
     for ny in (y - 1)..=(y + 1) {
         for nx in (x - 1)..=(x + 1) {
@@ -557,8 +632,10 @@ fn is_antialiased(img: &RgbaImage, x: u32, y: u32) -> bool {
                 }
             } else if dl < min_lum_diff {
                 min_lum_diff = dl;
+                min_coord = (nx, ny);
             } else if dl > max_lum_diff {
                 max_lum_diff = dl;
+                max_coord = (nx, ny);
             }
         }
     }
@@ -566,11 +643,37 @@ fn is_antialiased(img: &RgbaImage, x: u32, y: u32) -> bool {
     if min_lum_diff == 0.0 || max_lum_diff == 0.0 {
         return false;
     }
-    // Check whether neighbors also have strong gradient (real edge) rather than AA transition.
-    if (max_lum_diff - min_lum_diff) > 30.0 {
-        has_high_contrast_pair = true;
+    if (max_lum_diff - min_lum_diff) <= 30.0 {
+        return false;
     }
-    has_high_contrast_pair && zero_count <= 2
+    (has_many_siblings(img, min_coord.0, min_coord.1)
+        && has_many_siblings(img2, min_coord.0, min_coord.1))
+        || (has_many_siblings(img, max_coord.0, max_coord.1)
+            && has_many_siblings(img2, max_coord.0, max_coord.1))
+}
+
+fn has_many_siblings(img: &RgbaImage, x: u32, y: u32) -> bool {
+    let (w, h) = img.dimensions();
+    let x0 = x.saturating_sub(1);
+    let y0 = y.saturating_sub(1);
+    let x1 = (x + 1).min(w - 1);
+    let y1 = (y + 1).min(h - 1);
+    let target = img.get_pixel(x, y);
+    let mut zeroes = if x == x0 || x == x1 || y == y0 || y == y1 { 1 } else { 0 };
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            if nx == x && ny == y {
+                continue;
+            }
+            if img.get_pixel(nx, ny) == target {
+                zeroes += 1;
+                if zeroes > 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn signed_luminance_delta(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
@@ -580,13 +683,16 @@ fn signed_luminance_delta(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
 }
 
 fn yiq_delta_sq(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
-    let dr = (a.0[0] as f64) - (b.0[0] as f64);
-    let dg = (a.0[1] as f64) - (b.0[1] as f64);
-    let db = (a.0[2] as f64) - (b.0[2] as f64);
+    let aa = a.0[3] as f64 / 255.0;
+    let ab = b.0[3] as f64 / 255.0;
+    let dr = (a.0[0] as f64) * aa - (b.0[0] as f64) * ab;
+    let dg = (a.0[1] as f64) * aa - (b.0[1] as f64) * ab;
+    let db = (a.0[2] as f64) * aa - (b.0[2] as f64) * ab;
+    let da = (a.0[3] as f64) - (b.0[3] as f64);
     let y = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223;
     let i = dr * 0.59597799 - dg * 0.27417610 - db * 0.32180189;
     let q = dr * 0.21147017 - dg * 0.52261711 + db * 0.31114694;
-    0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q
+    0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q + 0.5053 * da * da * 0.5
 }
 
 #[cfg(test)]
@@ -725,5 +831,49 @@ mod tests {
         let out = annotate_and_encode_webp_frame(&frame, &elems, true).unwrap();
         assert_eq!((out.width, out.height), (640, 400));
         assert!(!out.webp_bytes.is_empty());
+    }
+
+    #[test]
+    fn huge_1e9_rect_outline_and_alpha_yiq_are_safe() {
+        let pixels = vec![20u8; 320 * 200 * 4];
+        let frame = CapturedFrame::Rgba8 {
+            pixels,
+            width: 320,
+            height: 200,
+            css_width: 320,
+            css_height: 200,
+        };
+        let huge = vec![InteractiveElementRaw {
+            role: "button".into(),
+            name: "Huge".into(),
+            value: None,
+            placeholder: None,
+            disabled: false,
+            checked: None,
+            x: -50.0,
+            y: -50.0,
+            width: 1_000_000_000.0,
+            height: 1_000_000_000.0,
+            fallback_css: "div".into(),
+            backend_node_id: None,
+        }];
+        let out = annotate_and_encode_webp_frame(&frame, &huge, true).unwrap();
+        assert_eq!((out.width, out.height), (320, 200));
+
+        let empty = CapturedFrame::Rgba8 {
+            pixels: vec![],
+            width: 0,
+            height: 0,
+            css_width: 0,
+            css_height: 0,
+        };
+        assert!(decode_captured_frame(&empty).is_err());
+
+        assert_eq!(yiq_delta_sq(&Rgba([255, 0, 0, 0]), &Rgba([0, 0, 255, 0])), 0.0);
+        assert!(yiq_delta_sq(&Rgba([0, 0, 0, 0]), &Rgba([0, 0, 0, 255])) > 1000.0);
+        assert!(matches!(
+            encode_lossless_webp(&RgbaImage::new(16_384, 1)),
+            Err(VisionError::DimensionsExceedWebpLimit { .. })
+        ));
     }
 }

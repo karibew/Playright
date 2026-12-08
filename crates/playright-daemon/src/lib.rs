@@ -15,9 +15,42 @@ use crate::rpc::handle_connection;
 use crate::session::{sweeper_loop, DaemonState};
 
 pub async fn run_daemon() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        // Ensure sockets, vaults, hibernated states, and frame caches are owner-only (0600/0700).
+        libc::umask(0o077);
+    }
+
     let paths = RuntimePaths::resolve()?;
     paths.ensure_dirs()?;
     let config = PlayRightConfig::load(&paths);
+
+    // Prevent a second manual `playright daemon start` from unlinking a live daemon socket.
+    // Separate from `paths.lock_path` (which CLI clients hold only during cold-start handoff).
+    #[cfg(unix)]
+    let _instance_lock = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let instance_lock_path = paths.runtime_dir.join("daemon-instance.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&instance_lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                anyhow::bail!("playrightd is already running on {}", paths.socket_path.display());
+            }
+            return Err(err.into());
+        }
+        file
+    };
 
     if paths.socket_path.exists() {
         let _ = std::fs::remove_file(&paths.socket_path);

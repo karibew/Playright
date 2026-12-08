@@ -112,7 +112,10 @@ pub enum LocatorActionKind {
         delay_ms: u64,
     },
     SelectOption {
+        #[serde(default)]
         values: Vec<String>,
+        #[serde(default)]
+        specs: Vec<SelectOptionSpec>,
     },
     Check {
         #[serde(default)]
@@ -177,11 +180,15 @@ pub enum LocatorAssertionKind {
         use_inner_text: bool,
         #[serde(default)]
         ignore_case: bool,
+        #[serde(default)]
+        match_all: bool,
     },
     ToContainText {
         expected: Vec<StringMatcher>,
         #[serde(default)]
         ignore_case: bool,
+        #[serde(default)]
+        match_all: bool,
     },
     ToHaveValue {
         expected: StringMatcher,
@@ -193,10 +200,22 @@ pub enum LocatorAssertionKind {
     },
     ToHaveClass {
         expected: Vec<StringMatcher>,
+        #[serde(default)]
+        match_all: bool,
     },
     ToHaveCount {
         count: usize,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SelectOptionSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
