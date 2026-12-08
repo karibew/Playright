@@ -15,6 +15,10 @@ use crate::test_runner::resolve_test_package_dir;
 
 const DEFAULT_CFT_MANIFEST_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const DEFAULT_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/karibew/PlayRight/releases/latest";
+const DEFAULT_RELEASE_DOWNLOAD_BASE_URL: &str =
+    "https://github.com/karibew/PlayRight/releases/download";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +55,21 @@ struct McpInstallReport {
     command: String,
     args: Vec<&'static str>,
     updated_configs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradeReport {
+    current_version: String,
+    target_version: String,
+    target: String,
+    update_available: bool,
+    upgraded: bool,
+    check_only: bool,
+    binary_path: String,
+    webkit_path: Option<String>,
+    sdk_path: String,
+    skill_path: String,
 }
 
 struct TempDirGuard(PathBuf);
@@ -957,6 +976,417 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         .map_err(|e| anyhow::anyhow!("neither `python3` nor `unzip` could extract ZIP: {e}"))?;
     if !status.success() {
         anyhow::bail!("unzip failed extracting {}", zip_path.display());
+    }
+    Ok(())
+}
+
+fn resolve_release_target() -> anyhow::Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        (os, arch) => anyhow::bail!("unsupported platform for PlayRight release binary: {os}/{arch}"),
+    }
+}
+
+fn validate_release_tag(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("invalid PlayRight release tag '{raw}'");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    let py_script = r#"import os, stat, sys, tarfile
+arch_path, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+os.makedirs(dest, exist_ok=True)
+with tarfile.open(arch_path, 'r:gz') as tf:
+    for member in tf.getmembers():
+        if member.issym() or member.islnk() or member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+            continue
+        raw_name = member.name.lstrip('./') if member.name.startswith('./') else member.name
+        if not raw_name or raw_name == '.':
+            continue
+        norm = os.path.normpath(raw_name)
+        if norm.startswith('..') or os.path.isabs(norm):
+            raise RuntimeError(f'unsafe tar entry path: {member.name}')
+        target = os.path.realpath(os.path.join(dest, norm))
+        if target != dest and not target.startswith(dest + os.sep):
+            raise RuntimeError(f'tar path escaped target: {member.name}')
+        if member.isdir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        if not member.isreg():
+            continue
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        src = tf.extractfile(member)
+        if src is None:
+            continue
+        with src, open(target, 'wb') as out:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+        perm = member.mode & 0o777
+        if perm:
+            os.chmod(target, perm)
+"#;
+    if let Ok(out) = Command::new("python3")
+        .args([
+            "-c",
+            py_script,
+            &archive_path.to_string_lossy(),
+            &dest_dir.to_string_lossy(),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("unsafe tar") || stderr.contains("tar path escaped") {
+            anyhow::bail!("tar extraction aborted: {}", stderr.trim());
+        }
+    }
+
+    let list_out = Command::new("tar")
+        .args(["-tzf", &archive_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("neither `python3` nor `tar` could inspect archive: {e}"))?;
+    if !list_out.status.success() {
+        anyhow::bail!(
+            "tar listing failed for {}: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for entry in listing.lines() {
+        let trimmed = entry.trim();
+        let cleaned = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        if cleaned.starts_with('/')
+            || cleaned
+                .split('/')
+                .any(|seg| seg == "..")
+        {
+            anyhow::bail!("unsafe tar entry path '{entry}'");
+        }
+    }
+
+    std::fs::create_dir_all(dest_dir)?;
+    let status = Command::new("tar")
+        .args([
+            "-xzf",
+            &archive_path.to_string_lossy(),
+            "-C",
+            &dest_dir.to_string_lossy(),
+            "--no-same-owner",
+        ])
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("tar failed extracting {}", archive_path.display());
+    }
+    Ok(())
+}
+
+fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("playright");
+    let tmp = dst.with_file_name(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    std::fs::copy(src, &tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, dst)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("xattr")
+            .args(["-cr", &dst.to_string_lossy()])
+            .status();
+    }
+    Ok(())
+}
+
+pub fn run_upgrade(
+    paths: &RuntimePaths,
+    requested_version: &str,
+    force: bool,
+    check_only: bool,
+    json_out: bool,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    let target = resolve_release_target()?;
+
+    if !force {
+        if let Ok(exe) = std::env::current_exe() {
+            let exe_str = exe.to_string_lossy().to_string();
+            let canon_str = exe
+                .canonicalize()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| exe_str.clone());
+            if exe_str.contains("/Cellar/playright/") || canon_str.contains("/Cellar/playright/") {
+                anyhow::bail!(
+                    "PlayRight is managed by Homebrew; run `brew upgrade playright` (or pass `--force` to override)"
+                );
+            }
+        }
+    }
+
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
+    let bin_dir = std::env::var("PLAYRIGHT_BIN_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            resolve_stable_cli_exe()
+                .ok()
+                .and_then(|s| PathBuf::from(s).parent().map(|d| d.to_path_buf()))
+        })
+        .unwrap_or_else(|| home.join(".local").join("bin"));
+    let sdk_dir = paths.runtime_dir.join("sdk").join("test");
+    let skills_dir = std::env::var("PLAYRIGHT_SKILLS_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".agents").join("skills").join("playright"));
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let env_api = std::env::var("PLAYRIGHT_RELEASE_API_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_base = std::env::var("PLAYRIGHT_RELEASE_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let allow_local_http = env_api.is_some() || env_base.is_some();
+
+    let target_version = if requested_version.trim().eq_ignore_ascii_case("latest") {
+        let api_url = env_api.unwrap_or_else(|| DEFAULT_RELEASE_API_URL.to_string());
+        validate_download_url(&api_url, allow_local_http)?;
+        let api_bytes = curl_fetch_bytes(&api_url)?;
+        let api_json: Value = serde_json::from_slice(&api_bytes).map_err(|e| {
+            anyhow::anyhow!("failed to parse GitHub release metadata from {api_url}: {e}")
+        })?;
+        let tag_raw = api_json["tag_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("release API response missing tag_name"))?;
+        let valid_tag = validate_release_tag(tag_raw)?;
+        valid_tag.strip_prefix('v').unwrap_or(&valid_tag).to_string()
+    } else {
+        let valid = validate_release_tag(requested_version)?;
+        valid.strip_prefix('v').unwrap_or(&valid).to_string()
+    };
+
+    let tag = format!("v{target_version}");
+    let base_url = if let Some(b) = env_base {
+        let trimmed = b.trim_end_matches('/');
+        if trimmed.ends_with(&format!("/{tag}")) {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/{tag}")
+        }
+    } else {
+        format!("{DEFAULT_RELEASE_DOWNLOAD_BASE_URL}/{tag}")
+    };
+
+    let update_available = current_version != target_version;
+    let dst_bin = bin_dir.join("playright");
+    let dst_webkit = bin_dir.join("playright-webkit");
+    let dst_skill = skills_dir.join("SKILL.md");
+
+    if check_only || (!force && !update_available) {
+        let rep = UpgradeReport {
+            current_version,
+            target_version,
+            target: target.to_string(),
+            update_available,
+            upgraded: false,
+            check_only,
+            binary_path: dst_bin.to_string_lossy().to_string(),
+            webkit_path: dst_webkit
+                .exists()
+                .then(|| dst_webkit.to_string_lossy().to_string()),
+            sdk_path: sdk_dir.to_string_lossy().to_string(),
+            skill_path: dst_skill.to_string_lossy().to_string(),
+        };
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        } else if !quiet {
+            if update_available {
+                println!(
+                    "[playright] update available: {} -> {} ({})",
+                    rep.current_version, rep.target_version, rep.target
+                );
+            } else {
+                println!(
+                    "[playright] already up to date ({} on {})",
+                    rep.current_version, rep.target
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    paths.ensure_dirs()?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = paths
+        .runtime_dir
+        .join(format!(".upgrade-{}-{nonce}", std::process::id()));
+    {
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&staging)?;
+    }
+    let _guard = TempDirGuard(staging.clone());
+
+    let sums_url = format!("{base_url}/SHA256SUMS");
+    let archive_name = format!("playright-{target}.tar.gz");
+    let archive_url = format!("{base_url}/{archive_name}");
+    validate_download_url(&sums_url, allow_local_http)?;
+    validate_download_url(&archive_url, allow_local_http)?;
+
+    let sums_bytes = curl_fetch_bytes(&sums_url)?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected_sha = sums_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let file = parts.next()?.trim_start_matches('*');
+            if file == archive_name {
+                Some(hash.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("SHA256SUMS at {sums_url} missing checksum entry for {archive_name}")
+        })?;
+    if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid SHA-256 checksum format in {sums_url} for {archive_name}");
+    }
+
+    let archive_path = staging.join(&archive_name);
+    curl_download_file(&archive_url, &archive_path)?;
+    let actual_sha = sha256_file_hex(&archive_path)?;
+    if actual_sha != expected_sha {
+        anyhow::bail!(
+            "SHA-256 mismatch for {archive_url}: expected {expected_sha}, got {actual_sha}"
+        );
+    }
+
+    let extract_dir = staging.join("extracted");
+    std::fs::create_dir_all(&extract_dir)?;
+    extract_tar_gz(&archive_path, &extract_dir)?;
+
+    let extracted_bin = extract_dir.join("bin").join("playright");
+    let is_reg_bin = std::fs::symlink_metadata(&extracted_bin)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !is_reg_bin {
+        anyhow::bail!(
+            "release archive {archive_name} missing regular executable bin/playright"
+        );
+    }
+
+    if paths.socket_path.exists() {
+        if let Ok(cur_exe) = std::env::current_exe() {
+            let _ = Command::new(cur_exe)
+                .args(["daemon", "stop"])
+                .env("PLAYRIGHT_RUNTIME_DIR", &paths.runtime_dir)
+                .output();
+        }
+    }
+
+    std::fs::create_dir_all(&bin_dir)?;
+    atomic_install_bin(&extracted_bin, &dst_bin)?;
+
+    let extracted_webkit = extract_dir.join("bin").join("playright-webkit");
+    let has_webkit = std::fs::symlink_metadata(&extracted_webkit)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    let webkit_out = if has_webkit {
+        atomic_install_bin(&extracted_webkit, &dst_webkit)?;
+        Some(dst_webkit.to_string_lossy().to_string())
+    } else {
+        dst_webkit
+            .exists()
+            .then(|| dst_webkit.to_string_lossy().to_string())
+    };
+
+    let extracted_sdk = extract_dir.join("sdk").join("test");
+    if extracted_sdk.join("package.json").is_file() {
+        if let Some(sdk_parent) = sdk_dir.parent() {
+            std::fs::create_dir_all(sdk_parent)?;
+            let sdk_stage = sdk_parent.join(format!(".test.staging-{}-{nonce}", std::process::id()));
+            copy_dir_recursive(&extracted_sdk, &sdk_stage)?;
+            if sdk_dir.exists() {
+                std::fs::remove_dir_all(&sdk_dir)?;
+            }
+            move_dir_robust(&sdk_stage, &sdk_dir)?;
+        }
+    }
+
+    let extracted_skill = extract_dir.join("skills").join("playright").join("SKILL.md");
+    if extracted_skill.is_file() {
+        std::fs::create_dir_all(&skills_dir)?;
+        std::fs::copy(&extracted_skill, &dst_skill)?;
+    }
+
+    let rep = UpgradeReport {
+        current_version,
+        target_version,
+        target: target.to_string(),
+        update_available,
+        upgraded: true,
+        check_only: false,
+        binary_path: dst_bin.to_string_lossy().to_string(),
+        webkit_path: webkit_out,
+        sdk_path: sdk_dir.to_string_lossy().to_string(),
+        skill_path: dst_skill.to_string_lossy().to_string(),
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else if !quiet {
+        println!(
+            "[playright] upgraded {} -> {} ({})",
+            rep.current_version, rep.target_version, rep.target
+        );
+        println!("  binary: {}", rep.binary_path);
+        if let Some(ref wk) = rep.webkit_path {
+            println!("  webkit: {wk}");
+        }
+        println!("  sdk:    {}", rep.sdk_path);
+        println!("  skill:  {}", rep.skill_path);
     }
     Ok(())
 }

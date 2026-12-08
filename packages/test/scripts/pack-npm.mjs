@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgRoot = path.resolve(__dirname, '..');
+
+function parseArgs(argv) {
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
+  const opts = {
+    artifactsDir: null,
+    outDir: path.resolve(pkgRoot, '..', '..', 'npm-dist'),
+    version: String(pkgJson.version || '0.3.1').replace(/^v/, ''),
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--artifacts-dir' && argv[i + 1]) {
+      opts.artifactsDir = path.resolve(argv[++i]);
+    } else if (a === '--out-dir' && argv[i + 1]) {
+      opts.outDir = path.resolve(argv[++i]);
+    } else if (a === '--version' && argv[i + 1]) {
+      opts.version = String(argv[++i]).replace(/^v/, '');
+    }
+  }
+  if (!opts.artifactsDir) {
+    throw new Error('Missing required --artifacts-dir <dir> flag');
+  }
+  return opts;
+}
+
+const PLATFORMS = [
+  {
+    name: '@playright/cli-darwin-arm64',
+    dirName: 'cli-darwin-arm64',
+    target: 'aarch64-apple-darwin',
+    os: ['darwin'],
+    cpu: ['arm64'],
+    hasWebkit: true,
+  },
+  {
+    name: '@playright/cli-darwin-x64',
+    dirName: 'cli-darwin-x64',
+    target: 'x86_64-apple-darwin',
+    os: ['darwin'],
+    cpu: ['x64'],
+    hasWebkit: true,
+  },
+  {
+    name: '@playright/cli-linux-x64',
+    dirName: 'cli-linux-x64',
+    target: 'x86_64-unknown-linux-gnu',
+    os: ['linux'],
+    cpu: ['x64'],
+    hasWebkit: false,
+  },
+  {
+    name: '@playright/cli-linux-arm64',
+    dirName: 'cli-linux-arm64',
+    target: 'aarch64-unknown-linux-gnu',
+    os: ['linux'],
+    cpu: ['arm64'],
+    hasWebkit: false,
+  },
+];
+
+function npmPackDir(dir, outDir) {
+  const res = spawnSync('npm', ['pack', '--pack-destination', outDir, '--json'], {
+    cwd: dir,
+    encoding: 'utf8',
+  });
+  if (res.status !== 0) {
+    throw new Error(`npm pack failed in ${dir}:\n${res.stdout}\n${res.stderr}`);
+  }
+  const parsed = JSON.parse(res.stdout.trim());
+  const item = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!item?.filename) {
+    throw new Error(`npm pack JSON missing filename in ${dir}: ${res.stdout}`);
+  }
+  return path.join(outDir, item.filename);
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  fs.mkdirSync(opts.outDir, { recursive: true });
+  const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'playright-npm-pack-'));
+  const packedFiles = [];
+
+  try {
+    const optionalDeps = {};
+    for (const p of PLATFORMS) {
+      optionalDeps[p.name] = opts.version;
+      const tarball = path.join(opts.artifactsDir, `playright-${p.target}.tar.gz`);
+      if (!fs.existsSync(tarball)) {
+        continue;
+      }
+
+      const pkgStage = path.join(stageRoot, p.dirName);
+      const extractDir = path.join(stageRoot, `extract-${p.dirName}`);
+      fs.mkdirSync(pkgStage, { recursive: true });
+      fs.mkdirSync(extractDir, { recursive: true });
+
+      const untar = spawnSync('tar', ['-xzf', tarball, '-C', extractDir], { encoding: 'utf8' });
+      if (untar.status !== 0) {
+        throw new Error(`tar extract failed for ${tarball}: ${untar.stderr}`);
+      }
+
+      const binDest = path.join(pkgStage, 'bin');
+      fs.mkdirSync(binDest, { recursive: true });
+      const playrightSrc = path.join(extractDir, 'bin', 'playright');
+      if (!fs.existsSync(playrightSrc)) {
+        throw new Error(`Tarball ${tarball} missing bin/playright`);
+      }
+      const playrightDst = path.join(binDest, 'playright');
+      fs.copyFileSync(playrightSrc, playrightDst);
+      fs.chmodSync(playrightDst, 0o755);
+
+      if (p.hasWebkit) {
+        const wkSrc = path.join(extractDir, 'bin', 'playright-webkit');
+        if (fs.existsSync(wkSrc)) {
+          const wkDst = path.join(binDest, 'playright-webkit');
+          fs.copyFileSync(wkSrc, wkDst);
+          fs.chmodSync(wkDst, 0o755);
+        }
+      }
+
+      fs.writeFileSync(
+        path.join(pkgStage, 'package.json'),
+        JSON.stringify(
+          {
+            name: p.name,
+            version: opts.version,
+            description: `Native PlayRight binary package for ${p.target}`,
+            license: 'MIT',
+            repository: {
+              type: 'git',
+              url: 'git+https://github.com/karibew/PlayRight.git',
+            },
+            os: p.os,
+            cpu: p.cpu,
+            files: ['bin'],
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      const tgzPath = npmPackDir(pkgStage, opts.outDir);
+      packedFiles.push(tgzPath);
+    }
+
+    const testStage = path.join(stageRoot, 'playright-test');
+    fs.mkdirSync(testStage, { recursive: true });
+    for (const sub of ['bin', 'dist', 'src']) {
+      fs.cpSync(path.join(pkgRoot, sub), path.join(testStage, sub), { recursive: true });
+    }
+    const basePkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
+    basePkg.version = opts.version;
+    basePkg.optionalDependencies = optionalDeps;
+    fs.writeFileSync(
+      path.join(testStage, 'package.json'),
+      JSON.stringify(basePkg, null, 2) + '\n',
+      'utf8'
+    );
+
+    const testTgz = npmPackDir(testStage, opts.outDir);
+    packedFiles.push(testTgz);
+
+    const manifest = {
+      version: opts.version,
+      packages: packedFiles.map((f) => path.basename(f)),
+    };
+    fs.writeFileSync(
+      path.join(opts.outDir, 'manifest.json'),
+      JSON.stringify(manifest, null, 2) + '\n',
+      'utf8'
+    );
+    console.log(JSON.stringify(manifest, null, 2));
+  } finally {
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
+}
+
+main();

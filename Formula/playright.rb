@@ -1,7 +1,7 @@
 class Playright < Formula
   desc "Dual-engine agent-native browser runtime and @playright/test runner"
   homepage "https://github.com/karibew/PlayRight"
-  version "0.3.0"
+  version "0.3.1"
   license "MIT"
 
   head do
@@ -31,7 +31,7 @@ class Playright < Formula
   def install
     if build.head?
       system "node", "packages/test/scripts/build.mjs"
-      system "cargo", "build", "--release", "--locked"
+      system "cargo", "build", "--release"
       bin.install "target/release/playright"
       bin.install "target/release/playright-webkit" if File.exist?("target/release/playright-webkit")
       (pkgshare/"sdk/test").install "packages/test/package.json"

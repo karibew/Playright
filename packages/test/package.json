@@ -1,10 +1,18 @@
 {
   "name": "@playright/test",
-  "version": "0.3.0",
+  "version": "0.3.1",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/karibew/PlayRight.git"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "description": "Zero-cold-start Playwright-compatible E2E test SDK backed by playrightd",
+  "bin": {
+    "playright": "./bin/playright.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -14,6 +22,7 @@
     }
   },
   "files": [
+    "bin",
     "dist",
     "src",
     "package.json"

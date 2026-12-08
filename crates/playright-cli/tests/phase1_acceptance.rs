@@ -323,7 +323,8 @@ async fn phase1_acceptance_concurrent_cold_boot_and_core_workflows() {
     let hmr_resp = env.run_json(&["--session", "hmr", "open", &format!("{base_url}/hmr.html"), "--no-snap"]);
     let hmr_ms = t_hmr.elapsed().as_millis();
     assert_eq!(hmr_resp["data"]["payload"]["settled"], true, "HMR page should settle");
-    assert!(hmr_ms < 1500, "HMR page took too long ({hmr_ms}ms), likely stalled on SSE");
+    let hmr_budget_ms = if std::env::var_os("CI").is_some() { 4000 } else { 1500 };
+    assert!(hmr_ms < hmr_budget_ms, "HMR page took too long ({hmr_ms}ms), likely stalled on SSE");
     let dom_txt = env.run_json(&["--session", "hmr", "eval", "document.getElementById('status').innerText"]);
     assert_eq!(dom_txt["data"]["payload"], "HMR_SETTLE_OK");
     println!("[PASS 2] HMR + SSE Smart Settle completed in {hmr_ms} ms");

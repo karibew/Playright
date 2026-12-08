@@ -9,6 +9,7 @@ on:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,11 +29,24 @@ jobs:
         run: bunx tsc --noEmit --strict packages/test/dist/index.d.ts
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test --workspace --lib --bins
+      - name: Ensure Chromium is available
+        shell: bash
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1 && [ ! -e "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+            cargo run -p playright-cli -- install chromium
+            mkdir -p "$HOME/.local/bin"
+            SHELL_BIN="$(find "$HOME/.playright/browsers" -maxdepth 2 -name chrome-headless-shell -type f | head -n 1)"
+            if [ -n "$SHELL_BIN" ]; then
+              ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
+              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+      - name: Full unit & E2E acceptance suite
+        run: cargo test --workspace -- --test-threads=1
 
   macos-apple-silicon:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,5 +66,17 @@ jobs:
         run: bunx tsc --noEmit --strict packages/test/dist/index.d.ts
       - name: Clippy (including Swift playright-webkit)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit tests (including Darwin SHM)
-        run: cargo test --workspace --lib --bins
+      - name: Ensure Chromium is available
+        shell: bash
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1 && [ ! -e "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+            cargo run -p playright-cli -- install chromium
+            mkdir -p "$HOME/.local/bin"
+            SHELL_BIN="$(find "$HOME/.playright/browsers" -maxdepth 2 -name chrome-headless-shell -type f | head -n 1)"
+            if [ -n "$SHELL_BIN" ]; then
+              ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
+              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+      - name: Full dual-engine unit & E2E acceptance suite (Chromium + WKWebView)
+        run: cargo test --workspace -- --test-threads=1

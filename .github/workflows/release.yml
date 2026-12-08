@@ -97,3 +97,48 @@ jobs:
             artifacts/SHA256SUMS
             artifacts/playright.rb
           generate_release_notes: true
+
+  publish-npm:
+    needs: [build-release, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Build @playright/test SDK & pack multi-platform npm tarballs
+        run: |
+          node packages/test/scripts/build.mjs
+          node packages/test/scripts/pack-npm.mjs --artifacts-dir artifacts --out-dir npm-dist --version "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: |
+            npm-dist/*.tgz
+            npm-dist/manifest.json
+      - name: Publish to npm (when NPM_TOKEN is configured)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not configured; packed 5 npm tarballs into workflow artifact npm-packages."
+            exit 0
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const manifest = JSON.parse(fs.readFileSync("npm-dist/manifest.json", "utf8"));
+            for (const file of manifest.packages) {
+              execFileSync("npm", ["publish", "npm-dist/" + file, "--access", "public"], { stdio: "inherit" });
+            }
+          '

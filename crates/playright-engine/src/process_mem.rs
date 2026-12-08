@@ -159,7 +159,26 @@ pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                let kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if kb > 0 {
+                    return kb * 1024;
+                }
+            }
+        }
+    }
+    fallback_bytes
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn pid_footprint_bytes(_pid: u32, fallback_bytes: u64) -> u64 {
     fallback_bytes
 }

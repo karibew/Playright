@@ -271,13 +271,18 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 ### 1. Install, Verify & Configure Zero-Friction Setup
 
 ```bash
-# Homebrew (using Formula/playright.rb from main HEAD) or local installer / source build
+# Native NPM / Bun install (resolves optional platform binary or SHA-256 verified binary)
+bun add -d @playright/test && bunx playright test
+# Or with npm: npm i -D @playright/test && npx playright test
+
+# Homebrew (using Formula/playright.rb) or local installer / source build
 brew install --HEAD --formula ./Formula/playright.rb
 # Or build & install directly from source (adds playright, playright-webkit, ~/.playright/sdk/test, and SKILL.md)
 make install
 
-# Zero-friction browser runtime setup, environment diagnostics & MCP client registration
+# Zero-friction browser runtime setup, self-update, diagnostics & MCP client registration
 playright install chromium   # downloads chrome-headless-shell over HTTPS (verifies ZIP/manifest SHA-256 when provided)
+playright upgrade            # upgrades playright CLI, WebKit helper, SDK & SKILL.md with SHA-256 verification
 playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), Auth Vault, SDK & JS runtime
 playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
 ```
@@ -324,6 +329,7 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@playright/test` |
 | `diff-engines` | `[--session <id>] [--threshold <f>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
 | `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run]` | Download & verify managed `chrome-headless-shell` into `~/.playright/browsers` (and check macOS WebKit) |
+| `upgrade` | `[--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for CLI binary, WebKit helper, `@playright/test` SDK & skill |
 | `doctor` | `[--headed] [--json]` | Run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
 | `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
 
@@ -399,6 +405,7 @@ PlayRight/
 | **Hardening Pass** | `umask 077` / `0600` locks, Shadow DOM & scoped `and`/`or`, `O_EXCL` SHM wraparound, UDS lease reaping, crash recovery | [hardening_acceptance.rs](crates/playright-cli/tests/hardening_acceptance.rs) |
 | **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/phase4_acceptance.rs) |
 | **Phase 5 — Zero-Friction & Enterprise Parity** | `install`, `doctor`, `mcp install`, `Formula/playright.rb`, nested `frameLocator`, interactive `dialog`, `popup`/multi-page, `storageState`, `dragTo` on Chromium & WebKit | [phase5_acceptance.rs](crates/playright-cli/tests/phase5_acceptance.rs) |
+| **Phase 6 — Native NPM & Self-Upgrade** | `@playright/test` CLI wrapper (`bunx`/`npx`), multi-platform `@playright/cli-*` packager, `playright upgrade` (SHA-256), cross-platform Linux + macOS E2E CI | [phase6_acceptance.rs](crates/playright-cli/tests/phase6_acceptance.rs) |
 
 ---
 

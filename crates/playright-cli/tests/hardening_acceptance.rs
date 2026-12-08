@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -388,6 +389,7 @@ async fn h1_security_perms_and_caller_cwd_resolution() {
     println!("[PASS H-1] Traversal rejected, socket/checkpoint perms locked ({sock_mode:o}/{chk_mode:o}), caller-CWD --out resolved");
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn h2_webkit_shm_ring_wraparound_and_no_leaks() {
     let (base_url, _srv) = start_hardening_server().await;
@@ -539,48 +541,52 @@ async fn h3_lease_reaping_and_engine_crash_recovery() {
     let new_chr_pid = st2["data"]["payload"]["chromium_pid"].as_u64().unwrap() as i32;
     assert_ne!(new_chr_pid, old_chr_pid, "expected respawned chromium_pid");
 
-    // 3. Repeat crash recovery on WebKit
-    env.run_ok(&[
-        "--session",
-        "crash-wk",
-        "--engine",
-        "webkit",
-        "open",
-        &format!("{base_url}/simple"),
-        "--no-snap",
-    ]);
-    let st3: Value = serde_json::from_str(&env.run_ok(&["status", "--json"])).unwrap();
-    let old_wk_pid = st3["data"]["payload"]["webkit_pid"]
-        .as_u64()
-        .expect("webkit_pid present") as i32;
-    unsafe {
-        libc::kill(old_wk_pid, libc::SIGKILL);
+    // 3. Repeat crash recovery on WebKit (macOS only)
+    if cfg!(target_os = "macos") {
+        env.run_ok(&[
+            "--session",
+            "crash-wk",
+            "--engine",
+            "webkit",
+            "open",
+            &format!("{base_url}/simple"),
+            "--no-snap",
+        ]);
+        let st3: Value = serde_json::from_str(&env.run_ok(&["status", "--json"])).unwrap();
+        let old_wk_pid = st3["data"]["payload"]["webkit_pid"]
+            .as_u64()
+            .expect("webkit_pid present") as i32;
+        unsafe {
+            libc::kill(old_wk_pid, libc::SIGKILL);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        env.run_ok(&[
+            "--session",
+            "recover-wk",
+            "--engine",
+            "webkit",
+            "open",
+            &format!("{base_url}/simple"),
+            "--no-snap",
+        ]);
+        env.run_ok(&[
+            "--session",
+            "crash-wk",
+            "--engine",
+            "webkit",
+            "open",
+            &format!("{base_url}/simple"),
+            "--no-snap",
+        ]);
+        let st4: Value = serde_json::from_str(&env.run_ok(&["status", "--json"])).unwrap();
+        let new_wk_pid = st4["data"]["payload"]["webkit_pid"].as_u64().unwrap() as i32;
+        assert_ne!(new_wk_pid, old_wk_pid, "expected respawned webkit_pid");
+
+        println!("[PASS H-3] UDS lease auto-reaped ({leased_id}) + Chromium ({old_chr_pid}->{new_chr_pid}) & WebKit ({old_wk_pid}->{new_wk_pid}) deadlock-free crash recovery");
+    } else {
+        println!("[PASS H-3] UDS lease auto-reaped ({leased_id}) + Chromium ({old_chr_pid}->{new_chr_pid}) deadlock-free crash recovery");
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    env.run_ok(&[
-        "--session",
-        "recover-wk",
-        "--engine",
-        "webkit",
-        "open",
-        &format!("{base_url}/simple"),
-        "--no-snap",
-    ]);
-    env.run_ok(&[
-        "--session",
-        "crash-wk",
-        "--engine",
-        "webkit",
-        "open",
-        &format!("{base_url}/simple"),
-        "--no-snap",
-    ]);
-    let st4: Value = serde_json::from_str(&env.run_ok(&["status", "--json"])).unwrap();
-    let new_wk_pid = st4["data"]["payload"]["webkit_pid"].as_u64().unwrap() as i32;
-    assert_ne!(new_wk_pid, old_wk_pid, "expected respawned webkit_pid");
-
-    println!("[PASS H-3] UDS lease auto-reaped ({leased_id}) + Chromium ({old_chr_pid}->{new_chr_pid}) & WebKit ({old_wk_pid}->{new_wk_pid}) deadlock-free crash recovery");
 }
 
 #[tokio::test]
@@ -594,7 +600,12 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
     let mut stream = rpc_connect(&env.socket_path()).await;
     let mut next_id = 1u64;
 
-    for engine in [EngineKind::Chromium, EngineKind::WebKit] {
+    let engines: &[EngineKind] = if cfg!(target_os = "macos") {
+        &[EngineKind::Chromium, EngineKind::WebKit]
+    } else {
+        &[EngineKind::Chromium]
+    };
+    for &engine in engines {
         let lease_resp = rpc_call(
             &mut stream,
             next_id,
@@ -869,6 +880,15 @@ async fn h5_ts_sdk_hardened_behaviors_dual_engine() {
     let teardown_log = env.project_dir.join("teardown.log");
     let soft_log = env.project_dir.join("soft.log");
 
+    let projects_block = if cfg!(target_os = "macos") {
+        "[ { name: 'chromium', use: { engine: 'chromium' } }, { name: 'webkit', use: { engine: 'webkit' } } ]"
+    } else {
+        "[ { name: 'chromium', use: { engine: 'chromium' } } ]"
+    };
+    let expected_passed = if cfg!(target_os = "macos") { 14 } else { 7 };
+    let expected_failed = if cfg!(target_os = "macos") { 4 } else { 2 };
+    let expected_soft_lines = if cfg!(target_os = "macos") { 2 } else { 1 };
+
     std::fs::write(
         env.project_dir.join("playright.config.ts"),
         format!(
@@ -882,10 +902,7 @@ export default defineConfig({{
     baseURL: '{base_url}',
     viewport: {{ width: 1280, height: 800 }},
   }},
-  projects: [
-    {{ name: 'chromium', use: {{ engine: 'chromium' }} }},
-    {{ name: 'webkit', use: {{ engine: 'webkit' }} }},
-  ],
+  projects: {projects_block},
 }});
 "#
         ),
@@ -972,7 +989,7 @@ test('07 toMatchScreenshot baseline and negated not.toMatchScreenshot', async ({
     env.run_ok(&["test", "tests/sdk-pass.spec.ts", "-u", "--workers", "2"]);
     let pass_raw = env.run_ok(&["test", "tests/sdk-pass.spec.ts", "--workers", "2", "--json"]);
     let pass_json: Value = serde_json::from_str(&pass_raw).unwrap();
-    assert_eq!(pass_json["stats"]["passed"], 14, "{pass_raw}");
+    assert_eq!(pass_json["stats"]["passed"], expected_passed, "{pass_raw}");
     assert_eq!(pass_json["stats"]["failed"], 0, "{pass_raw}");
 
     // 2. Intentionally failing spec proving post-use() teardown & expect.soft behavior on both engines
@@ -1015,20 +1032,25 @@ test('expect.soft collects all failures without early abort', async ({{ page }})
     let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
     let fail_json: Value = serde_json::from_str(&fail_stdout)
         .unwrap_or_else(|e| panic!("failed parsing fail json ({e}):\n{fail_stdout}"));
-    assert_eq!(fail_json["stats"]["failed"], 4, "{fail_stdout}");
+    assert_eq!(fail_json["stats"]["failed"], expected_failed, "{fail_stdout}");
 
     let td_content = std::fs::read_to_string(&teardown_log).unwrap();
     assert!(
-        td_content.contains("chromium:post-use teardown runs on failure")
-            && td_content.contains("webkit:post-use teardown runs on failure"),
-        "expected post-use() teardown on both engines even on test failure:\n{td_content}"
+        td_content.contains("chromium:post-use teardown runs on failure"),
+        "expected chromium post-use() teardown even on test failure:\n{td_content}"
     );
+    if cfg!(target_os = "macos") {
+        assert!(
+            td_content.contains("webkit:post-use teardown runs on failure"),
+            "expected webkit post-use() teardown even on test failure:\n{td_content}"
+        );
+    }
 
     let soft_content = std::fs::read_to_string(&soft_log).unwrap();
     assert_eq!(
         soft_content.lines().count(),
-        2,
-        "expected soft assertion test body to reach end on both engines:\n{soft_content}"
+        expected_soft_lines,
+        "expected soft assertion test body to reach end:\n{soft_content}"
     );
     let tests_arr = fail_json["tests"].as_array().unwrap();
     let soft_errors_ok = tests_arr

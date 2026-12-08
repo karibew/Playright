@@ -17,6 +17,8 @@ DerivedData/
 node_modules/
 dist/
 !packages/test/dist/
+packages/test/.vendor/
+npm-dist/
 build/
 .turbo/
 *.tsbuildinfo

@@ -171,6 +171,19 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
     if cfg.headless && !is_headless_shell {
         args.push("--headless=new".to_string());
     }
+    #[cfg(target_os = "linux")]
+    {
+        args.push("--disable-dev-shm-usage".to_string());
+        let needs_no_sandbox = unsafe { libc::geteuid() == 0 }
+            || std::env::var_os("PLAYRIGHT_NO_SANDBOX").is_some()
+            || std::env::var_os("CI").is_some()
+            || std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .map(|s| s.trim() == "1")
+                .unwrap_or(false);
+        if needs_no_sandbox {
+            args.push("--no-sandbox".to_string());
+        }
+    }
     args
 }
 

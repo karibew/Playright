@@ -349,6 +349,15 @@ enum Subcommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Upgrade playright binary, playright-webkit helper, @playright/test SDK, and agent skill
+    Upgrade {
+        #[arg(long, default_value = "latest")]
+        version: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        check: bool,
+    },
     /// Verify Chromium, WebKit, @playright/test SDK, JS runtime, and runtime health
     Doctor,
     /// Manage background playrightd daemon
@@ -532,6 +541,15 @@ async fn real_main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
         return Ok(());
+    }
+
+    if let Subcommands::Upgrade {
+        version,
+        force,
+        check,
+    } = cli.command
+    {
+        return setup_cmd::run_upgrade(&paths, &version, force, check, cli.json, cli.quiet);
     }
 
     if let Subcommands::Watch { port, no_open } = cli.command {
@@ -941,6 +959,7 @@ async fn real_main() -> anyhow::Result<()> {
         Subcommands::Daemon { .. }
         | Subcommands::Mcp { .. }
         | Subcommands::Install { .. }
+        | Subcommands::Upgrade { .. }
         | Subcommands::Doctor
         | Subcommands::Test { .. }
         | Subcommands::Watch { .. }
