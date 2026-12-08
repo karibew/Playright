@@ -490,13 +490,22 @@ async fn real_main() -> anyhow::Result<()> {
         return handle_daemon_cmd(&paths, action, cli.json).await;
     }
 
-    if let Subcommands::Mcp { action, .. } = cli.command {
+    if let Subcommands::Mcp { stdio, action } = cli.command {
+        if stdio && action.is_some() {
+            anyhow::bail!("cannot combine --stdio with mcp subcommands");
+        }
         return match action {
             Some(McpSubcommand::Install {
                 target,
                 config_path,
                 print,
-            }) => setup_cmd::run_mcp_install(&target, config_path.as_deref(), print, cli.json),
+            }) => setup_cmd::run_mcp_install(
+                &target,
+                config_path.as_deref(),
+                print,
+                cli.json,
+                cli.quiet,
+            ),
             None => mcp::run_mcp_stdio(paths).await,
         };
     }
@@ -507,11 +516,18 @@ async fn real_main() -> anyhow::Result<()> {
         dry_run,
     } = cli.command
     {
-        return setup_cmd::run_install_browsers(&paths, &browser, force, dry_run, cli.json);
+        return setup_cmd::run_install_browsers(
+            &paths,
+            &browser,
+            force,
+            dry_run,
+            cli.json,
+            cli.quiet,
+        );
     }
 
     if let Subcommands::Doctor = cli.command {
-        let code = setup_cmd::run_doctor(&paths, cli.json).await?;
+        let code = setup_cmd::run_doctor(&paths, cli.headed, cli.json, cli.quiet).await?;
         if code != 0 {
             std::process::exit(code);
         }

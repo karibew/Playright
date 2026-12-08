@@ -37,9 +37,9 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     'radio', 'combobox', 'menuitem', 'tab', 'switch', 'option'
   ]);
 
-  function isVisible(el, rect) {{
+  function isVisible(el, rect, viewWin) {{
     if (!rect || rect.width < 2 || rect.height < 2) return false;
-    const style = getComputedStyle(el);
+    const style = (viewWin || window).getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {{
       return false;
     }}
@@ -156,7 +156,8 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   }}
 
   const items = [];
-  function walkRoot(root, doc, offsetX, offsetY) {{
+  function walkRoot(root, doc, offsetX, offsetY, clipRect) {{
+    const viewWin = doc.defaultView || window;
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let node = walker.currentNode;
     while (node) {{
@@ -172,7 +173,13 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
           right: rect.right + offsetX,
           bottom: rect.bottom + offsetY,
         }};
-        if (isVisible(node, absRect)) {{
+        const inClip = !clipRect || (
+          absRect.right > clipRect.left &&
+          absRect.left < clipRect.right &&
+          absRect.bottom > clipRect.top &&
+          absRect.top < clipRect.bottom
+        );
+        if (inClip && isVisible(node, absRect, viewWin)) {{
           const role = inferRole(node);
           let value = null;
           if (node.tagName === 'INPUT') {{
@@ -211,13 +218,32 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
         }}
       }}
       if (node.shadowRoot) {{
-        walkRoot(node.shadowRoot, doc, offsetX, offsetY);
+        walkRoot(node.shadowRoot, doc, offsetX, offsetY, clipRect);
       }}
-      if (node.tagName === 'IFRAME') {{
+      if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {{
         try {{
           if (node.contentDocument && node.contentDocument.body) {{
             const ir = node.getBoundingClientRect();
-            walkRoot(node.contentDocument.body, node.contentDocument, offsetX + ir.left, offsetY + ir.top);
+            const cs = viewWin.getComputedStyle(node);
+            const bl = parseFloat(cs.borderLeftWidth) || 0;
+            const bt = parseFloat(cs.borderTopWidth) || 0;
+            const pl = parseFloat(cs.paddingLeft) || 0;
+            const pt = parseFloat(cs.paddingTop) || 0;
+            const childOffX = offsetX + ir.left + bl + pl;
+            const childOffY = offsetY + ir.top + bt + pt;
+            const frameClip = {{
+              left: childOffX,
+              top: childOffY,
+              right: childOffX + node.clientWidth,
+              bottom: childOffY + node.clientHeight,
+            }};
+            const nextClip = clipRect ? {{
+              left: Math.max(clipRect.left, frameClip.left),
+              top: Math.max(clipRect.top, frameClip.top),
+              right: Math.min(clipRect.right, frameClip.right),
+              bottom: Math.min(clipRect.bottom, frameClip.bottom),
+            }} : frameClip;
+            walkRoot(node.contentDocument.body, node.contentDocument, childOffX, childOffY, nextClip);
           }}
         }} catch (_) {{}}
       }}
@@ -228,7 +254,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   if (document.body) {{
     const initOffsetX = FULL_PAGE ? (window.scrollX || 0) : 0;
     const initOffsetY = FULL_PAGE ? (window.scrollY || 0) : 0;
-    walkRoot(document.body, document, initOffsetX, initOffsetY);
+    walkRoot(document.body, document, initOffsetX, initOffsetY, null);
   }}
 
   items.sort((a, b) => {{
@@ -375,19 +401,62 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
   const el = this;
   if (!el || !el.isConnected) return { status: 'not_found' };
 
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const chain = [];
+  let curNode = el;
+  while (curNode) {
+    chain.push(curNode);
+    curNode = curNode.ownerDocument?.defaultView?.frameElement || null;
+  }
+  chain.reverse();
+  for (const node of chain) {
+    try { node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+  }
+
   const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const topRectOf = (target) => {
+    const r = target.getBoundingClientRect();
+    let left = r.left;
+    let top = r.top;
+    let width = r.width;
+    let height = r.height;
+    let visL = left;
+    let visT = top;
+    let visR = left + width;
+    let visB = top + height;
+    let doc = target.ownerDocument;
+    while (doc && doc.defaultView && doc.defaultView.frameElement) {
+      const frEl = doc.defaultView.frameElement;
+      const fr = frEl.getBoundingClientRect();
+      const parentWin = frEl.ownerDocument?.defaultView || window;
+      const cs = parentWin.getComputedStyle(frEl);
+      const sx = frEl.offsetWidth > 0 ? fr.width / frEl.offsetWidth : 1;
+      const sy = frEl.offsetHeight > 0 ? fr.height / frEl.offsetHeight : 1;
+      const ox = fr.left + ((parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0)) * sx;
+      const oy = fr.top + ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0)) * sy;
+      left = ox + left * sx;
+      top = oy + top * sy;
+      width *= sx;
+      height *= sy;
+      visL = Math.max(ox + visL * sx, ox);
+      visT = Math.max(oy + visT * sy, oy);
+      visR = Math.min(ox + visR * sx, ox + frEl.clientWidth * sx);
+      visB = Math.min(oy + visB * sy, oy + frEl.clientHeight * sy);
+      doc = frEl.ownerDocument;
+    }
+    return { left, top, width, height, visL, visT, visR, visB };
+  };
 
   await nextFrame();
-  const r1 = el.getBoundingClientRect();
+  const r1 = topRectOf(el);
   if (r1.width <= 0 || r1.height <= 0) return { status: 'not_visible' };
-  const style = getComputedStyle(el);
+  const elWin = el.ownerDocument?.defaultView || window;
+  const style = elWin.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden' || (!force && parseFloat(style.opacity) === 0)) {
     return { status: 'not_visible' };
   }
 
   await nextFrame();
-  const r2 = el.getBoundingClientRect();
+  const r2 = topRectOf(el);
   if (
     Math.abs(r1.left - r2.left) > 0.5 ||
     Math.abs(r1.top - r2.top) > 0.5 ||
@@ -401,22 +470,44 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     return { status: 'disabled' };
   }
 
+  const hL = r2.visR > r2.visL ? r2.visL : r2.left;
+  const hT = r2.visB > r2.visT ? r2.visT : r2.top;
+  const hW = r2.visR > r2.visL ? (r2.visR - r2.visL) : r2.width;
+  const hH = r2.visB > r2.visT ? (r2.visB - r2.visT) : r2.height;
   const points = [
-    [r2.left + r2.width * 0.5, r2.top + r2.height * 0.5],
-    [r2.left + r2.width * 0.25, r2.top + r2.height * 0.5],
-    [r2.left + r2.width * 0.75, r2.top + r2.height * 0.5],
-    [r2.left + r2.width * 0.5, r2.top + r2.height * 0.25],
-    [r2.left + r2.width * 0.5, r2.top + r2.height * 0.75],
+    [hL + hW * 0.5, hT + hH * 0.5],
+    [hL + hW * 0.25, hT + hH * 0.5],
+    [hL + hW * 0.75, hT + hH * 0.5],
+    [hL + hW * 0.5, hT + hH * 0.25],
+    [hL + hW * 0.5, hT + hH * 0.75],
   ];
 
-  const deepElementFromPoint = (root, x, y) => {
-    const hit = root && root.elementFromPoint ? root.elementFromPoint(x, y) : null;
-    if (!hit) return null;
-    if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
-      const inner = deepElementFromPoint(hit.shadowRoot, x, y);
-      if (inner && inner !== hit) return inner;
+  const deepElementFromPoint = (x, y) => {
+    let root = document;
+    let curX = x;
+    let curY = y;
+    for (let depth = 0; depth < 16; depth++) {
+      let hit = root && root.elementFromPoint ? root.elementFromPoint(curX, curY) : null;
+      if (!hit) return null;
+      while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+        const inner = hit.shadowRoot.elementFromPoint(curX, curY);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if ((hit.tagName === 'IFRAME' || hit.tagName === 'FRAME') && hit.contentDocument) {
+        const fr = hit.getBoundingClientRect();
+        const pWin = hit.ownerDocument?.defaultView || window;
+        const cs = pWin.getComputedStyle(hit);
+        const sx = hit.offsetWidth > 0 ? fr.width / hit.offsetWidth : 1;
+        const sy = hit.offsetHeight > 0 ? fr.height / hit.offsetHeight : 1;
+        curX = (curX - fr.left) / sx - ((parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0));
+        curY = (curY - fr.top) / sy - ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0));
+        root = hit.contentDocument;
+        continue;
+      }
+      return hit;
     }
-    return hit;
+    return null;
   };
   const composedContains = (ancestor, desc) => {
     let cur = desc;
@@ -430,13 +521,11 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     }
     return false;
   };
-  const ownerDoc = el.ownerDocument || document;
-  const viewWin = ownerDoc.defaultView || window;
 
   let lastBlocker = 'unknown overlay';
   for (const [px, py] of points) {
-    if (px < 0 || py < 0 || px > viewWin.innerWidth || py > viewWin.innerHeight) continue;
-    const hit = deepElementFromPoint(ownerDoc, px, py);
+    if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
+    const hit = deepElementFromPoint(px, py);
     if (force || (hit && (hit === el || composedContains(el, hit) || composedContains(hit, el)))) {
       return { status: 'ready', x: px, y: py, backend_node_id: null };
     }
@@ -499,8 +588,9 @@ pub const SELECT_OPTIONS_FN_JS: &str = r#"function(specs, fallbackValues) {
     el.selectedIndex = matched[0].index;
     matched[0].selected = true;
   }
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
+  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  el.dispatchEvent(new win.Event('input', { bubbles: true }));
+  el.dispatchEvent(new win.Event('change', { bubbles: true }));
   return opts.filter(o => o.selected).map(o => o.value);
 }"#;
 

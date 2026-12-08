@@ -196,11 +196,11 @@ Default human/agent output is designed to consume **< 350–800 tokens total** w
 [playright] session=feat-checkout engine=chromium state=HOT (14ms)
 URL: http://localhost:3000/checkout
 Title: Checkout — Acme Store
-Frame: /Users/antoine/.playright/cache/frames/feat-checkout/0014.webp (1280x800, 54 KB)
+Frame: /Users/dev/.playright/cache/frames/feat-checkout/0014.webp (1280x800, 54 KB)
 
 Interactive Refs (11 visible):
   @1  [link]     "Back to Cart"
-  @2  [textbox]  "Email"                     value="antoine@karibew.dev"
+  @2  [textbox]  "Email"                     value="dev@playright.dev"
   @3  [textbox]  "Promo code"                placeholder="SAVE20"
   @4  [button]   "Apply"
   @5  [checkbox] "Save payment method"       checked=false
@@ -273,7 +273,7 @@ Example:
 ```bash
 playright do \
   'open http://localhost:3000/login' \
-  'fill @1 "antoine@karibew.dev"' \
+  'fill @1 "dev@playright.dev"' \
   'fill @2 "supersecret"' \
   'click @3' \
   'wait --url "**/dashboard"' \

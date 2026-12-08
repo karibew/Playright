@@ -335,7 +335,7 @@ async fn phase1_acceptance_concurrent_cold_boot_and_core_workflows() {
         "--session",
         "batch",
         "do",
-        "fill @1 \"antoine@karibew.dev\"",
+        "fill @1 \"dev@playright.dev\"",
         "fill @2 \"BADCODE\"",
         "click @3",
         "--snap",

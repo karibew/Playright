@@ -135,6 +135,7 @@ pub struct SessionMetaSnapshot {
     pub pinned: bool,
     pub url: String,
     pub title: String,
+    pub viewport: ViewportConfig,
     pub last_used: Instant,
     pub auth_profile: Option<String>,
     pub last_frame_path: Option<String>,
@@ -148,6 +149,9 @@ pub struct SessionFastHandle {
 
 pub struct SessionEntry {
     pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub child_sessions: Vec<String>,
+    pub allow_popups: bool,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -180,6 +184,7 @@ impl SessionEntry {
             pinned: false,
             url: "about:blank".to_string(),
             title: String::new(),
+            viewport: viewport.clone(),
             last_used: Instant::now(),
             auth_profile: None,
             last_frame_path: None,
@@ -187,6 +192,9 @@ impl SessionEntry {
         Self {
             hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
             session_id,
+            parent_session_id: None,
+            child_sessions: Vec::new(),
+            allow_popups: false,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -224,6 +232,7 @@ impl SessionEntry {
             m.pinned = self.pinned;
             m.url = self.url.clone();
             m.title = self.title.clone();
+            m.viewport = self.viewport.clone();
             m.last_used = self.last_used;
             m.auth_profile = self.auth_profile.clone();
             m.last_frame_path = self.last_frame_path.clone();
@@ -776,28 +785,72 @@ impl DaemonState {
 
     pub async fn install_child_context(
         &self,
+        parent_sid: &str,
         engine: EngineKind,
         viewport: ViewportConfig,
         auth_profile: Option<String>,
         ctx: Box<dyn EngineContext>,
     ) -> Result<String, CodedAppError> {
+        let mut root_parent_sid = parent_sid.to_string();
+        for _ in 0..16 {
+            let p_arc_opt = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
+            let Some(p_arc) = p_arc_opt else {
+                break;
+            };
+            let next_parent = { p_arc.lock().await.parent_session_id.clone() };
+            match next_parent {
+                Some(gp) if gp != root_parent_sid => root_parent_sid = gp,
+                _ => break,
+            }
+        }
+
         let lease_num = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
         let child_sid = format!("test-{lease_num}");
-        let arc = self.get_or_create_session(&child_sid).await;
-        let engine_epoch = self.engine_epoch_for(engine);
         let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx);
 
+        let arc = match self.get_or_create_session_checked(&child_sid).await {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = ctx_arc.dispose().await;
+                return Err(e);
+            }
+        };
+
+        let cap_guard = self.capacity_lock.lock().await;
+        if let Err(e) = self.ensure_hot_capacity(&child_sid).await {
+            drop(cap_guard);
+            let _ = ctx_arc.dispose().await;
+            self.close_session(&child_sid).await;
+            return Err(e);
+        }
+
+        let engine_epoch = self.engine_epoch_for(engine);
         let mut entry = arc.lock().await;
+        entry.parent_session_id = Some(root_parent_sid.clone());
+        entry.allow_popups = true;
         entry.engine_kind = engine;
         entry.pinned = true;
         entry.viewport = viewport;
         entry.auth_profile = auth_profile;
-        let live = Self::spawn_live_handles(
+
+        let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
             entry.telemetry.clone(),
             engine_epoch,
         )
-        .await?;
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                drop(entry);
+                drop(cap_guard);
+                let _ = ctx_arc.dispose().await;
+                self.close_session(&child_sid).await;
+                return Err(e);
+            }
+        };
+
+        let _ = live.page.set_allow_popups(true).await;
         self.route_pages
             .write()
             .await
@@ -812,6 +865,16 @@ impl DaemonState {
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
         entry.sync_meta();
+        drop(entry);
+        drop(cap_guard);
+
+        let parent_arc = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
+        if let Some(p_arc) = parent_arc {
+            let mut p_entry = p_arc.lock().await;
+            if !p_entry.child_sessions.contains(&child_sid) {
+                p_entry.child_sessions.push(child_sid.clone());
+            }
+        }
         Ok(child_sid)
     }
 
@@ -934,6 +997,9 @@ impl DaemonState {
             .write()
             .await
             .insert(entry.session_id.clone(), ctx_arc);
+        if entry.allow_popups {
+            let _ = live.page.set_allow_popups(true).await;
+        }
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
         entry.sync_meta();
@@ -1766,23 +1832,50 @@ impl DaemonState {
         out
     }
 
-    pub async fn close_session(&self, target_id: &str) -> bool {
-        self.route_pages.write().await.remove(target_id);
-        self.route_contexts.write().await.remove(target_id);
-        self.fast_sessions.write().await.remove(target_id);
-        let removed = self.sessions.lock().await.remove(target_id);
-        if let Some(arc) = removed {
-            let mut entry = arc.lock().await;
-            if let Some(live) = entry.live.take() {
-                live._event_task.abort();
-                let _ = live.context.dispose().await;
+    pub fn close_session<'a>(
+        &'a self,
+        target_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            let children: Vec<String> = {
+                let opt = { self.sessions.lock().await.get(target_id).cloned() };
+                if let Some(arc) = opt {
+                    let mut entry = arc.lock().await;
+                    std::mem::take(&mut entry.child_sessions)
+                } else {
+                    Vec::new()
+                }
+            };
+            for child_sid in children {
+                let _ = self.close_session(&child_sid).await;
             }
-            let _ = std::fs::remove_file(&entry.hibernated_file);
-            let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(target_id));
-            true
-        } else {
-            false
-        }
+
+            self.route_pages.write().await.remove(target_id);
+            self.route_contexts.write().await.remove(target_id);
+            self.fast_sessions.write().await.remove(target_id);
+            let removed = self.sessions.lock().await.remove(target_id);
+            if let Some(arc) = removed {
+                let mut entry = arc.lock().await;
+                let parent_opt = entry.parent_session_id.take();
+                if let Some(live) = entry.live.take() {
+                    live._event_task.abort();
+                    let _ = live.context.dispose().await;
+                }
+                let _ = std::fs::remove_file(&entry.hibernated_file);
+                let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(target_id));
+                drop(entry);
+                if let Some(parent_sid) = parent_opt {
+                    let p_opt = { self.sessions.lock().await.get(&parent_sid).cloned() };
+                    if let Some(p_arc) = p_opt {
+                        let mut p_entry = p_arc.lock().await;
+                        p_entry.child_sessions.retain(|c| c != target_id);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        })
     }
 
     pub async fn close_all_sessions(&self) -> usize {

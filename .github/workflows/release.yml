@@ -68,13 +68,32 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS & Stamp Homebrew Formula
         run: |
           cd artifacts
           sha256sum *.tar.gz > SHA256SUMS
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          sums = {}
+          for line in open("SHA256SUMS"):
+            h, name = line.strip().split()[:2]
+            sums[name.lstrip("*")] = h
+          with open("../Formula/playright.rb") as f:
+            rb = f.read()
+          rb = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\1"{tag}"', rb, flags=re.M)
+          for plat in ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]:
+            arc = f"playright-{plat}.tar.gz"
+            if arc in sums:
+              pat = rf'(url\s+"[^"]*{re.escape(arc)}")'
+              rb = re.sub(pat, rf'\1\n      sha256 "{sums[arc]}"', rb)
+          with open("playright.rb", "w") as out:
+            out.write(rb)
+          PY
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/*.tar.gz
             artifacts/SHA256SUMS
+            artifacts/playright.rb
           generate_release_notes: true

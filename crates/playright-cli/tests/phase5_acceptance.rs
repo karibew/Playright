@@ -205,7 +205,7 @@ async fn handle_parity_conn(mut sock: TcpStream) {
 <head><title>Parity Host</title></head>
 <body>
   <h1 id="host-title">Option C Host</h1>
-  <iframe id="outer" src="/frame-outer" width="420" height="240"></iframe>
+  <iframe id="outer" src="/frame-outer" width="460" height="360"></iframe>
 
   <div>
     <button id="btn-confirm" onclick="document.getElementById('dlg-result').textContent = 'confirm:' + String(confirm('Proceed?'))">Confirm</button>
@@ -216,6 +216,7 @@ async fn handle_parity_conn(mut sock: TcpStream) {
 
   <div>
     <a id="open-popup" href="/popup-child" target="_blank" rel="noopener">Open Popup</a>
+    <a id="nav-link" href="/secondary-tab">Go Secondary</a>
   </div>
 
   <div style="display:flex;gap:24px;margin-top:16px;">
@@ -263,7 +264,7 @@ async fn handle_parity_conn(mut sock: TcpStream) {
   <input id="outer-in" placeholder="Outer Value" />
   <button id="outer-btn" onclick="document.getElementById('outer-out').textContent = 'outer:' + document.getElementById('outer-in').value">Outer Save</button>
   <span id="outer-out">idle</span>
-  <iframe id="inner" src="/frame-inner" width="360" height="140"></iframe>
+  <iframe id="inner" src="/frame-inner" width="420" height="260"></iframe>
 </body>
 </html>"#.to_string(),
         ),
@@ -276,6 +277,11 @@ async fn handle_parity_conn(mut sock: TcpStream) {
   <input id="inner-in" placeholder="Inner Name" />
   <button id="inner-btn" onclick="document.getElementById('inner-out').textContent = 'submitted:' + document.getElementById('inner-in').value">Inner Submit</button>
   <div id="inner-out">idle</div>
+  <div id="ce" contenteditable="true" style="border:1px solid #999;padding:2px;min-height:20px;">initial</div>
+  <div class="card"><span class="badge">VIP</span></div>
+  <div class="card"><span class="other">Basic</span></div>
+  <input id="frame-file" type="file" onchange="document.getElementById('file-out').textContent = 'file:' + (this.files[0]?.name || 'none')" />
+  <span id="file-out">none</span>
 </body>
 </html>"#.to_string(),
         ),
@@ -617,4 +623,296 @@ test('locator.dragTo and page.dragAndDrop transfer HTML5 drag payload', async ({
     println!(
         "[PASS P5-2] Option C dual-engine enterprise parity ({expected_total}/{expected_total} passed)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p5_3_beton_phase5_regressions() {
+    let (base_url, _srv) = start_parity_server().await;
+    let env = Phase5Env::new("beton5");
+    env.link_sdk();
+
+    let sample_upload = env.project_dir.join("sample.txt");
+    std::fs::write(&sample_upload, b"playright-phase5-upload").unwrap();
+
+    let projects = if cfg!(target_os = "macos") {
+        "[ { name: 'chromium', use: { engine: 'chromium' } }, { name: 'webkit', use: { engine: 'webkit' } } ]"
+    } else {
+        "[ { name: 'chromium', use: { engine: 'chromium' } } ]"
+    };
+
+    std::fs::write(
+        env.project_dir.join("playright.config.ts"),
+        format!(
+            r#"import {{ defineConfig }} from '@playright/test';
+
+export default defineConfig({{
+  testDir: './tests',
+  timeout: 30000,
+  workers: 1,
+  use: {{
+    baseURL: '{base_url}',
+    actionTimeout: 7000,
+  }},
+  projects: {projects},
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        env.project_dir.join("tests").join("beton-regressions.spec.ts"),
+        format!(
+            r#"import {{ test, expect }} from '@playright/test';
+
+const SAMPLE_UPLOAD = {sample_upload_json};
+
+test('popup leases survive waitForEvent(page) and opener.close()', async ({{ page, context }}) => {{
+  await page.goto('/app');
+  const [ctxPopup] = await Promise.all([
+    context.waitForEvent('page'),
+    page.locator('#open-popup').click(),
+  ]);
+  await ctxPopup.waitForURL('**/popup-child');
+  await expect(ctxPopup.locator('#popup-heading')).toHaveText('Child Popup Window');
+  await ctxPopup.close();
+  expect(ctxPopup.isClosed()).toBe(true);
+
+  const opener = await context.newPage();
+  await opener.goto('/app');
+  let seenPopup: any = null;
+  opener.once('popup', (p) => {{
+    seenPopup = p;
+  }});
+  await opener.locator('#open-popup').click();
+  for (let i = 0; i < 60 && !seenPopup; i++) {{
+    await opener.waitForTimeout(50);
+  }}
+  expect(seenPopup !== null).toBe(true);
+  await seenPopup.waitForURL('**/popup-child');
+  await opener.close();
+  expect(opener.isClosed()).toBe(true);
+  await expect(seenPopup.locator('#popup-heading')).toHaveText('Child Popup Window');
+  await seenPopup.close();
+}});
+
+test('iframe filter(has), and/or, focus, contenteditable fill, and file upload', async ({{ page }}) => {{
+  await page.goto('/app');
+  const inner = page.frameLocator('#outer').frameLocator('#inner');
+
+  await expect(inner.locator('.card').filter({{ has: inner.locator('.badge') }})).toHaveCount(1);
+  await expect(inner.locator('.card').filter({{ has: inner.locator('.badge') }})).toContainText('VIP');
+  await expect(inner.locator('#inner-btn').and(inner.getByRole('button'))).toHaveCount(1);
+  await expect(inner.locator('#does-not-exist').or(inner.locator('#inner-btn'))).toHaveCount(1);
+
+  await inner.locator('#inner-in').focus();
+  await expect(inner.locator('#inner-in')).toBeFocused();
+
+  await inner.locator('#ce').fill('edited-ce');
+  await expect(inner.locator('#ce')).toHaveText('edited-ce');
+
+  await inner.locator('#frame-file').setInputFiles(SAMPLE_UPLOAD);
+  await expect(inner.locator('#file-out')).toHaveText('file:sample.txt');
+}});
+
+test('RFC 6265 cookies, multi-tab storageState, and synchronous page.url() on click', async ({{ page, context }}) => {{
+  await context.addCookies([
+    {{ name: 'scoped_tok', value: 'v1', domain: '127.0.0.1', path: '/app' }},
+    {{ name: 'root_tok', value: 'r1', url: '{base_url}' }},
+  ]);
+
+  const appCookies = await context.cookies('{base_url}/app/sub');
+  expect(appCookies.some((c) => c.name === 'scoped_tok')).toBe(true);
+
+  const appleCookies = await context.cookies('{base_url}/apple');
+  expect(appleCookies.some((c) => c.name === 'scoped_tok')).toBe(false);
+
+  const queryCookies = await context.cookies('{base_url}?foo=1');
+  expect(queryCookies.some((c) => c.name === 'root_tok')).toBe(true);
+
+  await page.goto('/app');
+  await page.evaluate(() => localStorage.setItem('k_root', '1'));
+  const tab2 = await context.newPage();
+  await tab2.goto('/secondary-tab');
+  await tab2.evaluate(() => localStorage.setItem('k_tab2', '2'));
+
+  const st = await context.storageState();
+  expect(st.origins.length).toBeGreaterThan(0);
+  expect(st.origins.every((o) => o.localStorage.length > 0)).toBe(true);
+  const allKeys = st.origins.flatMap((o) => o.localStorage.map((item) => item.name));
+  expect(allKeys).toContain('k_root');
+  expect(allKeys).toContain('k_tab2');
+  await tab2.close();
+
+  await page.locator('#nav-link').click();
+  expect(page.url()).toContain('/secondary-tab');
+}});
+"#,
+            base_url = base_url,
+            sample_upload_json = serde_json::to_string(sample_upload.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let test_raw = env.run_ok_in(
+        &env.project_dir,
+        &["test", "tests/beton-regressions.spec.ts", "--json"],
+        &[],
+    );
+    let test_json: Value = serde_json::from_str(&test_raw).unwrap();
+    let expected_total = if cfg!(target_os = "macos") { 6 } else { 3 };
+    assert_eq!(
+        test_json["stats"]["passed"], expected_total,
+        "all Beton Phase 5 regression specs must pass:\n{test_raw}"
+    );
+    assert_eq!(
+        test_json["stats"]["failed"], 0,
+        "unexpected Beton Phase 5 regression failures:\n{test_raw}"
+    );
+
+    if cfg!(target_os = "macos") {
+        // Verify CLI WebKit mode: clicking nested iframe @ref and single-tab <a target="_blank"> navigation
+        let _ = env.run_ok_in(
+            &env.project_dir,
+            &[
+                "--json",
+                "--engine",
+                "webkit",
+                "--session",
+                "cli-wk",
+                "open",
+                &format!("{base_url}/app"),
+            ],
+            &[],
+        );
+        let snap_raw = env.run_ok_in(
+            &env.project_dir,
+            &["--json", "--engine", "webkit", "--session", "cli-wk", "snap"],
+            &[],
+        );
+        let snap_json: Value = serde_json::from_str(&snap_raw).unwrap();
+        let refs = snap_json["data"]["payload"]["refs"]
+            .as_array()
+            .expect("refs array missing from WebKit snap");
+        let inner_submit_ref = refs
+            .iter()
+            .find(|r| r["name"].as_str() == Some("Inner Submit"))
+            .map(|r| format!("@{}", r["ref_id"].as_u64().unwrap()))
+            .expect("Inner Submit ref missing in WebKit CLI snap");
+        let open_popup_ref = refs
+            .iter()
+            .find(|r| r["name"].as_str() == Some("Open Popup"))
+            .map(|r| format!("@{}", r["ref_id"].as_u64().unwrap()))
+            .expect("Open Popup ref missing in WebKit CLI snap");
+
+        let _ = env.run_ok_in(
+            &env.project_dir,
+            &["--engine", "webkit", "--session", "cli-wk", "click", &inner_submit_ref],
+            &[],
+        );
+        let inner_out_raw = env.run_ok_in(
+            &env.project_dir,
+            &[
+                "--json",
+                "--engine",
+                "webkit",
+                "--session",
+                "cli-wk",
+                "eval",
+                "document.querySelector('#outer').contentDocument.querySelector('#inner').contentDocument.querySelector('#inner-out').textContent",
+            ],
+            &[],
+        );
+        let inner_out_json: Value = serde_json::from_str(&inner_out_raw).unwrap();
+        assert!(
+            inner_out_json["data"]["payload"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("submitted:"),
+            "expected nested iframe click inside WebKit CLI mode, got: {inner_out_raw}"
+        );
+
+        let _ = env.run_ok_in(
+            &env.project_dir,
+            &["--engine", "webkit", "--session", "cli-wk", "click", &open_popup_ref],
+            &[],
+        );
+        let path_raw = env.run_ok_in(
+            &env.project_dir,
+            &[
+                "--json",
+                "--engine",
+                "webkit",
+                "--session",
+                "cli-wk",
+                "eval",
+                "location.pathname",
+            ],
+            &[],
+        );
+        let path_json: Value = serde_json::from_str(&path_raw).unwrap();
+        assert_eq!(
+            path_json["data"]["payload"].as_str(),
+            Some("/popup-child"),
+            "CLI WebKit <a target=\"_blank\"> must stay in single tab: {path_raw}"
+        );
+    }
+
+    // Verify `mcp install` preserves existing symlink target and 0600 permissions
+    let real_mcp = env.project_dir.join("real-mcp.json");
+    std::fs::write(&real_mcp, r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::set_permissions(&real_mcp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sym_mcp = env.project_dir.join("sym-mcp.json");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_mcp, &sym_mcp).unwrap();
+
+    let _ = env.run_ok_in(
+        &env.project_dir,
+        &[
+            "--json",
+            "mcp",
+            "install",
+            "--config-path",
+            sym_mcp.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        std::fs::symlink_metadata(&sym_mcp)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "mcp install must preserve symlink instead of replacing it"
+    );
+    let mode_after = std::fs::metadata(&real_mcp).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode_after, 0o600,
+        "mcp install must preserve 0600 mode on config file"
+    );
+    let saved_sym: Value =
+        serde_json::from_str(&std::fs::read_to_string(&real_mcp).unwrap()).unwrap();
+    assert_eq!(
+        saved_sym["mcpServers"]["playright"]["args"],
+        json!(["mcp", "--stdio"])
+    );
+
+    // Verify `playright --json install all --dry-run` works cleanly
+    let empty_zip = vec![
+        0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let (cft_url, _cft_srv) = start_mock_cft_server(empty_zip).await;
+    let manifest_url = format!("{cft_url}/manifest.json");
+    let workspace = Phase5Env::workspace_root();
+    let dry_raw = env.run_ok_in(
+        &workspace,
+        &["--json", "install", "all", "--dry-run"],
+        &[("PLAYRIGHT_CFT_MANIFEST_URL", &manifest_url)],
+    );
+    let dry_json: Value = serde_json::from_str(&dry_raw).unwrap();
+    assert_eq!(dry_json["chromium"]["dryRun"], true);
+    if cfg!(target_os = "macos") {
+        assert_eq!(dry_json["webkit"]["builtIn"], true);
+    }
+
+    println!("[PASS P5-3] Beton Phase 5 regressions verified ({expected_total}/{expected_total} specs + CLI + setup security)");
 }

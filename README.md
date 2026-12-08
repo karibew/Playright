@@ -271,14 +271,14 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 ### 1. Install, Verify & Configure Zero-Friction Setup
 
 ```bash
-# Homebrew (using Formula/playright.rb) or local installer / source build
-brew install --formula ./Formula/playright.rb
+# Homebrew (using Formula/playright.rb from main HEAD) or local installer / source build
+brew install --HEAD --formula ./Formula/playright.rb
 # Or build & install directly from source (adds playright, playright-webkit, ~/.playright/sdk/test, and SKILL.md)
 make install
 
 # Zero-friction browser runtime setup, environment diagnostics & MCP client registration
-playright install chromium   # downloads chrome-headless-shell (Chrome for Testing) with SHA-256 check
-playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), SDK & JS runtime
+playright install chromium   # downloads chrome-headless-shell over HTTPS (verifies ZIP/manifest SHA-256 when provided)
+playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), Auth Vault, SDK & JS runtime
 playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
 ```
 
@@ -323,8 +323,8 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `export-test` | `<out.spec.ts> [--session <id>] [--name <title>] [--assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@playright/test` |
 | `diff-engines` | `[--session <id>] [--threshold <f>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
-| `install` | `[chromium\|chrome-headless-shell\|all] [--force]` | Download & verify managed Chrome for Testing / headless shell into `~/.playright/browsers` |
-| `doctor` | `[--json]` | Run 7 environment health checks (socket dir `0700`, `<=100B` path, browsers, WebKit, SDK, Auth Vault) |
+| `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run]` | Download & verify managed `chrome-headless-shell` into `~/.playright/browsers` (and check macOS WebKit) |
+| `doctor` | `[--headed] [--json]` | Run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
 | `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
 
 ### 3. Automatic Multi-Agent Session Isolation
@@ -359,7 +359,7 @@ For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`ski
 
 ---
 
-<a id="architecture"></a>
+<a id="workspace"></a>
 
 ## Workspace Structure & Specifications
 

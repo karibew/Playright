@@ -24,6 +24,20 @@ pub fn discover_chrome_binary(
     discover_chrome_binary_for_mode(runtime_dir, configured, true)
 }
 
+fn parse_managed_browser_version(path: &Path) -> Vec<u64> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let ver_str = name
+        .strip_prefix("chrome-headless-shell-")
+        .unwrap_or(name);
+    ver_str
+        .split(['.', '-'])
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
 pub fn discover_chrome_binary_for_mode(
     runtime_dir: &Path,
     configured: &str,
@@ -60,9 +74,19 @@ pub fn discover_chrome_binary_for_mode(
             let mut dirs: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| {
+                    p.is_dir()
+                        && !p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.starts_with('.'))
+                })
                 .collect();
-            dirs.sort_by(|a, b| b.cmp(a));
+            dirs.sort_by(|a, b| {
+                let va = parse_managed_browser_version(a);
+                let vb = parse_managed_browser_version(b);
+                vb.cmp(&va).then_with(|| b.cmp(a))
+            });
             for dir in dirs {
                 let candidate = dir.join("chrome-headless-shell");
                 if candidate.is_file() {
@@ -148,5 +172,48 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         args.push("--headless=new".to_string());
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_browser_version_sort_prefers_numeric_latest_and_skips_staging() {
+        let base = std::env::temp_dir().join(format!("pr-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let browsers = base.join("browsers");
+        for name in [
+            "chrome-headless-shell-99.0.0.0",
+            "chrome-headless-shell-100.0.0.0",
+            "chrome-headless-shell-139.0.7258.9",
+            "chrome-headless-shell-139.0.7258.10",
+            ".staging-999999",
+        ] {
+            let dir = browsers.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("chrome-headless-shell"), b"#!/bin/sh\n").unwrap();
+        }
+        let prev = std::env::var_os("PLAYRIGHT_CHROME_PATH");
+        unsafe {
+            std::env::remove_var("PLAYRIGHT_CHROME_PATH");
+        }
+        let chosen = discover_chrome_binary_for_mode(&base, "auto", true).unwrap();
+        if let Some(v) = prev {
+            unsafe {
+                std::env::set_var("PLAYRIGHT_CHROME_PATH", v);
+            }
+        }
+        assert!(
+            chosen.to_string_lossy().contains("chrome-headless-shell-139.0.7258.10"),
+            "expected numeric highest 139.0.7258.10, got {}",
+            chosen.display()
+        );
+        assert!(
+            parse_managed_browser_version(Path::new("chrome-headless-shell-100.0.0.0"))
+                > parse_managed_browser_version(Path::new("chrome-headless-shell-99.0.0.0"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 

@@ -61,21 +61,33 @@ function __prTopViewportRect(el) {
   const r = el.getBoundingClientRect();
   let left = r.left;
   let top = r.top;
+  let width = r.width;
+  let height = r.height;
+  let visL = left;
+  let visT = top;
+  let visR = left + width;
+  let visB = top + height;
   let doc = el.ownerDocument;
   while (doc && doc.defaultView && doc.defaultView.frameElement) {
     const frEl = doc.defaultView.frameElement;
     const fr = frEl.getBoundingClientRect();
     const parentWin = frEl.ownerDocument?.defaultView || window;
     const cs = parentWin.getComputedStyle(frEl);
-    const bl = parseFloat(cs.borderLeftWidth) || 0;
-    const bt = parseFloat(cs.borderTopWidth) || 0;
-    const pl = parseFloat(cs.paddingLeft) || 0;
-    const pt = parseFloat(cs.paddingTop) || 0;
-    left += fr.left + bl + pl;
-    top += fr.top + bt + pt;
+    const sx = frEl.offsetWidth > 0 ? fr.width / frEl.offsetWidth : 1;
+    const sy = frEl.offsetHeight > 0 ? fr.height / frEl.offsetHeight : 1;
+    const ox = fr.left + ((parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0)) * sx;
+    const oy = fr.top + ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0)) * sy;
+    left = ox + left * sx;
+    top = oy + top * sy;
+    width *= sx;
+    height *= sy;
+    visL = Math.max(ox + visL * sx, ox);
+    visT = Math.max(oy + visT * sy, oy);
+    visR = Math.min(ox + visR * sx, ox + frEl.clientWidth * sx);
+    visB = Math.min(oy + visB * sy, oy + frEl.clientHeight * sy);
     doc = frEl.ownerDocument;
   }
-  return { left, top, width: r.width, height: r.height };
+  return { left, top, width, height, visL, visT, visR, visB };
 }
 
 function __prDeepElementFromPoint(x, y, startRoot = document) {
@@ -83,35 +95,21 @@ function __prDeepElementFromPoint(x, y, startRoot = document) {
   let curX = x;
   let curY = y;
   for (let depth = 0; depth < 16; depth++) {
-    const hit = root && root.elementFromPoint ? root.elementFromPoint(curX, curY) : null;
+    let hit = root && root.elementFromPoint ? root.elementFromPoint(curX, curY) : null;
     if (!hit) return null;
-    if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
-      let sr = hit.shadowRoot;
-      let inner = sr.elementFromPoint(curX, curY);
-      while (inner && inner.shadowRoot && inner.shadowRoot.elementFromPoint) {
-        const deeper = inner.shadowRoot.elementFromPoint(curX, curY);
-        if (!deeper || deeper === inner) break;
-        inner = deeper;
-      }
-      if (inner) {
-        if ((inner.tagName === 'IFRAME' || inner.tagName === 'FRAME') && inner.contentDocument) {
-          const fr = inner.getBoundingClientRect();
-          const pWin = inner.ownerDocument?.defaultView || window;
-          const cs = pWin.getComputedStyle(inner);
-          curX -= fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
-          curY -= fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
-          root = inner.contentDocument;
-          continue;
-        }
-        return inner;
-      }
+    while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+      const inner = hit.shadowRoot.elementFromPoint(curX, curY);
+      if (!inner || inner === hit) break;
+      hit = inner;
     }
     if ((hit.tagName === 'IFRAME' || hit.tagName === 'FRAME') && hit.contentDocument) {
       const fr = hit.getBoundingClientRect();
       const pWin = hit.ownerDocument?.defaultView || window;
       const cs = pWin.getComputedStyle(hit);
-      curX -= fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
-      curY -= fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+      const sx = hit.offsetWidth > 0 ? fr.width / hit.offsetWidth : 1;
+      const sy = hit.offsetHeight > 0 ? fr.height / hit.offsetHeight : 1;
+      curX = (curX - fr.left) / sx - ((parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0));
+      curY = (curY - fr.top) / sy - ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0));
       root = hit.contentDocument;
       continue;
     }
@@ -440,13 +438,10 @@ function __prEvalStep(roots, step, scopeRoots) {
 }
 
 function __prEvalChain(initialRoots, chain) {
-  let scopeRoots = initialRoots;
+  const scopeRoots = initialRoots;
   let current = initialRoots;
   for (const step of (chain?.steps || [])) {
     current = __prEvalStep(current, step, scopeRoots);
-    if (step.kind === 'enter_frame') {
-      scopeRoots = current;
-    }
   }
   return current;
 }
@@ -504,12 +499,16 @@ pub fn build_resolve_strict_locator_js(
       }}
       if (!__prIsEnabled(el)) return {{ status: 'disabled' }};
 
+      const hL = r2.visR > r2.visL ? r2.visL : r2.left;
+      const hT = r2.visB > r2.visT ? r2.visT : r2.top;
+      const hW = r2.visR > r2.visL ? (r2.visR - r2.visL) : r2.width;
+      const hH = r2.visB > r2.visT ? (r2.visB - r2.visT) : r2.height;
       const points = [
-        [r2.left + r2.width * 0.5, r2.top + r2.height * 0.5],
-        [r2.left + r2.width * 0.25, r2.top + r2.height * 0.5],
-        [r2.left + r2.width * 0.75, r2.top + r2.height * 0.5],
-        [r2.left + r2.width * 0.5, r2.top + r2.height * 0.25],
-        [r2.left + r2.width * 0.5, r2.top + r2.height * 0.75],
+        [hL + hW * 0.5, hT + hH * 0.5],
+        [hL + hW * 0.25, hT + hH * 0.5],
+        [hL + hW * 0.75, hT + hH * 0.5],
+        [hL + hW * 0.5, hT + hH * 0.25],
+        [hL + hW * 0.5, hT + hH * 0.75],
       ];
       let lastBlocker = 'outside viewport';
       let readyPt = null;
@@ -954,7 +953,8 @@ pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
   const esc = (s) => JSON.stringify(String(s));
   const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
-  const allDeep = (root = document.documentElement) => {
+  const ownerDoc = el.ownerDocument || document;
+  const allDeep = (root = ownerDoc.documentElement) => {
     const out = [];
     const walk = (node) => {
       if (!node || node.nodeType !== 1) return;
@@ -1000,7 +1000,7 @@ pub const EXTRACT_RESILIENT_SELECTOR_FN_JS: &str = r#"function(fallbackCss) {
       const rootNode = n.getRootNode();
       const escId = CSS.escape(n.id);
       const lbl = (rootNode?.querySelector ? rootNode.querySelector(`label[for="${escId}"]`) : null)
-        || document.querySelector(`label[for="${escId}"]`);
+        || ownerDoc.querySelector(`label[for="${escId}"]`);
       if (lbl && lbl.innerText.trim()) return norm(lbl.innerText);
     }
     const cl = n.closest('label');

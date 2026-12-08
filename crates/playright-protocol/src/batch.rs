@@ -517,7 +517,7 @@ mod tests {
             }) if url == "http://localhost:3000/login" && p == "admin"
         ));
 
-        let s2 = parse_batch_step(r#"fill @1 "antoine@karibew.dev""#).unwrap();
+        let s2 = parse_batch_step(r#"fill @1 "dev@playright.dev""#).unwrap();
         assert!(matches!(
             s2,
             BatchStep::Fill(FillOpts {
@@ -525,7 +525,7 @@ mod tests {
                 value,
                 clear: true,
                 ..
-            }) if target == "@1" && value == "antoine@karibew.dev"
+            }) if target == "@1" && value == "dev@playright.dev"
         ));
 
         let s3 = parse_batch_step(r#"wait --url "**/dashboard""#).unwrap();

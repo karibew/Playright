@@ -504,12 +504,21 @@ impl EnginePage for WebKitPage {
     }
 
     async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
-        let world = if script.contains("__pr_loc_target") || script.contains("__pr_last_mutation") {
-            "playright"
-        } else {
-            "page"
-        };
-        self.eval_in_world(world, script, await_promise).await
+        self.eval_in_world("page", script, await_promise).await
+    }
+
+    async fn eval_internal_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
+        self.eval_in_world("playright", script, await_promise).await
+    }
+
+    async fn set_allow_popups(&self, enabled: bool) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "set_allow_popups",
+                json!({ "page_id": self.page_id, "enabled": enabled }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn extract_interactive(
@@ -613,17 +622,24 @@ impl EnginePage for WebKitPage {
             let prep_js = format!(
                 r#"(() => {{
   const css = {css_json};
-  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target || document.activeElement;
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl || document.activeElement);
   if (!el) return false;
   window.__pr_loc_target = el;
   el.focus();
   if (typeof el.select === 'function') el.select();
   else if (el.isContentEditable) {{
-    const r = document.createRange();
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const r = doc.createRange();
     r.selectNodeContents(el);
-    const s = window.getSelection();
-    s.removeAllRanges();
-    s.addRange(r);
+    const s = win.getSelection();
+    if (s) {{
+      s.removeAllRanges();
+      s.addRange(r);
+    }}
   }}
   return true;
 }})()"#
@@ -648,7 +664,10 @@ impl EnginePage for WebKitPage {
             r#"(() => {{
   const css = {css_json};
   const expected = {val_json};
-  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target || document.activeElement;
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl || document.activeElement);
   if (!el) return;
   if ('value' in el && el.value !== expected && !el.isContentEditable) {{
     const win = el.ownerDocument?.defaultView || window;
@@ -710,7 +729,10 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl);
   if (!el) return {{ err: 'select element not found' }};
   try {{
     const selected = ({SELECT_OPTIONS_FN_JS}).call(el, {specs_json}, {fallback_json});
@@ -741,7 +763,10 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl);
   if (!el) return null;
   if (typeof el.checked === 'boolean') return el.checked;
   return el.getAttribute('aria-checked') === 'true';
@@ -781,12 +806,44 @@ impl EnginePage for WebKitPage {
         let rect_js = format!(
             r#"(() => {{
   const css = {css_json};
-  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl);
   if (!el) return null;
-  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+  const chain = [];
+  let cur = el;
+  while (cur) {{
+    chain.push(cur);
+    cur = cur.ownerDocument?.defaultView?.frameElement || null;
+  }}
+  chain.reverse();
+  for (const node of chain) {{
+    try {{ node.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
+  }}
   const r = el.getBoundingClientRect();
+  let left = r.left;
+  let top = r.top;
+  let width = r.width;
+  let height = r.height;
+  let doc = el.ownerDocument;
+  while (doc && doc.defaultView && doc.defaultView.frameElement) {{
+    const frEl = doc.defaultView.frameElement;
+    const fr = frEl.getBoundingClientRect();
+    const pWin = frEl.ownerDocument?.defaultView || window;
+    const cs = pWin.getComputedStyle(frEl);
+    const sx = frEl.offsetWidth > 0 ? fr.width / frEl.offsetWidth : 1;
+    const sy = frEl.offsetHeight > 0 ? fr.height / frEl.offsetHeight : 1;
+    const ox = fr.left + ((parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0)) * sx;
+    const oy = fr.top + ((parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0)) * sy;
+    left = ox + left * sx;
+    top = oy + top * sy;
+    width *= sx;
+    height *= sy;
+    doc = frEl.ownerDocument;
+  }}
   window.__pr_wk_upload_el = el;
-  return {{ x: r.left + r.width * 0.5, y: r.top + r.height * 0.5, w: r.width, h: r.height }};
+  return {{ x: left + width * 0.5, y: top + height * 0.5, w: width, h: height }};
 }})()"#
         );
         let box_val = self.eval_in_world("playright", &rect_js, false).await?;
@@ -798,6 +855,7 @@ impl EnginePage for WebKitPage {
             ));
         }
 
+        let expected_len = paths.len();
         self.transport
             .call(
                 "prepare_file_upload",
@@ -818,7 +876,8 @@ impl EnginePage for WebKitPage {
         }
 
         // Wait briefly for WebKit's open panel handler + change event to apply FileList
-        for _ in 0..10 {
+        let mut applied_len = 0u64;
+        for _ in 0..25 {
             let len_val = self
                 .eval_in_world(
                     "playright",
@@ -827,10 +886,25 @@ impl EnginePage for WebKitPage {
                 )
                 .await
                 .unwrap_or(Value::from(0));
-            if len_val.as_u64().unwrap_or(0) > 0 {
+            applied_len = len_val.as_u64().unwrap_or(0);
+            if applied_len >= expected_len as u64 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if expected_len > 0 && applied_len == 0 {
+            let _ = self
+                .transport
+                .call(
+                    "prepare_file_upload",
+                    json!({ "page_id": self.page_id, "files": Vec::<String>::new() }),
+                )
+                .await;
+            return Err(EngineError::coded(
+                ErrorCode::SettleTimeout,
+                "WebKit file upload panel did not populate file input",
+                true,
+            ));
         }
         Ok(())
     }
@@ -1146,7 +1220,10 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target;
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl);
   if (!el) return null;
   return ({EXTRACT_RESILIENT_SELECTOR_FN_JS}).call(el, css);
 }})()"#

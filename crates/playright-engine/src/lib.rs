@@ -47,6 +47,8 @@ pub struct ContextOptions {
 pub struct CookieRecord {
     pub name: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub domain: String,
     pub path: String,
     #[serde(default)]
@@ -274,6 +276,16 @@ pub trait EnginePage: Send + Sync {
     async fn current_url(&self) -> Result<String, EngineError>;
     async fn current_title(&self) -> Result<String, EngineError>;
     async fn eval_json(&self, script: &str, await_promise: bool) -> Result<serde_json::Value, EngineError>;
+    async fn eval_internal_json(
+        &self,
+        script: &str,
+        await_promise: bool,
+    ) -> Result<serde_json::Value, EngineError> {
+        self.eval_json(script, await_promise).await
+    }
+    async fn set_allow_popups(&self, _enabled: bool) -> Result<(), EngineError> {
+        Ok(())
+    }
 
     async fn extract_interactive(
         &self,

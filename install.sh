@@ -85,6 +85,7 @@ else
   if [ "$TAG" = "latest" ]; then
     BASE_URL="https://github.com/$REPO/releases/latest/download"
   else
+    TAG="v${TAG#v}"
     BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   fi
 

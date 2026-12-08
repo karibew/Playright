@@ -50,6 +50,7 @@ export class LocatorImpl implements Locator {
   readonly defaultTimeout: number;
   readonly settleMode: string;
   readonly beforeAction?: () => Promise<void>;
+  readonly onUrlUpdate?: (url: string) => void;
 
   constructor(
     client: DaemonSocketClient,
@@ -57,7 +58,8 @@ export class LocatorImpl implements Locator {
     steps: LocatorStepPayload[],
     defaultTimeout = 5000,
     settleMode = 'smart',
-    beforeAction?: () => Promise<void>
+    beforeAction?: () => Promise<void>,
+    onUrlUpdate?: (url: string) => void
   ) {
     this.client = client;
     this.sessionId = sessionId;
@@ -65,6 +67,7 @@ export class LocatorImpl implements Locator {
     this.defaultTimeout = defaultTimeout;
     this.settleMode = settleMode;
     this.beforeAction = beforeAction;
+    this.onUrlUpdate = onUrlUpdate;
   }
 
   private append(step: LocatorStepPayload): LocatorImpl {
@@ -74,7 +77,8 @@ export class LocatorImpl implements Locator {
       [...this.chain.steps, step],
       this.defaultTimeout,
       this.settleMode,
-      this.beforeAction
+      this.beforeAction,
+      this.onUrlUpdate
     );
   }
 
@@ -158,6 +162,23 @@ export class LocatorImpl implements Locator {
     });
   }
 
+  private relativeChainIfSharedFrame(sub: LocatorImpl): LocatorChainPayload {
+    let lastEnterIdx = -1;
+    for (let i = 0; i < this.chain.steps.length; i++) {
+      if (this.chain.steps[i].kind === 'enter_frame') {
+        lastEnterIdx = i;
+      }
+    }
+    if (lastEnterIdx >= 0 && sub.chain.steps.length > lastEnterIdx + 1) {
+      const parentPrefix = JSON.stringify(this.chain.steps.slice(0, lastEnterIdx + 1));
+      const subPrefix = JSON.stringify(sub.chain.steps.slice(0, lastEnterIdx + 1));
+      if (parentPrefix === subPrefix) {
+        return { steps: sub.chain.steps.slice(lastEnterIdx + 1) };
+      }
+    }
+    return sub.chain;
+  }
+
   filter(options: LocatorFilterOptions): Locator {
     return this.append({
       kind: 'filter',
@@ -169,8 +190,12 @@ export class LocatorImpl implements Locator {
         options.hasNotText !== undefined
           ? toStringMatcher(options.hasNotText, false)
           : undefined,
-      has: isLocatorLike(options.has) ? options.has.chain : undefined,
-      has_not: isLocatorLike(options.hasNot) ? options.hasNot.chain : undefined,
+      has: isLocatorLike(options.has)
+        ? this.relativeChainIfSharedFrame(options.has)
+        : undefined,
+      has_not: isLocatorLike(options.hasNot)
+        ? this.relativeChainIfSharedFrame(options.hasNot)
+        : undefined,
     });
   }
 
@@ -210,6 +235,14 @@ export class LocatorImpl implements Locator {
       timeout_ms: timeout ?? this.defaultTimeout,
       settle_mode: this.settleMode,
     });
+    const payload = resp.data?.payload as { message?: string } | undefined;
+    if (
+      payload &&
+      typeof payload.message === 'string' &&
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)
+    ) {
+      this.onUrlUpdate?.(payload.message);
+    }
     return resp.data?.payload;
   }
 
@@ -409,6 +442,9 @@ export class LocatorImpl implements Locator {
     if (!isLocatorLike(target)) {
       throw new Error('dragTo() requires a PlayRight Locator');
     }
+    if (target.sessionId !== this.sessionId) {
+      throw new Error('dragTo() target locator must belong to the same Page');
+    }
     await this.runAction(
       {
         action: 'drag_to',
@@ -477,7 +513,8 @@ export class FrameLocatorImpl implements FrameLocator {
       [...this.frameOwner.chain.steps, { kind: 'enter_frame' }],
       this.frameOwner.defaultTimeout,
       this.frameOwner.settleMode,
-      this.frameOwner.beforeAction
+      this.frameOwner.beforeAction,
+      this.frameOwner.onUrlUpdate
     );
   }
 

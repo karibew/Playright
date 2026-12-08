@@ -154,6 +154,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
     var frozen: Bool = false
+    var allowPopups: Bool = false
     var popupQueue: [(String, String)] = []
     var interceptDialogs: Bool = false
 
@@ -197,6 +198,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 self.controller = injected.userContentController
             }
             self.config.preferences.javaScriptCanOpenWindowsAutomatically = true
+            if #available(macOS 12.3, *) {
+                self.config.preferences.isElementFullscreenEnabled = false
+            }
         } else {
             self.dataStore = sharedDataStore ?? WKWebsiteDataStore.nonPersistent()
             self.controller = WKUserContentController()
@@ -641,6 +645,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     // MARK: - Navigation
 
     func navigate(urlStr: String, timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+        clearPendingDialogs()
         if urlStr == "about:blank" {
             completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
             navCompletion = completion
@@ -664,6 +669,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func goBack(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+        clearPendingDialogs()
         if webView.canGoBack {
             completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
             navCompletion = completion
@@ -677,6 +683,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func goForward(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+        clearPendingDialogs()
         if webView.canGoForward {
             completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
             navCompletion = completion
@@ -690,6 +697,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func reload(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+        clearPendingDialogs()
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
         inFlight.removeAll()
         navCompletion = completion
@@ -732,6 +740,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.targetFrame == nil && !allowPopups {
+            webView.load(navigationAction.request)
+            decisionHandler(.cancel)
+            return
+        }
         decisionHandler(.allow)
     }
 
@@ -754,10 +767,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     // MARK: - WKUIDelegate
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if !allowPopups {
+            webView.load(navigationAction.request)
+            return nil
+        }
         if let child = server?.createPopupHost(parent: self, configuration: configuration) {
             return child.webView
         }
         return nil
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        server?.disposeContextRecursive(contextId: contextId)
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
@@ -1580,10 +1601,30 @@ final class WebKitServer {
             host.userInitScripts = parent.userInitScripts
             host.rebuildUserScripts()
         }
+        host.allowPopups = parent.allowPopups
+        while parent.popupQueue.count >= 16 {
+            let (oldCtxId, _) = parent.popupQueue.removeFirst()
+            disposeContextRecursive(contextId: oldCtxId)
+        }
         contexts[ctxId] = host
         pages[pageId] = host
         parent.popupQueue.append((ctxId, pageId))
         return host
+    }
+
+    @discardableResult
+    func disposeContextRecursive(contextId ctxId: String) -> Bool {
+        guard let host = contexts.removeValue(forKey: ctxId) else {
+            return false
+        }
+        pages.removeValue(forKey: host.pageId)
+        let queuedPopups = host.popupQueue
+        host.popupQueue.removeAll()
+        for (childCtxId, _) in queuedPopups {
+            disposeContextRecursive(contextId: childCtxId)
+        }
+        host.dispose()
+        return true
     }
 
     func handleFrame(_ data: Data, client clientFd: ClientConnection) {
@@ -1634,14 +1675,12 @@ final class WebKitServer {
             sendOk(id: reqId, result: ["context_id": ctxId, "page_id": pageId], to: clientFd)
 
         case "dispose_context":
-            guard let ctxId = params["context_id"] as? String,
-                  let host = contexts.removeValue(forKey: ctxId) else {
+            guard let ctxId = params["context_id"] as? String else {
                 sendOk(id: reqId, result: ["disposed": false], to: clientFd)
                 return
             }
-            pages.removeValue(forKey: host.pageId)
-            host.dispose()
-            sendOk(id: reqId, result: ["disposed": true], to: clientFd)
+            let disposed = disposeContextRecursive(contextId: ctxId)
+            sendOk(id: reqId, result: ["disposed": disposed], to: clientFd)
 
         case "set_cookies":
             guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
@@ -1763,6 +1802,7 @@ final class WebKitServer {
                 childHost.userInitScripts = parent.userInitScripts
                 childHost.rebuildUserScripts()
             }
+            childHost.allowPopups = parent.allowPopups
             contexts[childCtxId] = childHost
             pages[childPageId] = childHost
             sendOk(id: reqId, result: ["context_id": childCtxId, "page_id": childPageId], to: clientFd)
@@ -1947,10 +1987,15 @@ final class WebKitServer {
             page.keyPress(key)
             page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
 
+        case "set_allow_popups":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            page.allowPopups = (params["enabled"] as? Bool) ?? false
+            sendOk(id: reqId, result: ["ok": true], to: clientFd)
+
         case "prepare_file_upload":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let files = params["files"] as? [String] ?? []
-            page.pendingUploadURLs = files.map { URL(fileURLWithPath: $0) }
+            page.pendingUploadURLs = files.isEmpty ? nil : files.map { URL(fileURLWithPath: $0) }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
         case "capture_rgba":

@@ -141,6 +141,7 @@ export class DialogImpl implements Dialog {
   private readonly dialogMessage: string;
   private readonly defaultVal: string;
   private handled = false;
+  private pendingOp: Promise<void> | null = null;
 
   constructor(
     controlClient: DaemonSocketClient,
@@ -176,23 +177,45 @@ export class DialogImpl implements Dialog {
     return this.handled;
   }
 
+  async waitSettled(): Promise<void> {
+    if (this.pendingOp) {
+      try {
+        await this.pendingOp;
+      } catch {
+        // Ignore settlement errors
+      }
+    }
+  }
+
   async accept(promptText?: string): Promise<void> {
-    if (this.handled) return;
+    if (this.handled) {
+      return await this.waitSettled();
+    }
     this.handled = true;
-    await this.controlClient.send(this.sessionId, 'resolve_dialog', {
-      dialog_id: this.dialogId,
-      accept: true,
-      prompt_text: promptText,
-    });
+    const p = this.controlClient
+      .send(this.sessionId, 'resolve_dialog', {
+        dialog_id: this.dialogId,
+        accept: true,
+        prompt_text: promptText,
+      })
+      .then(() => undefined);
+    this.pendingOp = p;
+    await p;
   }
 
   async dismiss(): Promise<void> {
-    if (this.handled) return;
+    if (this.handled) {
+      return await this.waitSettled();
+    }
     this.handled = true;
-    await this.controlClient.send(this.sessionId, 'resolve_dialog', {
-      dialog_id: this.dialogId,
-      accept: false,
-    });
+    const p = this.controlClient
+      .send(this.sessionId, 'resolve_dialog', {
+        dialog_id: this.dialogId,
+        accept: false,
+      })
+      .then(() => undefined);
+    this.pendingOp = p;
+    await p;
   }
 }
 
@@ -227,6 +250,8 @@ export class PageImpl implements Page {
   private dialogEnablePromise: Promise<void> | null = null;
   private dialogWaiters: Array<(dialog: Dialog) => void> = [];
   private popupClient: DaemonSocketClient | null = null;
+  private popupLoopActive = false;
+  private popupWaiters: Array<(page: Page) => void> = [];
   private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private lastWaitResponseSeq = 0;
@@ -260,19 +285,27 @@ export class PageImpl implements Page {
     this.keyboard = {
       press: async (key: string) => {
         await this.waitDialogReady();
-        await this.client.send(this.sessionId, 'press', {
+        const resp = await this.client.send(this.sessionId, 'press', {
           key,
           snap: false,
           strict_settle: false,
           timeout_ms: this.defaultTimeout,
         });
+        const cap = resp.data?.payload as { url?: string } | undefined;
+        if (cap?.url) {
+          this.currentUrl = cap.url;
+        }
       },
       type: async (text: string, opts?: { delay?: number }) => {
         await this.waitDialogReady();
-        await this.client.send(this.sessionId, 'keyboard_type', {
+        const resp = await this.client.send(this.sessionId, 'keyboard_type', {
           text,
           delay_ms: opts?.delay ?? 0,
         });
+        const ack = resp.data?.payload as { message?: string } | undefined;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
       },
     };
 
@@ -286,12 +319,16 @@ export class PageImpl implements Page {
         opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }
       ) => {
         await this.waitDialogReady();
-        await this.client.send(this.sessionId, 'mouse_click_at', {
+        const resp = await this.client.send(this.sessionId, 'mouse_click_at', {
           x,
           y,
           click_count: opts?.clickCount ?? 1,
           button: opts?.button ?? 'left',
         });
+        const ack = resp.data?.payload as { message?: string } | undefined;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
       },
     };
   }
@@ -332,6 +369,53 @@ export class PageImpl implements Page {
     return this.popupClient;
   }
 
+  private hasPopupConsumers(): boolean {
+    return (
+      (this.listeners.get('popup')?.length ?? 0) > 0 ||
+      (this.onceListeners.get('popup')?.length ?? 0) > 0 ||
+      this.popupWaiters.length > 0 ||
+      this.browserContext.hasPageWaiters()
+    );
+  }
+
+  ensurePopupLoop(): void {
+    if (this.popupLoopActive || this.closed) return;
+    this.popupLoopActive = true;
+    const pollClient = this.getOrCreatePopupClient();
+    void this.runPopupLoop(pollClient);
+  }
+
+  private async runPopupLoop(pollClient: DaemonSocketClient): Promise<void> {
+    while (this.popupLoopActive && !this.closed && this.popupClient === pollClient) {
+      try {
+        const resp = await pollClient.send(this.sessionId, 'wait_for_popup', {
+          timeout_ms: 250,
+        });
+        if (!this.popupLoopActive || this.closed || this.popupClient !== pollClient) break;
+        const payload = resp.data?.payload as { session_id?: string } | null | undefined;
+        if (payload?.session_id) {
+          const child = await this.browserContext.attachChildSession(payload.session_id);
+          const waiters = [...this.popupWaiters];
+          this.popupWaiters = [];
+          for (const waiter of waiters) {
+            waiter(child);
+          }
+          this.emit('popup', child);
+        }
+        if (!this.hasPopupConsumers()) {
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+    this.popupLoopActive = false;
+    if (this.popupClient === pollClient) {
+      this.popupClient = null;
+    }
+    pollClient.close();
+  }
+
   private hasDialogConsumers(): boolean {
     return (
       (this.listeners.get('dialog')?.length ?? 0) > 0 ||
@@ -365,12 +449,12 @@ export class PageImpl implements Page {
       pollClient.close();
       return;
     }
-    while (this.dialogLoopActive && !this.closed) {
+    while (this.dialogLoopActive && !this.closed && this.dialogPollClient === pollClient) {
       try {
         const resp = await pollClient.send(this.sessionId, 'poll_dialog', {
           timeout_ms: 400,
         });
-        if (!this.dialogLoopActive || this.closed) break;
+        if (!this.dialogLoopActive || this.closed || this.dialogPollClient !== pollClient) break;
         const payload = resp.data?.payload as
           | {
               dialog_id: string;
@@ -387,10 +471,11 @@ export class PageImpl implements Page {
           this.sessionId,
           payload
         );
-        const hadWaiter = this.dialogWaiters.length > 0;
-        if (hadWaiter) {
-          const waiter = this.dialogWaiters.shift();
-          waiter?.(dialog);
+        const waiters = [...this.dialogWaiters];
+        this.dialogWaiters = [];
+        const hadWaiter = waiters.length > 0;
+        for (const waiter of waiters) {
+          waiter(dialog);
         }
         const onceFns = [...(this.onceListeners.get('dialog') ?? [])];
         if (onceFns.length > 0) {
@@ -404,9 +489,14 @@ export class PageImpl implements Page {
             // Avoid wedging browser modal if user listener throws
           }
         }
+        await dialog.waitSettled();
         if (!hadWaiter && !dialog.isHandled()) {
           try {
-            await dialog.dismiss();
+            if (dialog.type() === 'beforeunload') {
+              await dialog.accept();
+            } else {
+              await dialog.dismiss();
+            }
           } catch {
             // Ignore cleanup failure on closing session
           }
@@ -416,6 +506,7 @@ export class PageImpl implements Page {
       }
     }
     if (this.dialogPollClient === pollClient) {
+      this.dialogLoopActive = false;
       this.dialogPollClient = null;
     }
     pollClient.close();
@@ -570,6 +661,16 @@ export class PageImpl implements Page {
           ? `(${fn})(${JSON.stringify(arg)})`
           : fn;
     const resp = await this.client.send(this.sessionId, 'eval', { expression });
+    try {
+      const uResp = await this.client.send(this.sessionId, 'locator_query', {
+        query: { query: 'page_url' },
+      });
+      if (uResp.data?.payload) {
+        this.currentUrl = String(uResp.data.payload);
+      }
+    } catch {
+      // Best-effort URL sync after evaluate
+    }
     return (resp.data?.payload ?? undefined) as R;
   }
 
@@ -866,8 +967,10 @@ export class PageImpl implements Page {
   async cleanup(): Promise<void> {
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
+    this.popupLoopActive = false;
     this.dialogEnablePromise = null;
     this.dialogWaiters = [];
+    this.popupWaiters = [];
     const rc = this.routeClient;
     this.routeClient = null;
     if (rc) {
@@ -905,6 +1008,13 @@ export class PageImpl implements Page {
     if (this.ownsClient) {
       this.client.close();
     }
+  }
+
+  markClosed(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.browserContext?.unregisterPage(this);
+    this.emit('close');
   }
 
   async close(): Promise<void> {
@@ -953,6 +1063,8 @@ export class PageImpl implements Page {
     this.listeners.set(event, list);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
+    } else if (event === 'popup') {
+      this.ensurePopupLoop();
     }
   }
 
@@ -965,6 +1077,8 @@ export class PageImpl implements Page {
     this.onceListeners.set(event, list);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
+    } else if (event === 'popup') {
+      this.ensurePopupLoop();
     }
   }
 
@@ -986,12 +1100,22 @@ export class PageImpl implements Page {
         onceList.filter((fn) => fn !== listener)
       );
     }
-    if (event === 'dialog' && !this.hasDialogConsumers() && this.dialogControlClient) {
+    if (event === 'dialog' && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
       this.dialogEnablePromise = null;
-      void this.dialogControlClient
-        .send(this.sessionId, 'set_dialog_interception', { enabled: false })
-        .catch(() => undefined);
+      const dp = this.dialogPollClient;
+      this.dialogPollClient = null;
+      dp?.close();
+      if (this.dialogControlClient) {
+        void this.dialogControlClient
+          .send(this.sessionId, 'set_dialog_interception', { enabled: false })
+          .catch(() => undefined);
+      }
+    } else if (event === 'popup' && !this.hasPopupConsumers()) {
+      this.popupLoopActive = false;
+      const pc = this.popupClient;
+      this.popupClient = null;
+      pc?.close();
     }
   }
 
@@ -1021,23 +1145,23 @@ export class PageImpl implements Page {
     }
 
     if (event === 'popup') {
-      const deadline = Date.now() + timeout;
-      const popupClient = this.getOrCreatePopupClient();
-      while (!this.closed) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const chunk = Math.min(250, remaining);
-        const resp = await popupClient.send(this.sessionId, 'wait_for_popup', {
-          timeout_ms: chunk,
-        });
-        const payload = resp.data?.payload as { session_id?: string } | null | undefined;
-        if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id);
-          this.emit('popup', child);
-          return child;
-        }
-      }
-      throw new Error(`waitForEvent('popup') timed out after ${timeout}ms`);
+      this.ensurePopupLoop();
+      return await new Promise<Page>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
+          reject(new Error(`waitForEvent('popup') timed out after ${timeout}ms`));
+        }, timeout);
+        const waiter = (popupPage: Page) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(popupPage);
+        };
+        this.popupWaiters.push(waiter);
+      });
     }
 
     return await new Promise<unknown>((resolve, reject) => {
@@ -1065,7 +1189,10 @@ export class PageImpl implements Page {
       [],
       this.defaultTimeout,
       this.settleMode,
-      () => this.waitDialogReady()
+      () => this.waitDialogReady(),
+      (u) => {
+        this.currentUrl = u;
+      }
     );
   }
 
@@ -1156,8 +1283,11 @@ export class BrowserContextImpl implements BrowserContext {
     return child;
   }
 
+  hasPageWaiters(): boolean {
+    return this.pageWaiters.length > 0;
+  }
+
   unregisterPage(page: PageImpl): void {
-    if (page === this.primaryPage) return;
     this.openPages = this.openPages.filter((p) => p !== page);
   }
 
@@ -1170,7 +1300,11 @@ export class BrowserContextImpl implements BrowserContext {
     if (!payload?.session_id) {
       throw new Error('context_new_page did not return a child session_id');
     }
-    return await this.attachChildSession(payload.session_id);
+    const child = await this.attachChildSession(payload.session_id);
+    if (this.hasPageWaiters()) {
+      child.ensurePopupLoop();
+    }
+    return child;
   }
 
   pages(): Page[] {
@@ -1182,59 +1316,26 @@ export class BrowserContextImpl implements BrowserContext {
       throw new Error(`Unsupported context event '${event}'`);
     }
     const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
-    const pollClient = new DaemonSocketClient(this.primaryPage.socketPath);
-    let stopped = false;
-
-    const popupRace = (async () => {
-      const deadline = Date.now() + timeout;
-      while (!stopped && !this.primaryPage.isClosed()) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
-        const active = this.openPages.filter((p) => !p.isClosed());
-        for (const p of active) {
-          if (stopped) break;
-          try {
-            const resp = await pollClient.send(p.sessionId, 'wait_for_popup', {
-              timeout_ms: Math.min(120, Math.max(1, deadline - Date.now())),
-            });
-            const payload = resp.data?.payload as { session_id?: string } | null | undefined;
-            if (payload?.session_id) {
-              return await this.attachChildSession(payload.session_id);
-            }
-          } catch {
-            // Continue polling remaining pages or exit on close
-          }
-        }
-      }
-      return null;
-    })();
-
     return await new Promise<Page>((resolve, reject) => {
       let settled = false;
-      const cleanupWaiter = () => {
-        stopped = true;
-        clearTimeout(timer);
-        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
-        pollClient.close();
-      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        cleanupWaiter();
+        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
         reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
       }, timeout);
       const waiter = (page: Page) => {
         if (settled) return;
         settled = true;
-        cleanupWaiter();
+        clearTimeout(timer);
         resolve(page);
       };
       this.pageWaiters.push(waiter);
-      void popupRace.then((p) => {
-        if (p && !settled) {
-          waiter(p);
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          p.ensurePopupLoop();
         }
-      });
+      }
     });
   }
 
@@ -1299,11 +1400,13 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async close(): Promise<void> {
+    this.pageWaiters = [];
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
     }
     await this.primaryPage.cleanup();
+    this.primaryPage.markClosed();
   }
 }
 
