@@ -1,0 +1,368 @@
+# PlayRight Master System Architecture
+
+This document defines the cross-cutting architectural contracts shared across **Phase 1** ([Core Daemon & Agent CLI](docs/specs/phase-1-core-daemon-and-agent-cli.md)), **Phase 2** ([`@playright/test` Runner & Recorder](docs/specs/phase-2-e2e-test-runner-and-recorder.md)), and **Phase 3** ([macOS Native `WKWebView` Dual-Engine](docs/specs/phase-3-webkit-native-dual-engine.md)).
+
+---
+
+## 1. Design Tenets & Performance Budgets
+
+1. **Single Shared Control Plane (`playrightd`)**: Only one daemon process exists per OS user. All interactive agent commands, MCP calls, and `@playright/test` workers route over a local Unix Domain Socket (`~/.playright/playrightd.sock`).
+2. **Engine-Agnostic Core**: Tab hibernation, Set-of-Mark (SoM) vision composition, pixel diffing, telemetry deltas, auth profile cloning, action batching, and E2E test recording live inside `playrightd`—never duplicated per browser backend.
+3. **Bounded Memory Under Heavy Agent Concurrency**: A single browser engine hosts isolated contexts up to a configurable active tab ceiling (`max_hot_tabs`). Idle sessions automatically freeze and dehydrate to disk (`~50 KB` metadata footprint) rather than holding 200–400 MB renderers in RAM.
+4. **Zero-Base64 Binary Transfers When Desired, Frictionless JSON for TS**: Clients negotiate framing on socket connect with a 1-byte protocol prefix (`'M'` for MessagePack, `'J'` for UTF-8 JSON). Screenshots are written directly to `~/.playright/cache/frames/` or transferred as raw bytes over MessagePack/shared memory.
+
+### System Target Budgets (Apple Silicon M-series Baseline)
+
+| Metric | Target Budget | Measurement Basis |
+| :--- | :--- | :--- |
+| `playrightd` base RSS (daemon only, no tabs) | **< 25 MB** | `tokio` single binary RSS |
+| 1 shared Chromium instance + 1 pre-warmed context | **~160–220 MB** | Total Chromium process tree |
+| 15 parallel agent sessions (`max_hot_tabs = 4`) | **< 650 MB total** | Daemon + Chromium + 4 live + 11 cold |
+| `playright open <url>` (warm standby context) | **< 25 ms** daemon overhead | Dispatch to navigation start |
+| Cold-rehydration (`COLD` $\rightarrow$ `HOT`) | **80–150 ms** + page load | Context alloc + restore + nav |
+| `playright snap` (capture + SoM + WebP encode) | **< 45 ms** at 1280×800 | Engine frame $\rightarrow$ file ready |
+| `@playright/test` runner startup overhead | **< 50 ms** | CLI spawn $\rightarrow$ first test step |
+
+---
+
+## 2. System Topology & Component Boundaries
+
+```text
++-----------------------------------------------------------------------------+
+|                              CLIENT LAYER                                   |
+|  1. `playright` CLI (`crates/playright-cli`)     -> MsgPack over UDS        |
+|  2. `playright mcp` stdio bridge (in same bin)   -> MsgPack over UDS        |
+|  3. `@playright/test` workers (`packages/test`)  -> JSON over UDS           |
++--------------------------------------+--------------------------------------+
+                                       | ~/.playright/playrightd.sock (0600)
+                                       v
++-----------------------------------------------------------------------------+
+|                          DAEMON LAYER (`playrightd`)                        |
+|  crates/playright-daemon                                                    |
+|  +------------------------+  +---------------------+  +------------------+  |
+|  | Session & Isolation    |  | Hot/Cold Tab Pool   |  | Telemetry Buffer |  |
+|  | Resolver & Lease Mgr   |  | Freeze & Rehydrator |  | & Error Extractor|  |
+|  +------------------------+  +---------------------+  +------------------+  |
+|  +------------------------+  +---------------------+  +------------------+  |
+|  | Smart Settle &         |  | Action Batcher &    |  | Auth Profile     |  |
+|  | Actionability Engine   |  | E2E Action Recorder |  | Vault Manager    |  +
+|  +------------------------+  +---------------------+  +------------------+  |
+|  +-----------------------------------------------------------------------+  |
+|  | Vision Subsystem (`crates/playright-vision`)                          |  |
+|  | SoM Badge Compositor | WebP Encoder | YIQ Perceptual Diff Engine      |  |
+|  +-----------------------------------------------------------------------+  |
++--------------------------------------+--------------------------------------+
+                                       | `BrowserEngine` Trait (`crates/playright-engine`)
+              +------------------------+------------------------+
+              |                                                 |
+              v                                                 v
++------------------------------------+      +------------------------------------+
+| ChromiumCdpEngine                  |      | WebKitNativeEngine (Phase 3)       |
+| (`crates/playright-cdp`)           |      | (`swift/playright-webkit`)         |
+| - `--remote-debugging-pipe` FD 3/4 |      | - Headless `NSApplication` helper  |
+| - Multi `BrowserContext` isolation |      | - `WKWebsiteDataStore.nonPersistent|
+| - Pre-warmed standby context pool  |      | - Metal snapshot + POSIX shm ring  |
++------------------------------------+      +------------------------------------+
+```
+
+### Crate & Package Responsibilities
+
+| Component | Language | Responsibility |
+| :--- | :--- | :--- |
+| `crates/playright-protocol` | Rust | Wire framing, `RpcRequest`, `RpcResponse`, `RpcEvent`, `ErrorCode`, `ContextCapsule`, `ActionStep`, `LocatorChain`, `AssertionSpec`. Zero I/O dependencies. |
+| `crates/playright-engine` | Rust | Async `BrowserEngine`, `EngineContext`, `EnginePage` traits and canonical engine-independent types (`CookieRecord`, `StorageSnapshot`, `RawFrame`, `DomNodeHandle`, `RawEvent`). |
+| `crates/playright-cdp` | Rust | Custom minimal CDP client communicating over OS pipes (`\0`-delimited JSON), Chromium binary discovery, memory-hardened flags, process supervisor. |
+| `crates/playright-vision` | Rust | Pure-Rust RGBA frame processing (`image`, `webp`, `fontdue`/`ab_glyph`), greedy overlap-avoiding SoM badge drawing, YIQ perceptual diff + anti-aliasing filter. |
+| `crates/playright-daemon` | Rust | `playrightd` runtime: socket server, session resolver, LRU hibernation state machine, HMR-aware smart settle, server-side locator/assertion loop, telemetry ring buffers, recorder. |
+| `crates/playright-cli` | Rust | User/agent entry point (`playright`), daemon auto-launcher (`flock`), human/JSON/capsule output formatters, `playright mcp` stdio server, TS test coordinator launcher. |
+| `packages/test` | TypeScript | `@playright/test` drop-in Playwright API (`test`, `expect`, `Page`, `Locator`, `defineConfig`), lightweight TS worker pool speaking length-prefixed JSON to `playrightd`. |
+| `swift/playright-webkit` | Swift 6 | macOS-only headless `WKWebView` + Metal helper binary speaking MessagePack + POSIX shared memory (`shm_open`) to `playrightd`. |
+
+---
+
+## 3. Local IPC Wire Protocol (`crates/playright-protocol`)
+
+### 3.1 Transport & Handshake
+
+- **Socket path**: `$PLAYRIGHT_RUNTIME_DIR/playrightd.sock` (default `~/.playright/playrightd.sock`), created with `umask 0077` (owner-only `0600` permissions).
+- **Negotiation byte**: Immediately upon opening a connection, the client sends **1 ASCII byte** identifying serialization mode for the lifetime of that TCP/UDS stream:
+  - `0x4D` (`'M'`): **MessagePack** (`rmp-serde` named/compact map encoding; zero base64 overhead for `Vec<u8>` raw screenshots).
+  - `0x4A` (`'J'`): **UTF-8 JSON** (used by `@playright/test` TypeScript workers to avoid native Node/Bun bindings; binary payloads if ever transmitted inline use file paths or base64).
+- **Message Framing**: Every message in both directions uses:
+  ```text
+  +--------------------+------------------------------------------+
+  | length: u32 (LE)   | payload: [u8; length] (MsgPack or JSON)  |
+  +--------------------+------------------------------------------+
+  ```
+  Maximum frame size: **64 MiB** (`MAX_FRAME_BYTES = 67_108_864`). Frames exceeding this trigger `ProtocolError` and immediate stream close.
+
+### 3.2 Canonical Envelopes
+
+```rust
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub protocol_version: u16,
+    pub request_id: u64,
+    pub session_id: String,
+    #[serde(default)]
+    pub client_pid: Option<u32>,
+    #[serde(default)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub protocol_version: u16,
+    pub request_id: u64,
+    pub session_id: String,
+    pub status: ResponseStatus, // Ok | Error
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<ResponsePayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry_delta: Option<TelemetryDelta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcEvent {
+    pub protocol_version: u16,
+    pub session_id: String,
+    pub seq: u64,
+    pub event: EngineStreamEvent, // Console, NetworkError, PageError, Dialog, Download
+}
+```
+
+### 3.3 Machine-Readable `ErrorCode` Enum
+
+Every failure maps to a deterministic `ErrorCode` so both AI agents and `@playright/test` reporters can act programmatically without regex-parsing freeform strings:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidRequest,
+    ProtocolVersionMismatch,
+    SessionNotFound,
+    SessionBusy,
+    EngineUnavailable,
+    EngineDisconnected,
+    NavigationFailed,
+    NavigationTimeout,
+    SettleTimeout,
+    ElementNotFound,
+    ElementNotVisible,
+    ElementDisabled,
+    ElementObscured,
+    ElementNotStable,
+    StaleRef,
+    StrictModeViolation,   // Locator matched > 1 element when 1 required
+    AssertionFailed,
+    VisualDiffFailed,
+    ProfileNotFound,
+    HibernationRestoreFailed,
+    ScriptEvaluationError,
+    BatchStepFailed,
+    UnsupportedByEngine,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_step_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_matches: Option<Vec<ElementRefSummary>>, // Top 3 fuzzy matches for agent self-healing
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,               // Failure state screenshot if captured
+    pub retryable: bool,
+}
+```
+
+---
+
+## 4. Session Identity & Multi-Agent Isolation Model
+
+Multiple agents running concurrently in separate shells, subagent processes, or IDE terminals must never share cookies, DOM state, or `@ref` tables unless explicitly requested.
+
+### 4.1 Deterministic Session Resolution Precedence
+
+When `playright` CLI executes any session-scoped command, `session_id` is resolved in strict priority order:
+
+1. **Explicit flag**: `--session <id>`
+2. **PlayRight environment variable**: `PLAYRIGHT_SESSION=<id>`
+3. **Orchestrator / Agent ID**: `AGENT_SESSION_ID` or `CLAUDE_SESSION_ID` or `CODEX_THREAD_ID` (if set and non-empty)
+4. **TTY + Ancestor Shell Signature**: SHA-256 prefix (`12 hex chars`, e.g. `tty-a4f9c201e83b`) derived from `(tty_device_path, ancestor_shell_pid, ancestor_shell_start_time)` when attached to a PTY/terminal.
+5. **Fallback**: `"default"` (when invoked detached with no TTY and no env/flag).
+
+Session IDs must match `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`.
+
+### 4.2 Strict Isolation Guarantees Per Session
+
+Each logical session maps to a `SessionRecord` owning:
+
+- **Isolated Engine Context**:
+  - Chromium: dedicated incognito `BrowserContext` (`Target.createBrowserContext({ disposeOnDetach: true })`).
+  - WebKit: dedicated `WKWebViewConfiguration` backed by `WKWebsiteDataStore.nonPersistent()`.
+- **Separate State Partitions**: Cookies, `localStorage`, `sessionStorage`, IndexedDB, CacheStorage, ServiceWorkers, HTTP auth cache, geolocation/permissions, and `extraHTTPHeaders` cannot bleed across sessions.
+- **Independent Navigation & Ref Table**: Each session maintains its own active tab(s), `RefMap` (`@1..@N`), action recorder buffer (`ActionLog`), and telemetry delivery cursor (`last_delivered_seq`).
+- **Lease Lock (`SessionLock`)**: Per-session async mutex serializes mutating commands (`click`, `fill`, `open`, `do`) while allowing concurrent read-only telemetry inspection (`status`, `console`, `network`).
+
+---
+
+## 5. Memory Architecture & Hot/Cold Tab Hibernation State Machine
+
+To keep 15+ concurrent agent sessions under **650 MB** while preserving pixel-accurate visual rendering, `playrightd` manages every tab through a 4-state lifecycle governed by an LRU eviction scheduler and macOS kernel memory pressure notifications.
+
+### 5.1 Tab Lifecycle State Machine
+
+```text
+                  claim_prewarmed()
+  [PREWARMED] -------------------------> [HOT]
+  (blank context,                        (live renderer,
+   ~12 MB idle)                           active DOM/GPU)
+                                           |         ^
+               idle > freeze_after_secs    |         | any command
+               (default: 10s)              v         | (Page.setWebLifecycleState: active,
+                                        [FROZEN]     |  ~5ms wakeup)
+                                        (timers/RAF  |
+                                         throttled,  |
+                                         ~0% CPU)    |
+                                           |         |
+               LRU overflow OR             |         |
+               idle > hibernate_after_secs |         |
+               OR macOS MemoryPressure     v         | rehydrate() (~80-150ms)
+                                        [COLD] ------+
+                                        (renderer killed,
+                                         state in ~/.playright/hibernated/<id>.msgpack,
+                                         ~50 KB in RAM)
+```
+
+### 5.2 Exact Transitions & Invariants
+
+| State | Engine Representation | CPU | Typical RAM / Tab | Transition Triggers |
+| :--- | :--- | :--- | :--- | :--- |
+| `PREWARMED` | Empty `BrowserContext` + `about:blank` target | 0% | ~12–18 MB | Created proactively by background pool (`prewarmed_pool_size = 1`). |
+| `HOT` | Active page receiving commands | Active | 80–250 MB | Claimed from `PREWARMED`, navigated, or awakened from `FROZEN`/`COLD`. |
+| `FROZEN` | Live renderer suspended (`Page.setWebLifecycleState("frozen")` in CDP; throttled/suspended in WebKit) | ~0% | 80–250 MB | Session idle `> freeze_after_secs` (default `10s`) and not pinned. |
+| `COLD` | Context disposed; serialized `HibernatedTabState` on disk + cached `last_raw.webp` / `last_som.webp` | 0% | ~50 KB metadata | 1. `(HOT + FROZEN) > max_hot_tabs` triggers LRU eviction of oldest non-pinned `FROZEN` (or `HOT`) tab.<br>2. Session idle `> hibernate_after_secs` (default `60s`).<br>3. macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN` shrinks cap to `max(2, cap/2)`, `CRITICAL` forces cap to `1`). |
+
+### 5.3 Dehydration Snapshot Schema (`HibernatedTabState`)
+
+Before disposing a tab's `BrowserContext`, `playrightd` captures an atomic snapshot stored at `~/.playright/hibernated/<session_id>/<tab_id>.msgpack`:
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HibernatedTabState {
+    pub schema_version: u16,
+    pub session_id: String,
+    pub tab_id: String,
+    pub engine: EngineKind,
+    pub url: String,
+    pub title: String,
+    pub viewport: ViewportConfig,
+    pub device_scale_factor: f64,
+    pub auth_profile: Option<String>,
+    pub cookies: Vec<CookieRecord>,                       // Includes HttpOnly & Secure via Engine API
+    pub origin_storage: Vec<OriginStorageSnapshot>,       // Per-origin localStorage + sessionStorage maps
+    pub scroll_state: ScrollSnapshot,                     // Window (x, y) + scrollable container selectors
+    pub form_drafts: Vec<FormFieldDraft>,                 // Selector + value/checked for dirty inputs
+    pub extra_headers: BTreeMap<String, String>,
+    pub last_raw_screenshot_path: Option<String>,
+    pub last_som_screenshot_path: Option<String>,
+    pub dirty_live_state_warning: bool,                   // True if active WebSocket/WebRTC/unsaved file input existed
+    pub hibernated_at_unix_ms: u64,
+}
+```
+
+### 5.4 Transparent Rehydration Sequence
+
+When an agent sends a command targeting a `COLD` tab:
+1. If command is read-only `snap --cached` or `status`, serve directly from `HibernatedTabState` + `last_som_screenshot_path` in **< 2 ms** without waking the renderer.
+2. Otherwise:
+   - Claim a `PREWARMED` context (triggering async replenishment + LRU eviction of another idle tab if at cap).
+   - Inject `cookies` via engine cookie store API (`Storage.setCookies` / `HTTPCookieStore`).
+   - Register a pre-document bootstrap script (`Page.addScriptToEvaluateOnNewDocument` / `WKUserScript`) that populates `localStorage` & `sessionStorage` immediately when the matching origin loads before app JS reads `window.localStorage`.
+   - Navigate to `state.url`, wait for Smart Settle, restore scroll offsets and dirty `form_drafts` (matched by `[id]`/`[name]`/CSS path), recompute the `RefMap`, and execute the pending command.
+   - Annotate the returned `ContextCapsule` with `rehydrated: true` (and `dirty_live_state_warning` if an in-memory WebSocket/WebRTC stream existed prior to eviction).
+
+### 5.5 Pinning & Test Lease Guards
+
+- **Explicit Pinning (`playright pin` / `playright unpin`)**: Pinned sessions cannot be evicted to `COLD` unless `CRITICAL` kernel memory pressure occurs.
+- **Test Lease Protection (`@playright/test`)**: Active test contexts leased by `playright test` workers are automatically pinned for the duration of the test (`max_test_contexts` bounds total test parallelism alongside agent sessions).
+- **Hibernation Opt-Out**: `PLAYRIGHT_NO_HIBERNATE=1` or `hibernate_after_secs = 0` disables cold eviction for debugging.
+
+---
+
+## 6. Monorepo Structure & User Configuration
+
+### 6.1 Runtime Directory Layout (`~/.playright/`)
+
+```text
+~/.playright/
+├── config.toml                 # User/team defaults (optional)
+├── playrightd.sock             # Unix Domain Socket (0600)
+├── playrightd.pid              # Daemon PID
+├── playrightd.lock             # `flock` startup mutex
+├── playrightd.log              # Rotating structured daemon logs
+├── browsers/                   # Optional managed chrome-headless-shell binaries
+├── profiles/                   # Saved auth profiles (`<name>.json`, 0600)
+├── hibernated/                 # Serialized COLD tab state (`<session>/<tab>.msgpack`)
+└── cache/
+    └── frames/                 # WebP raw & SoM-annotated screenshots (auto-pruned LRU)
+```
+
+### 6.2 Configuration Schema (`~/.playright/config.toml`)
+
+```toml
+[daemon]
+idle_timeout_secs = 1800          # Daemon shuts down after 30 min with zero active/cold sessions
+max_sessions = 64
+frame_cache_max_mb = 256          # Auto-prune oldest cached screenshots above 256 MB
+log_level = "info"
+
+[memory]
+max_hot_tabs = 4                  # Max simultaneous HOT + FROZEN tabs in engine RAM
+prewarmed_contexts = 1            # Spare blank contexts ready for instant `open`
+freeze_after_secs = 10            # Freeze timers/RAF after 10s idle
+hibernate_after_secs = 60         # Evict FROZEN tab to COLD after 60s idle
+respect_macos_memory_pressure = true
+
+[engines.chromium]
+binary_path = "auto"              # "auto" | explicit path to Chrome / chrome-headless-shell
+headless = true
+renderer_process_limit = 6
+js_max_old_space_mb = 256
+gpu_mem_available_mb = 256
+default_viewport = { width = 1280, height = 800, device_scale_factor = 1.0 }
+
+[engines.webkit]                  # Phase 3
+helper_path = "auto"
+default_viewport = { width = 1280, height = 800, device_scale_factor = 2.0 }
+block_media_when_lean = false
+
+[settle]
+quiet_window_ms = 50
+default_timeout_ms = 5000
+ignore_url_patterns = [
+  "*/_next/webpack-hmr*",
+  "*/__nextjs_original-stack-frame*",
+  "*/@vite/client*",
+  "*/__vite_ping*",
+  "*/sockjs-node*",
+  "*://*.posthog.com/*",
+  "*://*.sentry.io/*",
+  "*://www.google-analytics.com/*"
+]
+
+[vision]
+format = "webp"
+webp_quality = 80
+max_som_badges = 120
+badge_font_size = 11
+save_raw_copy = false
+```
