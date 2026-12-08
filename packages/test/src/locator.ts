@@ -5,6 +5,7 @@ import type {
   ByRoleOptions,
   ClickOptions,
   ForceTimeoutOptions,
+  FrameLocator,
   Locator,
   LocatorChainPayload,
   LocatorFilterOptions,
@@ -48,19 +49,22 @@ export class LocatorImpl implements Locator {
   readonly sessionId: string;
   readonly defaultTimeout: number;
   readonly settleMode: string;
+  readonly beforeAction?: () => Promise<void>;
 
   constructor(
     client: DaemonSocketClient,
     sessionId: string,
     steps: LocatorStepPayload[],
     defaultTimeout = 5000,
-    settleMode = 'smart'
+    settleMode = 'smart',
+    beforeAction?: () => Promise<void>
   ) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
     this.defaultTimeout = defaultTimeout;
     this.settleMode = settleMode;
+    this.beforeAction = beforeAction;
   }
 
   private append(step: LocatorStepPayload): LocatorImpl {
@@ -69,7 +73,8 @@ export class LocatorImpl implements Locator {
       this.sessionId,
       [...this.chain.steps, step],
       this.defaultTimeout,
-      this.settleMode
+      this.settleMode,
+      this.beforeAction
     );
   }
 
@@ -164,21 +169,20 @@ export class LocatorImpl implements Locator {
         options.hasNotText !== undefined
           ? toStringMatcher(options.hasNotText, false)
           : undefined,
-      has: options.has instanceof LocatorImpl ? options.has.chain : undefined,
-      has_not:
-        options.hasNot instanceof LocatorImpl ? options.hasNot.chain : undefined,
+      has: isLocatorLike(options.has) ? options.has.chain : undefined,
+      has_not: isLocatorLike(options.hasNot) ? options.hasNot.chain : undefined,
     });
   }
 
   and(other: Locator): Locator {
-    if (!(other instanceof LocatorImpl)) {
+    if (!isLocatorLike(other)) {
       throw new Error('and() requires a PlayRight Locator');
     }
     return this.append({ kind: 'and', other: other.chain });
   }
 
   or(other: Locator): Locator {
-    if (!(other instanceof LocatorImpl)) {
+    if (!isLocatorLike(other)) {
       throw new Error('or() requires a PlayRight Locator');
     }
     return this.append({ kind: 'or', other: other.chain });
@@ -197,6 +201,9 @@ export class LocatorImpl implements Locator {
   }
 
   private async runAction(action: unknown, timeout?: number): Promise<unknown> {
+    if (this.beforeAction) {
+      await this.beforeAction();
+    }
     const resp = await this.client.send(this.sessionId, 'locator_action', {
       locator: this.chain,
       action,
@@ -398,6 +405,24 @@ export class LocatorImpl implements Locator {
     return buf;
   }
 
+  async dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void> {
+    if (!isLocatorLike(target)) {
+      throw new Error('dragTo() requires a PlayRight Locator');
+    }
+    await this.runAction(
+      {
+        action: 'drag_to',
+        target: target.chain,
+        force: !!options?.force,
+      },
+      options?.timeout
+    );
+  }
+
+  contentFrame(): FrameLocator {
+    return new FrameLocatorImpl(this);
+  }
+
   describe(): string {
     return this.chain.steps
       .map((s) => {
@@ -430,9 +455,82 @@ export class LocatorImpl implements Locator {
             return 'or(...)';
           case 'nth':
             return s.index === 0 ? 'first()' : s.index === -1 ? 'last()' : `nth(${s.index})`;
+          case 'enter_frame':
+            return 'contentFrame()';
         }
       })
       .join('.');
+  }
+}
+
+export class FrameLocatorImpl implements FrameLocator {
+  private readonly frameOwner: LocatorImpl;
+
+  constructor(frameOwner: LocatorImpl) {
+    this.frameOwner = frameOwner;
+  }
+
+  private entered(): LocatorImpl {
+    return new LocatorImpl(
+      this.frameOwner.client,
+      this.frameOwner.sessionId,
+      [...this.frameOwner.chain.steps, { kind: 'enter_frame' }],
+      this.frameOwner.defaultTimeout,
+      this.frameOwner.settleMode,
+      this.frameOwner.beforeAction
+    );
+  }
+
+  locator(selector: string, options?: LocatorFilterOptions): Locator {
+    return this.entered().locator(selector, options);
+  }
+
+  frameLocator(selector: string): FrameLocator {
+    return new FrameLocatorImpl(this.entered().locator(selector) as LocatorImpl);
+  }
+
+  getByRole(role: AriaRole, options?: ByRoleOptions): Locator {
+    return this.entered().getByRole(role, options);
+  }
+
+  getByText(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    return this.entered().getByText(text, options);
+  }
+
+  getByLabel(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    return this.entered().getByLabel(text, options);
+  }
+
+  getByPlaceholder(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    return this.entered().getByPlaceholder(text, options);
+  }
+
+  getByAltText(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    return this.entered().getByAltText(text, options);
+  }
+
+  getByTitle(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    return this.entered().getByTitle(text, options);
+  }
+
+  getByTestId(testId: string | RegExp): Locator {
+    return this.entered().getByTestId(testId);
+  }
+
+  owner(): Locator {
+    return this.frameOwner;
+  }
+
+  first(): FrameLocator {
+    return new FrameLocatorImpl(this.frameOwner.first() as LocatorImpl);
+  }
+
+  last(): FrameLocator {
+    return new FrameLocatorImpl(this.frameOwner.last() as LocatorImpl);
+  }
+
+  nth(index: number): FrameLocator {
+    return new FrameLocatorImpl(this.frameOwner.nth(index) as LocatorImpl);
   }
 }
 

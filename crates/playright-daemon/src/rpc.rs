@@ -4,12 +4,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use playright_engine::{ActionPointResult, CaptureOptions, EngineError, HibernatedTabState};
+use playright_engine::{
+    ActionPointResult, CaptureOptions, CookieRecord, EngineError, HibernatedTabState,
+};
 use playright_protocol::framing::{read_frame, read_handshake, write_frame};
 use playright_protocol::{
-    Command, ContextCapsule, ElementRefSummary, ErrorCode, LocatorActionKind, MouseButton,
-    ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection, TabLifecycleState,
-    TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
+    Command, ContextCapsule, CookieInputSpec, ElementRefSummary, ErrorCode, LocatorActionKind,
+    MouseButton, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
+    TabLifecycleState, TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
 };
 use playright_vision::{diff_webp_images, prepare_screenshot_webp_frame, CropRect};
 use tokio::net::UnixStream;
@@ -73,8 +75,22 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         }
 
         let is_shutdown = matches!(req.command, Command::Shutdown);
-        let is_lease = matches!(req.command, Command::LeaseTestContext(_));
-        let is_release = matches!(req.command, Command::ReleaseTestContext { .. });
+        let is_lease = matches!(
+            req.command,
+            Command::LeaseTestContext(_) | Command::ContextNewPage | Command::WaitForPopup { .. }
+        );
+        let closed_target = match &req.command {
+            Command::ReleaseTestContext { .. } => Some(session_id.clone()),
+            Command::CloseSession {
+                target_session: Some(t),
+                all: false,
+            } => Some(t.clone()),
+            Command::CloseSession {
+                target_session: None,
+                all: false,
+            } => Some(session_id.clone()),
+            _ => None,
+        };
         let (result, telemetry_delta) = dispatch_command(&state, req, started).await;
 
         if is_lease {
@@ -84,8 +100,8 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             {
                 leased_test_sessions.insert(leased_sid.clone());
             }
-        } else if is_release {
-            leased_test_sessions.remove(&session_id);
+        } else if let Some(ref released_sid) = closed_target {
+            leased_test_sessions.remove(released_sid);
         }
 
         let resp = match result {
@@ -1316,6 +1332,7 @@ async fn dispatch_command(
                         | LocatorActionKind::ScrollIntoView
                         | LocatorActionKind::Focus
                         | LocatorActionKind::SetInputFiles { .. }
+                        | LocatorActionKind::DragTo { force: true, .. }
                 );
                 let ap = live
                     .page
@@ -1450,6 +1467,202 @@ async fn dispatch_command(
                             .set_input_files(bnid, None, paths)
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::DragTo { target, force } => {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  const src = window.__pr_loc_target;
+                                  if (!src) return false;
+                                  const el = src.closest ? (src.closest('[draggable="true"]') || src) : src;
+                                  el.setAttribute('data-__pr-drag-src', '1');
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await;
+
+                        let ap_dst = live
+                            .page
+                            .resolve_strict_locator_for_action(&target, force, timeout)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        let (tx, ty) = match ap_dst {
+                            ActionPointResult::Ready { x, y, .. } => (x, y),
+                            ActionPointResult::NotFound => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementNotFound,
+                                    "drag target matched 0 elements",
+                                    true,
+                                ));
+                            }
+                            ActionPointResult::NotVisible => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementNotVisible,
+                                    "drag target is not visible",
+                                    true,
+                                ));
+                            }
+                            ActionPointResult::Disabled => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementDisabled,
+                                    "drag target is disabled",
+                                    false,
+                                ));
+                            }
+                            ActionPointResult::NotStable => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementNotStable,
+                                    "drag target is not stable",
+                                    true,
+                                ));
+                            }
+                            ActionPointResult::Obscured { blocker } => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementObscured,
+                                    format!("drag target obscured by {blocker}"),
+                                    false,
+                                ));
+                            }
+                        };
+
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  const dst = window.__pr_loc_target;
+                                  if (!dst) return false;
+                                  dst.setAttribute('data-__pr-drag-dst', '1');
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await;
+
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  const findMarked = (doc, attr) => {
+                                    const hit = doc.querySelector('[' + attr + '="1"]');
+                                    if (hit) return hit;
+                                    for (const f of doc.querySelectorAll('iframe, frame')) {
+                                      try {
+                                        if (f.contentDocument) {
+                                          const inner = findMarked(f.contentDocument, attr);
+                                          if (inner) return inner;
+                                        }
+                                      } catch (_) {}
+                                    }
+                                    return null;
+                                  };
+                                  window.__pr_saw_native_drop = false;
+                                  const dst = findMarked(document, 'data-__pr-drag-dst');
+                                  const doc = (dst && dst.ownerDocument) || document;
+                                  const onDrop = () => { window.__pr_saw_native_drop = true; };
+                                  doc.addEventListener('drop', onDrop, { capture: true, once: true });
+                                  window.__pr_cleanup_drag_probe = () => doc.removeEventListener('drop', onDrop, { capture: true });
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await;
+
+                        live.page
+                            .mouse_drag(x, y, tx, ty, 10)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  const findMarked = (doc, attr) => {
+                                    const hit = doc.querySelector('[' + attr + '="1"]');
+                                    if (hit) return hit;
+                                    for (const f of doc.querySelectorAll('iframe, frame')) {
+                                      try {
+                                        if (f.contentDocument) {
+                                          const inner = findMarked(f.contentDocument, attr);
+                                          if (inner) return inner;
+                                        }
+                                      } catch (_) {}
+                                    }
+                                    return null;
+                                  };
+                                  const dragSrc = findMarked(document, 'data-__pr-drag-src');
+                                  const dst = findMarked(document, 'data-__pr-drag-dst');
+                                  try {
+                                    try { window.__pr_cleanup_drag_probe?.(); } catch (_) {}
+                                    if (window.__pr_saw_native_drop || !dragSrc || !dst) return 'native';
+                                    const isDraggable = dragSrc.getAttribute && dragSrc.getAttribute('draggable') === 'true';
+                                    if (!isDraggable) return 'no-draggable';
+                                    const srcWin = dragSrc.ownerDocument?.defaultView || window;
+                                    const dstWin = dst.ownerDocument?.defaultView || window;
+                                    let dt = null;
+                                    try { dt = new dstWin.DataTransfer(); } catch (_) {
+                                      try { dt = new DataTransfer(); } catch (_) {}
+                                    }
+                                    if (dt) {
+                                      const store = new Map();
+                                      const origSet = typeof dt.setData === 'function' ? dt.setData.bind(dt) : null;
+                                      const origGet = typeof dt.getData === 'function' ? dt.getData.bind(dt) : null;
+                                      const origClear = typeof dt.clearData === 'function' ? dt.clearData.bind(dt) : null;
+                                      const norm = (f) => (f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : String(f || ''));
+                                      try {
+                                        Object.defineProperty(dt, 'setData', {
+                                          configurable: true,
+                                          value: (fmt, val) => {
+                                            const k = norm(fmt);
+                                            store.set(k, String(val));
+                                            try { origSet?.(k, String(val)); } catch (_) {}
+                                          }
+                                        });
+                                        Object.defineProperty(dt, 'getData', {
+                                          configurable: true,
+                                          value: (fmt) => {
+                                            const k = norm(fmt);
+                                            const nativeVal = (() => { try { return origGet?.(k) || ''; } catch (_) { return ''; } })();
+                                            return nativeVal || store.get(k) || '';
+                                          }
+                                        });
+                                        Object.defineProperty(dt, 'clearData', {
+                                          configurable: true,
+                                          value: (fmt) => {
+                                            if (fmt === undefined) store.clear();
+                                            else store.delete(norm(fmt));
+                                            try { origClear?.(fmt); } catch (_) {}
+                                          }
+                                        });
+                                      } catch (_) {}
+                                    }
+                                    const fire = (el, win, type) => {
+                                      const Ev = win.DragEvent || win.Event;
+                                      let ev;
+                                      try {
+                                        ev = new Ev(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+                                      } catch (_) {
+                                        ev = new win.Event(type, { bubbles: true, cancelable: true });
+                                        try { Object.defineProperty(ev, 'dataTransfer', { value: dt }); } catch (_) {}
+                                      }
+                                      return el.dispatchEvent(ev);
+                                    };
+                                    fire(dragSrc, srcWin, 'dragstart');
+                                    fire(dst, dstWin, 'dragenter');
+                                    fire(dst, dstWin, 'dragover');
+                                    fire(dst, dstWin, 'drop');
+                                    fire(dragSrc, srcWin, 'dragend');
+                                    return 'synthetic';
+                                  } finally {
+                                    try { dragSrc?.removeAttribute('data-__pr-drag-src'); } catch (_) {}
+                                    try { dst?.removeAttribute('data-__pr-drag-dst'); } catch (_) {}
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                        should_settle = true;
                     }
                 }
 
@@ -1885,6 +2098,226 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::SetDialogInterception { enabled } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = if let Some(page) = page_opt {
+                page.set_dialog_interception(enabled)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: format!("dialog interception set to {enabled}"),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                async {
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .set_dialog_interception(enabled)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: format!("dialog interception set to {enabled}"),
+                        })
+                        .map_err(CodedAppError::from_engine)
+                }
+                .await
+            };
+            (res, None)
+        }
+        Command::PollDialog { timeout_ms } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .poll_dialog(timeout_ms)
+                    .await
+                    .map(ResponsePayload::DialogIntercepted)
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::DialogIntercepted(None)),
+            };
+            (res, None)
+        }
+        Command::ResolveDialog {
+            dialog_id,
+            accept,
+            prompt_text,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .resolve_dialog(&dialog_id, accept, prompt_text.as_deref())
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "dialog resolved".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::Ack {
+                    message: "session already closed".to_string(),
+                }),
+            };
+            (res, None)
+        }
+        Command::ContextNewPage => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let res = async {
+                let (engine, vp, prof, ctx) = {
+                    let mut entry = arc.lock().await;
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    let live = entry.live.as_ref().unwrap();
+                    (
+                        entry.engine_kind,
+                        entry.viewport.clone(),
+                        entry.auth_profile.clone(),
+                        Arc::clone(&live.context),
+                    )
+                };
+                let child_ctx = ctx
+                    .new_page_context()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let child_sid = state
+                    .install_child_context(engine, vp, prof, child_ctx)
+                    .await?;
+                Ok(ResponsePayload::LeaseCreated {
+                    session_id: child_sid,
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::WaitForPopup { timeout_ms } => {
+            let ctx_opt = { state.route_contexts.read().await.get(&session_id).cloned() };
+            let meta_opt = {
+                state
+                    .fast_sessions
+                    .read()
+                    .await
+                    .get(&session_id)
+                    .and_then(|f| f.meta.read().ok().map(|m| (m.engine, m.auth_profile.clone())))
+            };
+            let res = match ctx_opt {
+                Some(ctx) => {
+                    let (engine, prof) = meta_opt.unwrap_or((playright_protocol::EngineKind::Chromium, None));
+                    match ctx.claim_popup_context(timeout_ms).await {
+                        Ok(Some(child_ctx)) => {
+                            let child_sid = state
+                                .install_child_context(
+                                    engine,
+                                    playright_protocol::ViewportConfig::default(),
+                                    prof,
+                                    child_ctx,
+                                )
+                                .await;
+                            child_sid.map(|sid| ResponsePayload::LeaseCreated { session_id: sid })
+                        }
+                        Ok(None) => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
+                        Err(e) => Err(CodedAppError::from_engine(e)),
+                    }
+                }
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "parent session is not hot for waitForEvent('popup')",
+                    false,
+                )),
+            };
+            (res, None)
+        }
+        Command::ContextGetCookies { urls } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let raw = live
+                    .context
+                    .get_cookies()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let out: Vec<serde_json::Value> = raw
+                    .into_iter()
+                    .filter(|c| cookie_matches_urls(c, &urls))
+                    .map(cookie_to_pw_json)
+                    .collect();
+                Ok(ResponsePayload::QueryResult(serde_json::Value::Array(out)))
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextAddCookies { cookies } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let records = parse_cookie_inputs(cookies).map_err(|e| *e)?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_cookies(records)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "cookies added".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextClearCookies => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .clear_cookies()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "cookies cleared".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextStorageState => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let cookies = live
+                    .context
+                    .get_cookies()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let (origins_raw, _, _, _) = live
+                    .page
+                    .capture_page_state()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                let pw_cookies: Vec<serde_json::Value> =
+                    cookies.into_iter().map(cookie_to_pw_json).collect();
+                let pw_origins: Vec<serde_json::Value> = origins_raw
+                    .into_iter()
+                    .map(|o| {
+                        let ls: Vec<serde_json::Value> = o
+                            .local_storage
+                            .into_iter()
+                            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                            .collect();
+                        serde_json::json!({
+                            "origin": o.origin,
+                            "localStorage": ls,
+                        })
+                    })
+                    .collect();
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "cookies": pw_cookies,
+                    "origins": pw_origins,
+                })))
+            }
+            .await;
+            (res, None)
+        }
         Command::ExportTest {
             output_path,
             test_name,
@@ -2150,3 +2583,113 @@ fn build_cached_capsule(
 
 #[allow(dead_code)]
 fn _unused_engine_err_marker(_: EngineError) {}
+
+fn split_url_scheme_host_path(raw: &str) -> Option<(String, String, String)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host_no_port = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| format!("{h}]"))
+            .unwrap_or_else(|| authority.to_string())
+    } else {
+        authority
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
+            .to_string()
+    };
+    let clean_path = path_raw.split(['?', '#']).next().unwrap_or("/");
+    let clean_path = if clean_path.is_empty() { "/" } else { clean_path };
+    Some((
+        scheme.to_ascii_lowercase(),
+        host_no_port.to_ascii_lowercase(),
+        clean_path.to_string(),
+    ))
+}
+
+fn cookie_matches_urls(c: &CookieRecord, urls: &[String]) -> bool {
+    if urls.is_empty() {
+        return true;
+    }
+    let ck_domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
+    let ck_path = if c.path.is_empty() { "/" } else { c.path.as_str() };
+    urls.iter().any(|u| {
+        let Some((scheme, host, req_path)) = split_url_scheme_host_path(u) else {
+            return false;
+        };
+        if c.secure && scheme != "https" {
+            return false;
+        }
+        let domain_ok = host == ck_domain
+            || (c.domain.starts_with('.') && host.ends_with(&format!(".{ck_domain}")));
+        let path_ok = req_path.starts_with(ck_path);
+        domain_ok && path_ok
+    })
+}
+
+fn cookie_to_pw_json(c: CookieRecord) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "name": c.name,
+        "value": c.value,
+        "domain": c.domain,
+        "path": c.path,
+        "expires": c.expires.unwrap_or(-1.0),
+        "httpOnly": c.http_only,
+        "secure": c.secure,
+    });
+    if let Some(ss) = c.same_site {
+        obj["sameSite"] = serde_json::Value::String(ss);
+    }
+    obj
+}
+
+fn parse_cookie_inputs(
+    inputs: Vec<CookieInputSpec>,
+) -> Result<Vec<CookieRecord>, Box<CodedAppError>> {
+    let mut out = Vec::with_capacity(inputs.len());
+    for spec in inputs {
+        let (domain, path, default_secure) = match (&spec.domain, &spec.url) {
+            (Some(d), _) if !d.is_empty() => (
+                d.clone(),
+                spec.path.clone().unwrap_or_else(|| "/".to_string()),
+                false,
+            ),
+            (_, Some(u)) => {
+                let Some((scheme, host, _)) = split_url_scheme_host_path(u) else {
+                    return Err(Box::new(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!("invalid cookie url '{u}'"),
+                        false,
+                    )));
+                };
+                (
+                    host,
+                    spec.path.clone().unwrap_or_else(|| "/".to_string()),
+                    scheme == "https",
+                )
+            }
+            _ => {
+                return Err(Box::new(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    format!("cookie '{}' requires either 'domain' or 'url'", spec.name),
+                    false,
+                )));
+            }
+        };
+        out.push(CookieRecord {
+            name: spec.name,
+            value: spec.value,
+            domain,
+            path,
+            expires: spec.expires.filter(|e| *e >= 0.0),
+            http_only: spec.http_only.unwrap_or(false),
+            secure: spec.secure.unwrap_or(default_secure),
+            same_site: spec.same_site,
+        });
+    }
+    Ok(out)
+}

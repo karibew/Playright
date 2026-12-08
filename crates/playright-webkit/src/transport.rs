@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use playright_engine::{EngineError, EngineRawEvent};
-use playright_protocol::{ErrorCode, InterceptedRequestPayload, TelemetryEventKind};
+use playright_protocol::{
+    ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload, TelemetryEventKind,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -18,6 +20,8 @@ use tracing::warn;
 pub struct PageRouteSink {
     pub intercept_queue: VecDeque<InterceptedRequestPayload>,
     pub intercept_notify: Arc<Notify>,
+    pub dialog_queue: VecDeque<InterceptedDialogPayload>,
+    pub dialog_notify: Arc<Notify>,
 }
 
 impl PageRouteSink {
@@ -25,6 +29,8 @@ impl PageRouteSink {
         Self {
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
+            dialog_queue: VecDeque::new(),
+            dialog_notify: Arc::new(Notify::new()),
         }
     }
 }
@@ -357,6 +363,13 @@ async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Va
                 let mut guard = sink.routes.lock().await;
                 guard.intercept_queue.push_back(item);
                 guard.intercept_notify.notify_one();
+            }
+        }
+        "dialog_opened" => {
+            if let Ok(item) = serde_json::from_value::<InterceptedDialogPayload>(payload.clone()) {
+                let mut guard = sink.routes.lock().await;
+                guard.dialog_queue.push_back(item);
+                guard.dialog_notify.notify_one();
             }
         }
         _ => {}

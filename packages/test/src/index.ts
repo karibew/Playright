@@ -3,6 +3,7 @@ import type { PlayRightConfig, PlayRightUseOptions } from './types.ts';
 export { expect } from './expect.ts';
 export { test } from './runner.ts';
 export type {
+  AddCookieInput,
   APIRequestContext,
   APIResponse,
   AriaRole,
@@ -10,6 +11,10 @@ export type {
   BuiltinFixtures,
   ByRoleOptions,
   ClickOptions,
+  Cookie,
+  Dialog,
+  DialogType,
+  FrameLocator,
   Locator,
   Page,
   PlayRightConfig,
@@ -21,6 +26,8 @@ export type {
   Request,
   Response,
   Route,
+  StorageState,
+  StorageStateOrigin,
   TestInfo,
   VisualDiffOptions,
 } from './types.ts';

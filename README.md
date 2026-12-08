@@ -165,7 +165,7 @@ Instead of paying 5 consecutive LLM inference turns for a single form:
 ```bash
 playright do \
   'open http://localhost:3000/login' \
-  'fill @1 "antoine@karibew.dev"' \
+  'fill @1 "dev@playright.dev"' \
   'fill @2 "supersecret"' \
   'click @3' \
   'wait --url "**/dashboard"' \
@@ -184,8 +184,8 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 
 `@playright/test` ([`packages/test`](packages/test)) ships a full drop-in TypeScript testing framework backed by `playrightd` over Unix domain sockets—with **Bun** primary execution and zero-config **Node 26** native TypeScript fallback:
 
-- **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`) evaluate inside the page without Node polling storms.
-- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 4 reporters (`terminal`, `agent`, `json`, `junit`).
+- **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
+- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 4 reporters (`terminal`, `agent`, `json`, `junit`).
 
 ### Agent Failure Capsules (`--reporter=agent`)
 Under AI agent environments, failures automatically emit everything needed to diagnose and patch the bug in **one turn**:
@@ -268,16 +268,18 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 
 ## Quickstart & Complete CLI Reference
 
-### 1. Install or Build from Source
+### 1. Install, Verify & Configure Zero-Friction Setup
 
 ```bash
-# Quick install (macOS & Linux release binaries + @playright/test SDK + agent skill)
-curl -fsSL https://raw.githubusercontent.com/karibew/PlayRight/main/install.sh | sh
-
+# Homebrew (using Formula/playright.rb) or local installer / source build
+brew install --formula ./Formula/playright.rb
 # Or build & install directly from source (adds playright, playright-webkit, ~/.playright/sdk/test, and SKILL.md)
-git clone https://github.com/karibew/PlayRight.git
-cd PlayRight
 make install
+
+# Zero-friction browser runtime setup, environment diagnostics & MCP client registration
+playright install chromium   # downloads chrome-headless-shell (Chrome for Testing) with SHA-256 check
+playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), SDK & JS runtime
+playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
 ```
 
 Initialize a fresh project or migrate an existing Playwright suite in one command:
@@ -321,7 +323,9 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `export-test` | `<out.spec.ts> [--session <id>] [--name <title>] [--assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@playright/test` |
 | `diff-engines` | `[--session <id>] [--threshold <f>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
-| `mcp` | `[--stdio]` | Start embedded stdio MCP server from the same `playright` binary |
+| `install` | `[chromium\|chrome-headless-shell\|all] [--force]` | Download & verify managed Chrome for Testing / headless shell into `~/.playright/browsers` |
+| `doctor` | `[--json]` | Run 7 environment health checks (socket dir `0700`, `<=100B` path, browsers, WebKit, SDK, Auth Vault) |
+| `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
 
 ### 3. Automatic Multi-Agent Session Isolation
 
@@ -335,7 +339,7 @@ Every terminal, IDE agent, or subagent receives strict cookie/storage/`@ref` iso
 
 ## Built-in MCP Server (`12` Tools) & Agent Skill
 
-Point any MCP host (Claude Desktop, Cursor, Windsurf, Zed, etc.) directly at the `playright` binary—no separate Node wrapper package required:
+Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playright` binary automatically with `playright mcp install` (or `--config-path <file>` / `--print`)—no separate Node wrapper package required:
 
 ```json
 {
@@ -362,6 +366,7 @@ For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`ski
 ```text
 PlayRight/
 ├── Cargo.toml                          # Rust workspace manifest
+├── Formula/                            # Homebrew multi-arch formula (playright.rb)
 ├── ARCHITECTURE.md                     # Wire protocol, isolation & Hot/Frozen/Cold contracts
 ├── crates/
 │   ├── playright-protocol/             # MsgPack/JSON framing, commands, session ID validation
@@ -370,7 +375,7 @@ PlayRight/
 │   ├── playright-vision/               # Set-of-Mark compositor, WebP encoding, YIQ perceptual diff
 │   ├── playright-daemon/               # playrightd: LRU pool, smart settle, recorder, auth vault
 │   └── playright-cli/                  # Static binary (CLI, Mission Control, init/migrate, MCP, runner)
-│       └── tests/                      # phase1, phase2, phase3, phase4 & hardening_acceptance suites
+│       └── tests/                      # phase1..phase5 & hardening_acceptance suites
 ├── swift/
 │   └── playright-webkit/               # Swift 6 macOS WKWebView + Metal + POSIX SHM IPC helper
 ├── packages/
@@ -393,6 +398,7 @@ PlayRight/
 | **Phase 3 — Native WebKit** | `BrowserEngine` trait, `241 KB` Swift 6 helper, `12 ms` Metal + POSIX SHM capture, `isTrusted` `NSEvent`, `--engine both`, `diff-engines` | [phase-3-webkit-native-dual-engine.md](docs/specs/phase-3-webkit-native-dual-engine.md) |
 | **Hardening Pass** | `umask 077` / `0600` locks, Shadow DOM & scoped `and`/`or`, `O_EXCL` SHM wraparound, UDS lease reaping, crash recovery | [hardening_acceptance.rs](crates/playright-cli/tests/hardening_acceptance.rs) |
 | **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/phase4_acceptance.rs) |
+| **Phase 5 — Zero-Friction & Enterprise Parity** | `install`, `doctor`, `mcp install`, `Formula/playright.rb`, nested `frameLocator`, interactive `dialog`, `popup`/multi-page, `storageState`, `dragTo` on Chromium & WebKit | [phase5_acceptance.rs](crates/playright-cli/tests/phase5_acceptance.rs) |
 
 ---
 

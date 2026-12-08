@@ -117,7 +117,8 @@ export type LocatorStepPayload =
     }
   | { kind: 'and'; other: LocatorChainPayload }
   | { kind: 'or'; other: LocatorChainPayload }
-  | { kind: 'nth'; index: number };
+  | { kind: 'nth'; index: number }
+  | { kind: 'enter_frame' };
 
 export interface LocatorChainPayload {
   steps: LocatorStepPayload[];
@@ -283,6 +284,67 @@ export interface Locator {
     options?: TimeoutOption
   ): Promise<{ x: number; y: number; width: number; height: number } | null>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
+  contentFrame(): FrameLocator;
+}
+
+export interface FrameLocator {
+  locator(selector: string, options?: LocatorFilterOptions): Locator;
+  frameLocator(selector: string): FrameLocator;
+  getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
+  getByText(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByLabel(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByPlaceholder(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByAltText(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByTitle(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByTestId(testId: string | RegExp): Locator;
+  owner(): Locator;
+  first(): FrameLocator;
+  last(): FrameLocator;
+  nth(index: number): FrameLocator;
+}
+
+export type DialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+
+export interface Dialog {
+  type(): DialogType;
+  message(): string;
+  defaultValue(): string;
+  accept(promptText?: string): Promise<void>;
+  dismiss(): Promise<void>;
+}
+
+export interface Cookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: 'Strict' | 'Lax' | 'None';
+}
+
+export interface AddCookieInput {
+  name: string;
+  value: string;
+  url?: string;
+  domain?: string;
+  path?: string;
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+}
+
+export interface StorageStateOrigin {
+  origin: string;
+  localStorage: Array<{ name: string; value: string }>;
+}
+
+export interface StorageState {
+  cookies: Cookie[];
+  origins: StorageStateOrigin[];
 }
 
 export interface RouteFulfillOptions {
@@ -365,7 +427,24 @@ export interface Page {
   ): Promise<void>;
   unroute(url: string | RegExp): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
+  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: string, listener: (...args: unknown[]) => void): void;
+  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: string, listener: (...args: unknown[]) => void): void;
+  waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
+  waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
+  close(): Promise<void>;
+  isClosed(): boolean;
+  context(): BrowserContext;
+
+  frameLocator(selector: string): FrameLocator;
+  dragAndDrop(source: string, target: string, options?: ForceTimeoutOptions): Promise<void>;
 
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
@@ -383,6 +462,11 @@ export interface Page {
 export interface BrowserContext {
   newPage(): Promise<Page>;
   pages(): Page[];
+  waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page>;
+  cookies(urls?: string | string[]): Promise<Cookie[]>;
+  addCookies(cookies: AddCookieInput[]): Promise<void>;
+  clearCookies(): Promise<void>;
+  storageState(options?: { path?: string }): Promise<StorageState>;
   close(): Promise<void>;
 }
 
@@ -417,6 +501,7 @@ export interface TestInfo {
   line: number;
   retry: number;
   projectName: string;
+  project: { name: string };
   outputDir: string;
   snapshotPath(...segments: string[]): string;
 }

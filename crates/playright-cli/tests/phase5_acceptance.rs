@@ -1,0 +1,620 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use playright_cdp::launcher::discover_chrome_binary_for_mode;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct Phase5Env {
+    runtime_dir: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl Phase5Env {
+    fn new(name: &str) -> Self {
+        let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("pr5-{name}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let runtime_dir = base.join("r");
+        let project_dir = base.join("p");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(project_dir.join("tests")).unwrap();
+        Self {
+            runtime_dir,
+            project_dir,
+        }
+    }
+
+    fn bin() -> &'static str {
+        env!("CARGO_BIN_EXE_playright")
+    }
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+    }
+
+    fn link_sdk(&self) {
+        let nm = self.project_dir.join("node_modules").join("@playright");
+        std::fs::create_dir_all(&nm).unwrap();
+        let sdk_src = Self::workspace_root().join("packages").join("test");
+        let link_dst = nm.join("test");
+        if !link_dst.exists() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&sdk_src, &link_dst).unwrap();
+        }
+    }
+
+    fn run_in_dir(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = StdCommand::new(Self::bin());
+        cmd.args(args)
+            .current_dir(dir)
+            .env("PLAYRIGHT_RUNTIME_DIR", &self.runtime_dir)
+            .env("PLAYRIGHT_MAX_HOT_TABS", "4")
+            .env_remove("PLAYRIGHT_SESSION")
+            .env_remove("AGENT_SESSION_ID")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("failed to execute playright")
+    }
+
+    fn run_ok_in(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+        let out = self.run_in_dir(dir, args, extra_env);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            out.status.success(),
+            "playright {:?} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            args
+        );
+        stdout
+    }
+}
+
+impl Drop for Phase5Env {
+    fn drop(&mut self) {
+        let _ = self.run_in_dir(&self.project_dir, &["daemon", "stop"], &[]);
+        if let Some(parent) = self.runtime_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+struct ServerHandle {
+    tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn cft_platform_key() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "mac-arm64",
+        ("macos", "x86_64") => "mac-x64",
+        _ => "linux64",
+    }
+}
+
+async fn handle_mock_cft_conn(
+    mut sock: TcpStream,
+    manifest_json: Vec<u8>,
+    zip_bytes: Vec<u8>,
+) {
+    let mut buf = [0u8; 4096];
+    let n = match sock.read(&mut buf).await {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let path = req
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/");
+
+    let (status, ctype, body) = match path {
+        "/manifest.json" => ("200 OK", "application/json", manifest_json),
+        "/chrome-headless-shell.zip" => ("200 OK", "application/zip", zip_bytes),
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.write_all(&body).await;
+    let _ = sock.flush().await;
+    let _ = sock.shutdown().await;
+}
+
+async fn start_mock_cft_server(zip_bytes: Vec<u8>) -> (String, ServerHandle) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let zip_sha: String = Sha256::digest(&zip_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let manifest = serde_json::to_vec(&json!({
+        "channels": {
+            "Stable": {
+                "version": "139.0.7258.0",
+                "downloads": {
+                    "chrome-headless-shell": [
+                        {
+                            "platform": cft_platform_key(),
+                            "url": format!("http://127.0.0.1:{port}/chrome-headless-shell.zip"),
+                            "sha256": zip_sha,
+                        }
+                    ]
+                }
+            }
+        }
+    }))
+    .unwrap();
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((sock, _)) = accepted {
+                        let m = manifest.clone();
+                        let z = zip_bytes.clone();
+                        tokio::spawn(async move {
+                            handle_mock_cft_conn(sock, m, z).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), ServerHandle { tx: Some(tx) })
+}
+
+async fn handle_parity_conn(mut sock: TcpStream) {
+    let mut buf = [0u8; 8192];
+    let n = match sock.read(&mut buf).await {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let line = req.lines().next().unwrap_or("");
+    let raw_target = line.split_whitespace().nth(1).unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
+
+    let (status, ctype, body) = match path {
+        "/app" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html>
+<html>
+<head><title>Parity Host</title></head>
+<body>
+  <h1 id="host-title">Option C Host</h1>
+  <iframe id="outer" src="/frame-outer" width="420" height="240"></iframe>
+
+  <div>
+    <button id="btn-confirm" onclick="document.getElementById('dlg-result').textContent = 'confirm:' + String(confirm('Proceed?'))">Confirm</button>
+    <button id="btn-prompt" onclick="document.getElementById('dlg-result').textContent = 'prompt:' + String(prompt('Enter token:', 'default-val'))">Prompt</button>
+    <button id="btn-dismiss" onclick="document.getElementById('dlg-result').textContent = 'confirm:' + String(confirm('Cancel me?'))">Dismiss</button>
+    <div id="dlg-result">none</div>
+  </div>
+
+  <div>
+    <a id="open-popup" href="/popup-child" target="_blank" rel="noopener">Open Popup</a>
+  </div>
+
+  <div style="display:flex;gap:24px;margin-top:16px;">
+    <div id="drag-src" draggable="true" style="width:90px;height:40px;background:#2563eb;color:#fff;">Drag Me</div>
+    <div id="drop-dst" style="width:140px;height:60px;border:2px dashed #10b981;">Drop Zone 1</div>
+    <div id="drag-src-2" draggable="true" style="width:90px;height:40px;background:#7c3aed;color:#fff;">Drag Two</div>
+    <div id="drop-dst-2" style="width:140px;height:60px;border:2px dashed #f59e0b;">Drop Zone 2</div>
+  </div>
+  <div id="drop-result">not-dropped</div>
+
+  <script>
+    const src1 = document.getElementById('drag-src');
+    const dst1 = document.getElementById('drop-dst');
+    src1.addEventListener('dragstart', (e) => {
+      if (e.dataTransfer) e.dataTransfer.setData('text/plain', 'card-77');
+    });
+    dst1.addEventListener('dragover', (e) => e.preventDefault());
+    dst1.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const val = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+      document.getElementById('drop-result').textContent = 'dropped:' + val;
+    });
+
+    const src2 = document.getElementById('drag-src-2');
+    const dst2 = document.getElementById('drop-dst-2');
+    src2.addEventListener('dragstart', (e) => {
+      if (e.dataTransfer) e.dataTransfer.setData('text/plain', 'card-88');
+    });
+    dst2.addEventListener('dragover', (e) => e.preventDefault());
+    dst2.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const val = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+      document.getElementById('drop-result').textContent = 'dropped:' + val;
+    });
+  </script>
+</body>
+</html>"#.to_string(),
+        ),
+        "/frame-outer" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html>
+<html>
+<body>
+  <input id="outer-in" placeholder="Outer Value" />
+  <button id="outer-btn" onclick="document.getElementById('outer-out').textContent = 'outer:' + document.getElementById('outer-in').value">Outer Save</button>
+  <span id="outer-out">idle</span>
+  <iframe id="inner" src="/frame-inner" width="360" height="140"></iframe>
+</body>
+</html>"#.to_string(),
+        ),
+        "/frame-inner" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html>
+<html>
+<body>
+  <input id="inner-in" placeholder="Inner Name" />
+  <button id="inner-btn" onclick="document.getElementById('inner-out').textContent = 'submitted:' + document.getElementById('inner-in').value">Inner Submit</button>
+  <div id="inner-out">idle</div>
+</body>
+</html>"#.to_string(),
+        ),
+        "/popup-child" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html>
+<html>
+<head><title>Child Popup</title></head>
+<body>
+  <h2 id="popup-heading">Child Popup Window</h2>
+  <div id="popup-cookie"></div>
+  <script>
+    document.getElementById('popup-cookie').textContent = document.cookie || 'none';
+  </script>
+</body>
+</html>"#.to_string(),
+        ),
+        "/secondary-tab" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            r#"<!doctype html>
+<html>
+<head><title>Secondary Tab</title></head>
+<body>
+  <h2 id="tab-heading">Secondary Tab</h2>
+  <div id="tab-cookie"></div>
+  <script>
+    document.getElementById('tab-cookie').textContent = document.cookie || 'none';
+  </script>
+</body>
+</html>"#.to_string(),
+        ),
+        _ => ("404 Not Found", "text/plain", "not found".to_string()),
+    };
+
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.flush().await;
+    let _ = sock.shutdown().await;
+}
+
+async fn start_parity_server() -> (String, ServerHandle) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((sock, _)) = accepted {
+                        tokio::spawn(async move {
+                            handle_parity_conn(sock).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), ServerHandle { tx: Some(tx) })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p5_1_doctor_mcp_install_and_managed_browser_installer() {
+    let env = Phase5Env::new("setup");
+    let workspace = Phase5Env::workspace_root();
+
+    // 1. Run `playright doctor --json` from workspace root (where SDK & WebKit binary are visible)
+    let doc_raw = env.run_ok_in(&workspace, &["--json", "doctor"], &[]);
+    let doc_json: Value = serde_json::from_str(&doc_raw).unwrap();
+    assert_eq!(doc_json["healthy"], true, "doctor must be healthy: {doc_raw}");
+    let checks = doc_json["checks"].as_array().unwrap();
+    for required_name in ["runtime_dir", "chromium", "webkit", "sdk", "js_runtime"] {
+        let entry = checks
+            .iter()
+            .find(|c| c["name"] == required_name)
+            .unwrap_or_else(|| panic!("missing doctor check '{required_name}': {doc_raw}"));
+        assert_eq!(entry["ok"], true, "check {required_name} failed: {entry}");
+    }
+
+    // 2. Test `playright mcp install --config-path` preserves pre-existing sibling MCP entries
+    let mcp_cfg = env.project_dir.join("mcp.json");
+    std::fs::write(
+        &mcp_cfg,
+        r#"{
+  "mcpServers": {
+    "existing-tool": {
+      "command": "node",
+      "args": ["server.js"]
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    let mcp_raw = env.run_ok_in(
+        &env.project_dir,
+        &[
+            "--json",
+            "mcp",
+            "install",
+            "--config-path",
+            mcp_cfg.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let mcp_rep: Value = serde_json::from_str(&mcp_raw).unwrap();
+    assert_eq!(mcp_rep["args"], json!(["mcp", "--stdio"]));
+    let saved_mcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+    assert_eq!(
+        saved_mcp["mcpServers"]["existing-tool"]["command"], "node",
+        "existing MCP servers must be preserved: {saved_mcp}"
+    );
+    assert_eq!(
+        saved_mcp["mcpServers"]["playright"]["args"],
+        json!(["mcp", "--stdio"]),
+        "playright MCP entry must be written: {saved_mcp}"
+    );
+
+    // 3. Build a real ZIP archive containing an executable dummy chrome-headless-shell
+    let zip_stage = env.project_dir.join("zip-stage");
+    let inner_dir = zip_stage.join(format!("chrome-headless-shell-{}", cft_platform_key()));
+    std::fs::create_dir_all(&inner_dir).unwrap();
+    let dummy_bin = inner_dir.join("chrome-headless-shell");
+    std::fs::write(&dummy_bin, "#!/bin/sh\necho managed-chrome-ok\n").unwrap();
+    std::fs::set_permissions(&dummy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let zip_file = env.project_dir.join("cft-dummy.zip");
+    let py_status = StdCommand::new("python3")
+        .args([
+            "-c",
+            r#"import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(src):
+        for f in files:
+            full = os.path.join(root, f)
+            zf.write(full, os.path.relpath(full, src))
+"#,
+            zip_stage.to_str().unwrap(),
+            zip_file.to_str().unwrap(),
+        ])
+        .status()
+        .expect("python3 zipfile builder failed");
+    assert!(py_status.success());
+    let zip_bytes = std::fs::read(&zip_file).unwrap();
+
+    // 4. Serve CfT manifest + ZIP over localhost and run `playright install chrome-headless-shell`
+    let (cft_url, _srv) = start_mock_cft_server(zip_bytes).await;
+    let manifest_url = format!("{cft_url}/manifest.json");
+    let inst_raw = env.run_ok_in(
+        &env.project_dir,
+        &["--json", "install", "chrome-headless-shell"],
+        &[("PLAYRIGHT_CFT_MANIFEST_URL", &manifest_url)],
+    );
+    let inst_json: Value = serde_json::from_str(&inst_raw).unwrap();
+    assert_eq!(inst_json["browser"], "chrome-headless-shell");
+    assert_eq!(inst_json["version"], "139.0.7258.0");
+    assert_eq!(inst_json["alreadyInstalled"], false);
+    let installed_bin = PathBuf::from(inst_json["binaryPath"].as_str().unwrap());
+    assert!(installed_bin.is_file(), "binary missing: {installed_bin:?}");
+
+    // Verify PlayRight CDP launcher discovers the freshly installed managed binary
+    let discovered = discover_chrome_binary_for_mode(&env.runtime_dir, "auto", true).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&discovered).unwrap(),
+        std::fs::canonicalize(&installed_bin).unwrap()
+    );
+
+    println!("[PASS P5-1] playright doctor (healthy) + mcp install (preserving siblings) + install (SHA-256 ZIP -> launcher discovery)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p5_2_enterprise_parity_dual_engine_framelocator_dialogs_popups_cookies_dragto() {
+    let (base_url, _srv) = start_parity_server().await;
+    let env = Phase5Env::new("parity");
+    env.link_sdk();
+
+    let state_dir = env.project_dir.join("state-out");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let projects = if cfg!(target_os = "macos") {
+        "[ { name: 'chromium', use: { engine: 'chromium' } }, { name: 'webkit', use: { engine: 'webkit' } } ]"
+    } else {
+        "[ { name: 'chromium', use: { engine: 'chromium' } } ]"
+    };
+
+    std::fs::write(
+        env.project_dir.join("playright.config.ts"),
+        format!(
+            r#"import {{ defineConfig }} from '@playright/test';
+
+export default defineConfig({{
+  testDir: './tests',
+  timeout: 25000,
+  workers: 1,
+  use: {{
+    baseURL: '{base_url}',
+    actionTimeout: 7000,
+  }},
+  projects: {projects},
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        env.project_dir.join("tests").join("enterprise-parity.spec.ts"),
+        format!(
+            r#"import fs from 'node:fs/promises';
+import path from 'node:path';
+import {{ test, expect }} from '@playright/test';
+
+test('nested frameLocator & contentFrame across engines', async ({{ page }}) => {{
+  await page.goto('/app');
+  const outer = page.locator('#outer').contentFrame();
+  await outer.locator('#outer-in').fill('outer-ok');
+  await expect(outer.locator('#outer-in')).toHaveValue('outer-ok');
+  await outer.getByRole('button', {{ name: 'Outer Save' }}).click();
+  await expect(outer.locator('#outer-out')).toHaveText('outer:outer-ok');
+
+  const inner = page.frameLocator('#outer').frameLocator('#inner');
+  await inner.getByPlaceholder('Inner Name').fill('deep-ok');
+  await inner.getByRole('button', {{ name: 'Inner Submit' }}).click();
+  await expect(inner.locator('#inner-out')).toHaveText('submitted:deep-ok');
+}});
+
+test('interactive dialog handlers (accept, prompt text, dismiss)', async ({{ page }}) => {{
+  await page.goto('/app');
+
+  page.once('dialog', async (d) => {{
+    expect(d.type()).toBe('confirm');
+    expect(d.message()).toBe('Proceed?');
+    await d.accept();
+  }});
+  await page.locator('#btn-confirm').click();
+  await expect(page.locator('#dlg-result')).toHaveText('confirm:true');
+
+  const promptWait = page.waitForEvent('dialog');
+  const promptClick = page.locator('#btn-prompt').click();
+  const promptDlg = await promptWait;
+  expect(promptDlg.type()).toBe('prompt');
+  expect(promptDlg.defaultValue()).toBe('default-val');
+  await promptDlg.accept('playright-42');
+  await promptClick;
+  await expect(page.locator('#dlg-result')).toHaveText('prompt:playright-42');
+
+  const dismissWait = page.waitForEvent('dialog');
+  const dismissClick = page.locator('#btn-dismiss').click();
+  const dismissDlg = await dismissWait;
+  await dismissDlg.dismiss();
+  await dismissClick;
+  await expect(page.locator('#dlg-result')).toHaveText('confirm:false');
+}});
+
+test('cookies, storageState, popups & multi-page context', async ({{ page, context }}, testInfo) => {{
+  await context.addCookies([{{
+    name: 'session_tok',
+    value: 'xyz99',
+    url: '{base_url}',
+  }}]);
+  await page.goto('/app');
+  await page.evaluate(() => localStorage.setItem('theme', 'dark-neon'));
+
+  const got = await context.cookies('{base_url}/check');
+  expect(got.some((c) => c.name === 'session_tok' && c.value === 'xyz99')).toBe(true);
+
+  const stateFile = path.join({state_dir_json}, `state-${{testInfo.project.name}}.json`);
+  const state = await context.storageState({{ path: stateFile }});
+  expect(state.cookies.some((c) => c.name === 'session_tok')).toBe(true);
+  expect(
+    state.origins.some((o) =>
+      o.localStorage.some((item) => item.name === 'theme' && item.value === 'dark-neon')
+    )
+  ).toBe(true);
+  const diskState = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+  expect(diskState.cookies.length).toBeGreaterThan(0);
+
+  const [popup] = await Promise.all([
+    page.waitForEvent('popup'),
+    page.locator('#open-popup').click(),
+  ]);
+  await popup.waitForURL('**/popup-child');
+  await expect(popup.locator('#popup-heading')).toHaveText('Child Popup Window');
+  expect(popup.url()).toContain('/popup-child');
+  await expect(popup.locator('#popup-cookie')).toContainText('session_tok=xyz99');
+
+  const tab2 = await context.newPage();
+  expect(context.pages().length).toBeGreaterThanOrEqual(3);
+  await tab2.goto('/secondary-tab');
+  await expect(tab2.locator('#tab-heading')).toHaveText('Secondary Tab');
+  await expect(tab2.locator('#tab-cookie')).toContainText('session_tok=xyz99');
+
+  await popup.close();
+  expect(popup.isClosed()).toBe(true);
+  await tab2.close();
+
+  await context.clearCookies();
+  const afterClear = await context.cookies();
+  expect(afterClear.length).toBe(0);
+}});
+
+test('locator.dragTo and page.dragAndDrop transfer HTML5 drag payload', async ({{ page }}) => {{
+  await page.goto('/app');
+  await page.locator('#drag-src').dragTo(page.locator('#drop-dst'));
+  await expect(page.locator('#drop-result')).toHaveText('dropped:card-77');
+
+  await page.dragAndDrop('#drag-src-2', '#drop-dst-2');
+  await expect(page.locator('#drop-result')).toHaveText('dropped:card-88');
+}});
+"#,
+            base_url = base_url,
+            state_dir_json = serde_json::to_string(state_dir.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let test_raw = env.run_ok_in(
+        &env.project_dir,
+        &["test", "tests/enterprise-parity.spec.ts", "--json"],
+        &[],
+    );
+    let test_json: Value = serde_json::from_str(&test_raw).unwrap();
+    let expected_total = if cfg!(target_os = "macos") { 8 } else { 4 };
+    assert_eq!(
+        test_json["stats"]["passed"], expected_total,
+        "all Option C parity specs must pass:\n{test_raw}"
+    );
+    assert_eq!(
+        test_json["stats"]["failed"], 0,
+        "unexpected Option C parity failures:\n{test_raw}"
+    );
+
+    println!(
+        "[PASS P5-2] Option C dual-engine enterprise parity ({expected_total}/{expected_total} passed)"
+    );
+}

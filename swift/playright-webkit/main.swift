@@ -128,6 +128,12 @@ struct PendingRouteReply {
     let replyHandler: @MainActor (Any?, String?) -> Void
 }
 
+enum PendingDialogHandler {
+    case alert(() -> Void)
+    case confirm((Bool) -> Void)
+    case prompt(String?, (String?) -> Void)
+}
+
 @MainActor
 final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     let contextId: String
@@ -148,12 +154,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
     var frozen: Bool = false
+    var popupQueue: [(String, String)] = []
+    var interceptDialogs: Bool = false
 
     private weak var server: WebKitServer?
     private var navCompletion: ((Result<(String, String), Error>) -> Void)?
     private var navTimeoutWorkItem: DispatchWorkItem?
     private var routeCounter: UInt64 = 1
     private var pendingRoutes: [String: PendingRouteReply] = [:]
+    private var dialogCounter: UInt64 = 1
+    private var pendingDialogs: [String: PendingDialogHandler] = [:]
     private var eventCounter: Int = 1
 
     init(
@@ -163,7 +173,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         height: Int,
         deviceScaleFactor: Double,
         extraHeaders: [String: String],
-        server: WebKitServer
+        server: WebKitServer,
+        sharedDataStore: WKWebsiteDataStore? = nil,
+        injectedConfiguration: WKWebViewConfiguration? = nil,
+        parentController: WKUserContentController? = nil
     ) {
         self.contextId = contextId
         self.pageId = pageId
@@ -173,14 +186,27 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         self.extraHeaders = extraHeaders
         self.server = server
 
-        self.dataStore = WKWebsiteDataStore.nonPersistent()
-        self.controller = WKUserContentController()
-        self.config = WKWebViewConfiguration()
-        self.config.websiteDataStore = self.dataStore
-        self.config.userContentController = self.controller
-        self.config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        if #available(macOS 12.3, *) {
-            self.config.preferences.isElementFullscreenEnabled = false
+        if let injected = injectedConfiguration {
+            self.config = injected
+            self.dataStore = sharedDataStore ?? injected.websiteDataStore
+            if let pCtrl = parentController, injected.userContentController === pCtrl {
+                let freshCtrl = WKUserContentController()
+                injected.userContentController = freshCtrl
+                self.controller = freshCtrl
+            } else {
+                self.controller = injected.userContentController
+            }
+            self.config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        } else {
+            self.dataStore = sharedDataStore ?? WKWebsiteDataStore.nonPersistent()
+            self.controller = WKUserContentController()
+            self.config = WKWebViewConfiguration()
+            self.config.websiteDataStore = self.dataStore
+            self.config.userContentController = self.controller
+            self.config.preferences.javaScriptCanOpenWindowsAutomatically = true
+            if #available(macOS 12.3, *) {
+                self.config.preferences.isElementFullscreenEnabled = false
+            }
         }
 
         let headedEnv = ProcessInfo.processInfo.environment["PLAYRIGHT_HEADED"] ?? ""
@@ -237,6 +263,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             pending.replyHandler(["resolution": "abort", "error_reason": "page closed"], nil)
         }
         pendingRoutes.removeAll()
+        clearPendingDialogs()
         controller.removeAllUserScripts()
         controller.removeScriptMessageHandler(forName: "prTelemetry", contentWorld: .page)
         controller.removeScriptMessageHandler(forName: "prRoute", contentWorld: .page)
@@ -282,7 +309,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.evaluateJavaScript("window.__pr_set_routes && window.__pr_set_routes(\(patJson));", in: nil, in: .page, completionHandler: nil)
     }
 
-    private func rebuildUserScripts() {
+    func rebuildUserScripts() {
         controller.removeAllUserScripts()
 
         // 1. Isolated PlayRight world MutationObserver for Smart Settle
@@ -705,11 +732,6 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.targetFrame == nil {
-            webView.load(navigationAction.request)
-            decisionHandler(.cancel)
-            return
-        }
         decisionHandler(.allow)
     }
 
@@ -732,8 +754,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     // MARK: - WKUIDelegate
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil {
-            webView.load(navigationAction.request)
+        if let child = server?.createPopupHost(parent: self, configuration: configuration) {
+            return child.webView
         }
         return nil
     }
@@ -748,21 +770,83 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
             "kind": ["type": "dialog", "dialog_type": "alert", "message": message]
         ])
-        completionHandler()
+        if interceptDialogs {
+            let did = "wk-dlg-\(dialogCounter)"
+            dialogCounter += 1
+            pendingDialogs[did] = .alert(completionHandler)
+            server?.emitEvent(event: "dialog_opened", pageId: pageId, payload: [
+                "dialog_id": did,
+                "dialog_type": "alert",
+                "message": message,
+                "default_value": NSNull()
+            ])
+        } else {
+            completionHandler()
+        }
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (Bool) -> Void) {
         server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
             "kind": ["type": "dialog", "dialog_type": "confirm", "message": message]
         ])
-        completionHandler(false)
+        if interceptDialogs {
+            let did = "wk-dlg-\(dialogCounter)"
+            dialogCounter += 1
+            pendingDialogs[did] = .confirm(completionHandler)
+            server?.emitEvent(event: "dialog_opened", pageId: pageId, payload: [
+                "dialog_id": did,
+                "dialog_type": "confirm",
+                "message": message,
+                "default_value": NSNull()
+            ])
+        } else {
+            completionHandler(false)
+        }
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor (String?) -> Void) {
         server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
             "kind": ["type": "dialog", "dialog_type": "prompt", "message": prompt]
         ])
-        completionHandler(nil)
+        if interceptDialogs {
+            let did = "wk-dlg-\(dialogCounter)"
+            dialogCounter += 1
+            pendingDialogs[did] = .prompt(defaultText, completionHandler)
+            server?.emitEvent(event: "dialog_opened", pageId: pageId, payload: [
+                "dialog_id": did,
+                "dialog_type": "prompt",
+                "message": prompt,
+                "default_value": defaultText ?? NSNull()
+            ])
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func clearPendingDialogs() {
+        let items = pendingDialogs
+        pendingDialogs.removeAll()
+        for (_, pending) in items {
+            switch pending {
+            case .alert(let cb): cb()
+            case .confirm(let cb): cb(false)
+            case .prompt(_, let cb): cb(nil)
+            }
+        }
+    }
+
+    func resolveDialog(dialogId: String, accept: Bool, promptText: String?) {
+        guard let pending = pendingDialogs.removeValue(forKey: dialogId) else { return }
+        switch pending {
+        case .alert(let cb): cb()
+        case .confirm(let cb): cb(accept)
+        case .prompt(let defVal, let cb):
+            if accept {
+                cb(promptText ?? defVal ?? "")
+            } else {
+                cb(nil)
+            }
+        }
     }
 
     // MARK: - WKScriptMessageHandler (Telemetry + Route Interception)
@@ -989,6 +1073,64 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                 default: webView.mouseUp(with: up)
                 }
             }
+        }
+    }
+
+    func mouseDrag(sx: Double, sy: Double, tx: Double, ty: Double, steps: Int) {
+        let startPt = webView.convert(NSPoint(x: sx, y: sy), to: nil)
+        let endPt = webView.convert(NSPoint(x: tx, y: ty), to: nil)
+        let ts = ProcessInfo.processInfo.systemUptime
+        window.makeFirstResponder(webView)
+        mouseMove(x: sx, y: sy)
+
+        eventCounter += 1
+        if let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: startPt,
+            modifierFlags: [],
+            timestamp: ts + 0.005,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: eventCounter,
+            clickCount: 1,
+            pressure: 1.0
+        ) {
+            webView.mouseDown(with: down)
+        }
+
+        let count = max(2, steps)
+        for i in 1...count {
+            let frac = Double(i) / Double(count)
+            let ix = sx + (tx - sx) * frac
+            let iy = sy + (ty - sy) * frac
+            let ipt = webView.convert(NSPoint(x: ix, y: iy), to: nil)
+            if let dragged = NSEvent.mouseEvent(
+                with: .leftMouseDragged,
+                location: ipt,
+                modifierFlags: [],
+                timestamp: ts + 0.005 + Double(i) * 0.006,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: eventCounter,
+                clickCount: 1,
+                pressure: 1.0
+            ) {
+                webView.mouseDragged(with: dragged)
+            }
+        }
+
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: endPt,
+            modifierFlags: [],
+            timestamp: ts + 0.005 + Double(count + 1) * 0.006,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: eventCounter,
+            clickCount: 1,
+            pressure: 0.0
+        ) {
+            webView.mouseUp(with: up)
         }
     }
 
@@ -1417,6 +1559,33 @@ final class WebKitServer {
         }
     }
 
+    func createPopupHost(parent: WebKitPageHost, configuration: WKWebViewConfiguration) -> WebKitPageHost {
+        let idNum = nextId
+        nextId += 1
+        let ctxId = "wk-ctx-\(idNum)"
+        let pageId = "wk-page-\(idNum)"
+        let host = WebKitPageHost(
+            contextId: ctxId,
+            pageId: pageId,
+            width: parent.viewportWidth,
+            height: parent.viewportHeight,
+            deviceScaleFactor: parent.deviceScaleFactor,
+            extraHeaders: parent.extraHeaders,
+            server: self,
+            sharedDataStore: parent.dataStore,
+            injectedConfiguration: configuration,
+            parentController: parent.controller
+        )
+        if !parent.userInitScripts.isEmpty {
+            host.userInitScripts = parent.userInitScripts
+            host.rebuildUserScripts()
+        }
+        contexts[ctxId] = host
+        pages[pageId] = host
+        parent.popupQueue.append((ctxId, pageId))
+        return host
+    }
+
     func handleFrame(_ data: Data, client clientFd: ClientConnection) {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let op = obj["op"] as? String else {
@@ -1554,6 +1723,59 @@ final class WebKitServer {
                 self.sendOk(id: reqId, result: ["cookies": serialized], to: clientFd)
             }
 
+        case "clear_cookies":
+            guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
+                sendErr(id: reqId, message: "context not found", to: clientFd)
+                return
+            }
+            let store = host.dataStore.httpCookieStore
+            store.getAllCookies { list in
+                let group = DispatchGroup()
+                for c in list {
+                    group.enter()
+                    store.delete(c) { group.leave() }
+                }
+                group.notify(queue: .main) {
+                    self.sendOk(id: reqId, result: ["cleared": list.count], to: clientFd)
+                }
+            }
+
+        case "create_child_page":
+            guard let ctxId = params["context_id"] as? String, let parent = contexts[ctxId] else {
+                sendErr(id: reqId, message: "context not found", to: clientFd)
+                return
+            }
+            let idNum = nextId
+            nextId += 1
+            let childCtxId = "wk-ctx-\(idNum)"
+            let childPageId = "wk-page-\(idNum)"
+            let childHost = WebKitPageHost(
+                contextId: childCtxId,
+                pageId: childPageId,
+                width: parent.viewportWidth,
+                height: parent.viewportHeight,
+                deviceScaleFactor: parent.deviceScaleFactor,
+                extraHeaders: parent.extraHeaders,
+                server: self,
+                sharedDataStore: parent.dataStore
+            )
+            if !parent.userInitScripts.isEmpty {
+                childHost.userInitScripts = parent.userInitScripts
+                childHost.rebuildUserScripts()
+            }
+            contexts[childCtxId] = childHost
+            pages[childPageId] = childHost
+            sendOk(id: reqId, result: ["context_id": childCtxId, "page_id": childPageId], to: clientFd)
+
+        case "claim_popup":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            if !page.popupQueue.isEmpty {
+                let (cId, pId) = page.popupQueue.removeFirst()
+                sendOk(id: reqId, result: ["found": true, "context_id": cId, "page_id": pId], to: clientFd)
+            } else {
+                sendOk(id: reqId, result: ["found": false], to: clientFd)
+            }
+
         case "add_init_script":
             guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId],
                   let script = params["script"] as? String else {
@@ -1683,6 +1905,35 @@ final class WebKitServer {
             let count = (params["click_count"] as? NSNumber)?.intValue ?? 1
             page.mouseClick(x: x, y: y, button: btn, clickCount: count)
             page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "mouse_drag":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let sx = (params["sx"] as? NSNumber)?.doubleValue ?? 0
+            let sy = (params["sy"] as? NSNumber)?.doubleValue ?? 0
+            let tx = (params["tx"] as? NSNumber)?.doubleValue ?? 0
+            let ty = (params["ty"] as? NSNumber)?.doubleValue ?? 0
+            let steps = (params["steps"] as? NSNumber)?.intValue ?? 10
+            page.mouseDrag(sx: sx, sy: sy, tx: tx, ty: ty, steps: steps)
+            page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "set_dialog_interception":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let enabled = (params["enabled"] as? Bool) ?? false
+            page.interceptDialogs = enabled
+            if !enabled {
+                page.clearPendingDialogs()
+            }
+            sendOk(id: reqId, result: ["ok": true], to: clientFd)
+
+        case "resolve_dialog":
+            guard let page = pageFor(params), let did = params["dialog_id"] as? String else {
+                sendErr(id: reqId, message: "invalid resolve_dialog args", to: clientFd)
+                return
+            }
+            let accept = (params["accept"] as? Bool) ?? false
+            let promptText = params["prompt_text"] as? String
+            page.resolveDialog(dialogId: did, accept: accept, promptText: promptText)
+            sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
         case "insert_text":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }

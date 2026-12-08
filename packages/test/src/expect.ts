@@ -142,7 +142,9 @@ export interface ValueAssertions {
   toBeUndefined(): void;
   toBeDefined(): void;
   toBeGreaterThan(n: number): void;
+  toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
+  toBeLessThanOrEqual(n: number): void;
   toHaveLength(len: number): void;
   toThrow(expected?: string | RegExp): void;
 }
@@ -160,7 +162,9 @@ export interface PollValueAssertions {
   toBeUndefined(): Promise<void>;
   toBeDefined(): Promise<void>;
   toBeGreaterThan(n: number): Promise<void>;
+  toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
+  toBeLessThanOrEqual(n: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
 }
 
@@ -512,8 +516,14 @@ function makeValueAssertions(
     toBeGreaterThan(n) {
       check(Number(actual) > n, `Expected ${actual} > ${n}`);
     },
+    toBeGreaterThanOrEqual(n) {
+      check(Number(actual) >= n, `Expected ${actual} >= ${n}`);
+    },
     toBeLessThan(n) {
       check(Number(actual) < n, `Expected ${actual} < ${n}`);
+    },
+    toBeLessThanOrEqual(n) {
+      check(Number(actual) <= n, `Expected ${actual} <= ${n}`);
     },
     toHaveLength(len) {
       const actualLen = (actual as { length?: number })?.length;
@@ -610,7 +620,9 @@ function makePollAssertions<T>(
     toBeUndefined: () => pollRun((v) => v.toBeUndefined()),
     toBeDefined: () => pollRun((v) => v.toBeDefined()),
     toBeGreaterThan: (n) => pollRun((v) => v.toBeGreaterThan(n)),
+    toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
+    toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
   };
 }

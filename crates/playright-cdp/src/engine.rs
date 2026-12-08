@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -14,9 +14,9 @@ use playright_engine::{
     LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
-    TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
+    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -51,6 +51,10 @@ struct PageTelemetryState {
     events_tx: broadcast::Sender<EngineRawEvent>,
     intercept_queue: VecDeque<InterceptedRequestPayload>,
     intercept_notify: Arc<Notify>,
+    intercept_dialogs: bool,
+    next_dialog_id: u64,
+    dialog_queue: VecDeque<InterceptedDialogPayload>,
+    dialog_notify: Arc<Notify>,
 }
 
 impl PageTelemetryState {
@@ -62,6 +66,10 @@ impl PageTelemetryState {
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
+            intercept_dialogs: false,
+            next_dialog_id: 1,
+            dialog_queue: VecDeque::new(),
+            dialog_notify: Arc::new(Notify::new()),
         }
     }
 }
@@ -215,6 +223,8 @@ impl BrowserEngine for ChromiumEngine {
             }
         }
 
+        let mut known = HashSet::new();
+        known.insert(slot.target_id.clone());
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
             browser_context_id: slot.browser_context_id,
@@ -224,6 +234,10 @@ impl BrowserEngine for ChromiumEngine {
             events_tx: slot.events_tx,
             page_dispatchers: self.page_dispatchers.clone(),
             viewport: Arc::new(Mutex::new(opts.viewport.clone())),
+            owns_browser_context: true,
+            init_scripts: Arc::new(Mutex::new(Vec::new())),
+            extra_headers: Arc::new(Mutex::new(opts.extra_headers.clone())),
+            known_targets: Arc::new(Mutex::new(known)),
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
@@ -324,6 +338,10 @@ pub struct ChromiumContext {
     events_tx: broadcast::Sender<EngineRawEvent>,
     page_dispatchers: TelemetryMap,
     viewport: Arc<Mutex<ViewportConfig>>,
+    owns_browser_context: bool,
+    init_scripts: Arc<Mutex<Vec<String>>>,
+    extra_headers: Arc<Mutex<BTreeMap<String, String>>>,
+    known_targets: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ChromiumContext {
@@ -341,6 +359,85 @@ impl ChromiumContext {
             )
             .await?;
         Ok(())
+    }
+
+    async fn attach_existing_target(&self, target_id: String) -> Result<Box<dyn EngineContext>, EngineError> {
+        let attach_res = self
+            .conn
+            .call(
+                None,
+                "Target.attachToTarget",
+                Some(json!({
+                    "targetId": target_id,
+                    "flatten": true,
+                })),
+            )
+            .await?;
+        let cdp_session_id = attach_res["sessionId"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing child sessionId".into()))?
+            .to_string();
+
+        let telemetry_state = PageTelemetryState::new();
+        let events_tx = telemetry_state.events_tx.clone();
+        let telemetry = Arc::new(Mutex::new(telemetry_state));
+        self.page_dispatchers
+            .write()
+            .await
+            .insert(cdp_session_id.clone(), telemetry.clone());
+
+        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
+            self.conn.call(Some(&cdp_session_id), domain, None).await?;
+        }
+        self.conn
+            .call(
+                Some(&cdp_session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": INIT_BOOTSTRAP_JS })),
+            )
+            .await?;
+
+        let scripts = self.init_scripts.lock().await.clone();
+        for sc in scripts {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": sc })),
+                )
+                .await;
+        }
+
+        let headers = self.extra_headers.lock().await.clone();
+        if !headers.is_empty() {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Network.setExtraHTTPHeaders",
+                    Some(json!({ "headers": headers })),
+                )
+                .await;
+        }
+
+        let vp = self.viewport.lock().await.clone();
+        let child = ChromiumContext {
+            conn: self.conn.clone(),
+            browser_context_id: self.browser_context_id.clone(),
+            target_id,
+            cdp_session_id,
+            telemetry,
+            events_tx,
+            page_dispatchers: self.page_dispatchers.clone(),
+            viewport: Arc::new(Mutex::new(vp.clone())),
+            owns_browser_context: false,
+            init_scripts: Arc::clone(&self.init_scripts),
+            extra_headers: Arc::clone(&self.extra_headers),
+            known_targets: Arc::clone(&self.known_targets),
+        };
+        let _ = child.apply_viewport(&vp).await;
+        Ok(Box::new(child))
     }
 }
 
@@ -430,6 +527,7 @@ impl EngineContext for ChromiumContext {
     }
 
     async fn add_init_script(&self, script: &str) -> Result<(), EngineError> {
+        self.init_scripts.lock().await.push(script.to_string());
         self.conn
             .call(
                 Some(&self.cdp_session_id),
@@ -441,6 +539,7 @@ impl EngineContext for ChromiumContext {
     }
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        *self.extra_headers.lock().await = headers.clone();
         self.conn
             .call(
                 Some(&self.cdp_session_id),
@@ -449,6 +548,98 @@ impl EngineContext for ChromiumContext {
             )
             .await?;
         Ok(())
+    }
+
+    async fn clear_cookies(&self) -> Result<(), EngineError> {
+        self.conn
+            .call(Some(&self.cdp_session_id), "Network.clearBrowserCookies", None)
+            .await?;
+        Ok(())
+    }
+
+    async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
+        let target_res = self
+            .conn
+            .call(
+                None,
+                "Target.createTarget",
+                Some(json!({
+                    "url": "about:blank",
+                    "browserContextId": self.browser_context_id,
+                })),
+            )
+            .await?;
+        let target_id = target_res["targetId"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing child targetId".into()))?
+            .to_string();
+        self.known_targets.lock().await.insert(target_id.clone());
+        self.attach_existing_target(target_id).await
+    }
+
+    async fn claim_popup_context(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<Box<dyn EngineContext>>, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let res = self.conn.call(None, "Target.getTargets", None).await?;
+            let found_tid = if let Some(list) = res["targetInfos"].as_array() {
+                let mut known = self.known_targets.lock().await;
+                let mut opener_match: Option<String> = None;
+                let mut ctx_match: Option<String> = None;
+                for info in list {
+                    let ttype = info["type"].as_str().unwrap_or("");
+                    let bctx = info["browserContextId"].as_str().unwrap_or("");
+                    let tid = info["targetId"].as_str().unwrap_or("");
+                    if ttype == "page" && bctx == self.browser_context_id && !tid.is_empty() && !known.contains(tid) {
+                        if info["openerId"].as_str() == Some(&self.target_id) {
+                            opener_match = Some(tid.to_string());
+                            break;
+                        }
+                        if ctx_match.is_none() {
+                            ctx_match = Some(tid.to_string());
+                        }
+                    }
+                }
+                let chosen = opener_match.or(ctx_match);
+                if let Some(ref tid) = chosen {
+                    known.insert(tid.clone());
+                }
+                chosen
+            } else {
+                None
+            };
+
+            if let Some(tid) = found_tid {
+                let child = self.attach_existing_target(tid).await?;
+                if let Ok(page) = child.primary_page().await {
+                    let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+                    loop {
+                        let u = page.current_url().await.unwrap_or_default();
+                        let rs = page
+                            .eval_json("document.readyState", false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_str().map(ToString::to_string))
+                            .unwrap_or_default();
+                        if !u.is_empty() && u != "about:blank" && rs == "complete" {
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= nav_deadline {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                return Ok(Some(child));
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
@@ -464,14 +655,16 @@ impl EngineContext for ChromiumContext {
                 Some(json!({ "targetId": self.target_id })),
             )
             .await;
-        let _ = self
-            .conn
-            .call(
-                None,
-                "Target.disposeBrowserContext",
-                Some(json!({ "browserContextId": self.browser_context_id })),
-            )
-            .await;
+        if self.owns_browser_context {
+            let _ = self
+                .conn
+                .call(
+                    None,
+                    "Target.disposeBrowserContext",
+                    Some(json!({ "browserContextId": self.browser_context_id })),
+                )
+                .await;
+        }
         Ok(())
     }
 }
@@ -604,8 +797,12 @@ impl ChromiumPage {
             }
         }
 
-        // Tier 2 & 3: role+name -> fallback_css -> text query
-        let expr = build_resolve_selector_js(fallback_css, role_name, text_query);
+        // Tier 2 & 3: role+name -> fallback_css -> text query (or resolved iframe locator handle)
+        let expr = if fallback_css.is_none() && role_name.is_none() && text_query.is_none() {
+            "window.__pr_loc_target || null".to_string()
+        } else {
+            build_resolve_selector_js(fallback_css, role_name, text_query)
+        };
         let eval_res = self
             .conn
             .call(
@@ -1053,16 +1250,17 @@ impl EnginePage for ChromiumPage {
                     Some(json!({
                         "objectId": obj_id,
                         "functionDeclaration": r#"function(expected) {
+                          const win = this.ownerDocument?.defaultView || window;
                           if ('value' in this && this.value !== expected && !this.isContentEditable) {
                             const proto = this.tagName === 'TEXTAREA'
-                              ? HTMLTextAreaElement.prototype
-                              : HTMLInputElement.prototype;
+                              ? win.HTMLTextAreaElement.prototype
+                              : win.HTMLInputElement.prototype;
                             const desc = Object.getOwnPropertyDescriptor(proto, 'value');
                             if (desc && desc.set) desc.set.call(this, expected);
                             else this.value = expected;
-                            this.dispatchEvent(new Event('input', { bubbles: true }));
+                            this.dispatchEvent(new win.Event('input', { bubbles: true }));
                           }
-                          this.dispatchEvent(new Event('change', { bubbles: true }));
+                          this.dispatchEvent(new win.Event('change', { bubbles: true }));
                         }"#,
                         "arguments": [{ "value": value }],
                     })),
@@ -1499,7 +1697,8 @@ impl EnginePage for ChromiumPage {
                     .await
                 {
                     if let Some(obj_id) = ev["result"]["objectId"].as_str() {
-                        self.conn
+                        let described = self
+                            .conn
                             .call(
                                 Some(&self.cdp_session_id),
                                 "DOM.describeNode",
@@ -1507,7 +1706,9 @@ impl EnginePage for ChromiumPage {
                             )
                             .await
                             .ok()
-                            .and_then(|d| d["node"]["backendNodeId"].as_i64())
+                            .and_then(|d| d["node"]["backendNodeId"].as_i64());
+                        self.release_object(obj_id).await;
+                        described
                     } else {
                         None
                     }
@@ -1801,6 +2002,129 @@ impl EnginePage for ChromiumPage {
         }
         Ok(())
     }
+
+    async fn mouse_drag(
+        &self,
+        sx: f64,
+        sy: f64,
+        tx: f64,
+        ty: f64,
+        steps: u8,
+    ) -> Result<(), EngineError> {
+        self.mouse_move(sx, sy).await?;
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mousePressed",
+                    "x": sx,
+                    "y": sy,
+                    "button": "left",
+                    "buttons": 1,
+                    "clickCount": 1,
+                })),
+            )
+            .await?;
+
+        let total = steps.max(2);
+        for i in 1..=total {
+            let frac = f64::from(i) / f64::from(total);
+            let ix = sx + (tx - sx) * frac;
+            let iy = sy + (ty - sy) * frac;
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mouseMoved",
+                        "x": ix,
+                        "y": iy,
+                        "button": "left",
+                        "buttons": 1,
+                    })),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mouseReleased",
+                    "x": tx,
+                    "y": ty,
+                    "button": "left",
+                    "buttons": 0,
+                    "clickCount": 1,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_dialog_interception(&self, enabled: bool) -> Result<(), EngineError> {
+        let pending: Vec<InterceptedDialogPayload> = {
+            let mut guard = self.telemetry.lock().await;
+            guard.intercept_dialogs = enabled;
+            if !enabled {
+                guard.dialog_queue.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for _ in pending {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Page.handleJavaScriptDialog",
+                    Some(json!({ "accept": false })),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn poll_dialog(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedDialogPayload>, EngineError> {
+        let notify = {
+            let mut guard = self.telemetry.lock().await;
+            if let Some(item) = guard.dialog_queue.pop_front() {
+                return Ok(Some(item));
+            }
+            guard.dialog_notify.clone()
+        };
+
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+        let mut guard = self.telemetry.lock().await;
+        Ok(guard.dialog_queue.pop_front())
+    }
+
+    async fn resolve_dialog(
+        &self,
+        _dialog_id: &str,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let mut params = json!({ "accept": accept });
+        if let Some(txt) = prompt_text {
+            params["promptText"] = json!(txt);
+        }
+        let _ = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.handleJavaScriptDialog",
+                Some(params),
+            )
+            .await;
+        Ok(())
+    }
 }
 
 pub fn build_hibernation_init_script(snapshots: &[OriginStorageSnapshot]) -> String {
@@ -2026,23 +2350,43 @@ async fn cdp_event_router(
                 let dialog_type = ev.params["type"].as_str().unwrap_or("alert").to_string();
                 let accept = matches!(dialog_type.as_str(), "alert" | "beforeunload");
                 let message = ev.params["message"].as_str().unwrap_or_default().to_string();
-                let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
-                    TelemetryEventKind::Dialog {
-                        dialog_type,
-                        message,
-                    },
-                ));
-                let conn_clone = conn.clone();
-                let sid_clone = sid.clone();
-                tokio::spawn(async move {
-                    let _ = conn_clone
-                        .call(
-                            Some(&sid_clone),
-                            "Page.handleJavaScriptDialog",
-                            Some(json!({ "accept": accept })),
-                        )
-                        .await;
-                });
+                let default_prompt = ev.params["defaultPrompt"].as_str().map(ToString::to_string);
+                let intercepted = {
+                    let mut guard = state_arc.lock().await;
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::Dialog {
+                            dialog_type: dialog_type.clone(),
+                            message: message.clone(),
+                        },
+                    ));
+                    if guard.intercept_dialogs {
+                        let did = format!("cdp-dlg-{}", guard.next_dialog_id);
+                        guard.next_dialog_id += 1;
+                        guard.dialog_queue.push_back(InterceptedDialogPayload {
+                            dialog_id: did,
+                            dialog_type,
+                            message,
+                            default_value: default_prompt,
+                        });
+                        guard.dialog_notify.notify_one();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !intercepted {
+                    let conn_clone = conn.clone();
+                    let sid_clone = sid.clone();
+                    tokio::spawn(async move {
+                        let _ = conn_clone
+                            .call(
+                                Some(&sid_clone),
+                                "Page.handleJavaScriptDialog",
+                                Some(json!({ "accept": accept })),
+                            )
+                            .await;
+                    });
+                }
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                 if let Some(url) = ev.params["frame"]["url"].as_str() {

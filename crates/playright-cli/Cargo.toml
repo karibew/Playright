@@ -16,6 +16,7 @@ playright-cdp = { path = "../playright-cdp" }
 playright-daemon = { path = "../playright-daemon" }
 playright-engine = { path = "../playright-engine" }
 playright-protocol = { path = "../playright-protocol" }
+playright-webkit = { path = "../playright-webkit" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

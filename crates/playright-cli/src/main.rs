@@ -4,6 +4,7 @@ mod headful;
 mod init_cmd;
 mod mcp;
 mod session_id;
+mod setup_cmd;
 mod test_runner;
 mod watch;
 
@@ -339,15 +340,41 @@ enum Subcommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Download managed Chromium headless shell under ~/.playright/browsers/
+    Install {
+        #[arg(default_value = "chromium")]
+        browser: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Verify Chromium, WebKit, @playright/test SDK, JS runtime, and runtime health
+    Doctor,
     /// Manage background playrightd daemon
     Daemon {
         #[command(subcommand)]
         action: DaemonSubcommand,
     },
-    /// Run built-in MCP server over stdio
+    /// Run built-in MCP server over stdio or install MCP configuration into IDE/agent clients
     Mcp {
         #[arg(long)]
         stdio: bool,
+        #[command(subcommand)]
+        action: Option<McpSubcommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpSubcommand {
+    /// Install PlayRight MCP server entry into Claude Code / Cursor / Windsurf config
+    Install {
+        #[arg(long, default_value = "all")]
+        target: String,
+        #[arg(long)]
+        config_path: Option<String>,
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -441,6 +468,12 @@ async fn real_main() -> anyhow::Result<()> {
         cli.command,
         Subcommands::Init { .. }
             | Subcommands::Migrate { .. }
+            | Subcommands::Install { .. }
+            | Subcommands::Doctor
+            | Subcommands::Mcp {
+                action: Some(_),
+                ..
+            }
             | Subcommands::Record { .. }
             | Subcommands::Auth {
                 action: AuthSubcommand::Login { .. }
@@ -457,8 +490,32 @@ async fn real_main() -> anyhow::Result<()> {
         return handle_daemon_cmd(&paths, action, cli.json).await;
     }
 
-    if let Subcommands::Mcp { .. } = cli.command {
-        return mcp::run_mcp_stdio(paths).await;
+    if let Subcommands::Mcp { action, .. } = cli.command {
+        return match action {
+            Some(McpSubcommand::Install {
+                target,
+                config_path,
+                print,
+            }) => setup_cmd::run_mcp_install(&target, config_path.as_deref(), print, cli.json),
+            None => mcp::run_mcp_stdio(paths).await,
+        };
+    }
+
+    if let Subcommands::Install {
+        browser,
+        force,
+        dry_run,
+    } = cli.command
+    {
+        return setup_cmd::run_install_browsers(&paths, &browser, force, dry_run, cli.json);
+    }
+
+    if let Subcommands::Doctor = cli.command {
+        let code = setup_cmd::run_doctor(&paths, cli.json).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
     }
 
     if let Subcommands::Watch { port, no_open } = cli.command {
@@ -867,6 +924,8 @@ async fn real_main() -> anyhow::Result<()> {
         }
         Subcommands::Daemon { .. }
         | Subcommands::Mcp { .. }
+        | Subcommands::Install { .. }
+        | Subcommands::Doctor
         | Subcommands::Test { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }

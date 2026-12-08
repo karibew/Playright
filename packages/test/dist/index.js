@@ -192,15 +192,17 @@ class LocatorImpl {
   sessionId;
   defaultTimeout;
   settleMode;
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "smart") {
+  beforeAction;
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "smart", beforeAction) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
     this.defaultTimeout = defaultTimeout;
     this.settleMode = settleMode;
+    this.beforeAction = beforeAction;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode, this.beforeAction);
   }
   locator(selector, options) {
     let next = selector.startsWith("xpath=") || selector.startsWith("//") ? this.append({
@@ -274,18 +276,18 @@ class LocatorImpl {
       kind: "filter",
       has_text: options.hasText !== undefined ? toStringMatcher(options.hasText, false) : undefined,
       has_not_text: options.hasNotText !== undefined ? toStringMatcher(options.hasNotText, false) : undefined,
-      has: options.has instanceof LocatorImpl ? options.has.chain : undefined,
-      has_not: options.hasNot instanceof LocatorImpl ? options.hasNot.chain : undefined
+      has: isLocatorLike(options.has) ? options.has.chain : undefined,
+      has_not: isLocatorLike(options.hasNot) ? options.hasNot.chain : undefined
     });
   }
   and(other) {
-    if (!(other instanceof LocatorImpl)) {
+    if (!isLocatorLike(other)) {
       throw new Error("and() requires a PlayRight Locator");
     }
     return this.append({ kind: "and", other: other.chain });
   }
   or(other) {
-    if (!(other instanceof LocatorImpl)) {
+    if (!isLocatorLike(other)) {
       throw new Error("or() requires a PlayRight Locator");
     }
     return this.append({ kind: "or", other: other.chain });
@@ -300,6 +302,9 @@ class LocatorImpl {
     return this.append({ kind: "nth", index });
   }
   async runAction(action, timeout) {
+    if (this.beforeAction) {
+      await this.beforeAction();
+    }
     const resp = await this.client.send(this.sessionId, "locator_action", {
       locator: this.chain,
       action,
@@ -430,6 +435,19 @@ class LocatorImpl {
     }
     return buf;
   }
+  async dragTo(target, options) {
+    if (!isLocatorLike(target)) {
+      throw new Error("dragTo() requires a PlayRight Locator");
+    }
+    await this.runAction({
+      action: "drag_to",
+      target: target.chain,
+      force: !!options?.force
+    }, options?.timeout);
+  }
+  contentFrame() {
+    return new FrameLocatorImpl(this);
+  }
   describe() {
     return this.chain.steps.map((s) => {
       switch (s.kind) {
@@ -459,8 +477,59 @@ class LocatorImpl {
           return "or(...)";
         case "nth":
           return s.index === 0 ? "first()" : s.index === -1 ? "last()" : `nth(${s.index})`;
+        case "enter_frame":
+          return "contentFrame()";
       }
     }).join(".");
+  }
+}
+
+class FrameLocatorImpl {
+  frameOwner;
+  constructor(frameOwner) {
+    this.frameOwner = frameOwner;
+  }
+  entered() {
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeout, this.frameOwner.settleMode, this.frameOwner.beforeAction);
+  }
+  locator(selector, options) {
+    return this.entered().locator(selector, options);
+  }
+  frameLocator(selector) {
+    return new FrameLocatorImpl(this.entered().locator(selector));
+  }
+  getByRole(role, options) {
+    return this.entered().getByRole(role, options);
+  }
+  getByText(text, options) {
+    return this.entered().getByText(text, options);
+  }
+  getByLabel(text, options) {
+    return this.entered().getByLabel(text, options);
+  }
+  getByPlaceholder(text, options) {
+    return this.entered().getByPlaceholder(text, options);
+  }
+  getByAltText(text, options) {
+    return this.entered().getByAltText(text, options);
+  }
+  getByTitle(text, options) {
+    return this.entered().getByTitle(text, options);
+  }
+  getByTestId(testId) {
+    return this.entered().getByTestId(testId);
+  }
+  owner() {
+    return this.frameOwner;
+  }
+  first() {
+    return new FrameLocatorImpl(this.frameOwner.first());
+  }
+  last() {
+    return new FrameLocatorImpl(this.frameOwner.last());
+  }
+  nth(index) {
+    return new FrameLocatorImpl(this.frameOwner.nth(index));
   }
 }
 function fmtMatcher(m) {
@@ -549,6 +618,55 @@ function isPageLike(val) {
   return val instanceof PageImpl || typeof val === "object" && val !== null && val[PAGE_BRAND] === true;
 }
 
+class DialogImpl {
+  controlClient;
+  sessionId;
+  dialogId;
+  dialogType;
+  dialogMessage;
+  defaultVal;
+  handled = false;
+  constructor(controlClient, sessionId, payload) {
+    this.controlClient = controlClient;
+    this.sessionId = sessionId;
+    this.dialogId = payload.dialog_id;
+    this.dialogType = payload.dialog_type;
+    this.dialogMessage = payload.message;
+    this.defaultVal = payload.default_value ?? "";
+  }
+  type() {
+    return this.dialogType;
+  }
+  message() {
+    return this.dialogMessage;
+  }
+  defaultValue() {
+    return this.defaultVal;
+  }
+  isHandled() {
+    return this.handled;
+  }
+  async accept(promptText) {
+    if (this.handled)
+      return;
+    this.handled = true;
+    await this.controlClient.send(this.sessionId, "resolve_dialog", {
+      dialog_id: this.dialogId,
+      accept: true,
+      prompt_text: promptText
+    });
+  }
+  async dismiss() {
+    if (this.handled)
+      return;
+    this.handled = true;
+    await this.controlClient.send(this.sessionId, "resolve_dialog", {
+      dialog_id: this.dialogId,
+      accept: false
+    });
+  }
+}
+
 class PageImpl {
   [PAGE_BRAND] = true;
   client;
@@ -557,11 +675,23 @@ class PageImpl {
   defaultTimeout;
   settleMode;
   socketPath;
+  initOptions;
+  ownsClient;
+  isPrimary;
   currentUrl = "about:blank";
+  closed = false;
+  browserContext;
   routes = [];
   routeClient = null;
   routeLoopActive = false;
+  dialogPollClient = null;
+  dialogControlClient = null;
+  dialogLoopActive = false;
+  dialogEnablePromise = null;
+  dialogWaiters = [];
+  popupClient = null;
   listeners = new Map;
+  onceListeners = new Map;
   lastWaitResponseSeq = 0;
   lastWaitRequestSeq = 0;
   claimedResponseSeqs = new Set;
@@ -572,11 +702,19 @@ class PageImpl {
     this.client = client;
     this.socketPath = socketPath;
     this.sessionId = sessionId;
+    this.initOptions = {
+      baseURL: options.baseURL,
+      actionTimeout: options.actionTimeout,
+      settleMode: options.settleMode
+    };
     this.baseURL = options.baseURL;
     this.defaultTimeout = options.actionTimeout ?? 5000;
     this.settleMode = options.settleMode ?? "smart";
+    this.ownsClient = !!options.ownsClient;
+    this.isPrimary = options.isPrimary !== false;
     this.keyboard = {
       press: async (key) => {
+        await this.waitDialogReady();
         await this.client.send(this.sessionId, "press", {
           key,
           snap: false,
@@ -585,6 +723,7 @@ class PageImpl {
         });
       },
       type: async (text, opts) => {
+        await this.waitDialogReady();
         await this.client.send(this.sessionId, "keyboard_type", {
           text,
           delay_ms: opts?.delay ?? 0
@@ -596,6 +735,7 @@ class PageImpl {
         await this.client.send(this.sessionId, "mouse_move", { x, y });
       },
       click: async (x, y, opts) => {
+        await this.waitDialogReady();
         await this.client.send(this.sessionId, "mouse_click_at", {
           x,
           y,
@@ -604,6 +744,115 @@ class PageImpl {
         });
       }
     };
+  }
+  setBrowserContext(ctx) {
+    this.browserContext = ctx;
+  }
+  setKnownUrl(url) {
+    this.currentUrl = url;
+  }
+  context() {
+    return this.browserContext;
+  }
+  isClosed() {
+    return this.closed;
+  }
+  async waitDialogReady() {
+    if (this.dialogEnablePromise) {
+      await this.dialogEnablePromise;
+    }
+  }
+  getOrCreateDialogControlClient() {
+    if (!this.dialogControlClient) {
+      this.dialogControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.dialogControlClient;
+  }
+  getOrCreatePopupClient() {
+    if (!this.popupClient) {
+      this.popupClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.popupClient;
+  }
+  hasDialogConsumers() {
+    return (this.listeners.get("dialog")?.length ?? 0) > 0 || (this.onceListeners.get("dialog")?.length ?? 0) > 0 || this.dialogWaiters.length > 0;
+  }
+  ensureDialogLoop() {
+    const ctrl = this.getOrCreateDialogControlClient();
+    if (!this.dialogEnablePromise) {
+      this.dialogEnablePromise = ctrl.send(this.sessionId, "set_dialog_interception", { enabled: true }).then(() => {
+        return;
+      }).catch(() => {
+        return;
+      });
+    }
+    if (!this.dialogLoopActive && !this.closed) {
+      this.dialogLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.dialogPollClient = pollClient;
+      this.runDialogLoop(pollClient);
+    }
+    return this.dialogEnablePromise;
+  }
+  async runDialogLoop(pollClient) {
+    try {
+      await this.dialogEnablePromise;
+    } catch {
+      this.dialogLoopActive = false;
+      pollClient.close();
+      return;
+    }
+    while (this.dialogLoopActive && !this.closed) {
+      try {
+        const resp = await pollClient.send(this.sessionId, "poll_dialog", {
+          timeout_ms: 400
+        });
+        if (!this.dialogLoopActive || this.closed)
+          break;
+        const payload = resp.data?.payload;
+        if (!payload || !payload.dialog_id)
+          continue;
+        const dialog = new DialogImpl(this.getOrCreateDialogControlClient(), this.sessionId, payload);
+        const hadWaiter = this.dialogWaiters.length > 0;
+        if (hadWaiter) {
+          const waiter = this.dialogWaiters.shift();
+          waiter?.(dialog);
+        }
+        const onceFns = [...this.onceListeners.get("dialog") ?? []];
+        if (onceFns.length > 0) {
+          this.onceListeners.delete("dialog");
+        }
+        const persistentFns = [...this.listeners.get("dialog") ?? []];
+        for (const fn of [...onceFns, ...persistentFns]) {
+          try {
+            await Promise.resolve(fn(dialog));
+          } catch {}
+        }
+        if (!hadWaiter && !dialog.isHandled()) {
+          try {
+            await dialog.dismiss();
+          } catch {}
+        }
+      } catch {
+        break;
+      }
+    }
+    if (this.dialogPollClient === pollClient) {
+      this.dialogPollClient = null;
+    }
+    pollClient.close();
+  }
+  emit(event, ...args) {
+    const onceFns = [...this.onceListeners.get(event) ?? []];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+    }
+    const persistentFns = [...this.listeners.get(event) ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(...args);
+      } catch {}
+    }
   }
   async syncTelemetryWatermark() {
     try {
@@ -633,6 +882,7 @@ class PageImpl {
     return new URL(target, this.baseURL).toString();
   }
   async goto(url, options) {
+    await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
     const resp = await this.client.send(this.sessionId, "open", {
@@ -714,6 +964,7 @@ class PageImpl {
     });
   }
   async evaluate(fn, arg) {
+    await this.waitDialogReady();
     const expression = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
     const resp = await this.client.send(this.sessionId, "eval", { expression });
     return resp.data?.payload ?? undefined;
@@ -970,6 +1221,9 @@ class PageImpl {
   }
   async cleanup() {
     this.routeLoopActive = false;
+    this.dialogLoopActive = false;
+    this.dialogEnablePromise = null;
+    this.dialogWaiters = [];
     const rc = this.routeClient;
     this.routeClient = null;
     if (rc) {
@@ -982,6 +1236,49 @@ class PageImpl {
         rc.close();
       }
     }
+    const dc = this.dialogControlClient;
+    this.dialogControlClient = null;
+    if (dc) {
+      try {
+        await Promise.race([
+          dc.send(this.sessionId, "set_dialog_interception", { enabled: false }),
+          new Promise((resolve) => setTimeout(resolve, 500))
+        ]);
+      } catch {} finally {
+        dc.close();
+      }
+    }
+    const dp = this.dialogPollClient;
+    this.dialogPollClient = null;
+    dp?.close();
+    const pc = this.popupClient;
+    this.popupClient = null;
+    pc?.close();
+    if (this.ownsClient) {
+      this.client.close();
+    }
+  }
+  async close() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    this.browserContext?.unregisterPage(this);
+    await this.cleanup();
+    if (!this.isPrimary) {
+      const closeClient = new DaemonSocketClient(this.socketPath);
+      try {
+        await Promise.race([
+          closeClient.send("default", "close_session", {
+            target_session: this.sessionId,
+            all: false
+          }),
+          new Promise((resolve) => setTimeout(resolve, 500))
+        ]);
+      } catch {} finally {
+        closeClient.close();
+      }
+    }
+    this.emit("close");
   }
   async screenshot(options) {
     const resp = await this.client.send(this.sessionId, "locator_query", {
@@ -999,9 +1296,105 @@ class PageImpl {
     const list = this.listeners.get(event) ?? [];
     list.push(listener);
     this.listeners.set(event, list);
+    if (event === "dialog") {
+      this.ensureDialogLoop();
+    }
+  }
+  once(event, listener) {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === "dialog") {
+      this.ensureDialogLoop();
+    }
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(event, list.filter((fn) => fn !== listener));
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
+    }
+    if (event === "dialog" && !this.hasDialogConsumers() && this.dialogControlClient) {
+      this.dialogLoopActive = false;
+      this.dialogEnablePromise = null;
+      this.dialogControlClient.send(this.sessionId, "set_dialog_interception", { enabled: false }).catch(() => {
+        return;
+      });
+    }
+  }
+  async waitForEvent(event, options) {
+    const timeout = options?.timeout ?? this.defaultTimeout;
+    if (event === "dialog") {
+      await this.ensureDialogLoop();
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled)
+            return;
+          settled = true;
+          this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
+          reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
+        }, timeout);
+        const waiter = (dialog) => {
+          if (settled)
+            return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(dialog);
+        };
+        this.dialogWaiters.push(waiter);
+      });
+    }
+    if (event === "popup") {
+      const deadline = Date.now() + timeout;
+      const popupClient = this.getOrCreatePopupClient();
+      while (!this.closed) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0)
+          break;
+        const chunk = Math.min(250, remaining);
+        const resp = await popupClient.send(this.sessionId, "wait_for_popup", {
+          timeout_ms: chunk
+        });
+        const payload = resp.data?.payload;
+        if (payload?.session_id) {
+          const child = await this.browserContext.attachChildSession(payload.session_id);
+          this.emit("popup", child);
+          return child;
+        }
+      }
+      throw new Error(`waitForEvent('popup') timed out after ${timeout}ms`);
+    }
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const handler = (...args) => {
+        if (settled)
+          return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(args.length <= 1 ? args[0] : args);
+      };
+      const timer = setTimeout(() => {
+        if (settled)
+          return;
+        settled = true;
+        this.off(event, handler);
+        reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+      }, timeout);
+      this.once(event, handler);
+    });
   }
   rootLocator() {
-    return new LocatorImpl(this.client, this.sessionId, [], this.defaultTimeout, this.settleMode);
+    return new LocatorImpl(this.client, this.sessionId, [], this.defaultTimeout, this.settleMode, () => this.waitDialogReady());
+  }
+  frameLocator(selector) {
+    return new FrameLocatorImpl(this.locator(selector));
+  }
+  async dragAndDrop(source, target, options) {
+    await this.locator(source).dragTo(this.locator(target), options);
   }
   locator(selector, options) {
     return this.rootLocator().locator(selector, options);
@@ -1289,8 +1682,14 @@ function makeValueAssertions(actual, negate, soft = false) {
     toBeGreaterThan(n) {
       check(Number(actual) > n, `Expected ${actual} > ${n}`);
     },
+    toBeGreaterThanOrEqual(n) {
+      check(Number(actual) >= n, `Expected ${actual} >= ${n}`);
+    },
     toBeLessThan(n) {
       check(Number(actual) < n, `Expected ${actual} < ${n}`);
+    },
+    toBeLessThanOrEqual(n) {
+      check(Number(actual) <= n, `Expected ${actual} <= ${n}`);
     },
     toHaveLength(len) {
       const actualLen = actual?.length;
@@ -1365,7 +1764,9 @@ function makePollAssertions(fn, negate, options) {
     toBeUndefined: () => pollRun((v) => v.toBeUndefined()),
     toBeDefined: () => pollRun((v) => v.toBeDefined()),
     toBeGreaterThan: (n) => pollRun((v) => v.toBeGreaterThan(n)),
+    toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
+    toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len))
   };
 }

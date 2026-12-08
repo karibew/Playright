@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
-    LocatorChain, LocatorQueryKind, LocatorStep, PageAssertionKind, RouteResolution,
-    SelectOptionSpec, StringMatcher,
+    CookieInputSpec, InterceptedDialogPayload, InterceptedRequestPayload, LeaseContextOpts,
+    LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
+    PageAssertionKind, RouteResolution, SelectOptionSpec, StringMatcher,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -321,6 +321,31 @@ pub enum Command {
         intercept_id: String,
         resolution: RouteResolution,
     },
+    SetDialogInterception {
+        enabled: bool,
+    },
+    PollDialog {
+        timeout_ms: u64,
+    },
+    ResolveDialog {
+        dialog_id: String,
+        accept: bool,
+        #[serde(default)]
+        prompt_text: Option<String>,
+    },
+    ContextNewPage,
+    WaitForPopup {
+        timeout_ms: u64,
+    },
+    ContextGetCookies {
+        #[serde(default)]
+        urls: Vec<String>,
+    },
+    ContextAddCookies {
+        cookies: Vec<CookieInputSpec>,
+    },
+    ContextClearCookies,
+    ContextStorageState,
     ExportTest {
         #[serde(default)]
         output_path: Option<String>,
@@ -555,6 +580,7 @@ pub enum ResponsePayload {
     },
     QueryResult(serde_json::Value),
     RouteIntercepted(Option<InterceptedRequestPayload>),
+    DialogIntercepted(Option<InterceptedDialogPayload>),
     ExportedTest {
         code: String,
         output_path: Option<String>,

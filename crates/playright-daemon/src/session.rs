@@ -121,7 +121,7 @@ impl TelemetryBuffer {
 }
 
 pub struct LiveSessionHandles {
-    pub context: Box<dyn EngineContext>,
+    pub context: Arc<dyn EngineContext>,
     pub page: Arc<dyn EnginePage>,
     pub _event_task: JoinHandle<()>,
     pub engine_epoch: u64,
@@ -251,6 +251,7 @@ pub struct DaemonState {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
     pub fast_sessions: Arc<RwLock<HashMap<String, SessionFastHandle>>>,
     pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
+    pub route_contexts: Arc<RwLock<HashMap<String, Arc<dyn EngineContext>>>>,
     pub next_lease_id: AtomicU64,
     pub capacity_lock: Mutex<()>,
     pub start_time: Instant,
@@ -359,6 +360,7 @@ impl DaemonState {
             sessions: Arc::new(Mutex::new(initial_sessions)),
             fast_sessions: Arc::new(RwLock::new(initial_fast)),
             route_pages: Arc::new(RwLock::new(HashMap::new())),
+            route_contexts: Arc::new(RwLock::new(HashMap::new())),
             next_lease_id: AtomicU64::new(1),
             capacity_lock: Mutex::new(()),
             start_time: Instant::now(),
@@ -502,6 +504,7 @@ impl DaemonState {
             // callers re-check `live.engine_epoch != self.engine_epoch_for(...)` when re-entering.
             let Ok(mut entry) = arc.try_lock() else {
                 self.route_pages.write().await.remove(&sid);
+                self.route_contexts.write().await.remove(&sid);
                 continue;
             };
             if entry.engine_kind == kind {
@@ -509,6 +512,7 @@ impl DaemonState {
                     live._event_task.abort();
                 }
                 self.route_pages.write().await.remove(&sid);
+                self.route_contexts.write().await.remove(&sid);
                 entry.state = TabLifecycleState::Cold;
                 entry.sync_meta();
             }
@@ -724,12 +728,13 @@ impl DaemonState {
             let _ = live.context.dispose().await;
         }
         self.route_pages.write().await.remove(&entry.session_id);
+        self.route_contexts.write().await.remove(&entry.session_id);
         entry.state = TabLifecycleState::Cold;
         entry.sync_meta();
     }
 
-    async fn spawn_live_handles(
-        ctx: Box<dyn EngineContext>,
+    pub async fn spawn_live_handles(
+        ctx: Arc<dyn EngineContext>,
         telemetry: Arc<Mutex<TelemetryBuffer>>,
         engine_epoch: u64,
     ) -> Result<LiveSessionHandles, CodedAppError> {
@@ -769,6 +774,47 @@ impl DaemonState {
         })
     }
 
+    pub async fn install_child_context(
+        &self,
+        engine: EngineKind,
+        viewport: ViewportConfig,
+        auth_profile: Option<String>,
+        ctx: Box<dyn EngineContext>,
+    ) -> Result<String, CodedAppError> {
+        let lease_num = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
+        let child_sid = format!("test-{lease_num}");
+        let arc = self.get_or_create_session(&child_sid).await;
+        let engine_epoch = self.engine_epoch_for(engine);
+        let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx);
+
+        let mut entry = arc.lock().await;
+        entry.engine_kind = engine;
+        entry.pinned = true;
+        entry.viewport = viewport;
+        entry.auth_profile = auth_profile;
+        let live = Self::spawn_live_handles(
+            Arc::clone(&ctx_arc),
+            entry.telemetry.clone(),
+            engine_epoch,
+        )
+        .await?;
+        self.route_pages
+            .write()
+            .await
+            .insert(child_sid.clone(), Arc::clone(&live.page));
+        self.route_contexts
+            .write()
+            .await
+            .insert(child_sid.clone(), ctx_arc);
+        if let Ok(u) = live.page.current_url().await {
+            entry.url = u;
+        }
+        entry.state = TabLifecycleState::Hot;
+        entry.live = Some(live);
+        entry.sync_meta();
+        Ok(child_sid)
+    }
+
     /// Ensures the given SessionEntry has a live HOT page, waking Frozen or rehydrating Cold state.
     /// Returns `(rehydrated: bool)`.
     pub async fn ensure_session_hot(
@@ -786,6 +832,7 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                     self.route_pages.write().await.remove(&entry.session_id);
+                    self.route_contexts.write().await.remove(&entry.session_id);
                     entry.state = TabLifecycleState::Cold;
                 }
                 entry.engine_kind = req_engine;
@@ -804,6 +851,7 @@ impl DaemonState {
                     stale._event_task.abort();
                 }
                 self.route_pages.write().await.remove(&entry.session_id);
+                self.route_contexts.write().await.remove(&entry.session_id);
                 entry.state = TabLifecycleState::Cold;
                 entry.sync_meta();
             }
@@ -871,11 +919,21 @@ impl DaemonState {
             inject_profile_into_context(ctx.as_ref(), &prof).await?;
         }
 
-        let live = Self::spawn_live_handles(ctx, entry.telemetry.clone(), engine_epoch).await?;
+        let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx);
+        let live = Self::spawn_live_handles(
+            Arc::clone(&ctx_arc),
+            entry.telemetry.clone(),
+            engine_epoch,
+        )
+        .await?;
         self.route_pages
             .write()
             .await
             .insert(entry.session_id.clone(), Arc::clone(&live.page));
+        self.route_contexts
+            .write()
+            .await
+            .insert(entry.session_id.clone(), ctx_arc);
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
         entry.sync_meta();
@@ -1710,6 +1768,7 @@ impl DaemonState {
 
     pub async fn close_session(&self, target_id: &str) -> bool {
         self.route_pages.write().await.remove(target_id);
+        self.route_contexts.write().await.remove(target_id);
         self.fast_sessions.write().await.remove(target_id);
         let removed = self.sessions.lock().await.remove(target_id);
         if let Some(arc) = removed {
@@ -1728,6 +1787,7 @@ impl DaemonState {
 
     pub async fn close_all_sessions(&self) -> usize {
         self.route_pages.write().await.clear();
+        self.route_contexts.write().await.clear();
         self.fast_sessions.write().await.clear();
         let drained: Vec<Arc<Mutex<SessionEntry>>> = {
             let mut map = self.sessions.lock().await;
@@ -1944,6 +2004,7 @@ impl DaemonState {
 
     pub async fn shutdown(&self) {
         self.route_pages.write().await.clear();
+        self.route_contexts.write().await.clear();
         self.fast_sessions.write().await.clear();
         let drained: Vec<Arc<Mutex<SessionEntry>>> = {
             let mut map = self.sessions.lock().await;

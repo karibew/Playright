@@ -255,6 +255,9 @@ pub trait EngineContext: Send + Sync {
     async fn get_cookies(&self) -> Result<Vec<CookieRecord>, EngineError>;
     async fn add_init_script(&self, script: &str) -> Result<(), EngineError>;
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
+    async fn clear_cookies(&self) -> Result<(), EngineError>;
+    async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError>;
+    async fn claim_popup_context(&self, timeout_ms: u64) -> Result<Option<Box<dyn EngineContext>>, EngineError>;
     async fn dispose(&self) -> Result<(), EngineError>;
 }
 
@@ -400,5 +403,28 @@ pub trait EnginePage: Send + Sync {
         &self,
         intercept_id: &str,
         resolution: RouteResolution,
+    ) -> Result<(), EngineError>;
+
+    async fn mouse_drag(
+        &self,
+        sx: f64,
+        sy: f64,
+        tx: f64,
+        ty: f64,
+        steps: u8,
+    ) -> Result<(), EngineError>;
+
+    async fn set_dialog_interception(&self, enabled: bool) -> Result<(), EngineError>;
+
+    async fn poll_dialog(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<playright_protocol::InterceptedDialogPayload>, EngineError>;
+
+    async fn resolve_dialog(
+        &self,
+        dialog_id: &str,
+        accept: bool,
+        prompt_text: Option<&str>,
     ) -> Result<(), EngineError>;
 }

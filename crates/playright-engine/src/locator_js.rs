@@ -57,14 +57,67 @@ function __prAllElements(root, includeRoot = false) {
   return out;
 }
 
-function __prDeepElementFromPoint(x, y, startRoot = document) {
-  const hit = startRoot && startRoot.elementFromPoint ? startRoot.elementFromPoint(x, y) : null;
-  if (!hit) return null;
-  if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
-    const inner = __prDeepElementFromPoint(x, y, hit.shadowRoot);
-    if (inner && inner !== hit) return inner;
+function __prTopViewportRect(el) {
+  const r = el.getBoundingClientRect();
+  let left = r.left;
+  let top = r.top;
+  let doc = el.ownerDocument;
+  while (doc && doc.defaultView && doc.defaultView.frameElement) {
+    const frEl = doc.defaultView.frameElement;
+    const fr = frEl.getBoundingClientRect();
+    const parentWin = frEl.ownerDocument?.defaultView || window;
+    const cs = parentWin.getComputedStyle(frEl);
+    const bl = parseFloat(cs.borderLeftWidth) || 0;
+    const bt = parseFloat(cs.borderTopWidth) || 0;
+    const pl = parseFloat(cs.paddingLeft) || 0;
+    const pt = parseFloat(cs.paddingTop) || 0;
+    left += fr.left + bl + pl;
+    top += fr.top + bt + pt;
+    doc = frEl.ownerDocument;
   }
-  return hit;
+  return { left, top, width: r.width, height: r.height };
+}
+
+function __prDeepElementFromPoint(x, y, startRoot = document) {
+  let root = startRoot;
+  let curX = x;
+  let curY = y;
+  for (let depth = 0; depth < 16; depth++) {
+    const hit = root && root.elementFromPoint ? root.elementFromPoint(curX, curY) : null;
+    if (!hit) return null;
+    if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+      let sr = hit.shadowRoot;
+      let inner = sr.elementFromPoint(curX, curY);
+      while (inner && inner.shadowRoot && inner.shadowRoot.elementFromPoint) {
+        const deeper = inner.shadowRoot.elementFromPoint(curX, curY);
+        if (!deeper || deeper === inner) break;
+        inner = deeper;
+      }
+      if (inner) {
+        if ((inner.tagName === 'IFRAME' || inner.tagName === 'FRAME') && inner.contentDocument) {
+          const fr = inner.getBoundingClientRect();
+          const pWin = inner.ownerDocument?.defaultView || window;
+          const cs = pWin.getComputedStyle(inner);
+          curX -= fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+          curY -= fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+          root = inner.contentDocument;
+          continue;
+        }
+        return inner;
+      }
+    }
+    if ((hit.tagName === 'IFRAME' || hit.tagName === 'FRAME') && hit.contentDocument) {
+      const fr = hit.getBoundingClientRect();
+      const pWin = hit.ownerDocument?.defaultView || window;
+      const cs = pWin.getComputedStyle(hit);
+      curX -= fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+      curY -= fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+      root = hit.contentDocument;
+      continue;
+    }
+    return hit;
+  }
+  return null;
 }
 
 function __prComposedContains(ancestor, desc) {
@@ -80,10 +133,18 @@ function __prComposedContains(ancestor, desc) {
   return false;
 }
 
-function __prDeepActiveElement() {
-  let active = document.activeElement;
-  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
-    active = active.shadowRoot.activeElement;
+function __prDeepActiveElement(startDoc = document) {
+  let active = startDoc?.activeElement || null;
+  for (let depth = 0; depth < 16 && active; depth++) {
+    if (active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+      continue;
+    }
+    if ((active.tagName === 'IFRAME' || active.tagName === 'FRAME') && active.contentDocument?.activeElement) {
+      active = active.contentDocument.activeElement;
+      continue;
+    }
+    break;
   }
   return active;
 }
@@ -96,7 +157,8 @@ function __prFindLabelTextFor(el) {
     const localLbl = rootNode.querySelector(`label[for="${esc}"]`);
     if (localLbl && localLbl.innerText.trim()) return localLbl.innerText;
   }
-  const docLbl = document.querySelector(`label[for="${esc}"]`);
+  const ownerDoc = el.ownerDocument || document;
+  const docLbl = ownerDoc.querySelector(`label[for="${esc}"]`);
   return docLbl ? (docLbl.innerText || '') : '';
 }
 
@@ -137,9 +199,10 @@ function __prAccessibleName(el) {
   const labelledBy = el.getAttribute('aria-labelledby');
   if (labelledBy) {
     const rootNode = el.getRootNode();
+    const ownerDoc = el.ownerDocument || document;
     const parts = labelledBy
       .split(/\s+/)
-      .map(id => (rootNode?.getElementById?.(id) || document.getElementById(id))?.innerText?.trim())
+      .map(id => (rootNode?.getElementById?.(id) || ownerDoc.getElementById(id))?.innerText?.trim())
       .filter(Boolean);
     if (parts.length) return __prNormWs(parts.join(' '));
   }
@@ -166,10 +229,36 @@ function __prAccessibleName(el) {
 
 function __prIsVisible(el) {
   if (!el || !el.isConnected) return false;
-  const style = getComputedStyle(el);
+  const win = el.ownerDocument?.defaultView || window;
+  const style = win.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
   const r = el.getBoundingClientRect();
-  return r.width > 0 && r.height > 0;
+  if (!(r.width > 0 && r.height > 0)) return false;
+  let doc = el.ownerDocument;
+  while (doc && doc.defaultView && doc.defaultView.frameElement) {
+    const frEl = doc.defaultView.frameElement;
+    const pWin = frEl.ownerDocument?.defaultView || window;
+    const fStyle = pWin.getComputedStyle(frEl);
+    if (fStyle.display === 'none' || fStyle.visibility === 'hidden' || parseFloat(fStyle.opacity) === 0) return false;
+    const fr = frEl.getBoundingClientRect();
+    if (!(fr.width > 0 && fr.height > 0)) return false;
+    doc = frEl.ownerDocument;
+  }
+  return true;
+}
+
+function __prScrollIntoViewChain(el) {
+  const chain = [];
+  let cur = el;
+  while (cur) {
+    chain.push(cur);
+    const frameEl = cur.ownerDocument?.defaultView?.frameElement;
+    cur = frameEl || null;
+  }
+  chain.reverse();
+  for (const node of chain) {
+    try { node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
+  }
 }
 
 function __prIsEnabled(el) {
@@ -204,7 +293,8 @@ function __prEvalStep(roots, step, scopeRoots) {
     case 'css': {
       const out = [];
       for (const r of roots) {
-        const host = r === document.documentElement ? document : r;
+        const doc = r.ownerDocument || document;
+        const host = r === doc.documentElement ? doc : r;
         try {
           host.querySelectorAll(step.selector).forEach(el => out.push(el));
         } catch (_) {}
@@ -222,10 +312,11 @@ function __prEvalStep(roots, step, scopeRoots) {
       const out = [];
       for (const r of roots) {
         try {
-          const expr = (r !== document.documentElement && step.expression.startsWith('//'))
+          const doc = r.ownerDocument || document;
+          const expr = (r !== doc.documentElement && step.expression.startsWith('//'))
             ? '.' + step.expression
             : step.expression;
-          const snap = document.evaluate(expr, r, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+          const snap = doc.evaluate(expr, r, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
           for (let i = 0; i < snap.snapshotLength; i++) {
             const node = snap.snapshotItem(i);
             if (node && node.nodeType === 1) out.push(node);
@@ -332,16 +423,30 @@ function __prEvalStep(roots, step, scopeRoots) {
       if (step.index >= 0 && step.index < roots.length) return [roots[step.index]];
       return [];
     }
+    case 'enter_frame': {
+      const docs = [];
+      for (const r of roots) {
+        try {
+          if ((r.tagName === 'IFRAME' || r.tagName === 'FRAME') && r.contentDocument && r.contentDocument.documentElement) {
+            docs.push(r.contentDocument.documentElement);
+          }
+        } catch (_) {}
+      }
+      return dedup(docs);
+    }
     default:
       return [];
   }
 }
 
 function __prEvalChain(initialRoots, chain) {
-  const scopeRoots = initialRoots;
+  let scopeRoots = initialRoots;
   let current = initialRoots;
   for (const step of (chain?.steps || [])) {
     current = __prEvalStep(current, step, scopeRoots);
+    if (step.kind === 'enter_frame') {
+      scopeRoots = current;
+    }
   }
   return current;
 }
@@ -380,13 +485,13 @@ pub fn build_resolve_strict_locator_js(
     }}
     const el = matched[0];
     if (!el.isConnected) return {{ status: 'not_found' }};
-    el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+    __prScrollIntoViewChain(el);
     if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
     if (!FORCE) {{
       await nextFrame();
-      const r1 = el.getBoundingClientRect();
+      const r1 = __prTopViewportRect(el);
       await nextFrame();
-      const r2 = el.getBoundingClientRect();
+      const r2 = __prTopViewportRect(el);
       if (!el.isConnected) return {{ status: 'not_found' }};
       if (r2.width <= 0 || r2.height <= 0 || !__prIsVisible(el)) return {{ status: 'not_visible' }};
       if (
@@ -423,7 +528,7 @@ pub fn build_resolve_strict_locator_js(
       window.__pr_loc_target = el;
       return {{ status: 'ready', x: readyPt.x, y: readyPt.y }};
     }}
-    const r = el.getBoundingClientRect();
+    const r = __prTopViewportRect(el);
     window.__pr_loc_target = el;
     return {{ status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 }};
   }}
@@ -508,7 +613,7 @@ pub fn build_query_locator_js(
       case 'is_checked': return {{ ok: true, value: __prIsChecked(el) }};
       case 'bounding_box': {{
         if (!__prIsVisible(el)) return {{ ok: true, value: null }};
-        const r = el.getBoundingClientRect();
+        const r = __prTopViewportRect(el);
         return {{ ok: true, value: {{ x: r.left, y: r.top, width: r.width, height: r.height }} }};
       }}
       default: return {{ ok: true, value: null }};
@@ -834,7 +939,7 @@ pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
   return CHAINS.map(c => {{
     const matched = __prEvalChain([document.documentElement], c);
     if (!matched.length || !__prIsVisible(matched[0])) return null;
-    const r = matched[0].getBoundingClientRect();
+    const r = __prTopViewportRect(matched[0]);
     return {{ x: r.left, y: r.top, width: r.width, height: r.height }};
   }});
 }})()"#

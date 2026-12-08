@@ -86,6 +86,7 @@ pub enum LocatorStep {
     Nth {
         index: i32,
     },
+    EnterFrame,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,6 +134,11 @@ pub enum LocatorActionKind {
     ScrollIntoView,
     SetInputFiles {
         files: Vec<String>,
+    },
+    DragTo {
+        target: LocatorChain,
+        #[serde(default)]
+        force: bool,
     },
 }
 
@@ -252,6 +258,36 @@ pub struct InterceptedRequestPayload {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub post_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterceptedDialogPayload {
+    pub dialog_id: String,
+    pub dialog_type: String,
+    pub message: String,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieInputSpec {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub expires: Option<f64>,
+    #[serde(default)]
+    pub http_only: Option<bool>,
+    #[serde(default)]
+    pub secure: Option<bool>,
+    #[serde(default)]
+    pub same_site: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

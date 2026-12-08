@@ -57,9 +57,15 @@ pub fn discover_chrome_binary_for_mode(
     if headless {
         let browsers_dir = runtime_dir.join("browsers");
         if let Ok(entries) = std::fs::read_dir(&browsers_dir) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("chrome-headless-shell");
-                if candidate.exists() {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort_by(|a, b| b.cmp(a));
+            for dir in dirs {
+                let candidate = dir.join("chrome-headless-shell");
+                if candidate.is_file() {
                     return Ok(candidate);
                 }
             }

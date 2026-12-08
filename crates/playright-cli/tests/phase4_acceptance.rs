@@ -322,7 +322,11 @@ async fn http_req_raw(
     }
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    match stream.read_to_end(&mut raw).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {}
+        Err(e) => panic!("http_req_raw read failed: {e}"),
+    }
     let split_pos = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")

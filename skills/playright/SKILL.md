@@ -31,7 +31,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
    - Never burn 4 separate shell turns for a login or checkout form. Batch actions inside `playrightd` and capture a single Set-of-Mark screenshot at the end:
      ```bash
      playright do \
-       'fill @1 "antoine@karibew.dev"' \
+       'fill @1 "dev@playright.dev"' \
        'fill @2 "supersecret"' \
        'click @3' \
        'wait --url "**/dashboard"' \
@@ -64,6 +64,8 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 | Check logs & RAM | `playright console --errors`, `playright network --errors`, `playright status` |
 | Dual-engine Safari check | `playright open http://localhost:3000 --engine both`, `playright diff-engines` |
 | Init / migrate project | `playright init --yes`, `playright migrate` |
+| Install browser / doctor | `playright install chromium`, `playright doctor` |
+| Install MCP config | `playright mcp install` (`--target all\|claude\|cursor\|windsurf`, `--config-path <path>`, `--print`) |
 | Export or record E2E spec | `playright export-test tests/flow.spec.ts`, `playright record http://localhost:3000 -o tests/flow.spec.ts` |
 | Run E2E test suite | `playright test --reporter=agent` |
 

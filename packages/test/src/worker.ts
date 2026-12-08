@@ -314,6 +314,7 @@ async function main(): Promise<void> {
               line: t.line,
               retry: attempt,
               projectName,
+              project: { name: projectName },
               outputDir,
               snapshotPath: (...segments: string[]) =>
                 path.join(
@@ -379,7 +380,7 @@ async function main(): Promise<void> {
               }
             } finally {
               setActiveExpectContext(null);
-              await page.cleanup();
+              await context.close();
             }
 
             if (!skippedDynamic && expectCtx.softErrors.length > 0) {

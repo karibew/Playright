@@ -100,6 +100,11 @@ pub fn format_response_human(resp: &RpcResponse) -> String {
                 &serde_json::to_string_pretty(opt).unwrap_or_else(|_| "null".to_string()),
             );
         }
+        Some(ResponsePayload::DialogIntercepted(opt)) => {
+            out.push_str(
+                &serde_json::to_string_pretty(opt).unwrap_or_else(|_| "null".to_string()),
+            );
+        }
         Some(ResponsePayload::ExportedTest {
             code,
             output_path,

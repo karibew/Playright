@@ -21,9 +21,9 @@ use playright_engine::{
     LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
-    ViewportConfig,
+    EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
+    RouteResolution, SelectOptionSpec, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -218,6 +218,134 @@ impl EngineContext for WebKitContext {
             )
             .await?;
         Ok(())
+    }
+
+    async fn clear_cookies(&self) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "clear_cookies",
+                json!({
+                    "context_id": self.context_id,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
+        let res = self
+            .transport
+            .call(
+                "create_child_page",
+                json!({
+                    "context_id": self.context_id,
+                }),
+            )
+            .await?;
+        let ctx_id = res["context_id"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing WebKit child context_id".into()))?
+            .to_string();
+        let page_id = res["page_id"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing WebKit child page_id".into()))?
+            .to_string();
+
+        let (events_tx, _) = broadcast::channel(256);
+        let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        self.transport
+            .register_page(
+                &page_id,
+                PageEventDispatch {
+                    events_tx: events_tx.clone(),
+                    routes: Arc::clone(&route_sink),
+                },
+            )
+            .await;
+
+        let vp = self.viewport.lock().await.clone();
+        Ok(Box::new(WebKitContext {
+            context_id: ctx_id,
+            page_id,
+            viewport: Arc::new(Mutex::new(vp)),
+            transport: Arc::clone(&self.transport),
+            shm_reader: Arc::clone(&self.shm_reader),
+            events_tx,
+            route_sink,
+        }))
+    }
+
+    async fn claim_popup_context(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<Box<dyn EngineContext>>, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let res = self
+                .transport
+                .call(
+                    "claim_popup",
+                    json!({ "page_id": self.page_id }),
+                )
+                .await?;
+            if res["found"].as_bool().unwrap_or(false) {
+                let ctx_id = res["context_id"]
+                    .as_str()
+                    .ok_or_else(|| EngineError::Internal("missing popup context_id".into()))?
+                    .to_string();
+                let page_id = res["page_id"]
+                    .as_str()
+                    .ok_or_else(|| EngineError::Internal("missing popup page_id".into()))?
+                    .to_string();
+
+                let (events_tx, _) = broadcast::channel(256);
+                let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+                self.transport
+                    .register_page(
+                        &page_id,
+                        PageEventDispatch {
+                            events_tx: events_tx.clone(),
+                            routes: Arc::clone(&route_sink),
+                        },
+                    )
+                    .await;
+
+                let vp = self.viewport.lock().await.clone();
+                let child = WebKitContext {
+                    context_id: ctx_id,
+                    page_id,
+                    viewport: Arc::new(Mutex::new(vp)),
+                    transport: Arc::clone(&self.transport),
+                    shm_reader: Arc::clone(&self.shm_reader),
+                    events_tx,
+                    route_sink,
+                };
+                if let Ok(page) = child.primary_page().await {
+                    let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+                    loop {
+                        let u = page.current_url().await.unwrap_or_default();
+                        let rs = page
+                            .eval_json("document.readyState", false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_str().map(ToString::to_string))
+                            .unwrap_or_default();
+                        if !u.is_empty() && u != "about:blank" && rs == "complete" {
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= nav_deadline {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                return Ok(Some(Box::new(child)));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
@@ -523,15 +651,19 @@ impl EnginePage for WebKitPage {
   const el = (css ? document.querySelector(css) : null) || window.__pr_loc_target || document.activeElement;
   if (!el) return;
   if ('value' in el && el.value !== expected && !el.isContentEditable) {{
+    const win = el.ownerDocument?.defaultView || window;
     const proto = el.tagName === 'TEXTAREA'
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
+      ? win.HTMLTextAreaElement.prototype
+      : win.HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && desc.set) desc.set.call(el, expected);
     else el.value = expected;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
+    return;
   }}
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  const win = el.ownerDocument?.defaultView || window;
+  el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
 }})()"#
         );
         let _ = self.eval_in_world("playright", &settle_val_js, false).await;
@@ -1118,6 +1250,81 @@ impl EnginePage for WebKitPage {
                     "page_id": self.page_id,
                     "intercept_id": intercept_id,
                     "resolution": res_payload,
+                }),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn mouse_drag(
+        &self,
+        sx: f64,
+        sy: f64,
+        tx: f64,
+        ty: f64,
+        steps: u8,
+    ) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "mouse_drag",
+                json!({
+                    "page_id": self.page_id,
+                    "sx": sx,
+                    "sy": sy,
+                    "tx": tx,
+                    "ty": ty,
+                    "steps": steps,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_dialog_interception(&self, enabled: bool) -> Result<(), EngineError> {
+        if !enabled {
+            self.route_sink.lock().await.dialog_queue.clear();
+        }
+        self.transport
+            .call(
+                "set_dialog_interception",
+                json!({ "page_id": self.page_id, "enabled": enabled }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_dialog(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedDialogPayload>, EngineError> {
+        let notify = {
+            let mut guard = self.route_sink.lock().await;
+            if let Some(item) = guard.dialog_queue.pop_front() {
+                return Ok(Some(item));
+            }
+            Arc::clone(&guard.dialog_notify)
+        };
+
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+        let mut guard = self.route_sink.lock().await;
+        Ok(guard.dialog_queue.pop_front())
+    }
+
+    async fn resolve_dialog(
+        &self,
+        dialog_id: &str,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let _ = self
+            .transport
+            .call(
+                "resolve_dialog",
+                json!({
+                    "page_id": self.page_id,
+                    "dialog_id": dialog_id,
+                    "accept": accept,
+                    "prompt_text": prompt_text,
                 }),
             )
             .await;

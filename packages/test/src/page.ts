@@ -1,14 +1,20 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DaemonSocketClient } from './ipc.ts';
-import { LocatorImpl } from './locator.ts';
+import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
+  AddCookieInput,
   APIRequestContext,
   APIRequestOptions,
   APIResponse,
   AriaRole,
   BrowserContext,
   ByRoleOptions,
+  Cookie,
+  Dialog,
+  DialogType,
+  ForceTimeoutOptions,
+  FrameLocator,
   Keyboard,
   Locator,
   LocatorFilterOptions,
@@ -19,6 +25,7 @@ import type {
   Route,
   RouteFulfillOptions,
   ScreenshotOptions,
+  StorageState,
   TimeoutOption,
 } from './types.ts';
 
@@ -126,6 +133,77 @@ export function isPageLike(val: unknown): val is PageImpl {
   );
 }
 
+export class DialogImpl implements Dialog {
+  private readonly controlClient: DaemonSocketClient;
+  private readonly sessionId: string;
+  private readonly dialogId: string;
+  private readonly dialogType: DialogType;
+  private readonly dialogMessage: string;
+  private readonly defaultVal: string;
+  private handled = false;
+
+  constructor(
+    controlClient: DaemonSocketClient,
+    sessionId: string,
+    payload: {
+      dialog_id: string;
+      dialog_type: DialogType;
+      message: string;
+      default_value?: string | null;
+    }
+  ) {
+    this.controlClient = controlClient;
+    this.sessionId = sessionId;
+    this.dialogId = payload.dialog_id;
+    this.dialogType = payload.dialog_type;
+    this.dialogMessage = payload.message;
+    this.defaultVal = payload.default_value ?? '';
+  }
+
+  type(): DialogType {
+    return this.dialogType;
+  }
+
+  message(): string {
+    return this.dialogMessage;
+  }
+
+  defaultValue(): string {
+    return this.defaultVal;
+  }
+
+  isHandled(): boolean {
+    return this.handled;
+  }
+
+  async accept(promptText?: string): Promise<void> {
+    if (this.handled) return;
+    this.handled = true;
+    await this.controlClient.send(this.sessionId, 'resolve_dialog', {
+      dialog_id: this.dialogId,
+      accept: true,
+      prompt_text: promptText,
+    });
+  }
+
+  async dismiss(): Promise<void> {
+    if (this.handled) return;
+    this.handled = true;
+    await this.controlClient.send(this.sessionId, 'resolve_dialog', {
+      dialog_id: this.dialogId,
+      accept: false,
+    });
+  }
+}
+
+export interface PageInitOptions {
+  baseURL?: string;
+  actionTimeout?: number;
+  settleMode?: string;
+  ownsClient?: boolean;
+  isPrimary?: boolean;
+}
+
 export class PageImpl implements Page {
   readonly [PAGE_BRAND] = true;
   readonly client: DaemonSocketClient;
@@ -134,11 +212,23 @@ export class PageImpl implements Page {
   readonly defaultTimeout: number;
   readonly settleMode: string;
   readonly socketPath: string;
+  readonly initOptions: PageInitOptions;
+  private readonly ownsClient: boolean;
+  readonly isPrimary: boolean;
   private currentUrl = 'about:blank';
+  private closed = false;
+  private browserContext!: BrowserContextImpl;
   private routes: RouteEntry[] = [];
   private routeClient: DaemonSocketClient | null = null;
   private routeLoopActive = false;
-  private listeners: Map<string, Array<(...args: unknown[]) => void>> = new Map();
+  private dialogPollClient: DaemonSocketClient | null = null;
+  private dialogControlClient: DaemonSocketClient | null = null;
+  private dialogLoopActive = false;
+  private dialogEnablePromise: Promise<void> | null = null;
+  private dialogWaiters: Array<(dialog: Dialog) => void> = [];
+  private popupClient: DaemonSocketClient | null = null;
+  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private lastWaitResponseSeq = 0;
   private lastWaitRequestSeq = 0;
   private claimedResponseSeqs = new Set<number>();
@@ -151,17 +241,25 @@ export class PageImpl implements Page {
     client: DaemonSocketClient,
     socketPath: string,
     sessionId: string,
-    options: { baseURL?: string; actionTimeout?: number; settleMode?: string }
+    options: PageInitOptions
   ) {
     this.client = client;
     this.socketPath = socketPath;
     this.sessionId = sessionId;
+    this.initOptions = {
+      baseURL: options.baseURL,
+      actionTimeout: options.actionTimeout,
+      settleMode: options.settleMode,
+    };
     this.baseURL = options.baseURL;
     this.defaultTimeout = options.actionTimeout ?? 5000;
     this.settleMode = options.settleMode ?? 'smart';
+    this.ownsClient = !!options.ownsClient;
+    this.isPrimary = options.isPrimary !== false;
 
     this.keyboard = {
       press: async (key: string) => {
+        await this.waitDialogReady();
         await this.client.send(this.sessionId, 'press', {
           key,
           snap: false,
@@ -170,6 +268,7 @@ export class PageImpl implements Page {
         });
       },
       type: async (text: string, opts?: { delay?: number }) => {
+        await this.waitDialogReady();
         await this.client.send(this.sessionId, 'keyboard_type', {
           text,
           delay_ms: opts?.delay ?? 0,
@@ -186,6 +285,7 @@ export class PageImpl implements Page {
         y: number,
         opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }
       ) => {
+        await this.waitDialogReady();
         await this.client.send(this.sessionId, 'mouse_click_at', {
           x,
           y,
@@ -194,6 +294,146 @@ export class PageImpl implements Page {
         });
       },
     };
+  }
+
+  setBrowserContext(ctx: BrowserContextImpl): void {
+    this.browserContext = ctx;
+  }
+
+  setKnownUrl(url: string): void {
+    this.currentUrl = url;
+  }
+
+  context(): BrowserContext {
+    return this.browserContext;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  async waitDialogReady(): Promise<void> {
+    if (this.dialogEnablePromise) {
+      await this.dialogEnablePromise;
+    }
+  }
+
+  private getOrCreateDialogControlClient(): DaemonSocketClient {
+    if (!this.dialogControlClient) {
+      this.dialogControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.dialogControlClient;
+  }
+
+  private getOrCreatePopupClient(): DaemonSocketClient {
+    if (!this.popupClient) {
+      this.popupClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.popupClient;
+  }
+
+  private hasDialogConsumers(): boolean {
+    return (
+      (this.listeners.get('dialog')?.length ?? 0) > 0 ||
+      (this.onceListeners.get('dialog')?.length ?? 0) > 0 ||
+      this.dialogWaiters.length > 0
+    );
+  }
+
+  private ensureDialogLoop(): Promise<void> {
+    const ctrl = this.getOrCreateDialogControlClient();
+    if (!this.dialogEnablePromise) {
+      this.dialogEnablePromise = ctrl
+        .send(this.sessionId, 'set_dialog_interception', { enabled: true })
+        .then(() => undefined)
+        .catch(() => undefined);
+    }
+    if (!this.dialogLoopActive && !this.closed) {
+      this.dialogLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.dialogPollClient = pollClient;
+      void this.runDialogLoop(pollClient);
+    }
+    return this.dialogEnablePromise;
+  }
+
+  private async runDialogLoop(pollClient: DaemonSocketClient): Promise<void> {
+    try {
+      await this.dialogEnablePromise;
+    } catch {
+      this.dialogLoopActive = false;
+      pollClient.close();
+      return;
+    }
+    while (this.dialogLoopActive && !this.closed) {
+      try {
+        const resp = await pollClient.send(this.sessionId, 'poll_dialog', {
+          timeout_ms: 400,
+        });
+        if (!this.dialogLoopActive || this.closed) break;
+        const payload = resp.data?.payload as
+          | {
+              dialog_id: string;
+              dialog_type: DialogType;
+              message: string;
+              default_value?: string | null;
+            }
+          | null
+          | undefined;
+        if (!payload || !payload.dialog_id) continue;
+
+        const dialog = new DialogImpl(
+          this.getOrCreateDialogControlClient(),
+          this.sessionId,
+          payload
+        );
+        const hadWaiter = this.dialogWaiters.length > 0;
+        if (hadWaiter) {
+          const waiter = this.dialogWaiters.shift();
+          waiter?.(dialog);
+        }
+        const onceFns = [...(this.onceListeners.get('dialog') ?? [])];
+        if (onceFns.length > 0) {
+          this.onceListeners.delete('dialog');
+        }
+        const persistentFns = [...(this.listeners.get('dialog') ?? [])];
+        for (const fn of [...onceFns, ...persistentFns]) {
+          try {
+            await Promise.resolve(fn(dialog));
+          } catch {
+            // Avoid wedging browser modal if user listener throws
+          }
+        }
+        if (!hadWaiter && !dialog.isHandled()) {
+          try {
+            await dialog.dismiss();
+          } catch {
+            // Ignore cleanup failure on closing session
+          }
+        }
+      } catch {
+        break;
+      }
+    }
+    if (this.dialogPollClient === pollClient) {
+      this.dialogPollClient = null;
+    }
+    pollClient.close();
+  }
+
+  private emit(event: string, ...args: unknown[]): void {
+    const onceFns = [...(this.onceListeners.get(event) ?? [])];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+    }
+    const persistentFns = [...(this.listeners.get(event) ?? [])];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(...args);
+      } catch {
+        // Listener error ignored
+      }
+    }
   }
 
   private async syncTelemetryWatermark(): Promise<void> {
@@ -229,6 +469,7 @@ export class PageImpl implements Page {
     url: string,
     options?: { waitUntil?: 'smart' | 'load' | 'domcontentloaded'; timeout?: number }
   ): Promise<Response | null> {
+    await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
     const resp = await this.client.send(this.sessionId, 'open', {
@@ -321,6 +562,7 @@ export class PageImpl implements Page {
     fn: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R> {
+    await this.waitDialogReady();
     const expression =
       typeof fn === 'function'
         ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
@@ -623,6 +865,9 @@ export class PageImpl implements Page {
 
   async cleanup(): Promise<void> {
     this.routeLoopActive = false;
+    this.dialogLoopActive = false;
+    this.dialogEnablePromise = null;
+    this.dialogWaiters = [];
     const rc = this.routeClient;
     this.routeClient = null;
     if (rc) {
@@ -637,6 +882,53 @@ export class PageImpl implements Page {
         rc.close();
       }
     }
+    const dc = this.dialogControlClient;
+    this.dialogControlClient = null;
+    if (dc) {
+      try {
+        await Promise.race([
+          dc.send(this.sessionId, 'set_dialog_interception', { enabled: false }),
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ]);
+      } catch {
+        // Ignore cleanup failure when session is ending
+      } finally {
+        dc.close();
+      }
+    }
+    const dp = this.dialogPollClient;
+    this.dialogPollClient = null;
+    dp?.close();
+    const pc = this.popupClient;
+    this.popupClient = null;
+    pc?.close();
+    if (this.ownsClient) {
+      this.client.close();
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.browserContext?.unregisterPage(this);
+    await this.cleanup();
+    if (!this.isPrimary) {
+      const closeClient = new DaemonSocketClient(this.socketPath);
+      try {
+        await Promise.race([
+          closeClient.send('default', 'close_session', {
+            target_session: this.sessionId,
+            all: false,
+          }),
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ]);
+      } catch {
+        // Best-effort close of child tab session
+      } finally {
+        closeClient.close();
+      }
+    }
+    this.emit('close');
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
@@ -652,10 +944,118 @@ export class PageImpl implements Page {
     return bytes;
   }
 
-  on(event: string, listener: (...args: unknown[]) => void): void {
+  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  on(event: string, listener: (...args: unknown[]) => void): void;
+  on(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event) ?? [];
     list.push(listener);
     this.listeners.set(event, list);
+    if (event === 'dialog') {
+      void this.ensureDialogLoop();
+    }
+  }
+
+  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: string, listener: (...args: unknown[]) => void): void;
+  once(event: string, listener: (...args: any[]) => unknown): void {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === 'dialog') {
+      void this.ensureDialogLoop();
+    }
+  }
+
+  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: string, listener: (...args: unknown[]) => void): void;
+  off(event: string, listener: (...args: any[]) => unknown): void {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(
+        event,
+        list.filter((fn) => fn !== listener)
+      );
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(
+        event,
+        onceList.filter((fn) => fn !== listener)
+      );
+    }
+    if (event === 'dialog' && !this.hasDialogConsumers() && this.dialogControlClient) {
+      this.dialogLoopActive = false;
+      this.dialogEnablePromise = null;
+      void this.dialogControlClient
+        .send(this.sessionId, 'set_dialog_interception', { enabled: false })
+        .catch(() => undefined);
+    }
+  }
+
+  waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
+  waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
+  async waitForEvent(event: string, options?: TimeoutOption): Promise<any> {
+    const timeout = options?.timeout ?? this.defaultTimeout;
+    if (event === 'dialog') {
+      await this.ensureDialogLoop();
+      return await new Promise<Dialog>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
+          reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
+        }, timeout);
+        const waiter = (dialog: Dialog) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(dialog);
+        };
+        this.dialogWaiters.push(waiter);
+      });
+    }
+
+    if (event === 'popup') {
+      const deadline = Date.now() + timeout;
+      const popupClient = this.getOrCreatePopupClient();
+      while (!this.closed) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const chunk = Math.min(250, remaining);
+        const resp = await popupClient.send(this.sessionId, 'wait_for_popup', {
+          timeout_ms: chunk,
+        });
+        const payload = resp.data?.payload as { session_id?: string } | null | undefined;
+        if (payload?.session_id) {
+          const child = await this.browserContext.attachChildSession(payload.session_id);
+          this.emit('popup', child);
+          return child;
+        }
+      }
+      throw new Error(`waitForEvent('popup') timed out after ${timeout}ms`);
+    }
+
+    return await new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      const handler = (...args: unknown[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(args.length <= 1 ? args[0] : args);
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.off(event, handler);
+        reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+      }, timeout);
+      this.once(event, handler);
+    });
   }
 
   private rootLocator(): LocatorImpl {
@@ -664,8 +1064,21 @@ export class PageImpl implements Page {
       this.sessionId,
       [],
       this.defaultTimeout,
-      this.settleMode
+      this.settleMode,
+      () => this.waitDialogReady()
     );
+  }
+
+  frameLocator(selector: string): FrameLocator {
+    return new FrameLocatorImpl(this.locator(selector) as LocatorImpl);
+  }
+
+  async dragAndDrop(
+    source: string,
+    target: string,
+    options?: ForceTimeoutOptions
+  ): Promise<void> {
+    await this.locator(source).dragTo(this.locator(target), options);
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
@@ -703,20 +1116,193 @@ export class PageImpl implements Page {
 
 export class BrowserContextImpl implements BrowserContext {
   private primaryPage: PageImpl;
+  private openPages: PageImpl[];
+  private pageWaiters: Array<(page: Page) => void> = [];
 
   constructor(page: PageImpl) {
     this.primaryPage = page;
+    this.openPages = [page];
+    page.setBrowserContext(this);
+  }
+
+  async attachChildSession(sessionId: string): Promise<PageImpl> {
+    const existing = this.openPages.find((p) => p.sessionId === sessionId);
+    if (existing) {
+      return existing;
+    }
+    const childClient = new DaemonSocketClient(this.primaryPage.socketPath);
+    const child = new PageImpl(childClient, this.primaryPage.socketPath, sessionId, {
+      ...this.primaryPage.initOptions,
+      ownsClient: true,
+      isPrimary: false,
+    });
+    child.setBrowserContext(this);
+    try {
+      const resp = await child.client.send(child.sessionId, 'locator_query', {
+        query: { query: 'page_url' },
+      });
+      if (resp.data?.payload) {
+        child.setKnownUrl(String(resp.data.payload));
+      }
+    } catch {
+      // Best-effort initial URL sync for freshly spawned popup/tab
+    }
+    this.openPages.push(child);
+    const waiters = [...this.pageWaiters];
+    this.pageWaiters = [];
+    for (const waiter of waiters) {
+      waiter(child);
+    }
+    return child;
+  }
+
+  unregisterPage(page: PageImpl): void {
+    if (page === this.primaryPage) return;
+    this.openPages = this.openPages.filter((p) => p !== page);
   }
 
   async newPage(): Promise<Page> {
-    return this.primaryPage;
+    const resp = await this.primaryPage.client.send(
+      this.primaryPage.sessionId,
+      'context_new_page'
+    );
+    const payload = resp.data?.payload as { session_id?: string } | undefined;
+    if (!payload?.session_id) {
+      throw new Error('context_new_page did not return a child session_id');
+    }
+    return await this.attachChildSession(payload.session_id);
   }
 
   pages(): Page[] {
-    return [this.primaryPage];
+    return this.openPages.filter((p) => !p.isClosed());
+  }
+
+  async waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page> {
+    if (event !== 'page') {
+      throw new Error(`Unsupported context event '${event}'`);
+    }
+    const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
+    const pollClient = new DaemonSocketClient(this.primaryPage.socketPath);
+    let stopped = false;
+
+    const popupRace = (async () => {
+      const deadline = Date.now() + timeout;
+      while (!stopped && !this.primaryPage.isClosed()) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const active = this.openPages.filter((p) => !p.isClosed());
+        for (const p of active) {
+          if (stopped) break;
+          try {
+            const resp = await pollClient.send(p.sessionId, 'wait_for_popup', {
+              timeout_ms: Math.min(120, Math.max(1, deadline - Date.now())),
+            });
+            const payload = resp.data?.payload as { session_id?: string } | null | undefined;
+            if (payload?.session_id) {
+              return await this.attachChildSession(payload.session_id);
+            }
+          } catch {
+            // Continue polling remaining pages or exit on close
+          }
+        }
+      }
+      return null;
+    })();
+
+    return await new Promise<Page>((resolve, reject) => {
+      let settled = false;
+      const cleanupWaiter = () => {
+        stopped = true;
+        clearTimeout(timer);
+        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
+        pollClient.close();
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupWaiter();
+        reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
+      }, timeout);
+      const waiter = (page: Page) => {
+        if (settled) return;
+        settled = true;
+        cleanupWaiter();
+        resolve(page);
+      };
+      this.pageWaiters.push(waiter);
+      void popupRace.then((p) => {
+        if (p && !settled) {
+          waiter(p);
+        }
+      });
+    });
+  }
+
+  private normalizeCookies(raw: unknown): Cookie[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((c) => {
+      const rec = c as Partial<Cookie>;
+      return {
+        name: String(rec.name ?? ''),
+        value: String(rec.value ?? ''),
+        domain: String(rec.domain ?? ''),
+        path: String(rec.path ?? '/'),
+        expires: typeof rec.expires === 'number' ? rec.expires : -1,
+        httpOnly: !!rec.httpOnly,
+        secure: !!rec.secure,
+        sameSite:
+          rec.sameSite === 'Strict' || rec.sameSite === 'Lax' || rec.sameSite === 'None'
+            ? rec.sameSite
+            : 'Lax',
+      };
+    });
+  }
+
+  async cookies(urls?: string | string[]): Promise<Cookie[]> {
+    const urlList = urls === undefined ? [] : Array.isArray(urls) ? urls : [urls];
+    const resp = await this.primaryPage.client.send(
+      this.primaryPage.sessionId,
+      'context_get_cookies',
+      { urls: urlList }
+    );
+    return this.normalizeCookies(resp.data?.payload);
+  }
+
+  async addCookies(cookies: AddCookieInput[]): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_add_cookies', {
+      cookies,
+    });
+  }
+
+  async clearCookies(): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
+  }
+
+  async storageState(options?: { path?: string }): Promise<StorageState> {
+    const resp = await this.primaryPage.client.send(
+      this.primaryPage.sessionId,
+      'context_storage_state'
+    );
+    const raw = (resp.data?.payload ?? {}) as {
+      cookies?: unknown;
+      origins?: StorageState['origins'];
+    };
+    const state: StorageState = {
+      cookies: this.normalizeCookies(raw.cookies),
+      origins: Array.isArray(raw.origins) ? raw.origins : [],
+    };
+    if (options?.path) {
+      await fs.mkdir(path.dirname(options.path), { recursive: true });
+      await fs.writeFile(options.path, JSON.stringify(state, null, 2));
+    }
+    return state;
   }
 
   async close(): Promise<void> {
+    const children = this.openPages.filter((p) => p !== this.primaryPage);
+    for (const child of children) {
+      await child.close();
+    }
     await this.primaryPage.cleanup();
   }
 }
