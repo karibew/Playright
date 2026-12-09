@@ -1149,15 +1149,19 @@ async fn p6_4_daemon_rpc_resilience_pid_safety_and_webkit_long_wait() {
     let forbid_out = env.run_in_dir(cli, &forbid_proj, &["test", "--forbid-only"], &[]);
     assert!(!forbid_out.status.success(), "--forbid-only must reject empty describe.only");
 
-    // 4. macOS WebKit: `> 1,500ms` delayed element wait + `not.toHaveTitle` with no `<title>` & slow image
-    #[cfg(target_os = "macos")]
+    // 4. Dual-OS (WebKit on macOS, Chromium on Linux): `> 1,500ms` delayed element wait + `not.toHaveTitle` with no `<title>` & slow image
+    let target_engine = if cfg!(target_os = "macos") {
+        "webkit"
+    } else {
+        "chromium"
+    };
     {
         let wk_proj = env.project_dir.join("wk-long");
         std::fs::create_dir_all(wk_proj.join("tests")).unwrap();
         std::fs::write(
             wk_proj.join("playright.config.ts"),
             format!(
-                "import {{ defineConfig }} from '@crewkit/playright';\nexport default defineConfig({{ testDir: './tests', workers: 1, use: {{ baseURL: '{base_url}', engine: 'webkit' }} }});\n"
+                "import {{ defineConfig }} from '@crewkit/playright';\nexport default defineConfig({{ testDir: './tests', workers: 1, use: {{ baseURL: '{base_url}', engine: '{target_engine}' }} }});\n"
             ),
         )
         .unwrap();
@@ -1165,7 +1169,7 @@ async fn p6_4_daemon_rpc_resilience_pid_safety_and_webkit_long_wait() {
             wk_proj.join("tests").join("wk-wait.spec.ts"),
             r#"import { test, expect } from '@crewkit/playright';
 
-test('WebKit waits past 1500ms and handles empty-title slow subresources', async ({ page }) => {
+test('Engine waits past 1500ms and handles empty-title slow subresources', async ({ page }) => {
   await page.goto('/delayed-dom');
   await expect(page.locator('#delayed-btn')).toBeVisible({ timeout: 5000 });
   await page.goto('/no-title-slow-img');
@@ -1174,7 +1178,12 @@ test('WebKit waits past 1500ms and handles empty-title slow subresources', async
 "#,
         )
         .unwrap();
-        let wk_raw = env.run_ok_in(cli, &wk_proj, &["test", "--engine", "webkit", "--json"], &[]);
+        let wk_raw = env.run_ok_in(
+            cli,
+            &wk_proj,
+            &["test", "--engine", target_engine, "--json"],
+            &[],
+        );
         let wk_json: Value = serde_json::from_str(&wk_raw).unwrap();
         assert_eq!(wk_json["stats"]["passed"], 1, "{wk_raw}");
         assert_eq!(wk_json["stats"]["failed"], 0, "{wk_raw}");
