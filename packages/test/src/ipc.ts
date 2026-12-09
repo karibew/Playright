@@ -23,6 +23,11 @@ export interface TelemetryEventPayload {
   kind: Record<string, unknown> & { type: string };
 }
 
+export interface SessionHook {
+  before(): Promise<void>;
+  after(): Promise<void>;
+}
+
 export interface RpcResponseEnvelope {
   protocol_version: number;
   request_id: number;
@@ -55,7 +60,154 @@ export class PlayRightRpcError extends Error {
 interface PendingCall {
   resolve: (resp: RpcResponseEnvelope) => void;
   reject: (err: Error) => void;
+  sessionId: string;
+  privileged: boolean;
 }
+
+/** Thrown into every pending and future operation of a test once it has timed out. */
+export class TestAbortedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TestAbortedError';
+  }
+}
+
+/**
+ * Per-process state that lets the runner stop a test body it cannot cancel: once a test is
+ * aborted, its sessions refuse further calls, its pending calls and timers reject, and no
+ * daemon-side wait may outlive the test deadline.
+ */
+interface TestAbortState {
+  /** Error of the test currently being torn down, if it was aborted. */
+  aborted: TestAbortedError | null;
+  /** Sessions that belong to aborted tests; they never accept another call. */
+  abortedSessions: Set<string>;
+  /** Sessions aborted for the test that is running now (a subset of `abortedSessions`). */
+  currentAborted: Set<string>;
+  /** Wall-clock deadline (ms epoch) of the running test, if any. */
+  deadlineAt: number | null;
+  timers: Set<(err: Error) => void>;
+  clients: Set<DaemonSocketClient>;
+}
+
+export function testAbortState(): TestAbortState {
+  const g = globalThis as Record<string, unknown>;
+  if (!g.__playrightTestAbort) {
+    g.__playrightTestAbort = {
+      aborted: null,
+      abortedSessions: new Set<string>(),
+      currentAborted: new Set<string>(),
+      deadlineAt: null,
+      timers: new Set(),
+      clients: new Set(),
+    } satisfies TestAbortState;
+  }
+  return g.__playrightTestAbort as TestAbortState;
+}
+
+/** Marks the start of a test: clears the abort flag left by the previous one. */
+export function beginTestAbortScope(): void {
+  const st = testAbortState();
+  st.aborted = null;
+  st.deadlineAt = null;
+  st.currentAborted = new Set<string>();
+}
+
+/**
+ * The aborted body has stopped: its teardown (afterEach hooks, fixture teardowns) may use the
+ * page again.
+ */
+export function liftTestAbort(): void {
+  const st = testAbortState();
+  st.aborted = null;
+  // Only this test's sessions: those of an earlier body that never stopped stay refused.
+  for (const id of st.currentAborted) st.abortedSessions.delete(id);
+  st.currentAborted = new Set<string>();
+}
+
+/** True for the error thrown into an aborted test, whichever bundle created it. */
+export function isTestAbortedError(err: unknown): boolean {
+  return err instanceof TestAbortedError || (err as { name?: string } | null)?.name === 'TestAbortedError';
+}
+
+/**
+ * End of a test's lifecycle. Local waits work again for whatever runs next (scope hooks,
+ * the next test); sessions of a body that never stopped stay refused.
+ */
+export function endTestAbortScope(): void {
+  const st = testAbortState();
+  st.aborted = null;
+  st.deadlineAt = null;
+}
+
+export function setTestDeadline(deadlineAt: number | null): void {
+  testAbortState().deadlineAt = deadlineAt;
+}
+
+/** Aborts the running test: everything it is waiting on rejects with `err`, now and later. */
+export function abortRunningTest(err: TestAbortedError, sessionIds: string[]): void {
+  const st = testAbortState();
+  st.aborted = err;
+  st.deadlineAt = null;
+  for (const id of sessionIds) {
+    st.abortedSessions.add(id);
+    st.currentAborted.add(id);
+  }
+  for (const reject of [...st.timers]) reject(err);
+  st.timers.clear();
+  for (const client of st.clients) client.rejectSessions(st.abortedSessions, err);
+}
+
+/**
+ * Rejection delivered on a later macrotask. A timed-out body that swallows errors in a loop
+ * would otherwise spin on microtasks and starve the runner's own event loop.
+ */
+function rejectOnNextTick(err: Error): Promise<never> {
+  return new Promise<never>((_resolve, reject) => setTimeout(() => reject(err), 5));
+}
+
+/** `setTimeout` as a promise that rejects as soon as the running test is aborted. */
+export function abortableDelay(ms: number): Promise<void> {
+  const st = testAbortState();
+  if (st.aborted) return rejectOnNextTick(st.aborted);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      st.timers.delete(onAbort);
+      resolve();
+    }, ms);
+    st.timers.add(onAbort);
+  });
+}
+
+/**
+ * `promise`, except that it rejects as soon as the running test is aborted: for waits that
+ * are not daemon calls (an event that may never come).
+ */
+export function raceTestAbort<T>(promise: Promise<T>): Promise<T> {
+  const st = testAbortState();
+  if (st.aborted) return rejectOnNextTick(st.aborted) as Promise<T>;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (err: Error) => reject(err);
+    st.timers.add(onAbort);
+    promise.then(
+      (value) => {
+        st.timers.delete(onAbort);
+        resolve(value);
+      },
+      (err) => {
+        st.timers.delete(onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+/** Slack left to the test timer so it, not a capped daemon wait, reports the timeout. */
+const DEADLINE_SLACK_MS = 250;
 
 export class DaemonSocketClient {
   private socketPath: string;
@@ -68,6 +220,22 @@ export class DaemonSocketClient {
 
   constructor(socketPath: string) {
     this.socketPath = socketPath;
+    testAbortState().clients.add(this);
+  }
+
+  /** Rejects this client's pending calls that belong to aborted sessions. */
+  private abandoned = new Set<RpcResponseEnvelope['request_id']>();
+
+  rejectSessions(sessionIds: Set<string>, err: Error): void {
+    for (const [reqId, item] of [...this.pending]) {
+      if (!item.privileged && sessionIds.has(item.sessionId)) {
+        this.pending.delete(reqId);
+        // The daemon still answers this request later: that reply must be dropped, not
+        // handed to whichever request happens to be pending then.
+        this.abandoned.add(reqId);
+        item.reject(err);
+      }
+    }
   }
 
   private rejectAllPending(err: Error): void {
@@ -111,6 +279,7 @@ export class DaemonSocketClient {
           settled = true;
           reject(new Error('playrightd socket closed before handshake'));
         }
+        this.abandoned.clear();
         this.rejectAllPending(new Error('playrightd socket closed unexpectedly'));
       });
     }).finally(() => {
@@ -140,6 +309,7 @@ export class DaemonSocketClient {
         }
         continue;
       }
+      if (this.abandoned.delete(resp.request_id)) continue;
       const item = this.pending.get(resp.request_id);
       if (item) {
         this.pending.delete(resp.request_id);
@@ -155,13 +325,84 @@ export class DaemonSocketClient {
     }
   }
 
+  /**
+   * Work to run around every command of one session: `before` is awaited before the request
+   * is written, `after` once its reply is in (page event listeners use it to collect what the
+   * command produced before the caller's next line runs).
+   */
+  private sessionHooks = new Map<string, SessionHook>();
+
+  setSessionHook(sessionId: string, hook: SessionHook | null): void {
+    if (hook) this.sessionHooks.set(sessionId, hook);
+    else this.sessionHooks.delete(sessionId);
+  }
+
+  /**
+   * `privileged` calls are the runner's own teardown (release, close): they go through even
+   * for a session whose test was aborted.
+   */
   async send(
     sessionId: string,
     cmdType: string,
-    args?: unknown
+    args?: unknown,
+    opts?: { privileged?: boolean }
+  ): Promise<RpcResponseEnvelope> {
+    const hook = this.sessionHooks.get(sessionId);
+    if (!hook) return this.sendRaw(sessionId, cmdType, args, opts);
+    try {
+      await hook.before();
+    } catch {
+      // A failed hook must never fail the command.
+    }
+    try {
+      return await this.sendRaw(sessionId, cmdType, args, opts);
+    } finally {
+      try {
+        await hook.after();
+      } catch {
+        // Same as above.
+      }
+    }
+  }
+
+  private async sendRaw(
+    sessionId: string,
+    cmdType: string,
+    args?: unknown,
+    opts?: { privileged?: boolean }
   ): Promise<RpcResponseEnvelope> {
     if (this.closed) {
       throw new Error('DaemonSocketClient is closed');
+    }
+    // Daemon errors are created when the reply arrives, far from the spec line that asked:
+    // remember the caller's stack so the failure can point at it.
+    const callSite = new Error();
+    const privileged = !!opts?.privileged;
+    const abortState = testAbortState();
+    if (!privileged && abortState.abortedSessions.has(sessionId)) {
+      return rejectOnNextTick(
+        abortState.aborted ?? new TestAbortedError('Test was aborted after its timeout.')
+      );
+    }
+    // A daemon-side wait must not outlive the test: cap it to the time the test has left.
+    // Page-side evaluations carry no timeout of their own, yet can wait on a promise forever
+    // while holding the session: they get the test's remaining time as their bound.
+    if (
+      !privileged &&
+      abortState.deadlineAt !== null &&
+      args !== null &&
+      typeof args === 'object'
+    ) {
+      const left = Math.max(1, abortState.deadlineAt - Date.now() + DEADLINE_SLACK_MS);
+      const asked = (args as { timeout_ms?: unknown }).timeout_ms;
+      if (asked === undefined && cmdType === 'eval') {
+        args = { ...(args as object), timeout_ms: Math.ceil(left) };
+      } else if (asked === undefined && cmdType === 'locator_query') {
+        // Never longer than the daemon's own default for a query without a timeout.
+        args = { ...(args as object), timeout_ms: Math.ceil(Math.min(left, 5000)) };
+      } else if (typeof asked === 'number' && asked > left) {
+        args = { ...(args as object), timeout_ms: Math.ceil(left) };
+      }
     }
     await this.connect();
     if (!this.socket || this.socket.destroyed) {
@@ -184,7 +425,7 @@ export class DaemonSocketClient {
         reject(new Error('playrightd socket is closed'));
         return;
       }
-      this.pending.set(reqId, { resolve, reject });
+      this.pending.set(reqId, { resolve, reject, sessionId, privileged });
       this.socket.write(Buffer.concat([lenBuf, jsonBytes]), (writeErr) => {
         if (writeErr) {
           const entry = this.pending.get(reqId);
@@ -197,13 +438,17 @@ export class DaemonSocketClient {
     });
 
     if (resp.status === 'error' && resp.error) {
-      throw new PlayRightRpcError(resp.error);
+      const err = new PlayRightRpcError(resp.error);
+      const frames = (callSite.stack ?? '').split('\n').slice(1).join('\n');
+      if (frames) err.stack = `${err.name}: ${err.message}\n${frames}`;
+      throw err;
     }
     return resp;
   }
 
   close(): void {
     this.closed = true;
+    testAbortState().clients.delete(this);
     this.buffer = Buffer.alloc(0);
     this.rejectAllPending(new Error('DaemonSocketClient closed'));
     if (this.socket && !this.socket.destroyed) {

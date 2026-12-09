@@ -41,6 +41,12 @@ struct LoadedConfigMeta {
     reporter: Option<serde_json::Value>,
     projects: Option<Vec<LoadedProjectMeta>>,
     web_server: Option<LoadedWebServerField>,
+    global_setup: Option<String>,
+    global_teardown: Option<String>,
+    output_dir: Option<String>,
+    /// Set by the loader when the config or a project declares `testMatch` / `testIgnore`.
+    #[serde(rename = "__hasMatchers", default)]
+    has_matchers: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +54,59 @@ struct LoadedProjectMeta {
     name: String,
     #[serde(default)]
     r#use: serde_json::Value,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+/// Orders `projects` so that every project comes after its dependencies, keeping only the
+/// selected project (if any) and what it depends on.
+fn order_projects(
+    projects: &[LoadedProjectMeta],
+    only: Option<&str>,
+) -> anyhow::Result<Vec<LoadedProjectMeta>> {
+    let mut by_name: HashMap<&str, &LoadedProjectMeta> = HashMap::new();
+    for p in projects {
+        if by_name.insert(p.name.as_str(), p).is_some() {
+            anyhow::bail!("two projects are named '{}': project names must be unique", p.name);
+        }
+    }
+    if let Some(wanted) = only {
+        if !by_name.contains_key(wanted) {
+            let mut names: Vec<&str> = by_name.keys().copied().collect();
+            names.sort_unstable();
+            anyhow::bail!("project '{wanted}' not found. Available projects: {}", names.join(", "));
+        }
+    }
+    fn visit<'a>(
+        name: &'a str,
+        by_name: &HashMap<&'a str, &'a LoadedProjectMeta>,
+        state: &mut HashMap<&'a str, bool>,
+        out: &mut Vec<LoadedProjectMeta>,
+    ) -> anyhow::Result<()> {
+        match state.get(name) {
+            Some(true) => return Ok(()),
+            Some(false) => anyhow::bail!("project dependency cycle involving '{name}'"),
+            None => {}
+        }
+        let Some(project) = by_name.get(name) else {
+            anyhow::bail!("unknown project '{name}' listed in `dependencies`");
+        };
+        state.insert(name, false);
+        for dep in &project.dependencies {
+            visit(dep.as_str(), by_name, state, out)?;
+        }
+        state.insert(name, true);
+        out.push((*project).clone());
+        Ok(())
+    }
+    let mut state = HashMap::new();
+    let mut out = Vec::new();
+    for p in projects {
+        if only.is_none_or(|f| f == p.name) {
+            visit(p.name.as_str(), &by_name, &mut state, &mut out)?;
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +144,223 @@ struct WorkerJobPayload {
     retries: usize,
     forbid_only: bool,
     results_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    global_hooks: Option<GlobalHooksPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GlobalHooksPayload {
+    setup: Option<String>,
+    teardown: Option<String>,
+}
+
+/// Everything needed to start a JS process that can import the SDK and the user's files.
+#[derive(Clone)]
+struct JsLauncher {
+    runtime_bin: String,
+    is_bun: bool,
+    node_modules_root: PathBuf,
+    pkg_dir: PathBuf,
+    /// Environment exported by the config's `globalSetup`, inherited by every worker.
+    extra_env: HashMap<String, String>,
+}
+
+impl JsLauncher {
+    fn command(&self) -> TokioCommand {
+        let mut cmd = TokioCommand::new(&self.runtime_bin);
+        cmd.env("NODE_PATH", build_node_path_env(&self.node_modules_root));
+        cmd.envs(&self.extra_env);
+        if self.is_bun {
+            cmd.arg("--no-install");
+        } else {
+            let pkg_index = resolve_index_entrypoint(&self.pkg_dir, false);
+            cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
+        }
+        cmd
+    }
+}
+
+const GLOBAL_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The config's `globalSetup` / `globalTeardown`, hosted in one process that stays alive for
+/// the whole run so a teardown function returned by the setup can still be called.
+struct GlobalHooksProcess {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    /// Task forwarding what the process prints; awaited so teardown output is not lost.
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(unix)]
+    pgid: libc::pid_t,
+}
+
+/// Prints a line a child process wrote, keeping stdout clean when it carries a machine report.
+fn forward_line(machine_stdout: bool, line: &str) {
+    if machine_stdout {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: libc::pid_t) {
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+async fn shutdown_servers(servers: Vec<ManagedWebServer>) {
+    for mut s in servers.into_iter().rev() {
+        s.shutdown().await;
+    }
+}
+
+impl GlobalHooksProcess {
+    /// Runs the setup and returns once it has finished, with the env vars it exported.
+    async fn start(
+        launcher: &JsLauncher,
+        worker_script: &Path,
+        mut job: WorkerJobPayload,
+        hooks: GlobalHooksPayload,
+        machine_stdout: bool,
+    ) -> anyhow::Result<(Self, HashMap<String, String>)> {
+        job.global_hooks = Some(hooks);
+        let mut cmd = launcher.command();
+        cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(&job)?);
+        cmd.arg(worker_script);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        cmd.kill_on_drop(true);
+        // Its own process group, so that killing it also stops whatever the setup spawned.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        let pgid = child.id().unwrap_or(0) as libc::pid_t;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines();
+        let mut exported = None;
+        // An empty line is held back until the next one is known: the worker writes one right
+        // before its marker, and that one is not the setup's output.
+        let mut held_blank: Option<String> = None;
+        // A setup that never finishes must not hang the run forever.
+        let setup_deadline = tokio::time::Instant::now() + GLOBAL_SETUP_TIMEOUT;
+        loop {
+            let line = match tokio::time::timeout_at(setup_deadline, lines.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(_) => break,
+                Err(_) => {
+                    #[cfg(unix)]
+                    kill_process_group(pgid);
+                    let _ = child.kill().await;
+                    anyhow::bail!(
+                        "globalSetup did not finish within {}s",
+                        GLOBAL_SETUP_TIMEOUT.as_secs()
+                    );
+                }
+            };
+            // The marker may follow text the setup wrote without a trailing newline.
+            if let Some((before, json_str)) = line.split_once("__PR_GLOBAL_READY__:") {
+                if let Some(held) = held_blank.take() {
+                    // The blank line is the separator the worker writes before its marker.
+                    if !before.is_empty() {
+                        forward_line(machine_stdout, &held);
+                    }
+                }
+                if !before.is_empty() {
+                    forward_line(machine_stdout, before);
+                }
+                let parsed: serde_json::Value = match serde_json::from_str(json_str) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        #[cfg(unix)]
+                        kill_process_group(pgid);
+                        let _ = child.kill().await;
+                        anyhow::bail!("globalSetup reported an unreadable environment: {err}");
+                    }
+                };
+                exported = Some(
+                    parsed["env"]
+                        .as_object()
+                        .map(|m| {
+                            m.iter()
+                                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                .collect::<HashMap<_, _>>()
+                        })
+                        .unwrap_or_default(),
+                );
+                break;
+            } else {
+                if let Some(held) = held_blank.take() {
+                    forward_line(machine_stdout, &held);
+                }
+                if line.is_empty() {
+                    held_blank = Some(line);
+                } else {
+                    forward_line(machine_stdout, &line);
+                }
+            }
+        }
+        if let Some(held) = held_blank.take() {
+            forward_line(machine_stdout, &held);
+        }
+        let Some(exported) = exported else {
+            let status = child.wait().await?;
+            anyhow::bail!("globalSetup failed ({status})");
+        };
+        // Keep forwarding whatever the teardown prints later.
+        let forwarder = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                forward_line(machine_stdout, &line);
+            }
+        });
+        Ok((
+            Self {
+                child,
+                stdin,
+                forwarder: Some(forwarder),
+                #[cfg(unix)]
+                pgid,
+            },
+            exported,
+        ))
+    }
+
+    /// Signals the process to run the teardown and waits for it. Returns false on failure.
+    async fn finish(mut self) -> bool {
+        if let Some(mut stdin) = self.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(b"\n").await;
+            let _ = stdin.shutdown().await;
+        }
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(120), self.child.wait()).await;
+        if waited.is_err() {
+            #[cfg(unix)]
+            kill_process_group(self.pgid);
+        }
+        // Let the teardown's last lines out before the report is printed.
+        if let Some(forwarder) = self.forwarder.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), forwarder).await;
+        }
+        match waited {
+            Ok(Ok(status)) if status.success() => true,
+            Ok(Ok(status)) => {
+                eprintln!("globalTeardown failed ({status})");
+                false
+            }
+            Ok(Err(err)) => {
+                eprintln!("globalTeardown could not be awaited: {err}");
+                false
+            }
+            Err(_) => {
+                eprintln!("globalTeardown did not finish within 120s; killing it");
+                let _ = self.child.kill().await;
+                false
+            }
+        }
+    }
 }
 
 struct ManagedWebServer {
@@ -132,6 +408,9 @@ struct TestResultEvent {
     status: String,
     duration_ms: u64,
     error_message: Option<String>,
+    /// `file:line:column` of the statement that failed inside the spec, when known.
+    #[serde(default)]
+    error_location: Option<String>,
     locator: Option<String>,
     expected: Option<String>,
     actual: Option<String>,
@@ -207,37 +486,152 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let config_dir = config_path
         .as_deref()
         .and_then(|p| p.parent())
-        .unwrap_or(&cwd);
-    let (spec_files, line_filters) = discover_specs(&cwd, config_dir, &opts.targets, cfg_meta.test_dir.as_deref())?;
-    if spec_files.is_empty() {
-        eprintln!("No test files found matching *.spec.ts / *.test.ts");
-        for mut s in managed_servers.into_iter().rev() {
-            s.shutdown().await;
-        }
-        return Ok(1);
-    }
+        .unwrap_or(&cwd)
+        .to_path_buf();
+    let (spec_files, line_filters) = discover_specs(
+        &cwd,
+        &config_dir,
+        &opts.targets,
+        cfg_meta.test_dir.as_deref(),
+        cfg_meta.has_matchers,
+    )?;
 
     let reporters = choose_reporters(opts.reporter.as_deref(), cfg_meta.reporter.as_ref());
     let machine_stdout = reporters.iter().any(|r| r == "json" || r == "junit");
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
-    let results_dir = cwd.join("test-results");
+    let results_dir = match cfg_meta.output_dir.as_deref() {
+        Some(dir) => config_dir.join(dir),
+        None => cwd.join("test-results"),
+    };
 
-    // Determine project executions
-    let projects: Vec<(Option<String>, Option<serde_json::Value>)> =
-        if let Some(ref proj_list) = cfg_meta.projects {
-            let filtered: Vec<_> = proj_list
-                .iter()
-                .filter(|p| opts.project.as_deref().map(|f| f == p.name).unwrap_or(true))
-                .map(|p| (Some(p.name.clone()), Some(p.r#use.clone())))
-                .collect();
-            if filtered.is_empty() {
-                vec![(opts.project.clone(), None)]
-            } else {
-                filtered
+    let mut launcher = JsLauncher {
+        runtime_bin: runtime_bin.clone(),
+        is_bun,
+        node_modules_root: node_modules_root.clone(),
+        pkg_dir: pkg_dir.clone(),
+        extra_env: HashMap::new(),
+    };
+
+    // Determine project executions: dependencies first, each with its own file set.
+    let ordered_projects = match cfg_meta.projects.as_deref() {
+        Some(list) => match order_projects(list, opts.project.as_deref()) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
             }
-        } else {
-            vec![(opts.project.clone(), None)]
+        },
+        None => Vec::new(),
+    };
+    let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
+        Some(cp) if cfg_meta.has_matchers => {
+            Some(match_project_files(&launcher, cp, &spec_files).await?)
+        }
+        _ => None,
+    };
+    // File targets, `file:line` and `--grep` narrow what the user asked to run. A project
+    // that is only there because another one depends on it (auth setup…) still runs whole.
+    let narrowed = !opts.targets.is_empty() || opts.grep.is_some();
+    let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
+    let (all_spec_files, all_project_files) = if narrowed && has_dependencies && !opts.targets.is_empty() {
+        let (all, _) = discover_specs(
+            &cwd,
+            &config_dir,
+            &[],
+            cfg_meta.test_dir.as_deref(),
+            cfg_meta.has_matchers,
+        )?;
+        let matched = match config_path.as_deref() {
+            Some(cp) if cfg_meta.has_matchers => Some(match_project_files(&launcher, cp, &all).await?),
+            _ => None,
         };
+        (all, matched)
+    } else {
+        (spec_files.clone(), project_files.clone())
+    };
+    let all_default_files: Vec<String> = match all_project_files.as_ref() {
+        Some(map) => map.get("").cloned().unwrap_or_default(),
+        None => all_spec_files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
+    };
+    let default_files: Vec<String> = match project_files.as_ref() {
+        // Config-level testMatch/testIgnore, when no project applies.
+        Some(map) => map.get("").cloned().unwrap_or_default(),
+        None => spec_files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
+    };
+    struct ProjectRun {
+        name: Option<String>,
+        r#use: Option<serde_json::Value>,
+        dependencies: Vec<String>,
+        files: Vec<String>,
+        /// Every file the project matches, ignoring what the command line narrowed.
+        all_files: Vec<String>,
+        /// Runs as a dependency: file targets, line filters and `--grep` do not apply.
+        unfiltered: bool,
+    }
+    let mut project_runs: Vec<ProjectRun> = if ordered_projects.is_empty() {
+        vec![ProjectRun {
+            name: opts.project.clone(),
+            r#use: None,
+            dependencies: Vec::new(),
+            files: default_files,
+            all_files: Vec::new(),
+            unfiltered: false,
+        }]
+    } else {
+        ordered_projects
+            .into_iter()
+            .map(|p| ProjectRun {
+                files: match project_files.as_ref() {
+                    Some(map) => map.get(&p.name).cloned().unwrap_or_default(),
+                    None => default_files.clone(),
+                },
+                all_files: match all_project_files.as_ref() {
+                    Some(map) => map.get(&p.name).cloned().unwrap_or_default(),
+                    None => all_default_files.clone(),
+                },
+                name: Some(p.name),
+                r#use: Some(p.r#use),
+                dependencies: p.dependencies,
+                unfiltered: false,
+            })
+            .collect()
+    };
+    if narrowed && has_dependencies {
+        // Everything a project with something to run depends on, transitively.
+        let deps_of: HashMap<String, Vec<String>> = project_runs
+            .iter()
+            .filter_map(|p| p.name.clone().map(|n| (n, p.dependencies.clone())))
+            .collect();
+        let mut needed: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = project_runs
+            .iter()
+            .filter(|p| !p.files.is_empty())
+            .flat_map(|p| p.dependencies.clone())
+            .collect();
+        while let Some(name) = queue.pop() {
+            if needed.insert(name.clone()) {
+                queue.extend(deps_of.get(&name).cloned().unwrap_or_default());
+            }
+        }
+        for run in &mut project_runs {
+            if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
+                run.files = std::mem::take(&mut run.all_files);
+                run.unfiltered = true;
+            }
+        }
+    }
+
+    if project_runs.iter().all(|p| p.files.is_empty()) {
+        if project_files.is_some() {
+            for name in project_runs.iter().filter_map(|p| p.name.as_deref()) {
+                eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
+            }
+        }
+        eprintln!("No test files found matching *.spec.ts / *.test.ts (or the configured testMatch)");
+        shutdown_servers(managed_servers).await;
+        return Ok(1);
+    }
 
     let worker_count = opts
         .workers
@@ -247,12 +641,101 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut all_results: Vec<TestResultEvent> = Vec::new();
     let mut worker_crashed = false;
     let worker_script = resolve_worker_entrypoint(&pkg_dir, is_bun);
+    let job_template = WorkerJobPayload {
+        socket_path: paths.socket_path.to_string_lossy().to_string(),
+        config_path: config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+        spec_files: Vec::new(),
+        grep: opts.grep.clone(),
+        line_filter: None,
+        line_filters: line_filters.clone(),
+        project_name: None,
+        project_use: None,
+        engine_override: opts.engine_override,
+        update_snapshots: opts.update_snapshots,
+        retries,
+        forbid_only: opts.forbid_only,
+        results_dir: results_dir.to_string_lossy().to_string(),
+        global_hooks: None,
+    };
 
-    for (project_name, project_use) in projects {
-        let chunk_count = worker_count.min(spec_files.len()).max(1);
+    // globalSetup runs once, after the web servers are up and before any worker starts.
+    let resolve_hook = |raw: &Option<String>| {
+        raw.as_deref().map(|p| {
+            let path = Path::new(p);
+            let abs = if path.is_absolute() { path.to_path_buf() } else { config_dir.join(path) };
+            abs.to_string_lossy().to_string()
+        })
+    };
+    let hooks = GlobalHooksPayload {
+        setup: resolve_hook(&cfg_meta.global_setup),
+        teardown: resolve_hook(&cfg_meta.global_teardown),
+    };
+    let mut global_hooks: Option<GlobalHooksProcess> = None;
+    if hooks.setup.is_some() || hooks.teardown.is_some() {
+        match GlobalHooksProcess::start(&launcher, &worker_script, job_template.clone(), hooks, machine_stdout)
+            .await
+        {
+            Ok((proc_handle, exported)) => {
+                launcher.extra_env = exported;
+                global_hooks = Some(proc_handle);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        }
+    }
+
+    let mut failed_projects: HashSet<String> = HashSet::new();
+    for run in project_runs {
+        if run.files.is_empty() {
+            if let (Some(name), true) = (run.name.as_deref(), project_files.is_some()) {
+                eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
+            }
+            continue;
+        }
+        if let Some(dep) = run.dependencies.iter().find(|d| failed_projects.contains(*d)) {
+            let name = run.name.clone().unwrap_or_default();
+            eprintln!("Project '{name}' skipped: its dependency '{dep}' failed.");
+            // Reports must show that these files did not run: one skipped entry per file.
+            for file in &run.files {
+                all_results.push(TestResultEvent {
+                    event_type: "test_result".to_string(),
+                    file: file.clone(),
+                    line: 0,
+                    title: format!(
+                        "{}: project skipped: dependency '{dep}' failed",
+                        Path::new(file)
+                            .strip_prefix(&cwd)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|_| file.clone())
+                    ),
+                    title_path: Vec::new(),
+                    project_name: name.clone(),
+                    engine: String::new(),
+                    status: "skipped".to_string(),
+                    duration_ms: 0,
+                    error_message: Some(format!(
+                        "Project '{name}' did not run because its dependency '{dep}' failed."
+                    )),
+                    error_location: None,
+                    locator: None,
+                    expected: None,
+                    actual: None,
+                    near_matches: None,
+                    failure_som_path: None,
+                    diff_paths: None,
+                    telemetry_events: Vec::new(),
+                });
+            }
+            failed_projects.insert(name);
+            continue;
+        }
+        let chunk_count = worker_count.min(run.files.len()).max(1);
         let mut chunks: Vec<Vec<String>> = vec![Vec::new(); chunk_count];
-        for (idx, file) in spec_files.iter().enumerate() {
-            chunks[idx % chunk_count].push(file.to_string_lossy().to_string());
+        for (idx, file) in run.files.iter().enumerate() {
+            chunks[idx % chunk_count].push(file.clone());
         }
 
         let mut join_handles = Vec::new();
@@ -265,53 +748,56 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             } else {
                 None
             };
-            let job = WorkerJobPayload {
-                socket_path: paths.socket_path.to_string_lossy().to_string(),
-                config_path: config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            let mut job = WorkerJobPayload {
                 spec_files: chunk,
-                grep: opts.grep.clone(),
                 line_filter: single_line,
-                line_filters: line_filters.clone(),
-                project_name: project_name.clone(),
-                project_use: project_use.clone(),
-                engine_override: opts.engine_override,
-                update_snapshots: opts.update_snapshots,
-                retries,
-                forbid_only: opts.forbid_only,
-                results_dir: results_dir.to_string_lossy().to_string(),
+                project_name: run.name.clone(),
+                project_use: run.r#use.clone(),
+                ..job_template.clone()
             };
-            let rt_bin = runtime_bin.clone();
+            if run.unfiltered {
+                job.grep = None;
+                job.line_filter = None;
+                job.line_filters = HashMap::new();
+            }
+            let launcher = launcher.clone();
             let ws_path = worker_script.clone();
-            let nm_root = node_modules_root.clone();
-            let p_dir = pkg_dir.clone();
 
             join_handles.push(tokio::spawn(async move {
-                run_single_worker(
-                    &rt_bin,
-                    is_bun,
-                    &ws_path,
-                    &nm_root,
-                    &p_dir,
-                    &job,
-                    machine_stdout,
-                )
-                .await
+                run_single_worker(&launcher, &ws_path, &job, machine_stdout).await
             }));
         }
 
+        let mut project_failed = false;
         for h in join_handles {
-            let (chunk_res, crashed_msg) = h.await??;
+            // Never bail out here: globalTeardown still has to run.
+            let (chunk_res, crashed_msg) = match h.await {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => (Vec::new(), Some(format!("worker failed: {err}"))),
+                Err(err) => (Vec::new(), Some(format!("worker task failed: {err}"))),
+            };
+            project_failed |= chunk_res.iter().any(|r| r.status == "failed");
             all_results.extend(chunk_res);
             if let Some(msg) = crashed_msg {
                 worker_crashed = true;
+                project_failed = true;
                 eprintln!("{msg}");
             }
         }
+        if project_failed {
+            if let Some(name) = run.name {
+                failed_projects.insert(name);
+            }
+        }
     }
+    let failed_or_skipped_projects = failed_projects.len();
 
-    for mut s in managed_servers.into_iter().rev() {
-        s.shutdown().await;
-    }
+    let global_teardown_failed = match global_hooks {
+        Some(proc_handle) => !proc_handle.finish().await,
+        None => false,
+    };
+
+    shutdown_servers(managed_servers).await;
 
     let elapsed_ms = suite_started.elapsed().as_millis() as u64;
     let total_rss_mb = match send_command(paths, "default", Command::Status, false).await {
@@ -326,7 +812,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         render_report(reporter_kind, &all_results, elapsed_ms, total_rss_mb, &results_dir)?;
     }
 
-    let any_failed = worker_crashed || all_results.iter().any(|r| r.status == "failed");
+    let any_failed = worker_crashed
+        || global_teardown_failed
+        || failed_or_skipped_projects > 0
+        || all_results.iter().any(|r| r.status == "failed");
     Ok(if any_failed { 1 } else { 0 })
 }
 
@@ -389,25 +878,13 @@ registerHooks({{
 }
 
 async fn run_single_worker(
-    runtime_bin: &str,
-    is_bun: bool,
+    launcher: &JsLauncher,
     worker_script: &Path,
-    node_modules_root: &Path,
-    pkg_dir: &Path,
     job: &WorkerJobPayload,
     machine_stdout: bool,
 ) -> anyhow::Result<(Vec<TestResultEvent>, Option<String>)> {
-    let mut cmd = TokioCommand::new(runtime_bin);
-    cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
+    let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
-
-    if is_bun {
-        cmd.arg("--no-install");
-    } else {
-        let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
-    }
-
     cmd.arg(worker_script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -430,19 +907,13 @@ async fn run_single_worker(
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
             if !prefix.is_empty() {
-                if machine_stdout {
-                    eprintln!("{prefix}");
-                } else {
-                    println!("{prefix}");
-                }
+                forward_line(machine_stdout, prefix);
             }
             if let Ok(ev) = serde_json::from_str::<TestResultEvent>(json_str) {
                 events.push(ev);
             }
-        } else if machine_stdout {
-            eprintln!("{line}");
         } else {
-            println!("{line}");
+            forward_line(machine_stdout, &line);
         }
     }
 
@@ -703,7 +1174,11 @@ async fn load_config_metadata(
         cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
     }
     let script = format!(
-        "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); console.log('__PR_CONFIG__:' + JSON.stringify(m.default ?? m));",
+        "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); \
+         const cfg = {{ ...(m.default ?? m) }}; \
+         const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined); \
+         cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has); \
+         console.log('__PR_CONFIG__:' + JSON.stringify(cfg));",
         config_path.to_string_lossy()
     );
     cmd.args(["-e", &script]);
@@ -752,6 +1227,7 @@ fn discover_specs(
     config_dir: &Path,
     targets: &[String],
     config_test_dir: Option<&str>,
+    any_source_file: bool,
 ) -> anyhow::Result<(Vec<PathBuf>, HashMap<String, u32>)> {
     let mut files = Vec::new();
     let mut line_filters: HashMap<String, u32> = HashMap::new();
@@ -776,14 +1252,14 @@ fn discover_specs(
         } else {
             config_dir.to_path_buf()
         };
-        walk_specs(&base_dir, &mut files, &mut seen);
+        walk_specs(&base_dir, &mut files, &mut seen, any_source_file);
     } else {
         for raw in targets {
             let (path_str, line_opt) = split_spec_target_line(raw);
             let p = PathBuf::from(path_str);
             let abs = if p.is_absolute() { p } else { cwd.join(p) };
             if abs.is_dir() {
-                walk_specs(&abs, &mut files, &mut seen);
+                walk_specs(&abs, &mut files, &mut seen, any_source_file);
             } else if abs.exists() {
                 let canon = abs.canonicalize().unwrap_or(abs);
                 if let Some(ln) = line_opt {
@@ -802,7 +1278,9 @@ fn discover_specs(
     Ok((files, line_filters))
 }
 
-fn walk_specs(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+/// `any_source_file`: the config declares its own `testMatch`, so every JS/TS source is a
+/// candidate and the matcher decides.
+fn walk_specs(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, any_source_file: bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -816,14 +1294,188 @@ fn walk_specs(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
             continue;
         }
         if p.is_dir() {
-            walk_specs(&p, out, seen);
-        } else if is_spec_file(name) {
+            walk_specs(&p, out, seen, any_source_file);
+        } else if is_spec_file(name) || (any_source_file && is_source_file(name)) {
             let canon = p.canonicalize().unwrap_or(p);
             if seen.insert(canon.clone()) {
                 out.push(canon);
             }
         }
     }
+}
+
+fn is_source_file(name: &str) -> bool {
+    !name.ends_with(".d.ts")
+        && [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+}
+
+/// Applies the config's and each project's `testMatch` / `testIgnore` (globs or RegExps) to the
+/// candidate files, in the JS runtime so RegExp semantics are exactly the user's. The entry
+/// keyed `""` is the file set when no project applies.
+async fn match_project_files(
+    launcher: &JsLauncher,
+    config_path: &Path,
+    candidates: &[PathBuf],
+) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    const SCRIPT: &str = r#"
+import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import path from 'node:path';
+const input = JSON.parse(fs.readFileSync(process.env.PLAYRIGHT_MATCH_INPUT_FILE, 'utf8'));
+const m = await import(pathToFileURL(input.configPath).href);
+const cfg = m.default ?? m;
+const configDir = path.dirname(input.configPath);
+const POSIX = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', punct: '!-\\/:-@\\[-`{-~', word: '\\w', xdigit: '0-9a-fA-F' };
+const globToRegExp = (raw) => {
+  let glob = raw.replace(/^\.\//, '');
+  // A glob that points outside the config folder, or is absolute, is matched from the root.
+  let anchored = false;
+  if (glob.startsWith('/') || glob.startsWith('../')) {
+    const segs = path.resolve(configDir, glob).split(path.sep).join('/').split('/');
+    let i = 0;
+    while (i < segs.length && !/[*?[\]{}()!@+\\]/.test(segs[i])) i++;
+    let head = segs.slice(0, i).join('/') || '/';
+    try { head = fs.realpathSync(head).split(path.sep).join('/'); } catch {}
+    glob = [head, ...segs.slice(i)].join('/');
+    anchored = true;
+  }
+  let out = '';
+  let braces = 0;
+  const groups = [];
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    const n = glob[i + 1];
+    if (c === '\\' && n !== undefined) {
+      // Escaped character: taken literally.
+      out += /[.*+?^$()|{}\\[\]\/-]/.test(n) ? '\\' + n : n;
+      i++;
+    } else if ('@?*+'.includes(c) && n === '(') {
+      // extglob: @(a|b) ?(a) *(a) +(a)
+      groups.push(c === '@' ? ')' : c === '?' ? ')?' : c === '*' ? ')*' : ')+');
+      out += '(?:';
+      i++;
+    } else if (c === '!' && n === '(') {
+      throw new Error('negated extglob "!(...)" is not supported in testMatch/testIgnore: ' + raw);
+    } else if (c === ')' && groups.length) out += groups.pop();
+    else if (c === '|' && groups.length) out += '|';
+    else if (c === '*' && n === '*') {
+      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
+    } else if (c === '*') out += '[^/]*';
+    else if (c === '?') out += '[^/]';
+    else if (c === '[') {
+      // `[!...]` / `[^...]` negate. The class ends at the first `]` that is neither its first
+      // member, nor escaped, nor part of a POSIX class like [:alpha:].
+      let j = i + 1;
+      const negated = glob[j] === '!' || glob[j] === '^';
+      if (negated) j++;
+      const first = j;
+      let end = -1;
+      for (; j < glob.length; j++) {
+        if (glob[j] === '\\') { j++; continue; }
+        if (glob[j] === '[' && glob[j + 1] === ':') { const close = glob.indexOf(':]', j + 2); if (close > 0) { j = close + 1; continue; } }
+        if (glob[j] === ']' && j > first) { end = j; break; }
+      }
+      if (end < 0) out += '\\[';
+      else {
+        const body = glob.slice(first, end);
+        let cls = '';
+        for (let k = 0; k < body.length; k++) {
+          const ch = body[k];
+          if (ch === '[' && body[k + 1] === ':') {
+            const close = body.indexOf(':]', k + 2);
+            if (close > 0) {
+              const name = body.slice(k + 2, close);
+              if (!(name in POSIX)) throw new Error('unknown character class "[:' + name + ':]" in testMatch/testIgnore: ' + raw);
+              cls += POSIX[name];
+              k = close + 1;
+              continue;
+            }
+          }
+          if (ch === '\\') {
+            // `\x` is x itself, never a RegExp shorthand; a dangling backslash is a literal one.
+            const next = body[++k];
+            cls += next === undefined ? '\\\\' : ('\\]^-['.includes(next) ? '\\' + next : next);
+          } else if (ch === ']' || ch === '^' || ch === '[') cls += '\\' + ch;
+          else cls += ch;
+        }
+        // A negated class never matches a path separator.
+        out += (negated ? '(?!/)[^' : '[') + cls + ']';
+        i = end;
+      }
+    } else if (c === '{') { braces++; out += '(?:'; }
+    else if (c === '}' && braces) { braces--; out += ')'; }
+    else if (c === ',' && braces) out += '|';
+    else out += /[.+^$()|{}\\\]]/.test(c) ? '\\' + c : c;
+  }
+  if (braces || groups.length) {
+    throw new Error('unbalanced "' + (braces ? '{' : '(') + '" in testMatch/testIgnore glob: ' + raw);
+  }
+  return new RegExp((anchored ? '^' : '^(?:.*/)?') + out + '$');
+};
+const list = (v) => (v === undefined || v === null ? null : (Array.isArray(v) ? v : [v]).map((p) => (p instanceof RegExp ? new RegExp(p.source, p.flags.replace(/[gy]/g, '')) : globToRegExp(String(p)))));
+const DEFAULT = /\.(spec|test)\.[cm]?[jt]sx?$/;
+const select = (project) => {
+  const match = list(project?.testMatch) ?? list(cfg.testMatch);
+  // As in Playwright, a project's testIgnore replaces the config's.
+  const ignore = list(project?.testIgnore) ?? list(cfg.testIgnore) ?? [];
+  return input.files.filter((raw) => {
+    const f = raw.split('\\').join('/');
+    if (ignore.some((re) => re.test(f))) return false;
+    return match ? match.some((re) => re.test(f)) : DEFAULT.test(f);
+  });
+};
+const result = { '': select(null) };
+for (const p of cfg.projects ?? []) result[p.name] = select(p);
+console.log('__PR_MATCH__:' + JSON.stringify(result));
+"#;
+    let files: Vec<String> = candidates.iter().map(|f| f.to_string_lossy().to_string()).collect();
+    // The file list can be large: hand it over in a file, not in the environment.
+    // Created exclusively and private to the user: the script imports the config path it names.
+    let input_file = std::env::temp_dir().join(format!(
+        "playright-match-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&input_file)?;
+        file.write_all(
+            serde_json::json!({ "configPath": config_path.to_string_lossy(), "files": files })
+                .to_string()
+                .as_bytes(),
+        )?;
+    }
+    let mut cmd = launcher.command();
+    cmd.env("PLAYRIGHT_MATCH_INPUT_FILE", &input_file);
+    cmd.args(["-e", SCRIPT]);
+    let out = cmd.output().await;
+    let _ = std::fs::remove_file(&input_file);
+    let out = out?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("__PR_MATCH__:"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not apply testMatch/testIgnore from {}: {}",
+                config_path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })?;
+    Ok(serde_json::from_str(line)?)
 }
 
 fn is_spec_file(name: &str) -> bool {
@@ -847,7 +1499,12 @@ fn is_spec_file(name: &str) -> bool {
 
 fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
-        "html" | "list" | "line" | "dot" => "terminal".to_string(),
+        // Playwright reporters without an equivalent here fall back to the terminal reporter.
+        "html" | "list" | "line" | "dot" | "github" => "terminal".to_string(),
+        "blob" => {
+            eprintln!("Warning: the 'blob' reporter is not supported; using the terminal reporter (no blob report is written).");
+            "terminal".to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -896,6 +1553,8 @@ fn render_report(
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
 
     match reporter {
+        // Playwright's `null` reporter prints nothing.
+        "null" => {}
         "json" => {
             let payload = serde_json::json!({
                 "stats": {
@@ -965,6 +1624,9 @@ fn render_report(
                         r.project_name,
                         r.duration_ms
                     );
+                    if let Some(ref at) = r.error_location {
+                        println!("  At: {at}");
+                    }
                     if let Some(ref msg) = r.error_message {
                         println!("  Error: {msg}");
                     }
@@ -1048,8 +1710,37 @@ fn render_report(
                     r.duration_ms
                 );
                 if r.status == "failed" {
+                    match r.error_location {
+                        Some(ref at) => println!("        at {at}"),
+                        None => println!("        at {}:{}", r.file, r.line),
+                    }
                     if let Some(ref msg) = r.error_message {
-                        println!("        {msg}");
+                        for line in msg.lines() {
+                            println!("        {line}");
+                        }
+                    }
+                    if let Some(ref loc) = r.locator {
+                        println!("        Locator:  {loc}");
+                    }
+                    if let Some(ref exp) = r.expected {
+                        println!("        Expected: {exp}");
+                    }
+                    if let Some(ref act) = r.actual {
+                        println!("        Received: {act}");
+                    }
+                    if let Some(near) = r.near_matches.as_ref().filter(|n| !n.is_empty()) {
+                        let listed: Vec<String> = near
+                            .iter()
+                            .map(|m| format!("[{}] {:?}", m.role, m.name))
+                            .collect();
+                        println!("        Near matches: {}", listed.join(", "));
+                    }
+                    if let Some(ref dp) = r.diff_paths {
+                        println!("        expected: {}", dp.expected);
+                        println!("        actual:   {}", dp.actual);
+                        if let Some(ref d) = dp.diff {
+                            println!("        diff:     {d}");
+                        }
                     }
                     if let Some(ref som) = r.failure_som_path {
                         println!("        frame: {som}");
@@ -1202,4 +1893,43 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(name: &str, deps: &[&str]) -> LoadedProjectMeta {
+        LoadedProjectMeta {
+            name: name.to_string(),
+            r#use: serde_json::Value::Null,
+            dependencies: deps.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    fn names(projects: &[LoadedProjectMeta]) -> Vec<&str> {
+        projects.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    #[test]
+    fn projects_run_after_their_dependencies() {
+        let all = [project("app", &["setup"]), project("setup", &["seed"]), project("seed", &[]), project("other", &[])];
+        let ordered = order_projects(&all, None).unwrap();
+        let pos = |n: &str| names(&ordered).iter().position(|x| *x == n).unwrap();
+        assert!(pos("seed") < pos("setup") && pos("setup") < pos("app"), "{:?}", names(&ordered));
+        assert_eq!(ordered.len(), 4);
+        // Selecting one project keeps what it needs, transitively, and nothing else.
+        assert_eq!(names(&order_projects(&all, Some("app")).unwrap()), ["seed", "setup", "app"]);
+        assert_eq!(names(&order_projects(&all, Some("other")).unwrap()), ["other"]);
+    }
+
+    #[test]
+    fn broken_project_graphs_are_refused() {
+        let err = |projects: &[LoadedProjectMeta], only: Option<&str>| order_projects(projects, only).unwrap_err().to_string();
+        assert!(err(&[project("a", &[]), project("a", &[])], None).contains("unique"));
+        assert!(err(&[project("a", &["ghost"])], None).contains("unknown project 'ghost'"));
+        assert!(err(&[project("a", &["b"]), project("b", &["a"])], None).contains("cycle"));
+        assert!(err(&[project("a", &["a"])], None).contains("cycle"));
+        assert!(err(&[project("a", &[])], Some("nope")).contains("not found"));
+    }
 }

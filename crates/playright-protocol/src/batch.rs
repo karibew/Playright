@@ -88,6 +88,7 @@ fn parse_open(args: &[String]) -> Result<BatchStep, String> {
         i += 1;
     }
     Ok(BatchStep::Open(OpenOpts {
+        wait_until: None,
         url: url.ok_or("open requires <url>")?,
         engine,
         as_profile,
@@ -336,6 +337,15 @@ fn parse_scroll(args: &[String]) -> Result<BatchStep, String> {
     }))
 }
 
+/// Parses a bare wait duration: `600` or `600ms` (milliseconds).
+pub fn parse_wait_duration_ms(arg: &str) -> Option<u64> {
+    let digits = arg.strip_suffix("ms").unwrap_or(arg);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn parse_wait(args: &[String]) -> Result<BatchStep, String> {
     let mut text: Option<String> = None;
     let mut url: Option<String> = None;
@@ -361,12 +371,19 @@ fn parse_wait(args: &[String]) -> Result<BatchStep, String> {
                 let v = args.get(i).ok_or("--ms requires duration")?;
                 ms = Some(v.parse().map_err(|_| format!("invalid --ms '{v}'"))?);
             }
-            other => return Err(format!("unknown wait flag: {other}")),
+            other => match parse_wait_duration_ms(other) {
+                // Shorthand: `wait 600` / `wait 600ms` == `wait --ms 600`.
+                Some(v) if ms.is_none() => ms = Some(v),
+                _ => return Err(format!("unknown wait flag: {other}")),
+            },
         }
         i += 1;
     }
     if text.is_none() && url.is_none() && selector.is_none() && ms.is_none() {
-        return Err("wait requires at least one of --text, --url, --selector, --ms".to_string());
+        return Err(
+            "wait requires at least one of --text, --url, --selector, --ms (or a bare duration like `wait 600`)"
+                .to_string(),
+        );
     }
     Ok(BatchStep::Wait(WaitOpts {
         text,
@@ -393,6 +410,7 @@ fn parse_eval_raw(raw_rest: &str) -> Result<BatchStep, String> {
         return Err("eval requires <js_expression>".to_string());
     }
     Ok(BatchStep::Eval(EvalOpts {
+        timeout_ms: None,
         expression: unquote_outer_eval(trimmed),
     }))
 }
@@ -511,6 +529,7 @@ mod tests {
         assert!(matches!(
             s1,
             BatchStep::Open(OpenOpts {
+                wait_until: None,
                 url,
                 as_profile: Some(p),
                 ..
@@ -560,21 +579,21 @@ mod tests {
         let s6 = parse_batch_step(r##"eval document.querySelector("#id").textContent"##).unwrap();
         assert!(matches!(
             s6,
-            BatchStep::Eval(EvalOpts { expression })
+            BatchStep::Eval(EvalOpts { expression, .. })
                 if expression == r##"document.querySelector("#id").textContent"##
         ));
 
         let s7 = parse_batch_step(r##"eval 'document.querySelector("#id").textContent'"##).unwrap();
         assert!(matches!(
             s7,
-            BatchStep::Eval(EvalOpts { expression })
+            BatchStep::Eval(EvalOpts { expression, .. })
                 if expression == r##"document.querySelector("#id").textContent"##
         ));
 
         let s8 = parse_batch_step(r#"eval "a" + "b""#).unwrap();
         assert!(matches!(
             s8,
-            BatchStep::Eval(EvalOpts { expression }) if expression == r#""a" + "b""#
+            BatchStep::Eval(EvalOpts { expression, .. }) if expression == r#""a" + "b""#
         ));
 
         let s9 = parse_batch_step("fill @1 --css-var").unwrap();

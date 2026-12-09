@@ -133,6 +133,7 @@ async fn handle_tool_call(
 
     let cmd = match name {
         "playright_open" => Command::Open(OpenOpts {
+            wait_until: None,
             url: args["url"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'url'"))?
@@ -148,7 +149,7 @@ async fn handle_tool_call(
             if let Some(eng) = engine {
                 let r = send_command(paths, &session, Command::SetEngine { engine: eng }, true).await?;
                 if r.status == ResponseStatus::Error {
-                    anyhow::bail!("{}", format_response_human(&r));
+                    anyhow::bail!("{}", format_response_human(&r, false));
                 }
             }
             Command::Snap(SnapOpts {
@@ -213,6 +214,7 @@ async fn handle_tool_call(
             }
         }
         "playright_eval" => Command::Eval(EvalOpts {
+            timeout_ms: args["timeout_ms"].as_u64(),
             expression: args["expression"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("missing 'expression'"))?
@@ -261,7 +263,10 @@ async fn handle_tool_call(
     };
 
     let resp = send_command(paths, &session, cmd, true).await?;
-    let rendered = format_response_human(&resp);
+    // Sensitive URL parameters are redacted unless the server was started with
+    // PLAYRIGHT_MCP_SHOW_SECRETS=1 (the MCP counterpart of the CLI's --show-secrets).
+    let show_secrets = std::env::var("PLAYRIGHT_MCP_SHOW_SECRETS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let rendered = format_response_human(&resp, show_secrets);
     if resp.status == ResponseStatus::Error {
         anyhow::bail!("{rendered}");
     }
@@ -354,6 +359,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "expression": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "description": "Stop waiting for the expression after this many milliseconds." },
                     "session": { "type": "string" }
                 },
                 "required": ["expression"]

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { DaemonSocketClient } from './ipc.ts';
+import { abortableDelay, DaemonSocketClient, raceTestAbort } from './ipc.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
   AddCookieInput,
@@ -11,11 +11,14 @@ import type {
   BrowserContext,
   ByRoleOptions,
   Cookie,
+  ConsoleMessage,
   Dialog,
   DialogType,
+  EmulateMediaOptions,
   ForceTimeoutOptions,
   FrameLocator,
   Keyboard,
+  LoadState,
   Locator,
   LocatorFilterOptions,
   Mouse,
@@ -251,6 +254,21 @@ export interface PageInitOptions {
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
+}
+
+/**
+ * The engine reports an uncaught exception as its description: `"TypeError: boom\n    at …"`
+ * for an Error, the thrown value otherwise. Rebuilds an Error whose `name` and `message` are
+ * the page's own, as Playwright hands to `page.on('pageerror')`.
+ */
+function pageErrorFrom(description: string): Error {
+  const body = description.replace(/^Uncaught (?:\(in promise\) )?/, '');
+  const firstLine = body.split('\n', 1)[0];
+  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?(.*)$/.exec(firstLine);
+  const err = new Error(m ? m[2] : firstLine);
+  if (m) err.name = m[1];
+  err.stack = body;
+  return err;
 }
 
 export class PageImpl implements Page {
@@ -541,10 +559,123 @@ export class PageImpl implements Page {
     pollClient.close();
   }
 
+  // --- page.on('console' | 'pageerror') -------------------------------------------------
+  // The daemon already records what the page logs. Listeners are fed from that record: after
+  // every command of this page (so a check written on the next line sees what the command
+  // produced) and on a short timer for what the page logs on its own.
+  private consoleClient: DaemonSocketClient | null = null;
+  private consoleSeq = 0;
+  private consoleReady: Promise<void> = Promise.resolve();
+  private consolePump: Promise<void> = Promise.resolve();
+  private consoleTimer: ReturnType<typeof setInterval> | null = null;
+  private consoleFlushing = false;
+
+  private async readConsole(
+    feed: DaemonSocketClient
+  ): Promise<Array<{ seq: number; kind: { type: string; message?: string; level?: string } }>> {
+    const resp = await feed.send(
+      this.sessionId,
+      'get_console',
+      { errors_only: false, clear: false, limit: 1000 },
+      { privileged: true }
+    );
+    const list = (resp.data?.payload ?? []) as Array<{
+      seq: number;
+      kind: { type: string; message?: string; level?: string };
+    }>;
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+
+  private ensureConsoleFeed(): void {
+    if (this.consoleClient || this.closed) return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.consoleClient = feed;
+    // Only what is logged from now on is delivered: start after what is already recorded.
+    this.consoleReady = this.readConsole(feed)
+      .then((list) => {
+        for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
+      })
+      .catch(() => undefined);
+    this.client.setSessionHook(this.sessionId, {
+      before: () => this.consoleReady,
+      after: () => this.flushConsole(),
+    });
+    this.consoleTimer = setInterval(() => {
+      // Never queue a read behind one that is still running.
+      if (!this.consoleFlushing) void this.flushConsole();
+    }, 100);
+    (this.consoleTimer as { unref?: () => void }).unref?.();
+  }
+
+  private flushConsole(): Promise<void> {
+    const run = async () => {
+      const feed = this.consoleClient;
+      if (!feed || this.closed) return;
+      this.consoleFlushing = true;
+      try {
+        await this.consoleReady;
+        await this.deliverConsole(feed);
+      } finally {
+        this.consoleFlushing = false;
+      }
+    };
+    this.consolePump = this.consolePump.then(run, run).catch(() => undefined);
+    return this.consolePump;
+  }
+
+  private async deliverConsole(feed: DaemonSocketClient): Promise<void> {
+    {
+      const list = await this.readConsole(feed);
+      for (const ev of list) {
+        if (ev.seq <= this.consoleSeq) continue;
+        this.consoleSeq = ev.seq;
+        const text = ev.kind.message ?? '';
+        const type =
+          ev.kind.type === 'console_error'
+            ? 'error'
+            : ev.kind.type === 'console_warn'
+              ? 'warning'
+              : ev.kind.type === 'console_info'
+                ? ev.kind.level || 'log'
+                : null;
+        if (type) {
+          const message: ConsoleMessage = {
+            type: () => type,
+            text: () => text,
+            args: () => [],
+            location: () => ({ url: '', lineNumber: 0, columnNumber: 0 }),
+            page: () => this,
+          };
+          this.emit('console', message);
+        } else if (ev.kind.type === 'uncaught_error') {
+          this.emit('pageerror', pageErrorFrom(text));
+        }
+      }
+    }
+  }
+
+  private hasConsoleListeners(): boolean {
+    return ['console', 'pageerror'].some(
+      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
+    );
+  }
+
+  private stopConsoleFeed(): void {
+    if (this.consoleTimer) clearInterval(this.consoleTimer);
+    this.consoleTimer = null;
+    this.client.setSessionHook(this.sessionId, null);
+    const feed = this.consoleClient;
+    this.consoleClient = null;
+    feed?.close();
+  }
+
   private emit(event: string, ...args: unknown[]): void {
     const onceFns = [...(this.onceListeners.get(event) ?? [])];
     if (onceFns.length > 0) {
       this.onceListeners.delete(event);
+      if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
+        this.stopConsoleFeed();
+      }
     }
     const persistentFns = [...(this.listeners.get(event) ?? [])];
     for (const fn of [...onceFns, ...persistentFns]) {
@@ -590,37 +721,44 @@ export class PageImpl implements Page {
     return new URL(target, this.baseURL).toString();
   }
 
+  /** Shorthand for `page.locator(selector).fill(value)`. */
+  async fill(selector: string, value: string, options?: TimeoutOption): Promise<void> {
+    await this.locator(selector).fill(value, options);
+  }
+
   async goto(
     url: string,
-    options?: { waitUntil?: 'smart' | 'load' | 'domcontentloaded'; timeout?: number }
+    options?: {
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+      timeout?: number;
+    }
   ): Promise<Response | null> {
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
+    // Default ('smart', also used for 'networkidle'): wait for the network and the DOM to go
+    // quiet. 'load' / 'domcontentloaded' / 'commit' return at the load event, as Playwright does.
+    const waitUntil = options?.waitUntil;
     const resp = await this.client.send(this.sessionId, 'open', {
       url: resolved,
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...(waitUntil === 'load' || waitUntil === 'domcontentloaded' || waitUntil === 'commit'
+        ? { wait_until: waitUntil }
+        : {}),
     });
-    const cap = resp.data?.payload as { url?: string } | undefined;
+    const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) {
       this.currentUrl = cap.url;
     } else {
       this.currentUrl = resolved;
     }
-    return {
-      url: () => this.currentUrl,
-      status: () => 200,
-      ok: () => true,
-      headers: () => ({}),
-      text: async () => this.content(),
-      json: async () => JSON.parse(await this.content()),
-    };
+    return this.makeDocumentResponse(cap?.http_status);
   }
 
   async reload(options?: {
-    waitUntil?: 'smart' | 'load';
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
     timeout?: number;
   }): Promise<Response | null> {
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
@@ -629,9 +767,9 @@ export class PageImpl implements Page {
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
     });
-    const cap = resp.data?.payload as { url?: string } | undefined;
+    const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
-    return null;
+    return this.makeDocumentResponse(cap?.http_status);
   }
 
   async goBack(options?: TimeoutOption): Promise<Response | null> {
@@ -771,7 +909,86 @@ export class PageImpl implements Page {
   }
 
   async waitForTimeout(timeout: number): Promise<void> {
-    await new Promise((r) => setTimeout(r, timeout));
+    await abortableDelay(timeout);
+  }
+
+  async waitForLoadState(state: LoadState = 'load', options?: TimeoutOption): Promise<void> {
+    await this.waitDialogReady();
+    await this.client.send(this.sessionId, 'wait_for_load_state', {
+      state,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+    });
+  }
+
+  async emulateMedia(options: EmulateMediaOptions = {}): Promise<void> {
+    // `null` resets a dimension, an absent key leaves it as it is (Playwright semantics).
+    const wire = (v: string | null | undefined) => (v === null ? 'null' : v);
+    await this.client.send(this.sessionId, 'emulate_media', {
+      media: wire(options.media),
+      color_scheme: wire(options.colorScheme),
+      reduced_motion: wire(options.reducedMotion),
+      forced_colors: wire(options.forcedColors),
+    });
+  }
+
+  /** Response whose body is fetched from the browser on demand. */
+  private makeNetworkResponse(reqUrl: string, status: number, kind: Record<string, unknown>): Response {
+    const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
+    const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
+    let cached: Promise<Uint8Array> | null = null;
+    const body = (): Promise<Uint8Array> => {
+      cached ??= (async () => {
+        if (requestId) {
+          const resp = await this.client.send(this.sessionId, 'response_body', {
+            request_id: requestId,
+          });
+          const payload = resp.data?.payload as { body?: string; base64?: boolean } | undefined;
+          return Buffer.from(payload?.body ?? '', payload?.base64 ? 'base64' : 'utf8');
+        }
+        if (preview !== undefined) return Buffer.from(preview, 'utf8');
+        throw new Error(
+          `Response body for ${reqUrl} is not available on this engine.`
+        );
+      })();
+      return cached;
+    };
+    const text = async () => Buffer.from(await body()).toString('utf8');
+    return {
+      url: () => reqUrl,
+      status: () => status,
+      ok: () => status === 0 || (status >= 200 && status < 300),
+      headers: () => ({}),
+      body,
+      text,
+      json: async () => JSON.parse(await text()),
+    };
+  }
+
+  /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
+  private makeDocumentResponse(reported: number | undefined): Response | null {
+    const url = this.currentUrl;
+    // An HTTP document always has a response, also when the engine could not read its status
+    // in time: report 200 then, as before, rather than hand back `null`.
+    if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
+    const status = typeof reported === 'number' ? reported : 200;
+    const text = () => this.content();
+    return {
+      url: () => url,
+      status: () => status,
+      ok: () => status >= 200 && status < 300,
+      headers: () => ({}),
+      body: async () => Buffer.from(await text(), 'utf8'),
+      text,
+      // A JSON document is shown by the browser inside its own markup: parse what it shows.
+      json: async () => {
+        const html = await text();
+        try {
+          return JSON.parse(html);
+        } catch {
+          return JSON.parse(await this.evaluate(() => document.documentElement.innerText));
+        }
+      },
+    };
   }
 
   async waitForResponse(
@@ -798,15 +1015,7 @@ export class PageImpl implements Page {
         const reqUrl = String(k.url ?? '');
         if (!reqUrl) continue;
         const status = Number(k.status);
-        const bodyPreview = k.body_preview != null ? String(k.body_preview) : '';
-        const resObj: Response = {
-          url: () => reqUrl,
-          status: () => status,
-          ok: () => status >= 200 && status < 300,
-          headers: () => ({}),
-          text: async () => bodyPreview,
-          json: async () => JSON.parse(bodyPreview || 'null'),
-        };
+        const resObj = this.makeNetworkResponse(reqUrl, status, k);
         const matched =
           typeof predicate === 'function'
             ? await predicate(resObj)
@@ -1060,6 +1269,7 @@ export class PageImpl implements Page {
     const dp = this.dialogPollClient;
     this.dialogPollClient = null;
     dp?.close();
+    this.stopConsoleFeed();
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
@@ -1071,6 +1281,7 @@ export class PageImpl implements Page {
   markClosed(): void {
     if (this.closed) return;
     this.closed = true;
+    this.stopConsoleFeed();
     this.browserContext?.unregisterPage(this);
     this.emit('close');
   }
@@ -1114,6 +1325,8 @@ export class PageImpl implements Page {
 
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   on(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event) ?? [];
@@ -1123,11 +1336,15 @@ export class PageImpl implements Page {
       void this.ensureDialogLoop();
     } else if (event === 'popup') {
       this.ensurePopupLoop();
+    } else if (event === 'console' || event === 'pageerror') {
+      this.ensureConsoleFeed();
     }
   }
 
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.onceListeners.get(event) ?? [];
@@ -1137,11 +1354,15 @@ export class PageImpl implements Page {
       void this.ensureDialogLoop();
     } else if (event === 'popup') {
       this.ensurePopupLoop();
+    } else if (event === 'console' || event === 'pageerror') {
+      this.ensureConsoleFeed();
     }
   }
 
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   off(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event);
@@ -1157,6 +1378,9 @@ export class PageImpl implements Page {
         event,
         onceList.filter((fn) => fn !== listener)
       );
+    }
+    if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
+      this.stopConsoleFeed();
     }
     if (event === 'dialog' && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
@@ -1184,7 +1408,7 @@ export class PageImpl implements Page {
     const timeout = options?.timeout ?? this.defaultTimeout;
     if (event === 'dialog') {
       await this.ensureDialogLoop();
-      return await new Promise<Dialog>((resolve, reject) => {
+      return await raceTestAbort(new Promise<Dialog>((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
           if (settled) return;
@@ -1199,12 +1423,12 @@ export class PageImpl implements Page {
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
-      });
+      }));
     }
 
     if (event === 'popup') {
       this.ensurePopupLoop();
-      return await new Promise<Page>((resolve, reject) => {
+      return await raceTestAbort(new Promise<Page>((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
           if (settled) return;
@@ -1219,10 +1443,10 @@ export class PageImpl implements Page {
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
-      });
+      }));
     }
 
-    return await new Promise<unknown>((resolve, reject) => {
+    return await raceTestAbort(new Promise<unknown>((resolve, reject) => {
       let settled = false;
       const handler = (...args: unknown[]) => {
         if (settled) return;
@@ -1237,7 +1461,7 @@ export class PageImpl implements Page {
         reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
       }, timeout);
       this.once(event, handler);
-    });
+    }));
   }
 
   private rootLocator(): LocatorImpl {
@@ -1300,6 +1524,8 @@ export class PageImpl implements Page {
 }
 
 export class BrowserContextImpl implements BrowserContext {
+  /** Set by the runner right after the context is created. */
+  request!: APIRequestContext;
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
   private pageWaiters: Array<(page: Page) => void> = [];
@@ -1374,7 +1600,7 @@ export class BrowserContextImpl implements BrowserContext {
       throw new Error(`Unsupported context event '${event}'`);
     }
     const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
-    return await new Promise<Page>((resolve, reject) => {
+    return await raceTestAbort(new Promise<Page>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
@@ -1394,7 +1620,7 @@ export class BrowserContextImpl implements BrowserContext {
           p.ensurePopupLoop();
         }
       }
-    });
+    }));
   }
 
   private normalizeCookies(raw: unknown): Cookie[] {
@@ -1538,11 +1764,36 @@ export class APIRequestContextImpl implements APIRequestContext {
         }
       }
     }
-    const res = await globalThis.fetch(u.toString(), {
-      method: options?.method ?? 'GET',
-      headers,
-      body,
-    });
+    // `maxRedirects: 0` returns the 3xx response itself; `N` follows at most N redirects and
+    // throws beyond that; left out, redirects are followed (the runtime's own limit applies).
+    const limit = options?.maxRedirects;
+    let res: globalThis.Response;
+    if (limit === undefined) {
+      res = await globalThis.fetch(u.toString(), { method: options?.method ?? 'GET', headers, body });
+    } else {
+      let target = u.toString();
+      let method = options?.method ?? 'GET';
+      let payload = body;
+      for (let hops = 0; ; hops++) {
+        res = await globalThis.fetch(target, { redirect: 'manual', method, headers, body: payload });
+        const location = res.headers.get('location');
+        if (limit === 0 || res.status < 300 || res.status >= 400 || !location) break;
+        if (hops >= limit) throw new Error(`Max redirect count of ${limit} exceeded`);
+        const next = new URL(location, target);
+        // As `fetch` does on its own: credentials are not forwarded to another origin.
+        if (next.origin !== new URL(target).origin) {
+          for (const name of Object.keys(headers)) {
+            if (/^(authorization|cookie|proxy-authorization)$/i.test(name)) delete headers[name];
+          }
+        }
+        target = next.toString();
+        // As browsers do: 303, and 301/302 after a POST, continue as GET without a body.
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
+          method = 'GET';
+          payload = undefined;
+        }
+      }
+    }
     const textBody = await res.text();
     const hdrObj: Record<string, string> = {};
     res.headers.forEach((val, key) => {

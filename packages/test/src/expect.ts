@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { PlayRightRpcError } from './ipc.ts';
+import { abortableDelay, isTestAbortedError, PlayRightRpcError } from './ipc.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
 import type {
@@ -79,12 +79,131 @@ function recordErrorMeta(err: unknown, locatorDesc?: string): never {
 
 function handleSoftOrThrow(err: unknown, soft: boolean): never | void {
   const ctx = getActiveExpectContext();
+  // The test was stopped: that is not an assertion result, soft or not.
+  if (isTestAbortedError(err)) throw err;
   if (soft && ctx) {
     if (!ctx.softErrors) ctx.softErrors = [];
     ctx.softErrors.push(err instanceof Error ? err : new Error(String(err)));
     return;
   }
   throw err;
+}
+
+/** Page-side: share of the element's box that lies inside the viewport and is not clipped. */
+const VIEWPORT_RATIO_FN = `(el) => new Promise((resolve) => {
+  const byRect = () => {
+    const r = el.getBoundingClientRect();
+    const area = r.width * r.height;
+    if (!(area > 0)) return 0;
+    const w = Math.min(r.right, window.innerWidth) - Math.max(r.left, 0);
+    const h = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+    return w > 0 && h > 0 ? (w * h) / area : 0;
+  };
+  // IntersectionObserver also accounts for clipping ancestors, but needs a rendered frame;
+  // fall back to plain geometry when none is produced.
+  let done = false;
+  const finish = (v) => { if (!done) { done = true; resolve(v); } };
+  try {
+    const io = new IntersectionObserver((entries) => {
+      io.disconnect();
+      finish(entries[entries.length - 1].intersectionRatio);
+    });
+    io.observe(el);
+  } catch (_) {
+    finish(byRect());
+  }
+  setTimeout(() => finish(byRect()), 150);
+})`;
+
+/**
+ * `toEqual` as Jest defines it: values are compared recursively without coercion (`1` is not
+ * `'1'`), properties holding `undefined` are ignored, and object types are not compared.
+ */
+function recursiveEquals(a: unknown, b: unknown, seen = new Map<object, object>()): boolean {
+  // `Object.is` for primitives, as Jest: NaN equals NaN, and 0 is not -0.
+  if (typeof a === 'number' && typeof b === 'number') return Object.is(a, b);
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (seen.get(a) === b) return true;
+  seen.set(a, b);
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  }
+  if (a instanceof Error || b instanceof Error) {
+    return a instanceof Error && b instanceof Error && a.message === b.message && a.name === b.name;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, i) => recursiveEquals(item, b[i], seen));
+  }
+  if (a instanceof Map || b instanceof Map || a instanceof Set || b instanceof Set) {
+    try {
+      assert.deepStrictEqual(a, b);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
+    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    return x.length === y.length && x.every((v, i) => v === y[i]);
+  }
+  const defined = (o: object) =>
+    Object.keys(o).filter((k) => (o as Record<string, unknown>)[k] !== undefined);
+  const ka = defined(a);
+  const kb = new Set(defined(b));
+  if (ka.length !== kb.size) return false;
+  return ka.every(
+    (k) =>
+      kb.has(k) &&
+      recursiveEquals((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], seen)
+  );
+}
+
+/** Subset match used by `toMatchObject`: every expected key must be present and match. */
+function matchesObjectSubset(actual: unknown, expected: unknown): boolean {
+  if (expected instanceof RegExp) {
+    // Like Jest: a RegExp is compared as a value (use `expect.stringMatching` to match text).
+    return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
+  }
+  if (expected === null || typeof expected !== 'object') {
+    return Object.is(actual, expected);
+  }
+  if (actual === null || typeof actual !== 'object') return false;
+  if (expected instanceof Date) {
+    return actual instanceof Date && actual.getTime() === expected.getTime();
+  }
+  if (Array.isArray(expected)) {
+    return (
+      Array.isArray(actual) &&
+      actual.length === expected.length &&
+      expected.every((item, i) => matchesObjectSubset(actual[i], item))
+    );
+  }
+  return Object.keys(expected).every(
+    (key) =>
+      key in (actual as object) &&
+      matchesObjectSubset(
+        (actual as Record<string, unknown>)[key],
+        (expected as Record<string, unknown>)[key]
+      )
+  );
+}
+
+function fmtValue(v: unknown): string {
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (v instanceof RegExp) return String(v);
+  if (v === undefined) return 'undefined';
+  try {
+    return JSON.stringify(v) ?? String(v);
+  } catch {
+    return String(v);
+  }
 }
 
 export interface LocatorAssertions {
@@ -114,6 +233,10 @@ export interface LocatorAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
+  /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
+  toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
+  /** Compares a computed CSS property (`getComputedStyle`) of the element. */
+  toHaveCSS(name: string, value: string | RegExp, options?: TimeoutOption): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
@@ -126,7 +249,10 @@ export interface LocatorAssertions {
 
 export interface PageAssertions {
   readonly not: PageAssertions;
-  toHaveURL(urlOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
+  toHaveURL(
+    urlOrRegExp: string | RegExp | ((url: URL) => boolean),
+    options?: TimeoutOption
+  ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
@@ -155,6 +281,8 @@ export interface ValueAssertions {
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
   toHaveLength(len: number): void;
+  /** Passes when every property of `expected` is found, recursively, in the actual value. */
+  toMatchObject(expected: Record<string, unknown> | unknown[]): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
 }
@@ -176,6 +304,7 @@ export interface PollValueAssertions {
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
+  toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
 }
 
 function makeLocatorAssertions(
@@ -197,6 +326,7 @@ function makeLocatorAssertions(
         timeout_ms: timeout ?? defaultTimeout,
       });
     } catch (err) {
+      if (isTestAbortedError(err)) throw err;
       try {
         recordErrorMeta(err, loc.describe());
       } catch (recorded) {
@@ -205,10 +335,88 @@ function makeLocatorAssertions(
     }
   };
 
+  /**
+   * Retries `read` until `accept(value)` agrees with the assertion (or its negation) or the
+   * timeout passes; a missing element counts as "not yet" (see below for `.not.`).
+   */
+  const runPolled = async <T>(
+    label: string,
+    expectedDesc: string,
+    read: () => Promise<T>,
+    accept: (value: T) => boolean,
+    timeout?: number
+  ) => {
+    const ctx = getActiveExpectContext();
+    if (!soft) clearTransientErrorMeta(ctx);
+    const budget = timeout ?? defaultTimeout;
+    const deadline = Date.now() + budget;
+    let received = 'element not found';
+    for (;;) {
+      try {
+        const value = await read();
+        received = fmtValue(value);
+        if (accept(value) !== negate) return;
+      } catch (err) {
+        if (isTestAbortedError(err)) throw err;
+        const code = (err as { code?: string }).code;
+        if (code !== 'ELEMENT_NOT_FOUND') {
+          try {
+            recordErrorMeta(err, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+            return;
+          }
+        }
+        // As in Playwright: an element that is not there is not in the viewport, so
+        // `.not.toBeInViewport()` holds. For every other assertion a locator that matches
+        // nothing fails in both directions (a mistyped selector must not turn `.not.` green).
+        if (code === 'ELEMENT_NOT_FOUND' && negate && label.startsWith('toBeInViewport')) return;
+        received = 'element not found';
+      }
+      if (Date.now() >= deadline) break;
+      await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
+    }
+    if (ctx) {
+      ctx.lastFailedLocator = loc.describe();
+      ctx.lastExpected = negate ? `not ${expectedDesc}` : expectedDesc;
+      ctx.lastActual = received;
+    }
+    handleSoftOrThrow(
+      new Error(`expect(locator).${negate ? 'not.' : ''}${label} failed after ${budget}ms`),
+      soft
+    );
+  };
+
   return {
     get not() {
       return makeLocatorAssertions(loc, !negate, soft);
     },
+    toBeInViewport: (opts) => {
+      const ratio = opts?.ratio;
+      return runPolled<number>(
+        'toBeInViewport()',
+        ratio === undefined ? 'viewport ratio > 0' : `viewport ratio >= ${ratio}`,
+        () => loc.evaluate<number>(VIEWPORT_RATIO_FN, undefined, { timeout: 0 }),
+        (seen) => (ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 1e-9),
+        opts?.timeout
+      );
+    },
+    toHaveCSS: (name, value, opts) =>
+      runPolled<string>(
+        `toHaveCSS(${JSON.stringify(name)})`,
+        fmtValue(value),
+        () =>
+          loc.evaluate<string, string>(
+            '(el, prop) => getComputedStyle(el).getPropertyValue(prop)',
+            name,
+            { timeout: 0 }
+          ),
+        (seen) =>
+          value instanceof RegExp
+            ? new RegExp(value.source, value.flags.replace(/g/g, '')).test(seen)
+            : seen === value,
+        opts?.timeout
+      ),
     toBeVisible: (opts) => runAssert({ assert: 'to_be_visible' }, opts?.timeout),
     toBeHidden: (opts) => runAssert({ assert: 'to_be_hidden' }, opts?.timeout),
     toBeEnabled: (opts) => runAssert({ assert: 'to_be_enabled' }, opts?.timeout),
@@ -321,6 +529,7 @@ function makePageAssertions(
         timeout_ms: timeout ?? defaultTimeout,
       });
     } catch (err) {
+      if (isTestAbortedError(err)) throw err;
       try {
         recordErrorMeta(err, 'page');
       } catch (recorded) {
@@ -334,6 +543,43 @@ function makePageAssertions(
       return makePageAssertions(page, !negate, soft);
     },
     toHaveURL: (urlOrRegExp, opts) => {
+      if (typeof urlOrRegExp === 'function') {
+        const predicate = urlOrRegExp;
+        return (async () => {
+          if (!soft) clearTransientErrorMeta(getActiveExpectContext());
+          const deadline = Date.now() + (opts?.timeout ?? defaultTimeout);
+          let last = '';
+          for (;;) {
+            let ok = false;
+            try {
+              const resp = await page.client.send(page.sessionId, 'locator_query', {
+                query: { query: 'page_url' },
+              });
+              last = String(resp.data?.payload ?? '');
+              ok = !!predicate(new URL(last));
+            } catch (err) {
+              if (isTestAbortedError(err)) throw err;
+              // Mid-navigation read or a URL the predicate rejects: try again.
+              ok = false;
+            }
+            if (ok !== negate) return;
+            if (Date.now() >= deadline) break;
+            await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
+          }
+          const ctx = getActiveExpectContext();
+          if (ctx) {
+            ctx.lastFailedLocator = 'page';
+            ctx.lastExpected = `${negate ? 'not ' : ''}URL accepted by the predicate`;
+            ctx.lastActual = last;
+          }
+          handleSoftOrThrow(
+            new Error(
+              `expect(page).${negate ? 'not.' : ''}toHaveURL(predicate) failed\nReceived: ${last}`
+            ),
+            soft
+          );
+        })();
+      }
       const resolved =
         typeof urlOrRegExp === 'string' &&
         page.baseURL &&
@@ -471,45 +717,48 @@ function makeValueAssertions(
     }
   };
 
+  const isDeepEqual = (a: unknown, b: unknown, strict: boolean): boolean => {
+    if (!strict) return recursiveEquals(a, b);
+    try {
+      assert.deepStrictEqual(a, b);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** Equality-style matchers: report expected and received as data, not buried in a diff. */
+  const equality = (matcher: string, expected: unknown, equal: boolean) => {
+    const ctx = getActiveExpectContext();
+    if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+    if (equal !== negate) return;
+    if (ctx && !inPoll) {
+      ctx.lastExpected = `${negate ? 'not ' : ''}${fmtValue(expected)}`;
+      ctx.lastActual = fmtValue(actual);
+    }
+    const err = new Error(
+      `expect(received).${negate ? 'not.' : ''}${matcher}(expected)\n` +
+        `Expected: ${negate ? 'not ' : ''}${fmtValue(expected)}\n` +
+        `Received: ${fmtValue(actual)}`
+    );
+    handleSoftOrThrow(err, soft);
+  };
+
   return {
     get not() {
       return makeValueAssertions(actual, !negate, soft, inPoll);
     },
     toBe(expected) {
-      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
-      try {
-        if (!negate) {
-          assert.strictEqual(actual, expected);
-        } else {
-          assert.notStrictEqual(actual, expected);
-        }
-      } catch (err) {
-        handleSoftOrThrow(err, soft);
-      }
+      equality('toBe', expected, Object.is(actual, expected));
     },
     toEqual(expected) {
-      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
-      try {
-        if (!negate) {
-          assert.deepEqual(actual, expected);
-        } else {
-          assert.notDeepEqual(actual, expected);
-        }
-      } catch (err) {
-        handleSoftOrThrow(err, soft);
-      }
+      equality('toEqual', expected, isDeepEqual(actual, expected, false));
     },
     toStrictEqual(expected) {
-      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
-      try {
-        if (!negate) {
-          assert.deepStrictEqual(actual, expected);
-        } else {
-          assert.notDeepStrictEqual(actual, expected);
-        }
-      } catch (err) {
-        handleSoftOrThrow(err, soft);
-      }
+      equality('toStrictEqual', expected, isDeepEqual(actual, expected, true));
+    },
+    toMatchObject(expected) {
+      equality('toMatchObject', expected, matchesObjectSubset(actual, expected));
     },
     toContain(expected) {
       const has =
@@ -619,13 +868,13 @@ function makeValueAssertions(
 }
 
 export interface ExpectFn {
-  (actual: Locator): LocatorAssertions;
-  (actual: Page): PageAssertions;
-  (actual: unknown): ValueAssertions;
+  (actual: Locator, message?: ExpectMessage): LocatorAssertions;
+  (actual: Page, message?: ExpectMessage): PageAssertions;
+  (actual: unknown, message?: ExpectMessage): ValueAssertions;
   soft: {
-    (actual: Locator): LocatorAssertions;
-    (actual: Page): PageAssertions;
-    (actual: unknown): ValueAssertions;
+    (actual: Locator, message?: ExpectMessage): LocatorAssertions;
+    (actual: Page, message?: ExpectMessage): PageAssertions;
+    (actual: unknown, message?: ExpectMessage): ValueAssertions;
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
@@ -636,6 +885,9 @@ export interface ExpectFn {
     options?: { timeout?: number; intervals?: number[]; message?: string }
   ) => PollValueAssertions;
 }
+
+/** Custom failure message, as `expect(value, 'message')` or `expect(value, { message })`. */
+export type ExpectMessage = string | { message?: string };
 
 function makePollAssertions<T>(
   fn: () => T | Promise<T>,
@@ -662,6 +914,7 @@ function makePollAssertions<T>(
         op(assertions);
         return;
       } catch (err) {
+        if (isTestAbortedError(err)) throw err;
         lastErr = err;
       }
       if (Date.now() >= deadline) {
@@ -682,7 +935,7 @@ function makePollAssertions<T>(
         throw terminalErr;
       }
       const waitMs = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
-      await new Promise((r) => setTimeout(r, Math.min(waitMs, Math.max(1, deadline - Date.now()))));
+      await abortableDelay(Math.min(waitMs, Math.max(1, deadline - Date.now())));
     }
   };
 
@@ -705,24 +958,75 @@ function makePollAssertions<T>(
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
+    toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
   };
+}
+
+/** Prefixes failures of every assertion reachable from `target` with the caller's message. */
+function withMessage<T extends object>(target: T, message: unknown): T {
+  const text =
+    typeof message === 'string' ? message : (message as { message?: string } | undefined)?.message;
+  if (!text) return target;
+  const decorate = (err: unknown) => {
+    // The abort error is one shared object reported as the test's timeout: leave it alone.
+    if (err instanceof Error && !isTestAbortedError(err) && !err.message.startsWith(text)) {
+      err.message = `${text}\n\n${err.message}`;
+    }
+    return err;
+  };
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof value === 'function') {
+        return (...args: unknown[]) => {
+          // Soft failures are recorded, not thrown: they pick the message up from here.
+          const softBefore = getActiveExpectContext()?.softErrors?.length ?? 0;
+          const tagSoft = () => {
+            const list = getActiveExpectContext()?.softErrors ?? [];
+            for (let i = softBefore; i < list.length; i++) decorate(list[i]);
+          };
+          try {
+            const out = (value as (...a: unknown[]) => unknown).apply(t, args);
+            if (out && typeof (out as Promise<unknown>).then === 'function') {
+              return (out as Promise<unknown>).then(
+                (v) => {
+                  tagSoft();
+                  return v;
+                },
+                (e) => {
+                  throw decorate(e);
+                }
+              );
+            }
+            tagSoft();
+            return out;
+          } catch (e) {
+            throw decorate(e);
+          }
+        };
+      }
+      if (value && typeof value === 'object') return withMessage(value as object, text);
+      return value;
+    },
+  });
 }
 
 function expectImpl(
   actual: unknown,
-  soft = false
+  soft = false,
+  message?: unknown
 ): LocatorAssertions | PageAssertions | ValueAssertions {
   if (isLocatorLike(actual)) {
-    return makeLocatorAssertions(actual, false, soft);
+    return withMessage(makeLocatorAssertions(actual, false, soft), message);
   }
   if (isPageLike(actual)) {
-    return makePageAssertions(actual, false, soft);
+    return withMessage(makePageAssertions(actual, false, soft), message);
   }
-  return makeValueAssertions(actual, false, soft);
+  return withMessage(makeValueAssertions(actual, false, soft), message);
 }
 
 const softExpect = Object.assign(
-  (actual: unknown) => expectImpl(actual, true),
+  (actual: unknown, message?: unknown) => expectImpl(actual, true, message),
   {
     poll: <T>(
       fn: () => T | Promise<T>,
@@ -732,7 +1036,7 @@ const softExpect = Object.assign(
 ) as ExpectFn['soft'];
 
 export const expect: ExpectFn = Object.assign(
-  ((actual: unknown) => expectImpl(actual, false)) as ExpectFn,
+  ((actual: unknown, message?: unknown) => expectImpl(actual, false, message)) as ExpectFn,
   {
     soft: softExpect,
     poll: <T>(

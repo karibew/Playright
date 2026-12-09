@@ -109,8 +109,8 @@ impl Default for MemoryConfig {
         Self {
             max_hot_tabs: 4,
             prewarmed_contexts: 1,
-            freeze_after_secs: 10,
-            hibernate_after_secs: 60,
+            freeze_after_secs: 30,
+            hibernate_after_secs: 600,
             respect_macos_memory_pressure: true,
         }
     }
@@ -228,5 +228,18 @@ impl PlayRightConfig {
             cfg.engines.chromium.headless = false;
         }
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page left alone for a few seconds while the agent thinks must still be awake.
+    #[test]
+    fn idle_defaults_leave_time_to_think() {
+        let cfg = MemoryConfig::default();
+        assert_eq!(cfg.freeze_after_secs, 30);
+        assert_eq!(cfg.hibernate_after_secs, 600);
     }
 }

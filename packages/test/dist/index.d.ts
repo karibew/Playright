@@ -95,6 +95,11 @@ export interface PlayRightUseOptions {
   locale?: string;
   timezoneId?: string;
   colorScheme?: 'light' | 'dark' | 'no-preference';
+  /**
+   * Only `true` (the default) is supported: a test that sets `false` fails with an explicit
+   * message, because running it with scripts on would check nothing.
+   */
+  javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
   actionTimeout?: number;
   navigationTimeout?: number;
@@ -102,11 +107,20 @@ export interface PlayRightUseOptions {
   settleMode?: 'smart' | 'load' | 'none';
   screenshot?: 'off' | 'on' | 'only-on-failure';
   snapshotDir?: string;
+  /** Accepted for Playwright config compatibility; traces are not recorded. */
+  trace?: string | Record<string, unknown>;
+  /** Accepted for Playwright config compatibility; videos are not recorded. */
+  video?: string | Record<string, unknown>;
 }
 
 export interface PlayRightProject {
   name: string;
+  /** Files this project runs (glob or RegExp against the absolute path). */
   testMatch?: string | RegExp | Array<string | RegExp>;
+  /** Files this project skips; wins over `testMatch`. */
+  testIgnore?: string | RegExp | Array<string | RegExp>;
+  /** Projects that must run, and pass, before this one. */
+  dependencies?: string[];
   use?: PlayRightUseOptions;
 }
 
@@ -118,7 +132,10 @@ export type ReporterName =
   | 'list'
   | 'html'
   | 'line'
-  | 'dot';
+  | 'dot'
+  | 'github'
+  | 'blob'
+  | 'null';
 
 export type ReporterDescription =
   | ReporterName
@@ -133,7 +150,14 @@ export interface PlayRightWebServer {
 
 export interface PlayRightConfig {
   testDir?: string;
-  testMatch?: string | string[];
+  testMatch?: string | RegExp | Array<string | RegExp>;
+  testIgnore?: string | RegExp | Array<string | RegExp>;
+  /** Module whose default export runs once before all tests (may return a teardown function). */
+  globalSetup?: string;
+  /** Module whose default export runs once after all tests. */
+  globalTeardown?: string;
+  /** Directory for failure artifacts (default: `test-results`). */
+  outputDir?: string;
   timeout?: number;
   expect?: {
     timeout?: number;
@@ -249,6 +273,17 @@ export interface Locator {
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
   contentFrame(): FrameLocator;
+  /** Runs `fn(element, arg)` in the page on the single matching element. */
+  evaluate<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: TimeoutOption
+  ): Promise<R>;
+  /** Runs `fn(elements, arg)` in the page on every matching element (no waiting). */
+  evaluateAll<R, Arg = unknown>(
+    fn: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
 }
 
 export interface FrameLocator {
@@ -268,6 +303,18 @@ export interface FrameLocator {
 }
 
 export type DialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+
+/** A message the page wrote to its console, delivered to `page.on('console', …)`. */
+export interface ConsoleMessage {
+  /** `'log'`, `'info'`, `'debug'`, `'warning'`, `'error'`, or another console method (`'dir'`, `'table'`, `'trace'`, `'assert'`…). */
+  type(): string;
+  text(): string;
+  /** Always empty: argument handles are not available. */
+  args(): unknown[];
+  /** Source location is not recorded: the URL is empty and the positions are 0. */
+  location(): { url: string; lineNumber: number; columnNumber: number };
+  page(): Page;
+}
 
 export interface Dialog {
   type(): DialogType;
@@ -335,7 +382,8 @@ export interface Request {
   method(): string;
   headers(): Record<string, string>;
   postData(): string | null;
-  postDataJSON(): unknown;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  postDataJSON(): any;
   resourceType(): string;
 }
 
@@ -344,9 +392,21 @@ export interface Response {
   status(): number;
   ok(): boolean;
   headers(): Record<string, string>;
+  /** Raw response body. Rejects if the browser no longer holds it (e.g. after a navigation). */
+  body(): Promise<Uint8Array>;
   text(): Promise<string>;
-  json(): Promise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  json(): Promise<any>;
 }
+
+export interface EmulateMediaOptions {
+  media?: 'screen' | 'print' | null;
+  colorScheme?: 'light' | 'dark' | 'no-preference' | null;
+  reducedMotion?: 'reduce' | 'no-preference' | null;
+  forcedColors?: 'active' | 'none' | null;
+}
+
+export type LoadState = 'load' | 'domcontentloaded' | 'networkidle';
 
 export interface Keyboard {
   press(key: string): Promise<void>;
@@ -361,9 +421,22 @@ export interface Mouse {
 export interface Page {
   goto(
     url: string,
-    options?: { waitUntil?: 'smart' | 'load' | 'domcontentloaded'; timeout?: number }
+    options?: {
+      /**
+       * `'smart'` (default, also used for `'networkidle'`) waits for the network and the DOM
+       * to go quiet. `'load'` waits for the load event; `'domcontentloaded'` / `'commit'` return once the document is interactive.
+       */
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+      timeout?: number;
+    }
   ): Promise<Response | null>;
-  reload(options?: { waitUntil?: 'smart' | 'load'; timeout?: number }): Promise<Response | null>;
+  /** `waitUntil` is accepted for compatibility; a reload always waits for the page to settle. */
+  reload(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null>;
+  /** Shorthand for `page.locator(selector).fill(value)`. */
+  fill(selector: string, value: string, options?: TimeoutOption): Promise<void>;
   goBack(options?: TimeoutOption): Promise<Response | null>;
   goForward(options?: TimeoutOption): Promise<Response | null>;
   url(): string;
@@ -380,6 +453,8 @@ export interface Page {
     options?: TimeoutOption
   ): Promise<void>;
   waitForTimeout(timeout: number): Promise<void>;
+  waitForLoadState(state?: LoadState, options?: TimeoutOption): Promise<void>;
+  emulateMedia(options?: EmulateMediaOptions): Promise<void>;
   waitForResponse(
     predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
@@ -396,12 +471,18 @@ export interface Page {
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
@@ -427,6 +508,8 @@ export interface Page {
 }
 
 export interface BrowserContext {
+  /** API request context sharing the test's `baseURL` and extra headers. */
+  readonly request: APIRequestContext;
   newPage(): Promise<Page>;
   pages(): Page[];
   waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page>;
@@ -447,13 +530,16 @@ export interface APIResponse {
   url(): string;
   headers(): Record<string, string>;
   text(): Promise<string>;
-  json(): Promise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  json(): Promise<any>;
 }
 
 export interface APIRequestOptions {
   headers?: Record<string, string>;
   data?: unknown;
   params?: Record<string, string | number | boolean>;
+  /** `0` returns a redirect response as is; `N` follows at most N redirects and throws beyond. */
+  maxRedirects?: number;
 }
 
 export interface APIRequestContext {
@@ -475,13 +561,20 @@ export interface TestInfo {
   project: { name: string };
   outputDir: string;
   snapshotPath(...segments: string[]): string;
+  /** Milliseconds the current test may run (set by config, `test.setTimeout` or `test.slow`). */
+  timeout: number;
 }
 
 export interface BuiltinFixtures {
   page: Page;
   context: BrowserContext;
   request: APIRequestContext;
+  /** `use.baseURL` of the config / project / `test.use()`, if any. */
+  baseURL: string | undefined;
 }
+
+/** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
+export type FullConfig = PlayRightConfig;
 
 export interface LocatorAssertions {
   readonly not: LocatorAssertions;
@@ -510,6 +603,10 @@ export interface LocatorAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
+  /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
+  toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
+  /** Compares a computed CSS property (`getComputedStyle`) of the element. */
+  toHaveCSS(name: string, value: string | RegExp, options?: TimeoutOption): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
@@ -522,7 +619,10 @@ export interface LocatorAssertions {
 
 export interface PageAssertions {
   readonly not: PageAssertions;
-  toHaveURL(urlOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
+  toHaveURL(
+    urlOrRegExp: string | RegExp | ((url: URL) => boolean),
+    options?: TimeoutOption
+  ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
@@ -551,6 +651,8 @@ export interface ValueAssertions {
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
   toHaveLength(len: number): void;
+  /** Passes when every property of `expected` is found, recursively, in the actual value. */
+  toMatchObject(expected: Record<string, unknown> | unknown[]): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
 }
@@ -572,16 +674,17 @@ export interface PollValueAssertions {
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
+  toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
 }
 
 export interface ExpectFn {
-  (actual: Locator): LocatorAssertions;
-  (actual: Page): PageAssertions;
-  (actual: unknown): ValueAssertions;
+  (actual: Locator, message?: ExpectMessage): LocatorAssertions;
+  (actual: Page, message?: ExpectMessage): PageAssertions;
+  (actual: unknown, message?: ExpectMessage): ValueAssertions;
   soft: {
-    (actual: Locator): LocatorAssertions;
-    (actual: Page): PageAssertions;
-    (actual: unknown): ValueAssertions;
+    (actual: Locator, message?: ExpectMessage): LocatorAssertions;
+    (actual: Page, message?: ExpectMessage): PageAssertions;
+    (actual: unknown, message?: ExpectMessage): ValueAssertions;
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
@@ -593,14 +696,36 @@ export interface ExpectFn {
   ) => PollValueAssertions;
 }
 
+/** Custom failure message, as `expect(value, 'message')` or `expect(value, { message })`. */
+export type ExpectMessage = string | { message?: string };
+
 export type FixtureDef<Fixtures, V> = (
   fixtures: Fixtures,
   use: (value: V) => Promise<void>,
   testInfo: TestInfo
 ) => Promise<void> | void;
 
+export interface FixtureOptions {
+  /** Run for every test, whether or not the test asks for it. */
+  auto?: boolean;
+  /** Declares a plain value that `test.use({ name: value })` can override. */
+  option?: boolean;
+  /** Accepted for compatibility; worker-scoped fixtures are set up per test. */
+  scope?: 'test' | 'worker';
+  timeout?: number;
+}
+
 export type FixtureDefinitions<Base, Custom> = {
-  [K in keyof Custom]: FixtureDef<Base & Custom, Custom[K]>;
+  [K in keyof Custom]:
+    | FixtureDef<Base & Custom, Custom[K]>
+    | [FixtureDef<Base & Custom, Custom[K]>, FixtureOptions]
+    | [Custom[K], FixtureOptions & { option: true }];
+} & {
+  // A built-in fixture (`page`, `context`…) can be overridden; the override receives the
+  // original.
+  [K in keyof Base]?:
+    | FixtureDef<Base & Custom, Base[K]>
+    | [FixtureDef<Base & Custom, Base[K]>, FixtureOptions];
 };
 
 export interface DescribeFn {
@@ -632,8 +757,19 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   only: TestType<Fixtures>;
   fixme: TestType<Fixtures>;
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
-  use(options: PlayRightUseOptions): void;
+  /** Built-in options plus the option fixtures declared with `extend`; unknown keys are rejected. */
+  use(options: PlayRightUseOptions & Partial<Omit<Fixtures, keyof BuiltinFixtures>>): void;
   setTimeout(timeout: number): void;
+  /** Triples the timeout of the running test (or, with a false condition, does nothing). */
+  slow(condition?: boolean, description?: string): void;
+  /** Information about the running test. */
+  info(): TestInfo;
+  /** Overrides of existing fixtures only: `base.extend({ page: async ({ page }, use) => … })`. */
+  extend(fixtures: {
+    [K in keyof Fixtures]?:
+      | FixtureDef<Fixtures, Fixtures[K]>
+      | [FixtureDef<Fixtures, Fixtures[K]>, FixtureOptions];
+  }): TestType<Fixtures>;
   extend<Custom extends Record<string, unknown>>(
     fixtures: FixtureDefinitions<Fixtures, Custom>
   ): TestType<Fixtures & Custom>;

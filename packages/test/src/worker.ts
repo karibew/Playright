@@ -2,9 +2,26 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setActiveExpectContext } from './expect.ts';
-import { DaemonSocketClient, PlayRightRpcError } from './ipc.ts';
+import {
+  abortRunningTest,
+  beginTestAbortScope,
+  DaemonSocketClient,
+  endTestAbortScope,
+  liftTestAbort,
+  PlayRightRpcError,
+  setTestDeadline,
+  TestAbortedError,
+  isTestAbortedError,
+} from './ipc.ts';
 import { APIRequestContextImpl, BrowserContextImpl, PageImpl } from './page.ts';
-import { resetRegistry, type RegisteredTest, type SuiteRegistry, type TestScopeHooks } from './runner.ts';
+import {
+  fixtureParamNames,
+  resetRegistry,
+  type RegisteredTest,
+  type SuiteRegistry,
+  type TestScopeHooks,
+  type RegisteredFixture,
+} from './runner.ts';
 import type { PlayRightConfig, PlayRightUseOptions, TestInfo } from './types.ts';
 
 interface WorkerJob {
@@ -21,6 +38,8 @@ interface WorkerJob {
   retries: number;
   forbidOnly?: boolean;
   resultsDir: string;
+  /** When set, this process only runs the config's global setup / teardown modules. */
+  globalHooks?: { setup?: string | null; teardown?: string | null } | null;
 }
 
 interface TestResultEvent {
@@ -34,6 +53,8 @@ interface TestResultEvent {
   status: 'passed' | 'failed' | 'skipped';
   durationMs: number;
   errorMessage?: string;
+  /** `file:line:column` of the failing statement inside the spec. */
+  errorLocation?: string;
   locator?: string;
   expected?: string;
   actual?: string;
@@ -56,14 +77,91 @@ function slugify(parts: string[]): string {
     .slice(0, 80);
 }
 
+/** Position of the spec-file frame closest to where `err` was thrown. */
+function errorLocationInSpec(err: unknown, specFile: string): string | undefined {
+  const stack = err instanceof Error ? err.stack : undefined;
+  if (!stack) return undefined;
+  const wanted = specFile.replace(/\\/g, '/');
+  for (const raw of stack.split('\n')) {
+    const line = raw.replace(/\\/g, '/');
+    const at = line.indexOf(wanted);
+    if (at < 0) continue;
+    const m = line.slice(at + wanted.length).match(/^(?:\?[^:)]*)?:(\d+)(?::(\d+))?/);
+    if (m) return `${specFile}:${m[1]}${m[2] ? `:${m[2]}` : ''}`;
+  }
+  return undefined;
+}
+
+/**
+ * Fixtures this test needs, dependencies first: those its body and hooks destructure, those
+ * they depend on in turn, and every `auto` fixture. Anything else is never set up.
+ */
+function selectFixtures(t: RegisteredTest): string[] {
+  const defs = t.customFixtures;
+  const runnable = Object.keys(defs).filter((k) => !defs[k].isOption);
+  const wanted = new Set<string>();
+  let everything = false;
+  for (const fn of [t.fn, ...t.beforeEachHooks, ...t.afterEachHooks]) {
+    const names = fixtureParamNames(fn);
+    if (names === null) everything = true;
+    else for (const n of names) wanted.add(n);
+  }
+  for (const k of runnable) {
+    if (defs[k].auto) wanted.add(k);
+  }
+  // Built-in fixtures build on each other: a test that only asks for `page` still gets an
+  // overridden `context` (cookies, routes, init scripts set up there) and `baseURL`.
+  const builtinDeps: Record<string, string[]> = {
+    page: ['context', 'baseURL'],
+    context: ['baseURL'],
+    request: ['baseURL'],
+  };
+  for (const name of [...wanted]) {
+    for (const dep of builtinDeps[name] ?? []) wanted.add(dep);
+  }
+  const roots = everything ? runnable : runnable.filter((k) => wanted.has(k));
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const visit = (name: string) => {
+    if (seen.has(name) || !defs[name] || defs[name].isOption) return;
+    seen.add(name);
+    // A fixture whose parameter list cannot be read gets every other fixture. Every layer
+    // of an overridden fixture counts: an earlier override may need what the last one does not.
+    for (let layer: RegisteredFixture | undefined = defs[name]; layer; layer = layer.parent) {
+      for (const dep of layer.deps ?? runnable) {
+        if (dep !== name) visit(dep);
+      }
+    }
+    ordered.push(name);
+  };
+  for (const k of roots) visit(k);
+  return ordered;
+}
+
 async function runWithFixtures(
   t: RegisteredTest,
   builtin: Record<string, unknown>,
   testInfo: TestInfo,
-  timeoutMs: number
+  timeoutMs: number,
+  onTimeout: (err: TestAbortedError) => void,
+  useOptions: Record<string, unknown>
 ): Promise<void> {
-  const keys = Object.keys(t.customFixtures);
+  // Running such a test with scripts on would check nothing it means to check: fail it.
+  if (useOptions.javaScriptEnabled === false) {
+    throw new Error(
+      '`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.'
+    );
+  }
+  const keys = selectFixtures(t);
   const resolved: Record<string, unknown> = { ...builtin };
+  for (const [name, def] of Object.entries(t.customFixtures)) {
+    if (def.isOption) {
+      // Config `use`, project `use` and `test.use()` merged, the most specific last.
+      resolved[name] = name in useOptions ? useOptions[name] : def.optionDefault;
+    }
+  }
+  let timedOut = false;
+  const plainDelay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   let idx = 0;
   let primaryError: unknown = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -73,29 +171,70 @@ async function runWithFixtures(
   });
   timeoutRace.catch(() => {});
 
-  const armTimer = (ms: number) => {
+  const disarm = () => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
+  };
+  // The timeout always counts from the start of the test, also when `test.setTimeout()` or
+  // `test.slow()` changes it halfway through.
+  const startedAt = Date.now();
+  const armTimer = (ms: number) => {
+    disarm();
+    testInfo.timeout = ms;
     if (ms > 0 && Number.isFinite(ms)) {
+      const remaining = Math.max(0, startedAt + ms - Date.now());
+      setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        rejectTimeout?.(new Error(`Test timeout of ${ms}ms exceeded.`));
-      }, ms);
+        const err = new TestAbortedError(`Test timeout of ${ms}ms exceeded.`);
+        // Stop the body for real: its page refuses further calls and whatever it is waiting
+        // on (daemon call, waitForTimeout, poll) rejects now.
+        timedOut = true;
+        onTimeout(err);
+        rejectTimeout?.(err);
+      }, remaining);
+    } else {
+      setTestDeadline(null);
     }
   };
 
-  armTimer(timeoutMs);
   const g = globalThis as Record<string, unknown>;
   g.__playrightSetActiveTestTimeout = armTimer;
+  g.__playrightActiveTestInfo = testInfo;
+  armTimer(timeoutMs);
+
+  // One step per layer of each fixture, oldest override first: each layer receives what the
+  // previous one handed to `use()` (or the built-in value for the first).
+  const steps: Array<{ name: string; def: RegisteredFixture }> = [];
+  for (const name of keys) {
+    const layers: RegisteredFixture[] = [];
+    for (let layer: RegisteredFixture | undefined = t.customFixtures[name]; layer; layer = layer.parent) {
+      if (layer.fn) layers.unshift(layer);
+    }
+    for (const def of layers) steps.push({ name, def });
+  }
+
+  // When the timeout strikes during a fixture's setup the body never starts; the teardown of
+  // the fixtures already set up must be able to use the page again.
+  let setupLifted = false;
+  const liftAfterInterruptedSetup = () => {
+    if (setupLifted) return;
+    setupLifted = true;
+    liftTestAbort();
+  };
 
   const invokeNext = async (): Promise<void> => {
-    if (idx < keys.length) {
-      const k = keys[idx++];
-      const def = t.customFixtures[k];
+    // A fixture that finishes its setup after the timeout must not start the body.
+    if (timedOut) {
+      liftAfterInterruptedSetup();
+      return;
+    }
+    if (idx < steps.length) {
+      const { name: k, def } = steps[idx++];
       let used = false;
       try {
-        await def(
+        await def.fn!(
           resolved,
           async (val: unknown) => {
             used = true;
@@ -107,30 +246,41 @@ async function runWithFixtures(
       } catch (err) {
         if (primaryError === null) primaryError = err;
       }
-      if (!used) {
-        await invokeNext();
+      if (!used && primaryError === null) {
+        primaryError = new Error(`Fixture "${k}" finished without calling use().`);
       }
+      // A setup cut short by the timeout: the fixtures already set up tear down next.
+      if (!used && timedOut) liftAfterInterruptedSetup();
       return;
     }
 
+    const body = (async () => {
+      for (const hook of t.beforeEachHooks) {
+        await hook(resolved, testInfo);
+      }
+      await t.fn(resolved, testInfo);
+    })();
+    body.catch(() => {});
     try {
-      await Promise.race([
-        (async () => {
-          for (const hook of t.beforeEachHooks) {
-            await hook(resolved, testInfo);
-          }
-          await t.fn(resolved, testInfo);
-        })(),
-        timeoutRace,
-      ]);
+      await Promise.race([body, timeoutRace]);
     } catch (err) {
       if (primaryError === null) primaryError = err;
     } finally {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
+      disarm();
+      setTestDeadline(null);
+      if (timedOut) {
+        // Teardown may use the page again once the body has really stopped. A body that
+        // swallows the abort and keeps going leaves its sessions refused instead.
+        const stopped = await Promise.race([
+          body.then(
+            () => true,
+            () => true
+          ),
+          plainDelay(250).then(() => false),
+        ]);
+        if (stopped) liftTestAbort();
+        else endTestAbortScope();
       }
-      delete g.__playrightSetActiveTestTimeout;
       for (const hook of t.afterEachHooks) {
         try {
           await hook(resolved, testInfo);
@@ -141,20 +291,86 @@ async function runWithFixtures(
     }
   };
 
+  // `chain` never rejects: every failure is captured in `primaryError`.
+  const chain = invokeNext();
   try {
-    await Promise.race([invokeNext(), timeoutRace]);
-  } catch (err) {
-    if (primaryError === null) primaryError = err;
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
+    const timeoutFired = timeoutRace.then(
+      () => false,
+      () => true
+    );
+    const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
+    if (hitTimeout) {
+      if (primaryError === null) {
+        primaryError = new TestAbortedError(`Test timeout of ${testInfo.timeout}ms exceeded.`);
+      }
+      // afterEach hooks and fixture teardowns still run, awaited, on their own bounded
+      // budget, so they neither get cut off nor overlap the next test.
+      const teardownBudget = Math.min(Math.max(testInfo.timeout, 1000), 10000);
+      const finished = await Promise.race([
+        chain.then(() => true),
+        plainDelay(teardownBudget).then(() => false),
+      ]);
+      if (!finished) {
+        console.error(
+          `[playright] teardown of "${t.title}" did not finish within ${teardownBudget}ms after its timeout`
+        );
+        // What is left of it must not reach the daemon while the next test runs.
+        onTimeout(isTestAbortedError(primaryError) ? (primaryError as TestAbortedError) : new TestAbortedError('Teardown abandoned.'));
+      }
     }
+  } finally {
+    disarm();
+    setTestDeadline(null);
+    endTestAbortScope();
     delete g.__playrightSetActiveTestTimeout;
+    delete g.__playrightActiveTestInfo;
   }
 
   if (primaryError !== null) {
     throw primaryError;
+  }
+}
+
+/**
+ * Global setup / teardown process: runs the setup module, reports the environment variables it
+ * set (so test workers inherit them), then waits for a line on stdin before running teardown.
+ */
+async function runGlobalHooks(
+  hooks: { setup?: string | null; teardown?: string | null },
+  config: PlayRightConfig
+): Promise<void> {
+  const loadDefault = async (file: string) => {
+    const mod = await import(pathToFileURL(path.resolve(file)).href);
+    const fn = (mod.default ?? mod) as unknown;
+    if (typeof fn !== 'function') {
+      throw new Error(`${file} must export a default function`);
+    }
+    return fn as (config: PlayRightConfig) => unknown;
+  };
+
+  const envBefore = { ...process.env };
+  let returnedTeardown: unknown;
+  if (hooks.setup) {
+    returnedTeardown = await (await loadDefault(hooks.setup))(config);
+  }
+  const envDelta: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && envBefore[key] !== value) envDelta[key] = value;
+  }
+  // On a line of its own, whatever the setup left unterminated on stdout.
+  process.stdout.write(`\n__PR_GLOBAL_READY__:${JSON.stringify({ env: envDelta })}\n`);
+
+  await new Promise<void>((resolve) => {
+    process.stdin.once('data', () => resolve());
+    process.stdin.once('end', () => resolve());
+    process.stdin.resume();
+  });
+
+  if (typeof returnedTeardown === 'function') {
+    await (returnedTeardown as () => unknown)();
+  }
+  if (hooks.teardown) {
+    await (await loadDefault(hooks.teardown))(config);
   }
 }
 
@@ -170,6 +386,22 @@ async function main(): Promise<void> {
     const mod = await import(pathToFileURL(job.configPath).href);
     config = (mod.default ?? mod) as PlayRightConfig;
   }
+
+  if (job.globalHooks) {
+    await runGlobalHooks(job.globalHooks, config);
+    return;
+  }
+
+  // A timed-out test body cannot be cancelled; whatever it throws later must not take the
+  // rest of the file down with it.
+  process.on('unhandledRejection', (reason) => {
+    // A timed-out body that was not awaiting its calls: expected, and already reported.
+    if (isTestAbortedError(reason)) return;
+    console.error(reason);
+    process.exit(1);
+  });
+
+  let warnedWebkitLocale = false;
 
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
@@ -333,7 +565,16 @@ async function main(): Promise<void> {
                   path.basename(absFile),
                   ...segments
                 ),
+              timeout: t.timeoutMs ?? config.timeout ?? 30_000,
             };
+            beginTestAbortScope();
+            if (engine === 'webkit' && (useOpts.locale || useOpts.timezoneId) && !warnedWebkitLocale) {
+              warnedWebkitLocale = true;
+              console.error(
+                '[playright] warning: `locale` and `timezoneId` are not emulated by the WebKit engine; ' +
+                  'WebKit tests run with the system locale and time zone.'
+              );
+            }
 
             const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
 
@@ -427,8 +668,23 @@ async function main(): Promise<void> {
                 }
               }
 
-              const effectiveTimeout = t.timeoutMs ?? config.timeout ?? 30_000;
-              await runWithFixtures(t, { page, context, request }, testInfo, effectiveTimeout);
+              const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
+              // A `test.slow()` inside the body must not triple it a second time.
+              if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
+              const liveContext = context;
+              context.request = request;
+              await runWithFixtures(
+                t,
+                { page, context, request, baseURL: useOpts.baseURL },
+                testInfo,
+                effectiveTimeout,
+                (err) => {
+                  const ids = new Set<string>([page.sessionId]);
+                  for (const p of liveContext.pages()) ids.add((p as PageImpl).sessionId);
+                  abortRunningTest(err, [...ids]);
+                },
+                useOpts as Record<string, unknown>
+              );
             } catch (err) {
               if (err instanceof Error && err.message.startsWith('__PR_SKIP__:')) {
                 skippedDynamic = true;
@@ -468,9 +724,12 @@ async function main(): Promise<void> {
                   await fs.mkdir(outputDir, { recursive: true });
                   failureSomPath = path.join(outputDir, 'failure-som.webp');
                 }
-                const relResp = await client.send(sessionId, 'release_test_context', {
-                  capture_failure_snap: failureSomPath,
-                });
+                const relResp = await client.send(
+                  sessionId,
+                  'release_test_context',
+                  { capture_failure_snap: failureSomPath },
+                  { privileged: true }
+                );
                 telemetryEvents =
                   ((relResp.data?.payload as Array<Record<string, unknown>>) ?? []);
               } catch {
@@ -533,6 +792,7 @@ async function main(): Promise<void> {
               status: 'failed',
               durationMs,
               errorMessage: errMsg,
+              errorLocation: errorLocationInSpec(failedErr, absFile),
               locator: expectCtx.lastFailedLocator,
               expected: expectCtx.lastExpected ?? rpcErr?.expected,
               actual: expectCtx.lastActual ?? rpcErr?.actual,
@@ -541,6 +801,9 @@ async function main(): Promise<void> {
               diffPaths: expectCtx.lastDiffPaths,
               telemetryEvents,
             };
+            // A baseline written by this attempt would make the retry compare the page with
+            // itself and report a pass: the first run must stay failed.
+            if (/A snapshot doesn't exist at /.test(errMsg)) break;
           }
 
           if (finalEvent) {
@@ -559,7 +822,19 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Exit explicitly once the results are flushed: a timed-out test may have left timers or
+// sockets behind, and they must not keep the worker (and the whole run) alive.
+const exitWhenFlushed = (code: number) => {
+  process.stdout.write('', () => process.exit(code));
+  // Should the runtime never call back, exit anyway.
+  const fallback = setTimeout(() => process.exit(code), 2000);
+  (fallback as { unref?: () => void }).unref?.();
+};
+
+main().then(
+  () => exitWhenFlushed(0),
+  (err) => {
+    console.error(err);
+    exitWhenFlushed(1);
+  }
+);

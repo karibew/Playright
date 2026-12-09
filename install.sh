@@ -5,6 +5,41 @@ REPO="karibew/Playright"
 PREFIX_BIN="${PLAYRIGHT_BIN_DIR:-$HOME/.local/bin}"
 RUNTIME_DIR="${PLAYRIGHT_RUNTIME_DIR:-$HOME/.playright}"
 SKILLS_DIR="${PLAYRIGHT_SKILLS_DIR:-$HOME/.agents/skills/playright}"
+# Claude Code reads ~/.claude/skills. Mirror the skill there when ~/.claude exists, unless a
+# custom PLAYRIGHT_SKILLS_DIR was given (then only an explicit PLAYRIGHT_CLAUDE_SKILLS_DIR is used).
+CLAUDE_SKILLS_DIR="${PLAYRIGHT_CLAUDE_SKILLS_DIR:-}"
+if [ -z "$CLAUDE_SKILLS_DIR" ] && [ -z "${PLAYRIGHT_SKILLS_DIR:-}" ] && [ -d "$HOME/.claude" ]; then
+  CLAUDE_SKILLS_DIR="$HOME/.claude/skills/playright"
+fi
+
+# Without a trailing slash, so that a symlinked directory is seen as a link.
+CLAUDE_SKILLS_DIR="${CLAUDE_SKILLS_DIR%/}"
+
+install_skill_file() {
+  # $1 = source SKILL.md ; installed atomically into each skills directory
+  # The primary skills directory is required: any failure there aborts the install.
+  mkdir -p "$SKILLS_DIR"
+  SKILL_TMP="$(mktemp "$SKILLS_DIR/SKILL.md.tmp.XXXXXX")"
+  cp "$1" "$SKILL_TMP"
+  chmod 0644 "$SKILL_TMP"
+  mv -f "$SKILL_TMP" "$SKILLS_DIR/SKILL.md"
+
+  # The Claude Code mirror is best-effort: a failure there never breaks the install, and a
+  # symlinked SKILL.md or skill directory (a developer pointing at a checkout) is left alone.
+  if [ -n "$CLAUDE_SKILLS_DIR" ] && [ ! -L "$CLAUDE_SKILLS_DIR/SKILL.md" ] && [ ! -L "$CLAUDE_SKILLS_DIR" ]; then
+    if mkdir -p "$CLAUDE_SKILLS_DIR" 2>/dev/null \
+      && SKILL_TMP="$(mktemp "$CLAUDE_SKILLS_DIR/SKILL.md.tmp.XXXXXX" 2>/dev/null)"; then
+      if cp "$1" "$SKILL_TMP" && chmod 0644 "$SKILL_TMP" && mv -f "$SKILL_TMP" "$CLAUDE_SKILLS_DIR/SKILL.md"; then
+        :
+      else
+        rm -f "$SKILL_TMP"
+        echo "warning: could not update the Claude Code skill in $CLAUDE_SKILLS_DIR" >&2
+      fi
+    else
+      echo "warning: could not update the Claude Code skill in $CLAUDE_SKILLS_DIR" >&2
+    fi
+  fi
+}
 MODE="auto"
 SKIP_BUILD=0
 
@@ -88,10 +123,7 @@ if [ "$MODE" = "source" ]; then
   mv "$SDK_STAGE" "$RUNTIME_DIR/sdk/test"
 
   if [ -f "$SCRIPT_DIR/skills/playright/SKILL.md" ]; then
-    SKILL_TMP="$(mktemp "$SKILLS_DIR/SKILL.md.tmp.XXXXXX")"
-    cp "$SCRIPT_DIR/skills/playright/SKILL.md" "$SKILL_TMP"
-    chmod 0644 "$SKILL_TMP"
-    mv -f "$SKILL_TMP" "$SKILLS_DIR/SKILL.md"
+    install_skill_file "$SCRIPT_DIR/skills/playright/SKILL.md"
   fi
 else
   OS_RAW="$(uname -s)"
@@ -220,10 +252,7 @@ else
     mv "$SDK_STAGE" "$RUNTIME_DIR/sdk/test"
   fi
   if [ -f "$EXTRACT_DIR/skills/playright/SKILL.md" ] && [ ! -L "$EXTRACT_DIR/skills/playright/SKILL.md" ]; then
-    SKILL_TMP="$(mktemp "$SKILLS_DIR/SKILL.md.tmp.XXXXXX")"
-    cp "$EXTRACT_DIR/skills/playright/SKILL.md" "$SKILL_TMP"
-    chmod 0644 "$SKILL_TMP"
-    mv -f "$SKILL_TMP" "$SKILLS_DIR/SKILL.md"
+    install_skill_file "$EXTRACT_DIR/skills/playright/SKILL.md"
   fi
 fi
 
@@ -235,6 +264,9 @@ if [ -f "$PREFIX_BIN/playright-webkit" ]; then
 fi
 echo "  sdk:    $RUNTIME_DIR/sdk/test"
 echo "  skill:  $SKILLS_DIR/SKILL.md"
+if [ -n "$CLAUDE_SKILLS_DIR" ] && [ -f "$CLAUDE_SKILLS_DIR/SKILL.md" ]; then
+  echo "  skill:  $CLAUDE_SKILLS_DIR/SKILL.md (Claude Code)"
+fi
 case ":$PATH:" in
   *":$PREFIX_BIN:"*) ;;
   *)

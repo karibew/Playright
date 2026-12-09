@@ -37,6 +37,8 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
        'wait --url "**/dashboard"' \
        --snap
      ```
+   - Pause inside a batch with `'wait 600'` (same as `'wait --ms 600'`; `600ms` also works). `wait --text`, `--url` and `--selector` wait for a condition instead.
+   - A failed step reports the failing step index and, whenever a frame could be captured, `Failure frame: <path>`.
 
 4. **Read the Telemetry Delta Before Guessing**:
    - Every response returns only **new** errors since your last command:
@@ -46,7 +48,22 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 
 5. **Inspect Visually or Open Live Mission Control**:
    - Every `open` and `snap` prints `Frame: ~/.playright/cache/frames/.../0001.webp` with numbered Set-of-Mark pills (`@1`, `@2`, `@3`) color-coded by role (blue = buttons, emerald = inputs, amber = links, violet = toggles/selects).
+   - Each frame also has an unannotated twin on the next line: `Raw: .../0001.raw.webp` (same capture, no pills). Read the `Frame:` to pick a target, the `Raw:` to judge typography, contrast and alignment.
+   - `playright snap --full` scrolls the page once first, so lazy / reveal-on-scroll sections are painted in the capture.
    - Run `playright watch` to inspect all live agent tabs, WebP thumbnails, logs, and remote pointer clicks in a browser dashboard, or pass `--headed` on daemon start to show visible Chromium/WebKit windows.
+
+## Targeting Elements
+
+| Target | Example | Notes |
+| :--- | :--- | :--- |
+| Ref from the last capsule | `playright click @3` | Fastest. Refs are renumbered by every command that returns a ref list. |
+| Role + accessible name | `playright click 'role=button[name="Accept"]'` | Also `role=link[name='Sign In']`, `role=button[name=Accept]`, `role=button:Accept`. Add `[exact]` to disable substring matching. |
+| Visible text | `playright click 'text=Sign In'` | Prefers visible, interactive controls; never matches hidden duplicates while a visible one exists. |
+| CSS selector | `playright click '#submit'` | Any selector `querySelector` accepts (pierces shadow DOM and same-origin iframes). |
+
+- `unknown ref '@70' (refs rebuilt by: …; previously [button] "Accept" — now @68)` means the ref table changed since you read it: use the ref it names, or one from `Near matches on page:`.
+- `--timeout <ms>` bounds the whole action, including waiting for the element; `--force` skips the stability, hit-test and disabled checks (the element must still exist and be displayed).
+- Human output redacts secret-looking URL query values (`?token=[REDACTED]`, `code`, `key`, `*_token`, …). Pass `--show-secrets` to print them (MCP: `PLAYRIGHT_MCP_SHOW_SECRETS=1`); `--json` output, `eval` results, locator query values and exported code are never redacted.
 
 ## Quick Command Reference
 
@@ -61,13 +78,24 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 | Batch actions | `playright do 'fill @1 "val"' 'click @2' --snap` |
 | Single click / fill / key | `playright click @3 --snap`, `playright fill @2 "txt"`, `playright press Enter` |
 | Run JS expression | `playright eval "document.title"` |
-| Check logs & RAM | `playright console --errors`, `playright network --errors`, `playright status` |
+| Wait | `playright wait 600`, `playright wait --text "Saved"`, `playright wait --url "**/dashboard"` |
+| Check logs & RAM | `playright console --errors`, `playright network --errors`, `playright status` (`0 matched / N recorded` = nothing matched your filter, not an empty log) |
 | Dual-engine Safari check | `playright open http://localhost:3000 --engine both`, `playright diff-engines` |
 | Init / codemod project | `playright init --yes`, `playright codemod .` |
 | Install browser / doctor | `playright install chromium`, `playright upgrade`, `playright doctor` |
 | Install MCP config | `playright mcp install` (`--target all\|claude\|cursor\|windsurf`, `--config-path <path>`, `--print`) |
 | Export or record E2E spec | `playright export-test tests/flow.spec.ts`, `playright record http://localhost:3000 -o tests/flow.spec.ts` |
 | Run `@crewkit/playright` E2E suite | `playright test --reporter=agent` |
+
+### Test-runner facts worth knowing
+
+- **Exported specs keep credentials out.** Values typed into fields recognised as password, one-time-code or card fields are replaced by `secret("PLAYRIGHT_SECRET")` (then `_2`, `_3`…), and credentials in a visited URL by `secret("PLAYRIGHT_URL_<PARAM>")` (a second value under the same name gets `_2`); set those variables before running the spec. Detection is heuristic: review a spec before sharing it.
+- After a session was hibernated (idle) or the daemon restarted, a ref without a name, or one sharing its role and name with another control, fails with `STALE_REF`: run `snap` and use the new refs.
+- A bare `role=button` that matches several controls fails with `STRICT_MODE_VIOLATION`: add `[name="…"]` or use an `@N` ref.
+- **First screenshot run fails by design.** A missing `toMatchScreenshot` / `toHaveScreenshot` baseline is written and the test fails; review the image, then re-run or pass `-u` to accept baselines.
+- **`page.goto()` returns the real HTTP status** (`null` for `data:` / `about:` documents) and waits for the smart settle; pass `{ waitUntil: 'load' }` for Playwright's faster load-only wait.
+- **A test timeout stops the test body**: pending calls reject and later commands for that test are refused.
+- **WebKit limits**: `locale` / `timezoneId` are not emulated (a warning is printed) and `emulateMedia` supports `colorScheme` only.
 
 ## Built-In MCP Mode
 

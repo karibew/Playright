@@ -43,12 +43,35 @@ pub struct RefTarget {
     pub last_center: (f64, f64),
 }
 
+pub fn is_console_event(kind: &TelemetryEventKind) -> bool {
+    matches!(
+        kind,
+        TelemetryEventKind::ConsoleError { .. }
+            | TelemetryEventKind::ConsoleWarn { .. }
+            | TelemetryEventKind::ConsoleInfo { .. }
+            | TelemetryEventKind::UncaughtError { .. }
+            | TelemetryEventKind::FrameworkErrorOverlay { .. }
+    )
+}
+
+pub fn is_network_event(kind: &TelemetryEventKind) -> bool {
+    matches!(
+        kind,
+        TelemetryEventKind::HttpFailure { .. }
+            | TelemetryEventKind::RequestFailed { .. }
+            | TelemetryEventKind::HttpRequest { .. }
+    )
+}
+
 #[derive(Debug)]
 pub struct TelemetryBuffer {
     pub events: VecDeque<TelemetryEvent>,
     pub next_seq: u64,
     pub last_delivered_seq: u64,
     pub total_dropped: u64,
+    /// Evicted events by stream, so `console` / `network` totals do not count each other's.
+    pub dropped_console: u64,
+    pub dropped_network: u64,
     pub current_url: Option<String>,
     pub crashed: bool,
 }
@@ -66,6 +89,8 @@ impl TelemetryBuffer {
             next_seq: 1,
             last_delivered_seq: 0,
             total_dropped: 0,
+            dropped_console: 0,
+            dropped_network: 0,
             current_url: None,
             crashed: false,
         }
@@ -73,7 +98,13 @@ impl TelemetryBuffer {
 
     pub fn push(&mut self, kind: TelemetryEventKind) {
         if self.events.len() >= TELEMETRY_RING_CAPACITY {
-            self.events.pop_front();
+            if let Some(evicted) = self.events.pop_front() {
+                if is_console_event(&evicted.kind) {
+                    self.dropped_console += 1;
+                } else if is_network_event(&evicted.kind) {
+                    self.dropped_network += 1;
+                }
+            }
             self.total_dropped += 1;
         }
         let seq = self.next_seq;
@@ -87,6 +118,8 @@ impl TelemetryBuffer {
 
     pub fn reset_dropped(&mut self) {
         self.total_dropped = 0;
+        self.dropped_console = 0;
+        self.dropped_network = 0;
     }
 
     pub fn drain_delta(&mut self) -> TelemetryDelta {
@@ -112,6 +145,7 @@ impl TelemetryBuffer {
         if let Some(last) = self.events.back() {
             self.last_delivered_seq = last.seq;
         }
+        // `dropped_console` / `dropped_network` stay: they count the session's whole history.
         let dropped = std::mem::take(&mut self.total_dropped);
         TelemetryDelta {
             events: out,
@@ -150,6 +184,9 @@ pub struct SessionFastHandle {
 pub struct SessionEntry {
     pub session_id: String,
     pub parent_session_id: Option<String>,
+    /// `(color_scheme, locale, timezone_id)` requested by the test that leased this context;
+    /// every other page of the context inherits it.
+    pub test_emulation: Option<(Option<String>, Option<String>, Option<String>)>,
     pub child_sessions: Vec<String>,
     pub allow_popups: bool,
     pub engine_kind: EngineKind,
@@ -161,12 +198,32 @@ pub struct SessionEntry {
     pub url: String,
     pub title: String,
     pub ref_map: HashMap<u32, RefTarget>,
+    /// Bumped on every ref rebuild.
+    pub last_ref_generation: u64,
+    /// The ref table the caller last saw, kept when a rebuild replaces it.
+    pub prev_ref_map: HashMap<u32, RefTarget>,
+    /// Why refs were last rebuilt (`open <url>`, `batch step #2 failure snap`, ...).
+    pub last_ref_reason: Option<String>,
+    /// Reason to record for the next rebuild performed by `build_capsule`.
+    pub next_ref_reason: Option<String>,
+    /// True while the current ref table was rebuilt without being returned to the caller.
+    pub refs_unseen: bool,
+    /// The document was rebuilt since the refs were read (hibernation, daemon restart): a ref
+    /// then only designates an element that still bears its name.
+    pub refs_rebound: bool,
+    /// Refs of the current (unseen) table the caller has nevertheless been told about, through
+    /// a stale-ref diagnostic or near matches.
+    pub disclosed_refs: std::collections::HashSet<u32>,
+    /// Set while a batch that navigated explicitly (`open`) is running: its later steps address
+    /// the new page on purpose, so the stale-ref guard does not apply to them.
+    pub batch_explicit_nav: bool,
     pub last_elements: Vec<InteractiveElementRaw>,
     pub telemetry: Arc<Mutex<TelemetryBuffer>>,
     pub meta: Arc<StdRwLock<SessionMetaSnapshot>>,
     pub action_log: Vec<ActionLogEntry>,
     pub frame_counter: u64,
     pub last_frame_path: Option<String>,
+    pub last_raw_frame_path: Option<String>,
     pub last_frame_w: Option<u32>,
     pub last_frame_h: Option<u32>,
     pub last_frame_bytes: Option<u64>,
@@ -176,6 +233,54 @@ pub struct SessionEntry {
 }
 
 impl SessionEntry {
+    /// Whether naming `ref_id` in a diagnostic tells the caller what it now designates. Not
+    /// when the caller's own table had that number for a control of the same role and name
+    /// on another DOM node: it would read the line as its old ref and act on a neighbour.
+    pub fn ref_is_disclosable(&self, ref_id: u32) -> bool {
+        match (self.prev_ref_map.get(&ref_id), self.ref_map.get(&ref_id)) {
+            (Some(old), Some(new)) if self.refs_unseen && old.role == new.role && old.name == new.name => {
+                matches!((old.backend_node_id, new.backend_node_id), (Some(a), Some(b)) if a == b)
+            }
+            _ => true,
+        }
+    }
+
+    /// Starts a rebuild of the ref table the caller has not asked for. Only a table the
+    /// caller actually received is worth remembering: several unseen rebuilds in a row must
+    /// not overwrite the caller's last known view, or a stale `@N` could no longer be told
+    /// apart from a valid one.
+    pub fn begin_ref_rebuild(&mut self, reason: &str) {
+        if !self.ref_map.is_empty() && !self.refs_unseen {
+            self.prev_ref_map = std::mem::take(&mut self.ref_map);
+        }
+        self.refs_unseen = true;
+        self.refs_rebound = false;
+        self.disclosed_refs.clear();
+        self.last_ref_generation += 1;
+        self.last_ref_reason = Some(reason.to_string());
+        self.ref_map.clear();
+    }
+
+    /// Puts back the `@N` table saved with a hibernated session (daemon restart). As after an
+    /// in-memory hibernation, each ref re-binds by (role, name) on the rebuilt page.
+    pub fn restore_hibernated_refs(&mut self, refs: Vec<playright_engine::HibernatedRef>) {
+        self.refs_rebound = !refs.is_empty();
+        for r in refs {
+            self.ref_map.insert(
+                r.ref_id,
+                RefTarget {
+                    ref_id: r.ref_id,
+                    backend_node_id: None,
+                    role: r.role,
+                    name: r.name,
+                    fallback_css: r.fallback_css,
+                    last_center: (0.0, 0.0),
+                },
+            );
+        }
+    }
+
+
     pub fn new(session_id: String, paths: &RuntimePaths, viewport: ViewportConfig) -> Self {
         let meta = Arc::new(StdRwLock::new(SessionMetaSnapshot {
             session_id: session_id.clone(),
@@ -193,6 +298,7 @@ impl SessionEntry {
             hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
             session_id,
             parent_session_id: None,
+            test_emulation: None,
             child_sessions: Vec::new(),
             allow_popups: false,
             engine_kind: EngineKind::Chromium,
@@ -204,12 +310,21 @@ impl SessionEntry {
             url: "about:blank".to_string(),
             title: String::new(),
             ref_map: HashMap::new(),
+            last_ref_generation: 0,
+            prev_ref_map: HashMap::new(),
+            last_ref_reason: None,
+            next_ref_reason: None,
+            refs_unseen: false,
+            refs_rebound: false,
+            disclosed_refs: std::collections::HashSet::new(),
+            batch_explicit_nav: false,
             last_elements: Vec::new(),
             telemetry: Arc::new(Mutex::new(TelemetryBuffer::new())),
             meta,
             action_log: Vec::new(),
             frame_counter: 0,
             last_frame_path: None,
+            last_raw_frame_path: None,
             last_frame_w: None,
             last_frame_h: None,
             last_frame_bytes: None,
@@ -369,6 +484,7 @@ impl DaemonState {
                         entry.last_frame_path = st.last_som_screenshot_path;
                         entry.dirty_live_state_warning = st.dirty_live_state_warning;
                         entry.state = TabLifecycleState::Cold;
+                        entry.restore_hibernated_refs(st.refs);
                         entry.sync_meta();
                         initial_fast.insert(sid.to_string(), entry.fast_handle());
                         initial_sessions.insert(sid.to_string(), Arc::new(Mutex::new(entry)));
@@ -579,6 +695,9 @@ impl DaemonState {
                     entry.last_frame_path = state.last_som_screenshot_path;
                     entry.dirty_live_state_warning = state.dirty_live_state_warning;
                     entry.state = TabLifecycleState::Cold;
+                    // Same as an in-memory hibernation: the refs the caller saw re-bind by
+                    // (role, name, css), and a ref that now names another control is refused.
+                    entry.restore_hibernated_refs(state.refs);
                 }
             }
         }
@@ -721,6 +840,12 @@ impl DaemonState {
             entry.url = url.clone();
             entry.title = title.clone();
             entry.dirty_live_state_warning = dirty_warn;
+            // backendNodeIds belong to the document being torn down; refs survive hibernation
+            // by re-binding through (role, name, css) on the rehydrated page.
+            for rt in entry.ref_map.values_mut() {
+                rt.backend_node_id = None;
+            }
+            entry.refs_rebound = !entry.ref_map.is_empty();
 
             let state = HibernatedTabState {
                 schema_version: 1,
@@ -736,10 +861,30 @@ impl DaemonState {
                 scroll_state,
                 form_drafts,
                 extra_headers: BTreeMap::new(),
-                last_raw_screenshot_path: None,
+                last_raw_screenshot_path: entry.last_raw_frame_path.clone(),
                 last_som_screenshot_path: entry.last_frame_path.clone(),
                 dirty_live_state_warning: dirty_warn,
                 hibernated_at_unix_ms: now_unix_ms(),
+                refs: {
+                    // When the table was rebuilt behind the caller's back, what the caller knows
+                    // is the previous one: that is the one worth keeping across a restart.
+                    let seen = if entry.refs_unseen && !entry.prev_ref_map.is_empty() {
+                        &entry.prev_ref_map
+                    } else {
+                        &entry.ref_map
+                    };
+                    let mut refs: Vec<playright_engine::HibernatedRef> = seen
+                        .values()
+                        .map(|rt| playright_engine::HibernatedRef {
+                            ref_id: rt.ref_id,
+                            role: rt.role.clone(),
+                            name: rt.name.clone(),
+                            fallback_css: rt.fallback_css.clone(),
+                        })
+                        .collect();
+                    refs.sort_by_key(|r| r.ref_id);
+                    refs
+                },
             };
 
             if let Ok(bytes) = rmp_serde::to_vec_named(&state) {
@@ -821,6 +966,14 @@ impl DaemonState {
             }
         }
 
+        let inherited_emulation = {
+            let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
+            match root {
+                Some(arc) => arc.lock().await.test_emulation.clone(),
+                None => None,
+            }
+        };
+
         let lease_num = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
         let child_sid = format!("test-{lease_num}");
         let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx);
@@ -868,6 +1021,14 @@ impl DaemonState {
         };
 
         let _ = live.page.set_allow_popups(true).await;
+        if let Some((color_scheme, locale, timezone_id)) = inherited_emulation.as_ref() {
+            // Locale, timezone and colour scheme are context-wide in Playwright.
+            let _ = live
+                .page
+                .apply_emulation(color_scheme.as_deref(), locale.as_deref(), timezone_id.as_deref())
+                .await;
+        }
+        entry.test_emulation = inherited_emulation;
         self.route_pages
             .write()
             .await
@@ -1054,6 +1215,13 @@ impl DaemonState {
                     entry.url = nav.final_url;
                     entry.title = nav.title;
                     entry.sync_meta();
+                    // A session reloaded from disk (daemon restart) has no ref table at all;
+                    // rebuild it so `@N` targets resolve right after rehydration.
+                    if entry.ref_map.is_empty() {
+                        let _ = self
+                            .refresh_refs_for_entry_with_reason(entry, false, "cold rehydration")
+                            .await;
+                    }
                 }
             }
         }
@@ -1066,6 +1234,18 @@ impl DaemonState {
         entry: &mut SessionEntry,
         full_page: bool,
     ) -> Result<Vec<ElementRefSummary>, CodedAppError> {
+        self.refresh_refs_for_entry_with_reason(entry, full_page, "implicit ref refresh")
+            .await
+    }
+
+    /// Rebuilds the `@ref` table, remembering the table the caller last saw and why it changed
+    /// so a later stale `@N` can be explained (and re-mapped) instead of failing blind.
+    pub async fn refresh_refs_for_entry_with_reason(
+        &self,
+        entry: &mut SessionEntry,
+        full_page: bool,
+        reason: &str,
+    ) -> Result<Vec<ElementRefSummary>, CodedAppError> {
         let Some(ref live) = entry.live else {
             return Ok(Vec::new());
         };
@@ -1075,7 +1255,7 @@ impl DaemonState {
             .await
             .map_err(CodedAppError::from_engine)?;
 
-        entry.ref_map.clear();
+        entry.begin_ref_rebuild(reason);
         let mut summaries = Vec::with_capacity(raw.len());
         for (idx, item) in raw.iter().enumerate() {
             let ref_id = (idx + 1) as u32;
@@ -1144,7 +1324,24 @@ impl DaemonState {
                 .push(TelemetryEventKind::FrameworkErrorOverlay { framework, message });
         }
 
-        let refs = self.refresh_refs_for_entry(entry, full_page).await?;
+        if full_page {
+            // Walk the page once so IntersectionObserver / lazy sections below the fold are
+            // revealed before refs and pixels are captured. Bounded and best-effort.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                live.page
+                    .eval_internal_json(playright_engine::dom_js::FULL_PAGE_PRESCROLL_JS, true),
+            )
+            .await;
+        }
+
+        let ref_reason = entry
+            .next_ref_reason
+            .take()
+            .unwrap_or_else(|| "a later command".to_string());
+        let refs = self
+            .refresh_refs_for_entry_with_reason(entry, full_page, &ref_reason)
+            .await?;
 
         if capture_frame {
             let live = entry.live.as_ref().unwrap();
@@ -1153,12 +1350,27 @@ impl DaemonState {
                 .capture_frame(CaptureOptions { full_page })
                 .await
                 .map_err(CodedAppError::from_engine)?;
-            let annotated = playright_vision::annotate_and_encode_webp_frame(
-                &raw_frame,
-                &entry.last_elements,
-                !raw_only,
-            )
-            .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+            // Default frames get an unannotated `NNNN.raw.webp` companion from the same capture,
+            // so judging typography/contrast never needs a second `snap --raw` round-trip.
+            let want_companion = !raw_only && out_path.is_none();
+            let vision_err =
+                |e: playright_vision::VisionError| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false);
+            let (annotated, companion) = if want_companion {
+                let (raw, som) = playright_vision::annotate_and_encode_dual_webp_frame(
+                    &raw_frame,
+                    &entry.last_elements,
+                )
+                .map_err(vision_err)?;
+                (som, Some(raw))
+            } else {
+                let single = playright_vision::annotate_and_encode_webp_frame(
+                    &raw_frame,
+                    &entry.last_elements,
+                    !raw_only,
+                )
+                .map_err(vision_err)?;
+                (single, None)
+            };
 
             entry.frame_counter += 1;
             let dest = if let Some(custom) = out_path {
@@ -1179,6 +1391,13 @@ impl DaemonState {
                 )
             })?;
 
+            entry.last_raw_frame_path = None;
+            if let Some(raw) = companion {
+                let raw_dest = dest.with_extension("raw.webp");
+                if std::fs::write(&raw_dest, &raw.webp_bytes).is_ok() {
+                    entry.last_raw_frame_path = Some(raw_dest.to_string_lossy().to_string());
+                }
+            }
             entry.last_frame_path = Some(dest.to_string_lossy().to_string());
             entry.last_frame_w = Some(annotated.width);
             entry.last_frame_h = Some(annotated.height);
@@ -1186,6 +1405,8 @@ impl DaemonState {
         }
 
         entry.sync_meta();
+        // The refs below go back to the caller, so its view of the table is current again.
+        entry.refs_unseen = false;
         Ok(ContextCapsule {
             session_id: entry.session_id.clone(),
             engine: entry.engine_kind,
@@ -1197,7 +1418,9 @@ impl DaemonState {
             settle_warning,
             url: entry.url.clone(),
             title: entry.title.clone(),
+            http_status: None,
             frame_path: entry.last_frame_path.clone(),
+            raw_frame_path: if capture_frame { entry.last_raw_frame_path.clone() } else { None },
             frame_width: entry.last_frame_w,
             frame_height: entry.last_frame_h,
             frame_bytes: entry.last_frame_bytes,
@@ -1206,6 +1429,33 @@ impl DaemonState {
             refs,
             batch_steps_completed,
         })
+    }
+
+    /// Last-resort failure evidence: a plain viewport capture with no ref extraction or
+    /// overlays, bounded to 3s. Returns the written frame path.
+    pub async fn capture_plain_failure_frame(&self, entry: &mut SessionEntry) -> Option<String> {
+        let live = entry.live.as_ref()?;
+        let frame = tokio::time::timeout(
+            Duration::from_secs(3),
+            live.page.capture_frame(CaptureOptions { full_page: false }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let encoded = playright_vision::annotate_and_encode_webp_frame(&frame, &[], false).ok()?;
+        let dir = self.paths.frames_dir.join(&entry.session_id);
+        std::fs::create_dir_all(&dir).ok()?;
+        entry.frame_counter += 1;
+        let dest = dir.join(format!("{:04}.webp", entry.frame_counter));
+        std::fs::write(&dest, &encoded.webp_bytes).ok()?;
+        let path = dest.to_string_lossy().to_string();
+        entry.last_frame_path = Some(path.clone());
+        entry.last_raw_frame_path = None;
+        entry.last_frame_w = Some(encoded.width);
+        entry.last_frame_h = Some(encoded.height);
+        entry.last_frame_bytes = Some(encoded.webp_bytes.len() as u64);
+        entry.sync_meta();
+        Some(path)
     }
 
     pub async fn resolve_action_target(
@@ -1217,7 +1467,7 @@ impl DaemonState {
     ) -> Result<(f64, f64, Option<i64>, Option<String>), CodedAppError> {
         let parsed = parse_target_descriptor(entry, target).map_err(|e| *e)?;
 
-        let (ap_res, near_matches) = {
+        let ap_res = {
             let Some(ref live) = entry.live else {
                 return Err(CodedAppError::simple(
                     ErrorCode::SessionNotFound,
@@ -1241,7 +1491,27 @@ impl DaemonState {
                 )
                 .await
                 .map_err(CodedAppError::from_engine)?;
-            (res, compute_near_matches(&entry.last_elements, target))
+            res
+        };
+        let near_matches = if matches!(ap_res, ActionPointResult::NotFound | ActionPointResult::Ambiguous { .. }) {
+            // For a ref, suggest by what the ref was — its number says nothing about the page.
+            // Read before the lookup below rebuilds the table and gives `@N` another meaning.
+            let query = match target.strip_prefix('@').and_then(|n| n.parse::<u32>().ok()) {
+                Some(id) => entry.ref_map.get(&id).map(|rt| rt.name.clone()).unwrap_or_default(),
+                None => target.to_string(),
+            };
+            // Without a prior `snap` there is nothing to suggest from; look at the page now.
+            if entry.last_elements.is_empty() {
+                let _ = self
+                    .refresh_refs_for_entry_with_reason(entry, false, "near-match lookup")
+                    .await;
+            }
+            let mut near = compute_near_matches(&entry.last_elements, &query);
+            near.retain(|m| entry.ref_is_disclosable(m.ref_id));
+            entry.disclosed_refs.extend(near.iter().map(|m| m.ref_id));
+            near
+        } else {
+            Vec::new()
         };
 
         match ap_res {
@@ -1271,6 +1541,24 @@ impl DaemonState {
                     },
                 ))
             }
+            // The candidates are listed so the caller can pick one. For a ref this happens after
+            // the page was rebuilt and several controls now answer to its role and name.
+            ActionPointResult::Ambiguous { count } => Err(CodedAppError::with_details(
+                if target.starts_with('@') { ErrorCode::StaleRef } else { ErrorCode::StrictModeViolation },
+                if target.starts_with('@') {
+                    format!("ref '{target}' can no longer be told apart: {count} controls share its role and name since the page was rebuilt — run `playright snap`")
+                } else {
+                    format!(
+                        "target '{target}' is ambiguous: it matches {count} elements. Add a name (role=button[name=\"…\"]) or use an @N ref from `snap`"
+                    )
+                },
+                false,
+                CodedAppErrorDetails {
+                    near_matches: if near_matches.is_empty() { None } else { Some(near_matches) },
+                    snapshot_path: entry.last_frame_path.clone(),
+                    ..Default::default()
+                },
+            )),
             ActionPointResult::NotVisible => Err(CodedAppError::simple(
                 ErrorCode::ElementNotVisible,
                 format!("target '{target}' is not visible"),
@@ -1283,7 +1571,9 @@ impl DaemonState {
             )),
             ActionPointResult::NotStable => Err(CodedAppError::simple(
                 ErrorCode::ElementNotStable,
-                format!("target '{target}' did not stabilize across 2 animation frames"),
+                format!(
+                    "target '{target}' did not stabilize within {timeout_ms}ms (still moving or its page-side check never returned; pass --force to skip the stability check)"
+                ),
                 true,
             )),
             ActionPointResult::Obscured { blocker } => Err(CodedAppError::simple(
@@ -1451,7 +1741,12 @@ impl DaemonState {
                     url_before,
                     outcome.final_url,
                 );
-                self.refresh_refs_for_entry(entry, false).await?;
+                let reason = format!("open {}", entry.url);
+                self.refresh_refs_for_entry_with_reason(entry, false, &reason)
+                    .await?;
+                // The caller navigated on purpose: the rest of this batch addresses the new
+                // page's refs knowingly.
+                entry.batch_explicit_nav = true;
                 Ok((settle.settled, settle.warning))
             }
             BatchStep::Click(opts) => {
@@ -1508,14 +1803,18 @@ impl DaemonState {
                     .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
                     .await;
                 let live = entry.live.as_ref().unwrap();
+                let secret_before =
+                    typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                 live.page
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
-                        value: opts.value.clone(),
+                        value: if secret { String::new() } else { opts.value.clone() },
+                        secret,
                     },
                     url_before.clone(),
                     url_before,
@@ -1534,6 +1833,8 @@ impl DaemonState {
                     .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
                     .await;
                 let live = entry.live.as_ref().unwrap();
+                let secret_before =
+                    typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                 live.page
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
@@ -1542,10 +1843,12 @@ impl DaemonState {
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
-                        text: opts.text.clone(),
+                        text: if secret { String::new() } else { opts.text.clone() },
+                        secret,
                     },
                     url_before.clone(),
                     url_before,
@@ -1565,8 +1868,10 @@ impl DaemonState {
                         .await
                         .map_err(CodedAppError::from_engine)?;
                 }
-                let (settle, url_after) = {
+                let (settle, url_after, secret_key) = {
                     let live = entry.live.as_ref().unwrap();
+                    let secret_key = is_character_key(&opts.key)
+                        && typed_field_is_secret(live.page.as_ref(), None).await;
                     live.page
                         .key_press(&opts.key)
                         .await
@@ -1585,13 +1890,19 @@ impl DaemonState {
                         .current_url()
                         .await
                         .unwrap_or_else(|_| url_before.clone());
-                    (settle, url_after)
+                    (settle, url_after, secret_key)
                 };
                 entry.url = url_after.clone();
                 entry.record_action(
-                    RecordedActionKind::Press {
-                        locator_ts: loc_ts,
-                        key: opts.key.clone(),
+                    if secret_key {
+                        // A character typed into a credential field: never keep the key.
+                        RecordedActionKind::Type {
+                            locator_ts: loc_ts.unwrap_or_else(|| crate::recorder::FOCUS_LOCATOR_TS.to_string()),
+                            text: String::new(),
+                            secret: true,
+                        }
+                    } else {
+                        RecordedActionKind::Press { locator_ts: loc_ts, key: opts.key.clone() }
                     },
                     url_before,
                     url_after,
@@ -1610,6 +1921,8 @@ impl DaemonState {
                     .compute_ts_locator(entry, bnid, css.as_deref(), &opts.target)
                     .await;
                 let live = entry.live.as_ref().unwrap();
+                let secret =
+                    typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                 live.page
                     .select_options(bnid, css.as_deref(), &[], std::slice::from_ref(&opts.value))
                     .await
@@ -1617,7 +1930,8 @@ impl DaemonState {
                 entry.record_action(
                     RecordedActionKind::Select {
                         locator_ts: loc_ts,
-                        value: opts.value.clone(),
+                        value: if secret { String::new() } else { opts.value.clone() },
+                        secret,
                     },
                     url_before.clone(),
                     url_before,
@@ -1724,10 +2038,17 @@ impl DaemonState {
             }
             BatchStep::Eval(opts) => {
                 let live = entry.live.as_ref().unwrap();
-                let _ = live
-                    .page
-                    .eval_json(&opts.expression, true)
+                // Bounded by the batch's `--timeout`, like every other step.
+                let budget = opts.timeout_ms.unwrap_or(default_timeout);
+                tokio::time::timeout(Duration::from_millis(budget), live.page.eval_json(&opts.expression, true))
                     .await
+                    .map_err(|_| {
+                        CodedAppError::simple(
+                            ErrorCode::ScriptEvaluationError,
+                            format!("eval did not finish within {budget}ms"),
+                            true,
+                        )
+                    })?
                     .map_err(CodedAppError::from_engine)?;
                 Ok((true, None))
             }
@@ -2305,7 +2626,189 @@ struct ParsedTarget {
     text_query: Option<String>,
 }
 
-fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedTarget, Box<CodedAppError>> {
+fn strip_matching_quotes(raw: &str) -> &str {
+    let t = raw.trim();
+    for q in ['"', '\''] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+/// Parses the part after `role=` into `(role, name, exact)`.
+///
+/// Accepts Playwright-style `button[name="Accept"]` (double, single or no quotes, optional
+/// `[exact]` / `[exact=true]`), the legacy `button:Accept`, and a bare `button`.
+fn parse_role_target(spec: &str) -> Option<(String, Option<String>, bool)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let valid_role = |r: &str| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+
+    // `button:Save [draft]` is the legacy colon form, not a malformed bracket form.
+    let colon = spec.find(':');
+    let bracket = spec.find('[').filter(|b| colon.is_none_or(|c| *b < c));
+    if let Some(open) = bracket {
+        let role = spec[..open].trim();
+        if !valid_role(role) {
+            return None;
+        }
+        let mut name: Option<String> = None;
+        let mut exact = false;
+        let mut rest = &spec[open..];
+        while let Some(inner_start) = rest.strip_prefix('[') {
+            // Find the closing bracket, skipping over a quoted value that may contain `]`.
+            let mut quote: Option<char> = None;
+            let mut close: Option<usize> = None;
+            for (idx, ch) in inner_start.char_indices() {
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => quote = Some(ch),
+                    None if ch == ']' => {
+                        close = Some(idx);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            let close = close?;
+            let attr = inner_start[..close].trim();
+            let (key, value) = match attr.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(strip_matching_quotes(v))),
+                None => (attr, None),
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "name" => name = Some(value.unwrap_or_default().to_string()),
+                "exact" => exact = !matches!(value, Some(v) if v.eq_ignore_ascii_case("false")),
+                _ => return None,
+            }
+            rest = inner_start[close + 1..].trim_start();
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        return Some((role.to_ascii_lowercase(), name, exact));
+    }
+
+    if let Some((role, name)) = spec.split_once(':') {
+        let role = role.trim();
+        if !valid_role(role) {
+            return None;
+        }
+        return Some((
+            role.to_ascii_lowercase(),
+            Some(strip_matching_quotes(name).to_string()),
+            false,
+        ));
+    }
+
+    valid_role(spec).then(|| (spec.to_ascii_lowercase(), None, false))
+}
+
+fn summary_at(elements: &[InteractiveElementRaw], idx: usize) -> ElementRefSummary {
+    let el = &elements[idx];
+    ElementRefSummary {
+        ref_id: (idx + 1) as u32,
+        role: el.role.clone(),
+        name: el.name.clone(),
+        value: el.value.clone(),
+        placeholder: el.placeholder.clone(),
+        disabled: el.disabled,
+        checked: el.checked,
+        x: el.x,
+        y: el.y,
+        width: el.width,
+        height: el.height,
+    }
+}
+
+/// Builds the `StaleRef` error for an `@N` the caller can no longer use: says what rebuilt the
+/// table, what `@N` used to be, and where that element lives now.
+fn stale_ref_error(entry: &mut SessionEntry, ref_id: u32, target: &str) -> CodedAppError {
+    let old = entry.prev_ref_map.get(&ref_id).cloned();
+    let reason = entry.last_ref_reason.clone();
+    let remapped_idx = old.as_ref().and_then(|o| {
+        entry
+            .last_elements
+            .iter()
+            .position(|el| el.role == o.role && el.name == o.name && !o.name.is_empty())
+            // "now @N" is only said when a single control answers to that role and name.
+            .filter(|_| {
+                entry.last_elements.iter().filter(|el| el.role == o.role && el.name == o.name).count() == 1
+            })
+            .or_else(|| {
+                // Unnamed controls can only be followed by their CSS path.
+                if !o.name.is_empty() {
+                    return None;
+                }
+                // …and only when that path names the element itself, not its position.
+                let stable = (o.fallback_css.starts_with('#') && !o.fallback_css.contains(' '))
+                    || o.fallback_css.starts_with("[data-testid");
+                if !stable {
+                    return None;
+                }
+                entry
+                    .last_elements
+                    .iter()
+                    .position(|el| el.role == o.role && el.fallback_css == o.fallback_css)
+            })
+    });
+
+    // A ref the guard would refuse again is never named as the successor.
+    let remapped_idx = remapped_idx.filter(|idx| entry.ref_is_disclosable(*idx as u32 + 1));
+
+    let detail = match (&old, remapped_idx, &reason) {
+        (Some(o), Some(idx), Some(r)) => format!(
+            "refs rebuilt by: {r}; previously [{}] {:?} — now @{}",
+            o.role,
+            o.name,
+            idx + 1
+        ),
+        (Some(o), None, Some(r)) => format!(
+            "refs rebuilt by: {r}; previously [{}] {:?} — no longer on the page; {} visible refs now available — run `playright snap` or inspect Near matches below",
+            o.role,
+            o.name,
+            entry.ref_map.len()
+        ),
+        (_, _, Some(r)) => format!(
+            "refs rebuilt by: {r}; {} visible refs now available — run `playright snap` or inspect Near matches below",
+            entry.ref_map.len()
+        ),
+        _ => "run `playright snap` to refresh refs".to_string(),
+    };
+
+    let mut near: Vec<ElementRefSummary> = Vec::new();
+    if let Some(idx) = remapped_idx {
+        near.push(summary_at(&entry.last_elements, idx));
+    }
+    if let Some(ref o) = old {
+        for m in compute_near_matches(&entry.last_elements, &o.name) {
+            if near.len() < 3 && !near.iter().any(|n| n.ref_id == m.ref_id) {
+                near.push(m);
+            }
+        }
+    }
+
+    // Only the refs named in this diagnostic are now known to the caller; any other `@N`
+    // from its old table stays guarded. A ref that would be refused again is not listed.
+    near.retain(|m| entry.ref_is_disclosable(m.ref_id));
+    entry.disclosed_refs.extend(near.iter().map(|m| m.ref_id));
+    CodedAppError::with_details(
+        ErrorCode::StaleRef,
+        format!("unknown ref '{target}' ({detail})"),
+        true,
+        CodedAppErrorDetails {
+            near_matches: if near.is_empty() { None } else { Some(near) },
+            snapshot_path: entry.last_frame_path.clone(),
+            ..Default::default()
+        },
+    )
+}
+
+fn parse_target_descriptor(entry: &mut SessionEntry, target: &str) -> Result<ParsedTarget, Box<CodedAppError>> {
     if let Some(stripped) = target.strip_prefix('@') {
         let ref_id = stripped.parse::<u32>().map_err(|_| {
             Box::new(CodedAppError::simple(
@@ -2314,23 +2817,51 @@ fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedT
                 false,
             ))
         })?;
-        let Some(rt) = entry.ref_map.get(&ref_id) else {
-            return Err(Box::new(CodedAppError::with_details(
-                ErrorCode::StaleRef,
-                format!("unknown ref '{target}' (run `playright snap` to refresh refs)"),
-                true,
-                CodedAppErrorDetails {
-                    near_matches: {
-                        let m = compute_near_matches(&entry.last_elements, target);
-                        if m.is_empty() { None } else { Some(m) }
-                    },
-                    snapshot_path: entry.last_frame_path.clone(),
-                    ..Default::default()
-                },
-            )));
+        let Some(rt) = entry.ref_map.get(&ref_id).cloned() else {
+            return Err(Box::new(stale_ref_error(entry, ref_id, target)));
         };
+        // Refs were rebuilt behind the caller's back (failed batch, mid-batch redirect): if `@N`
+        // now names a different control than the one the caller saw, refuse instead of acting
+        // on the wrong element.
+        if entry.refs_unseen && !entry.batch_explicit_nav && !entry.disclosed_refs.contains(&ref_id) {
+            // A ref the caller never saw at all (no previous table had it) is a guess too. Same
+            // number, role and name is only the same control when it is the same DOM node, or
+            // when that role and name designate a single control in both tables: one "Delete"
+            // among several, or a control without a name, cannot be told from its neighbours.
+            let unique = |table: &HashMap<u32, RefTarget>| {
+                table.values().filter(|other| other.role == rt.role && other.name == rt.name).count() == 1
+            };
+            let same = entry.prev_ref_map.get(&ref_id).is_some_and(|old| {
+                old.role == rt.role
+                    && old.name == rt.name
+                    && match (old.backend_node_id, rt.backend_node_id) {
+                        (Some(a), Some(b)) if a == b => true,
+                        _ => !rt.name.is_empty() && unique(&entry.prev_ref_map) && unique(&entry.ref_map),
+                    }
+            });
+            if !same {
+                return Err(Box::new(stale_ref_error(entry, ref_id, target)));
+            }
+        }
+        // The document was rebuilt (hibernation, daemon restart): the ref can only be found
+        // again by role and name. That is not enough when it has no name (unless its CSS path
+        // is an id or a test id), when another ref shares that role and name, or when the page
+        // supplied an odd role string.
+        if entry.refs_rebound {
+            let stable_css = (rt.fallback_css.starts_with('#') && !rt.fallback_css.contains(' '))
+                || rt.fallback_css.starts_with("[data-testid");
+            let namesakes = entry
+                .ref_map
+                .values()
+                .filter(|other| other.role == rt.role && other.name == rt.name)
+                .count();
+            if rt.role.contains('[') || (rt.name.is_empty() && !stable_css) || (namesakes > 1 && !stable_css) {
+                return Err(Box::new(stale_ref_error(entry, ref_id, target)));
+            }
+        }
         let role_name = if !rt.name.is_empty() {
-            Some((rt.role.clone(), rt.name.clone()))
+            let role = if entry.refs_rebound { format!("{}[bound]", rt.role) } else { rt.role.clone() };
+            Some((role, rt.name.clone()))
         } else {
             None
         };
@@ -2347,19 +2878,28 @@ fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedT
             backend_node_id: None,
             fallback_css: None,
             role_name: None,
-            text_query: Some(txt.to_string()),
+            text_query: Some(strip_matching_quotes(txt).to_string()),
         });
     }
 
     if let Some(role_spec) = target.strip_prefix("role=") {
-        if let Some((role, name)) = role_spec.split_once(':') {
-            return Ok(ParsedTarget {
-                backend_node_id: None,
-                fallback_css: None,
-                role_name: Some((role.trim().to_string(), name.trim().to_string())),
-                text_query: None,
-            });
-        }
+        let Some((role, name, exact)) = parse_role_target(role_spec) else {
+            return Err(Box::new(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "invalid role target '{target}', expected role=<role>[name=\"<name>\"] or role=<role>:<name>"
+                ),
+                false,
+            )));
+        };
+        // `[exact]` travels to the page-side resolver as a suffix on the role token.
+        let role_token = if exact { format!("{role}[exact]") } else { role };
+        return Ok(ParsedTarget {
+            backend_node_id: None,
+            fallback_css: None,
+            role_name: Some((role_token, name.unwrap_or_default())),
+            text_query: None,
+        });
     }
 
     Ok(ParsedTarget {
@@ -2370,44 +2910,138 @@ fn parse_target_descriptor(entry: &SessionEntry, target: &str) -> Result<ParsedT
     })
 }
 
+/// Reduces any target syntax (`text=…`, `role=r[name="…"]`, `role=r:…`, CSS, `@N`) to the
+/// lowercase words worth comparing against element names and roles.
+fn near_match_terms(query: &str) -> (String, Vec<String>) {
+    let q = query.trim();
+    let phrase = if let Some(txt) = q.strip_prefix("text=") {
+        strip_matching_quotes(txt).to_string()
+    } else if let Some(spec) = q.strip_prefix("role=") {
+        match parse_role_target(spec) {
+            Some((role, name, _)) => match name {
+                Some(n) if !n.is_empty() => format!("{n} {role}"),
+                _ => role,
+            },
+            None => spec.to_string(),
+        }
+    } else {
+        q.trim_start_matches('@').to_string()
+    };
+    let phrase = phrase.to_lowercase();
+    let words: Vec<String> = phrase
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && !w.chars().all(|c| c.is_ascii_digit()))
+        .map(ToString::to_string)
+        .collect();
+    (phrase.trim().to_string(), words)
+}
+
+/// Near matches for a locator that found nothing (or failed an assertion), from the live page.
+pub async fn locator_near_matches(
+    page: &dyn playright_engine::EnginePage,
+    chain: &playright_protocol::LocatorChain,
+) -> Vec<ElementRefSummary> {
+    let phrase = chain.search_phrase();
+    if phrase.trim().is_empty() {
+        return Vec::new();
+    }
+    let raw = page.extract_interactive(false, 120).await.unwrap_or_default();
+    compute_near_matches(&raw, &format!("text={phrase}"))
+}
+
+/// Is the field about to receive typed text a credential field? Asked BEFORE the action, on
+/// the resolved target itself (or on the focused element when the action has no target):
+/// pages move focus while a field is being filled (auto-advancing code boxes, card forms), so
+/// the focused element after the action says nothing reliable.
+///
+/// Fails closed: when the page cannot be asked, the value is treated as a secret.
+pub async fn typed_field_is_secret(
+    page: &dyn playright_engine::EnginePage,
+    target: Option<(Option<i64>, Option<&str>)>,
+) -> bool {
+    match target {
+        Some((bnid, css)) => page.target_is_secret(bnid, css).await.unwrap_or(true),
+        None => page
+            .eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    }
+}
+
+/// Second look after the action, for fields that only became credential fields while being
+/// filled. Additive only: it can mark a value secret, never clear the earlier verdict.
+pub async fn focused_field_is_secret(page: &dyn playright_engine::EnginePage) -> bool {
+    page.eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// A key press that types one character (as opposed to Enter, Tab, shortcuts…).
+pub fn is_character_key(key: &str) -> bool {
+    if key.chars().count() == 1 {
+        return true;
+    }
+    // `Shift+A` still types "A"; `Control+A` / `Meta+V` do not type anything.
+    let mut parts: Vec<&str> = key.split('+').collect();
+    let last = parts.pop().unwrap_or_default();
+    let typing_modifiers_only = parts.iter().all(|m| m.eq_ignore_ascii_case("shift"));
+    // Physical key codes type a character too: `KeyA`, `Digit1`.
+    let code_key = (last.len() == 4 && last.starts_with("Key") && last.as_bytes()[3].is_ascii_uppercase())
+        || (last.len() == 6 && last.starts_with("Digit") && last.as_bytes()[5].is_ascii_digit());
+    typing_modifiers_only && (last.chars().count() == 1 || last.eq_ignore_ascii_case("space") || code_key)
+}
+
+/// Up to three elements that plausibly are what `query` meant. Elements sharing nothing with
+/// the query are never returned: an unrelated suggestion is worse than none.
 fn compute_near_matches(elements: &[InteractiveElementRaw], query: &str) -> Vec<ElementRefSummary> {
-    let q = query.trim_start_matches('@').to_lowercase();
-    let mut scored: Vec<(i32, usize, &InteractiveElementRaw)> = elements
+    let (phrase, words) = near_match_terms(query);
+    if phrase.is_empty() && words.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(i32, usize)> = elements
         .iter()
         .enumerate()
         .filter_map(|(i, el)| {
             let name_l = el.name.to_lowercase();
             let role_l = el.role.to_lowercase();
             let mut score = 0i32;
-            if !q.is_empty() && (name_l.contains(&q) || role_l.contains(&q)) {
-                score += 10;
-            } else if !el.name.is_empty() {
-                score += 1;
+            if !phrase.is_empty() && name_l == phrase {
+                score += 40;
+            } else if phrase.len() >= 2 && name_l.contains(&phrase) {
+                score += 20;
             }
-            if score > 0 {
-                Some((score, i, el))
-            } else {
-                None
+            let name_words: Vec<&str> = name_l
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            for w in &words {
+                let long = w.chars().count() >= 4;
+                // Short words ("in", "to") only count as whole words: as substrings they
+                // match half the page.
+                if name_words.contains(&w.as_str()) || (long && name_l.contains(w.as_str())) {
+                    score += 6;
+                } else if *w == role_l {
+                    score += 2;
+                } else if long {
+                    // Tolerate typos / inflections: a shared 4-char stem with any name word.
+                    let stem: String = w.chars().take(4).collect();
+                    if name_words.iter().any(|nw| nw.starts_with(&stem)) {
+                        score += 3;
+                    }
+                }
             }
+            (score > 0).then_some((score, i))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored
         .into_iter()
         .take(3)
-        .map(|(_, idx, el)| ElementRefSummary {
-            ref_id: (idx + 1) as u32,
-            role: el.role.clone(),
-            name: el.name.clone(),
-            value: el.value.clone(),
-            placeholder: el.placeholder.clone(),
-            disabled: el.disabled,
-            checked: el.checked,
-            x: el.x,
-            y: el.y,
-            width: el.width,
-            height: el.height,
-        })
+        .map(|(_, idx)| summary_at(elements, idx))
         .collect()
 }
 
@@ -2585,4 +3219,177 @@ fn compute_layout_shifts(
         }
     }
     shifts
+}
+
+#[cfg(test)]
+mod target_parsing_tests {
+    use super::*;
+
+    fn el(role: &str, name: &str) -> InteractiveElementRaw {
+        InteractiveElementRaw {
+            role: role.into(),
+            name: name.into(),
+            value: None,
+            placeholder: None,
+            disabled: false,
+            checked: None,
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            fallback_css: format!("#{}", name.to_lowercase().replace(' ', "-")),
+            backend_node_id: None,
+        }
+    }
+
+    #[test]
+    fn role_target_accepts_bracket_colon_and_bare_forms() {
+        let some = |r: &str, n: Option<&str>, exact: bool| Some((r.to_string(), n.map(ToString::to_string), exact));
+        assert_eq!(parse_role_target(r#"button[name="Accept"]"#), some("button", Some("Accept"), false));
+        assert_eq!(parse_role_target("link[name='Sign In']"), some("link", Some("Sign In"), false));
+        assert_eq!(parse_role_target("button[name=Accept]"), some("button", Some("Accept"), false));
+        assert_eq!(parse_role_target("button:Accept"), some("button", Some("Accept"), false));
+        assert_eq!(parse_role_target("button:Save [draft]"), some("button", Some("Save [draft]"), false));
+        assert_eq!(parse_role_target("Button"), some("button", None, false));
+        assert_eq!(parse_role_target(r#"button[name="Accept"][exact]"#), some("button", Some("Accept"), true));
+        assert_eq!(parse_role_target("button[name=Accept][exact=true]"), some("button", Some("Accept"), true));
+        assert_eq!(parse_role_target("button[name=Accept][exact=false]"), some("button", Some("Accept"), false));
+        // Brackets and colons inside a quoted name are part of the name.
+        assert_eq!(parse_role_target(r#"button[name="Save [draft]: now"]"#), some("button", Some("Save [draft]: now"), false));
+    }
+
+    #[test]
+    fn role_target_rejects_malformed_specs() {
+        for bad in ["", "button[name=", "button[bogus=1]", "button[name=A]trailing", "but ton[name=A]"] {
+            assert_eq!(parse_role_target(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn target_descriptor_routes_role_text_and_css() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+
+        let p = parse_target_descriptor(&mut entry, r#"role=button[name="Accept"]"#).unwrap();
+        assert_eq!(p.role_name, Some(("button".into(), "Accept".into())));
+        assert!(p.fallback_css.is_none(), "a role target must never reach querySelector");
+        let p = parse_target_descriptor(&mut entry, "role=link[name='Sign In']").unwrap();
+        assert_eq!(p.role_name, Some(("link".into(), "Sign In".into())));
+        let p = parse_target_descriptor(&mut entry, "role=button[name=Accept]").unwrap();
+        assert_eq!(p.role_name, Some(("button".into(), "Accept".into())));
+        let p = parse_target_descriptor(&mut entry, "role=button:Accept").unwrap();
+        assert_eq!(p.role_name, Some(("button".into(), "Accept".into())));
+        let p = parse_target_descriptor(&mut entry, "role=button[name=Accept][exact]").unwrap();
+        assert_eq!(p.role_name, Some(("button[exact]".into(), "Accept".into())));
+        let p = parse_target_descriptor(&mut entry, "role=button").unwrap();
+        assert_eq!(p.role_name, Some(("button".into(), String::new())));
+
+        let p = parse_target_descriptor(&mut entry, "text=Sign In").unwrap();
+        assert_eq!(p.text_query.as_deref(), Some("Sign In"));
+        let p = parse_target_descriptor(&mut entry, r#"text="Sign In""#).unwrap();
+        assert_eq!(p.text_query.as_deref(), Some("Sign In"));
+        let p = parse_target_descriptor(&mut entry, "text='Sign In'").unwrap();
+        assert_eq!(p.text_query.as_deref(), Some("Sign In"));
+
+        let p = parse_target_descriptor(&mut entry, "#submit").unwrap();
+        assert_eq!(p.fallback_css.as_deref(), Some("#submit"));
+
+        let err = parse_target_descriptor(&mut entry, "role=button[name=").err().unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn near_matches_understand_every_target_syntax_and_skip_unrelated() {
+        let els = vec![el("link", "Pricing"), el("button", "Accept"), el("link", "Sign In"), el("textbox", "Email")];
+        let names = |q: &str| -> Vec<String> {
+            compute_near_matches(&els, q).into_iter().map(|m| m.name).collect()
+        };
+        assert_eq!(names("text=Accept"), ["Accept"]);
+        assert_eq!(names(r#"role=button[name="Accept"]"#), ["Accept"]);
+        assert_eq!(names("role=link:Sign In"), ["Sign In", "Pricing"]);
+        assert_eq!(names("text=Acceptt"), ["Accept"]);
+        assert_eq!(names("text=sign in now"), ["Sign In"]);
+        assert_eq!(names("#email-input"), ["Email"]);
+        assert!(names("text=Checkout").is_empty());
+        assert!(names("@70").is_empty());
+        assert_eq!(compute_near_matches(&els, "text=Accept")[0].ref_id, 2);
+    }
+
+    #[test]
+    fn stale_ref_names_the_cause_and_the_new_ref() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+        let target = |id: u32, role: &str, name: &str| RefTarget {
+            ref_id: id,
+            backend_node_id: None,
+            role: role.into(),
+            name: name.into(),
+            fallback_css: format!("#{name}"),
+            last_center: (0.0, 0.0),
+        };
+        entry.prev_ref_map.insert(2, target(2, "button", "Accept"));
+        entry.ref_map.insert(1, target(1, "link", "Pricing"));
+        entry.ref_map.insert(2, target(2, "link", "Pricing 2"));
+        entry.ref_map.insert(3, target(3, "button", "Accept"));
+        entry.last_elements = vec![el("link", "Pricing"), el("link", "Pricing 2"), el("button", "Accept")];
+        entry.last_ref_reason = Some("batch step #1 failure snap".into());
+        entry.refs_unseen = true;
+
+        // `@2` exists but silently became a different control: refuse and point at `@3`.
+        let err = parse_target_descriptor(&mut entry, "@2").err().unwrap();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+        assert_eq!(
+            err.message,
+            "unknown ref '@2' (refs rebuilt by: batch step #1 failure snap; previously [button] \"Accept\" — now @3)"
+        );
+        assert_eq!(err.details.as_ref().unwrap().near_matches.as_ref().unwrap()[0].ref_id, 3);
+        // A retry of the same stale ref is refused again; only the ref the diagnostic named
+        // is trusted.
+        assert!(entry.refs_unseen);
+        assert_eq!(parse_target_descriptor(&mut entry, "@2").err().unwrap().code, ErrorCode::StaleRef);
+        entry.prev_ref_map.insert(3, target(3, "link", "Old Third"));
+        assert!(parse_target_descriptor(&mut entry, "@3").is_ok());
+        // Inside a batch that navigated explicitly, the new page's refs are addressed on purpose.
+        entry.batch_explicit_nav = true;
+        assert!(parse_target_descriptor(&mut entry, "@2").is_ok());
+        entry.batch_explicit_nav = false;
+
+        let err = parse_target_descriptor(&mut entry, "@70").err().unwrap();
+        assert!(err.message.contains("3 visible refs now available"), "{}", err.message);
+    }
+
+    #[test]
+    fn consecutive_unseen_rebuilds_keep_the_table_the_caller_saw() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+        let target = |id: u32, name: &str| RefTarget {
+            ref_id: id,
+            backend_node_id: None,
+            role: "button".into(),
+            name: name.into(),
+            fallback_css: format!("#{name}"),
+            last_center: (0.0, 0.0),
+        };
+        // The caller received this table (a `snap`).
+        entry.ref_map.insert(1, target(1, "Accept"));
+        entry.refs_unseen = false;
+
+        // First silent rebuild: the seen table becomes the reference.
+        entry.begin_ref_rebuild("settle after click");
+        assert_eq!(entry.prev_ref_map[&1].name, "Accept");
+        entry.ref_map.insert(1, target(1, "Intermediate"));
+
+        // Second silent rebuild: the intermediate table was never shown, so it must not
+        // replace what the caller knows.
+        entry.begin_ref_rebuild("batch step #2 failure snap");
+        assert_eq!(entry.prev_ref_map[&1].name, "Accept");
+        entry.ref_map.insert(1, target(1, "Decline"));
+        entry.ref_map.insert(2, target(2, "Accept"));
+        entry.last_elements = vec![el("button", "Decline"), el("button", "Accept")];
+
+        let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
+        assert_eq!(err.code, ErrorCode::StaleRef);
+        assert!(err.message.contains("previously [button] \"Accept\" — now @2"), "{}", err.message);
+        assert_eq!(entry.last_ref_generation, 2);
+    }
 }

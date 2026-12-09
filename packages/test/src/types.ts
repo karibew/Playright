@@ -133,6 +133,11 @@ export interface PlayRightUseOptions {
   locale?: string;
   timezoneId?: string;
   colorScheme?: 'light' | 'dark' | 'no-preference';
+  /**
+   * Only `true` (the default) is supported: a test that sets `false` fails with an explicit
+   * message, because running it with scripts on would check nothing.
+   */
+  javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
   actionTimeout?: number;
   navigationTimeout?: number;
@@ -140,11 +145,20 @@ export interface PlayRightUseOptions {
   settleMode?: 'smart' | 'load' | 'none';
   screenshot?: 'off' | 'on' | 'only-on-failure';
   snapshotDir?: string;
+  /** Accepted for Playwright config compatibility; traces are not recorded. */
+  trace?: string | Record<string, unknown>;
+  /** Accepted for Playwright config compatibility; videos are not recorded. */
+  video?: string | Record<string, unknown>;
 }
 
 export interface PlayRightProject {
   name: string;
+  /** Files this project runs (glob or RegExp against the absolute path). */
   testMatch?: string | RegExp | Array<string | RegExp>;
+  /** Files this project skips; wins over `testMatch`. */
+  testIgnore?: string | RegExp | Array<string | RegExp>;
+  /** Projects that must run, and pass, before this one. */
+  dependencies?: string[];
   use?: PlayRightUseOptions;
 }
 
@@ -156,7 +170,10 @@ export type ReporterName =
   | 'list'
   | 'html'
   | 'line'
-  | 'dot';
+  | 'dot'
+  | 'github'
+  | 'blob'
+  | 'null';
 
 export type ReporterDescription =
   | ReporterName
@@ -171,7 +188,14 @@ export interface PlayRightWebServer {
 
 export interface PlayRightConfig {
   testDir?: string;
-  testMatch?: string | string[];
+  testMatch?: string | RegExp | Array<string | RegExp>;
+  testIgnore?: string | RegExp | Array<string | RegExp>;
+  /** Module whose default export runs once before all tests (may return a teardown function). */
+  globalSetup?: string;
+  /** Module whose default export runs once after all tests. */
+  globalTeardown?: string;
+  /** Directory for failure artifacts (default: `test-results`). */
+  outputDir?: string;
   timeout?: number;
   expect?: {
     timeout?: number;
@@ -287,6 +311,17 @@ export interface Locator {
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
   contentFrame(): FrameLocator;
+  /** Runs `fn(element, arg)` in the page on the single matching element. */
+  evaluate<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: TimeoutOption
+  ): Promise<R>;
+  /** Runs `fn(elements, arg)` in the page on every matching element (no waiting). */
+  evaluateAll<R, Arg = unknown>(
+    fn: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
 }
 
 export interface FrameLocator {
@@ -306,6 +341,18 @@ export interface FrameLocator {
 }
 
 export type DialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+
+/** A message the page wrote to its console, delivered to `page.on('console', …)`. */
+export interface ConsoleMessage {
+  /** `'log'`, `'info'`, `'debug'`, `'warning'`, `'error'`, or another console method (`'dir'`, `'table'`, `'trace'`, `'assert'`…). */
+  type(): string;
+  text(): string;
+  /** Always empty: argument handles are not available. */
+  args(): unknown[];
+  /** Source location is not recorded: the URL is empty and the positions are 0. */
+  location(): { url: string; lineNumber: number; columnNumber: number };
+  page(): Page;
+}
 
 export interface Dialog {
   type(): DialogType;
@@ -373,7 +420,8 @@ export interface Request {
   method(): string;
   headers(): Record<string, string>;
   postData(): string | null;
-  postDataJSON(): unknown;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  postDataJSON(): any;
   resourceType(): string;
 }
 
@@ -382,9 +430,21 @@ export interface Response {
   status(): number;
   ok(): boolean;
   headers(): Record<string, string>;
+  /** Raw response body. Rejects if the browser no longer holds it (e.g. after a navigation). */
+  body(): Promise<Uint8Array>;
   text(): Promise<string>;
-  json(): Promise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  json(): Promise<any>;
 }
+
+export interface EmulateMediaOptions {
+  media?: 'screen' | 'print' | null;
+  colorScheme?: 'light' | 'dark' | 'no-preference' | null;
+  reducedMotion?: 'reduce' | 'no-preference' | null;
+  forcedColors?: 'active' | 'none' | null;
+}
+
+export type LoadState = 'load' | 'domcontentloaded' | 'networkidle';
 
 export interface Keyboard {
   press(key: string): Promise<void>;
@@ -399,9 +459,22 @@ export interface Mouse {
 export interface Page {
   goto(
     url: string,
-    options?: { waitUntil?: 'smart' | 'load' | 'domcontentloaded'; timeout?: number }
+    options?: {
+      /**
+       * `'smart'` (default, also used for `'networkidle'`) waits for the network and the DOM
+       * to go quiet. `'load'` waits for the load event; `'domcontentloaded'` / `'commit'` return once the document is interactive.
+       */
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+      timeout?: number;
+    }
   ): Promise<Response | null>;
-  reload(options?: { waitUntil?: 'smart' | 'load'; timeout?: number }): Promise<Response | null>;
+  /** `waitUntil` is accepted for compatibility; a reload always waits for the page to settle. */
+  reload(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null>;
+  /** Shorthand for `page.locator(selector).fill(value)`. */
+  fill(selector: string, value: string, options?: TimeoutOption): Promise<void>;
   goBack(options?: TimeoutOption): Promise<Response | null>;
   goForward(options?: TimeoutOption): Promise<Response | null>;
   url(): string;
@@ -418,6 +491,8 @@ export interface Page {
     options?: TimeoutOption
   ): Promise<void>;
   waitForTimeout(timeout: number): Promise<void>;
+  waitForLoadState(state?: LoadState, options?: TimeoutOption): Promise<void>;
+  emulateMedia(options?: EmulateMediaOptions): Promise<void>;
   waitForResponse(
     predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
@@ -434,12 +509,18 @@ export interface Page {
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
@@ -465,6 +546,8 @@ export interface Page {
 }
 
 export interface BrowserContext {
+  /** API request context sharing the test's `baseURL` and extra headers. */
+  readonly request: APIRequestContext;
   newPage(): Promise<Page>;
   pages(): Page[];
   waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page>;
@@ -485,13 +568,16 @@ export interface APIResponse {
   url(): string;
   headers(): Record<string, string>;
   text(): Promise<string>;
-  json(): Promise<unknown>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  json(): Promise<any>;
 }
 
 export interface APIRequestOptions {
   headers?: Record<string, string>;
   data?: unknown;
   params?: Record<string, string | number | boolean>;
+  /** `0` returns a redirect response as is; `N` follows at most N redirects and throws beyond. */
+  maxRedirects?: number;
 }
 
 export interface APIRequestContext {
@@ -513,10 +599,17 @@ export interface TestInfo {
   project: { name: string };
   outputDir: string;
   snapshotPath(...segments: string[]): string;
+  /** Milliseconds the current test may run (set by config, `test.setTimeout` or `test.slow`). */
+  timeout: number;
 }
 
 export interface BuiltinFixtures {
   page: Page;
   context: BrowserContext;
   request: APIRequestContext;
+  /** `use.baseURL` of the config / project / `test.use()`, if any. */
+  baseURL: string | undefined;
 }
+
+/** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
+export type FullConfig = PlayRightConfig;

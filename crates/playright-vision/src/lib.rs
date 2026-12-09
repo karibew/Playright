@@ -109,6 +109,23 @@ pub fn annotate_and_encode_webp_frame(
     annotate_rgba_and_encode_webp(img, css_w, css_h, elements, draw_som)
 }
 
+/// Decodes the capture once and encodes it twice: untouched pixels first, then with
+/// Set-of-Mark overlays. Returns `(raw, annotated)` without a second decode or browser capture.
+pub fn annotate_and_encode_dual_webp_frame(
+    frame: &CapturedFrame,
+    elements: &[InteractiveElementRaw],
+) -> Result<(AnnotatedFrame, AnnotatedFrame), VisionError> {
+    let (img, css_w, css_h) = decode_captured_frame(frame)?;
+    let (width, height) = img.dimensions();
+    let raw = AnnotatedFrame {
+        webp_bytes: encode_lossless_webp(&img)?,
+        width,
+        height,
+    };
+    let annotated = annotate_rgba_and_encode_webp(img, css_w, css_h, elements, true)?;
+    Ok((raw, annotated))
+}
+
 fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32), VisionError> {
     match frame {
         CapturedFrame::Png {
@@ -171,8 +188,18 @@ fn annotate_rgba_and_encode_webp(
         let digit_w = 5 * badge_scale;
         let digit_h = 7 * badge_scale;
         let gap = (2.0 * scale_x).round().max(2.0) as i32;
-        let pad_x = (5.0 * scale_x).round().max(4.0) as i32;
-        let pad_y = (3.0 * scale_y).round().max(3.0) as i32;
+        let pad_x = (4.0 * scale_x).round().max(3.0) as i32;
+        let pad_y = (2.0 * scale_y).round().max(2.0) as i32;
+
+        let elem_rects: Vec<Rect> = elements
+            .iter()
+            .map(|e| Rect {
+                x: ((e.x * scale_x).round() as i64).clamp(-(width as i64), width as i64 * 2) as i32,
+                y: ((e.y * scale_y).round() as i64).clamp(-(height as i64), height as i64 * 2) as i32,
+                w: ((e.width * scale_x).round() as i64).clamp(2, width as i64 * 2) as i32,
+                h: ((e.height * scale_y).round() as i64).clamp(2, height as i64 * 2) as i32,
+            })
+            .collect();
 
         for (idx, elem) in elements.iter().enumerate() {
             let ref_num = idx + 1;
@@ -205,6 +232,8 @@ fn annotate_rgba_and_encode_webp(
                 width as i32,
                 height as i32,
                 &placed_badges,
+                &elem_rects,
+                idx,
             );
             draw_pill_badge(&mut img, badge_rect, &label, color, badge_scale, pad_x, pad_y, gap);
             placed_badges.push(badge_rect);
@@ -247,6 +276,11 @@ fn encode_lossless_webp(img: &RgbaImage) -> Result<Vec<u8>, VisionError> {
     Ok(out.into_inner())
 }
 
+/// Picks where the numbered badge of element `self_idx` goes.
+///
+/// Exterior positions are exhausted first so a badge never sits on the control's own label;
+/// among them, spots that also stay clear of neighbouring controls win. Interior corners are a
+/// last resort (top-right before top-left, since text starts on the left).
 #[allow(clippy::too_many_arguments)]
 fn choose_badge_rect(
     ex: i32,
@@ -258,6 +292,8 @@ fn choose_badge_rect(
     canvas_w: i32,
     canvas_h: i32,
     placed: &[Rect],
+    elem_rects: &[Rect],
+    self_idx: usize,
 ) -> Rect {
     let clamp = |x: i32, y: i32| -> Rect {
         Rect {
@@ -267,30 +303,66 @@ fn choose_badge_rect(
             h: bh,
         }
     };
+    let own = Rect { x: ex, y: ey, w: ew, h: eh };
+    let mid_y = ey + (eh - bh) / 2;
 
-    let candidates = [
-        clamp(ex - 2, ey - bh + 2),      // top-left outside
-        clamp(ex + 2, ey + 2),           // top-left inside
-        clamp(ex + ew - bw, ey - bh + 2), // top-right outside
-        clamp(ex - 2, ey + eh - 2),      // bottom-left outside
-        clamp(ex + ew - bw, ey + eh - bh), // bottom-right inside
+    let mut outside = vec![
+        clamp(ex - 2, ey - bh),        // top-left outside
+        clamp(ex + ew - bw, ey - bh),  // top-right outside
     ];
+    if ex >= bw + 2 {
+        outside.push(clamp(ex - bw - 2, mid_y)); // left gutter
+    }
+    outside.push(clamp(ex - 2, ey + eh)); // bottom-left outside
+    outside.push(clamp(ex + ew - bw, ey + eh)); // bottom-right outside
+    outside.push(clamp(ex + ew + 2, mid_y)); // right outside
+    // Canvas clamping can push an "outside" spot back onto the control; drop those.
+    outside.retain(|c| !c.intersects(&own));
 
-    for cand in candidates {
-        if !placed.iter().any(|p| p.intersects(&cand)) {
-            return cand;
-        }
+    let free_of_badges = |c: &Rect| !placed.iter().any(|p| p.intersects(c));
+    // Neighbouring controls, ignoring containers that wrap this element (a card around a button
+    // would otherwise veto every exterior position).
+    let covers_neighbour = |c: &Rect| {
+        elem_rects.iter().enumerate().any(|(i, r)| {
+            if i == self_idx {
+                return false;
+            }
+            let wraps_own = r.x <= own.x
+                && r.y <= own.y
+                && r.x + r.w >= own.x + own.w
+                && r.y + r.h >= own.y + own.h;
+            !wraps_own && r.intersects(c)
+        })
+    };
+
+    if let Some(c) = outside
+        .iter()
+        .find(|c| free_of_badges(c) && !covers_neighbour(c))
+    {
+        return *c;
+    }
+    if let Some(c) = outside.iter().find(|c| free_of_badges(c)) {
+        return *c;
+    }
+
+    let mut inside = Vec::with_capacity(2);
+    if ew >= bw * 3 {
+        inside.push(clamp(ex + ew - bw - 2, ey + 2)); // top-right inside, clear of left-aligned text
+    }
+    inside.push(clamp(ex + 2, ey + 2)); // top-left inside — last resort
+    if let Some(c) = inside.iter().find(|c| free_of_badges(c)) {
+        return *c;
     }
 
     // Nudge downward slightly if densely stacked
     for step in 1..=6 {
         let nudged = clamp(ex + 2, ey + 2 + step * (bh + 2));
-        if !placed.iter().any(|p| p.intersects(&nudged)) {
+        if free_of_badges(&nudged) {
             return nudged;
         }
     }
 
-    candidates[0]
+    outside.first().copied().unwrap_or(inside[inside.len() - 1])
 }
 
 fn blend_alpha(c: Rgba<u8>, alpha: u8) -> Rgba<u8> {
@@ -707,6 +779,76 @@ mod tests {
             .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn badge_prefers_exterior_and_never_covers_left_aligned_label() {
+        let own = Rect { x: 100, y: 100, w: 120, h: 36 };
+        let (bw, bh) = (30, 20);
+        let place = |placed: &[Rect], rects: &[Rect], e: Rect, canvas: (i32, i32)| {
+            choose_badge_rect(e.x, e.y, e.w, e.h, bw, bh, canvas.0, canvas.1, placed, rects, 0)
+        };
+
+        // Free canvas: flush above the top-left corner, outside the control.
+        let first = place(&[], &[own], own, (800, 600));
+        assert_eq!((first.x, first.y), (98, 80));
+        assert!(!first.intersects(&own));
+
+        // Every exterior spot taken in turn: still outside until none is left.
+        let mut placed = Vec::new();
+        for _ in 0..6 {
+            let next = place(&placed, &[own], own, (800, 600));
+            assert!(!next.intersects(&own), "exterior spots must be exhausted first: {next:?}");
+            placed.push(next);
+        }
+        // Only then an interior corner — the right one, away from left-aligned text.
+        let inside = place(&placed, &[own], own, (800, 600));
+        assert!(inside.intersects(&own));
+        assert!(inside.x >= own.x + own.w / 2, "{inside:?}");
+
+        // A control in the canvas corner cannot use the clamped top positions.
+        let corner = Rect { x: 0, y: 0, w: 120, h: 36 };
+        let c = place(&[], &[corner], corner, (800, 600));
+        assert!(!c.intersects(&corner), "{c:?}");
+
+        // A neighbour sitting right above pushes the badge elsewhere; a wrapping card does not.
+        let above = Rect { x: 90, y: 70, w: 140, h: 28 };
+        let avoided = place(&[], &[own, above], own, (800, 600));
+        assert!(!avoided.intersects(&above) && !avoided.intersects(&own), "{avoided:?}");
+        let card = Rect { x: 50, y: 50, w: 400, h: 300 };
+        let in_card = place(&[], &[own, card], own, (800, 600));
+        assert_eq!((in_card.x, in_card.y), (98, 80));
+    }
+
+    #[test]
+    fn dual_encode_keeps_raw_pixels_untouched() {
+        let frame = CapturedFrame::Png {
+            bytes: sample_png(200, 120, Rgba([15, 23, 42, 255])),
+            width: 200,
+            height: 120,
+            css_width: 200,
+            css_height: 120,
+        };
+        let elements = vec![InteractiveElementRaw {
+            role: "button".into(),
+            name: "Go".into(),
+            value: None,
+            placeholder: None,
+            disabled: false,
+            checked: None,
+            x: 60.0,
+            y: 50.0,
+            width: 80.0,
+            height: 30.0,
+            fallback_css: "button".into(),
+            backend_node_id: None,
+        }];
+        let (raw, som) = annotate_and_encode_dual_webp_frame(&frame, &elements).unwrap();
+        let raw_img = image::load_from_memory_with_format(&raw.webp_bytes, ImageFormat::WebP).unwrap().to_rgba8();
+        let som_img = image::load_from_memory_with_format(&som.webp_bytes, ImageFormat::WebP).unwrap().to_rgba8();
+        assert!(raw_img.pixels().all(|p| *p == Rgba([15, 23, 42, 255])));
+        assert!(som_img.pixels().any(|p| *p != Rgba([15, 23, 42, 255])));
+        assert_eq!((raw.width, raw.height), (som.width, som.height));
     }
 
     #[test]
