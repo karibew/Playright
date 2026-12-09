@@ -16,9 +16,9 @@ use crate::test_runner::resolve_test_package_dir;
 const DEFAULT_CFT_MANIFEST_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 const DEFAULT_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/karibew/PlayRight/releases/latest";
+    "https://api.github.com/repos/karibew/Playright/releases/latest";
 const DEFAULT_RELEASE_DOWNLOAD_BASE_URL: &str =
-    "https://github.com/karibew/PlayRight/releases/download";
+    "https://github.com/karibew/Playright/releases/download";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

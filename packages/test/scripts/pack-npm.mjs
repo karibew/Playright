@@ -196,7 +196,7 @@ function main() {
             },
             repository: {
               type: 'git',
-              url: 'git+https://github.com/karibew/PlayRight.git',
+              url: 'git+https://github.com/karibew/Playright.git',
             },
             os: p.os,
             cpu: p.cpu,

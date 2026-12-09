@@ -7,7 +7,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/karibew/PlayRight.git"
+    "url": "git+https://github.com/karibew/Playright.git"
   },
   "type": "module",
   "main": "./dist/index.js",

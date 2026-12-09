@@ -1,33 +1,33 @@
 class Playright < Formula
   desc "Dual-engine agent-native browser runtime and @crewkit/playright test runner"
-  homepage "https://github.com/karibew/PlayRight"
+  homepage "https://github.com/karibew/Playright"
   version "0.3.2"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-aarch64-apple-darwin.tar.gz"
+      url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-aarch64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_intel do
-      url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-x86_64-apple-darwin.tar.gz"
+      url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-x86_64-apple-darwin.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_arm do
-      url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-aarch64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   head do
-    url "https://github.com/karibew/PlayRight.git", branch: "main"
+    url "https://github.com/karibew/Playright.git", branch: "main"
     depends_on "node" => :build
     depends_on "rust" => :build
     uses_from_macos "swift" => :build

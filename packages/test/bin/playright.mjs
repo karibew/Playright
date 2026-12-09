@@ -215,7 +215,7 @@ async function fetchReleaseAssetViaGithubApi(tag, assetName) {
     return null;
   }
   const metaBuf = await fetchBytes(
-    `https://api.github.com/repos/karibew/PlayRight/releases/tags/${encodeURIComponent(tag)}`,
+    `https://api.github.com/repos/karibew/Playright/releases/tags/${encodeURIComponent(tag)}`,
     false,
     {
       Authorization: `Bearer ${token}`,
@@ -342,7 +342,7 @@ async function ensureVendorBinary(info) {
 
   const customBase = process.env.PLAYRIGHT_RELEASE_BASE_URL?.trim();
   const allowLocalHttp = customBase ? isLocalHttpUrl(customBase) : false;
-  const rawBase = (customBase || 'https://github.com/karibew/PlayRight/releases/download').replace(
+  const rawBase = (customBase || 'https://github.com/karibew/Playright/releases/download').replace(
     /\/+$/,
     ''
   );

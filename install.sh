@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="karibew/PlayRight"
+REPO="karibew/Playright"
 PREFIX_BIN="${PLAYRIGHT_BIN_DIR:-$HOME/.local/bin}"
 RUNTIME_DIR="${PLAYRIGHT_RUNTIME_DIR:-$HOME/.playright}"
 SKILLS_DIR="${PLAYRIGHT_SKILLS_DIR:-$HOME/.agents/skills/playright}"
