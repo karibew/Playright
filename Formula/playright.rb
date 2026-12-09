@@ -7,22 +7,22 @@ class Playright < Formula
   on_macos do
     on_arm do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-aarch64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "7ad199687a2e8fd773f91c0f591fee3d36aa9f5090ffcc4ce71da217093711b0"
     end
     on_intel do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-x86_64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "de500a39c3d9232ed9d804b4fb7943bf040d2450652f57f51107a7cdee404895"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "bd85afb04d5ad89bd96c97383fc0b02364df41ad014a95267b7f3a69343522c8"
     end
     on_arm do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "9c09b7604d22a2f3dbb8c913515bc3d6075db7973024b575c796d3f345a21ac1"
     end
   end
 
