@@ -42,9 +42,13 @@ stop_running_daemon() {
   fi
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+else
+  SCRIPT_DIR=""
+fi
 if [ "$MODE" = "auto" ]; then
-  if [ -f "$SCRIPT_DIR/Cargo.toml" ] && [ -d "$SCRIPT_DIR/crates/playright-cli" ]; then
+  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ] && [ -d "$SCRIPT_DIR/crates/playright-cli" ]; then
     MODE="source"
   else
     MODE="binary"
@@ -72,6 +76,12 @@ if [ "$MODE" = "source" ]; then
 
   SDK_STAGE="$(mktemp -d "$RUNTIME_DIR/sdk/.test.staging.XXXXXX")"
   cp "$SCRIPT_DIR/packages/test/package.json" "$SDK_STAGE/package.json"
+  [ -f "$SCRIPT_DIR/packages/test/test.js" ] && cp "$SCRIPT_DIR/packages/test/test.js" "$SDK_STAGE/test.js"
+  [ -f "$SCRIPT_DIR/packages/test/test.d.ts" ] && cp "$SCRIPT_DIR/packages/test/test.d.ts" "$SDK_STAGE/test.d.ts"
+  if [ -d "$SCRIPT_DIR/packages/test/bin" ]; then
+    cp -R "$SCRIPT_DIR/packages/test/bin" "$SDK_STAGE/bin"
+    [ -f "$SDK_STAGE/bin/playright.mjs" ] && chmod 0755 "$SDK_STAGE/bin/playright.mjs"
+  fi
   cp -R "$SCRIPT_DIR/packages/test/dist" "$SDK_STAGE/dist"
   cp -R "$SCRIPT_DIR/packages/test/src" "$SDK_STAGE/src"
   rm -rf "$RUNTIME_DIR/sdk/test"
@@ -108,8 +118,44 @@ else
     BASE_URL="https://github.com/$REPO/releases/download/$TAG"
   fi
 
+  gh_token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  resolve_gh_asset_url() {
+    local asset_name="$1"
+    [ -n "$gh_token" ] || return 1
+    case "$gh_token" in
+      *$'\r'*|*$'\n'*|*'\"'*|*'\\'*) return 1 ;;
+    esac
+    local api_url
+    if [ "$TAG" = "latest" ]; then
+      api_url="https://api.github.com/repos/$REPO/releases/latest"
+    else
+      api_url="https://api.github.com/repos/$REPO/releases/tags/$TAG"
+    fi
+    local rel_json
+    rel_json="$(printf 'header = "Authorization: Bearer %s"\n' "$gh_token" | curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --config - -H "Accept: application/vnd.github+json" -- "$api_url")" || return 1
+    if command -v python3 >/dev/null 2>&1; then
+      printf '%s' "$rel_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); name=sys.argv[1]; u=next((a.get("url","") for a in d.get("assets",[]) if a.get("name")==name),""); print(u) if u.startswith("https://") else sys.exit(1)' "$asset_name"
+    elif command -v node >/dev/null 2>&1; then
+      printf '%s' "$rel_json" | node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); const name=process.argv[1]; const u=(d.assets||[]).find(a=>a&&a.name===name)?.url||""; if(!u.startsWith("https://")) process.exit(1); console.log(u);' "$asset_name"
+    else
+      return 1
+    fi
+  }
+
+  download_release_file() {
+    local direct_url="$1"
+    local asset_name="$2"
+    local dest="$3"
+    if curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -- "$direct_url" -o "$dest" 2>/dev/null; then
+      return 0
+    fi
+    local asset_api_url
+    asset_api_url="$(resolve_gh_asset_url "$asset_name")" || return 1
+    printf 'header = "Authorization: Bearer %s"\n' "$gh_token" | curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --config - -H "Accept: application/octet-stream" -o "$dest" -- "$asset_api_url"
+  }
+
   ARCHIVE="playright-${TARGET}.tar.gz"
-  if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS"; then
+  if ! download_release_file "${BASE_URL}/SHA256SUMS" "SHA256SUMS" "$TMP_DIR/SHA256SUMS"; then
     echo "Failed to download ${BASE_URL}/SHA256SUMS for integrity verification" >&2
     exit 1
   fi
@@ -120,7 +166,10 @@ else
   fi
 
   echo "[playright] Downloading ${BASE_URL}/${ARCHIVE}..."
-  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "$TMP_DIR/$ARCHIVE"
+  if ! download_release_file "${BASE_URL}/${ARCHIVE}" "$ARCHIVE" "$TMP_DIR/$ARCHIVE"; then
+    echo "Failed to download ${BASE_URL}/${ARCHIVE}" >&2
+    exit 1
+  fi
   if command -v shasum >/dev/null 2>&1; then
     ACTUAL_SHA="$(shasum -a 256 "$TMP_DIR/$ARCHIVE" | awk '{print tolower($1)}')"
   else
@@ -131,11 +180,20 @@ else
     exit 1
   fi
 
-  if ! tar -tvzf "$TMP_DIR/$ARCHIVE" > "$TMP_DIR/tar.list"; then
+  if ! tar -tvzf "$TMP_DIR/$ARCHIVE" > "$TMP_DIR/tar.type.list"; then
     echo "Failed listing archive $ARCHIVE" >&2
     exit 1
   fi
-  BAD_TAR_ENTRY="$(awk '/^$/ { next } !/^[d-]/ { print; exit } { p=$NF; sub(/^\.\//, "", p); if (p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/) { print; exit } }' "$TMP_DIR/tar.list")"
+  BAD_TAR_TYPE="$(awk '/^$/ { next } !/^[d-]/ { print; exit }' "$TMP_DIR/tar.type.list")"
+  if [ -n "$BAD_TAR_TYPE" ]; then
+    echo "Unsafe tar archive member type rejected: $BAD_TAR_TYPE" >&2
+    exit 1
+  fi
+  if ! tar -tzf "$TMP_DIR/$ARCHIVE" > "$TMP_DIR/tar.path.list"; then
+    echo "Failed reading archive paths for $ARCHIVE" >&2
+    exit 1
+  fi
+  BAD_TAR_ENTRY="$(awk '{ gsub(/\r$/, ""); p=$0; while (sub(/^\.\//, "", p)) {} if (p == "" || p == ".") next; if (p ~ /^\// || p ~ /(^|\/)\.\.(\/|$)/) { print; exit } }' "$TMP_DIR/tar.path.list")"
   if [ -n "$BAD_TAR_ENTRY" ]; then
     echo "Unsafe tar archive entry rejected: $BAD_TAR_ENTRY" >&2
     exit 1
@@ -143,7 +201,7 @@ else
 
   EXTRACT_DIR="$TMP_DIR/extract"
   mkdir -p "$EXTRACT_DIR"
-  tar -xzf "$TMP_DIR/$ARCHIVE" -C "$EXTRACT_DIR"
+  tar -xzf "$TMP_DIR/$ARCHIVE" -C "$EXTRACT_DIR" --no-same-owner --no-same-permissions
 
   if [ ! -f "$EXTRACT_DIR/bin/playright" ] || [ -L "$EXTRACT_DIR/bin/playright" ]; then
     echo "Release archive missing regular bin/playright" >&2

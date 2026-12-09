@@ -105,15 +105,16 @@ function toCdpFetchPattern(pattern: string | RegExp): string {
 function normalizeFnSource(raw: string): string {
   const trimmed = raw.trim();
   if (
+    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed) ||
+    /^(?:async\s*)?\([^)]*\)\s*=>/.test(trimmed) ||
     /^(?:async\s+)?function\b/.test(trimmed) ||
-    /^(?:async\s+)?\(/.test(trimmed) ||
-    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
+    /^\(/.test(trimmed)
   ) {
     return trimmed;
   }
-  if (trimmed.startsWith('async ')) {
-    const rest = trimmed.slice('async '.length).trimStart();
-    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest)) {
+  if (/^async\b/.test(trimmed)) {
+    const rest = trimmed.slice('async'.length).trimStart();
+    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest) || rest.startsWith('(')) {
       return `async function ${rest}`;
     }
   } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
@@ -129,8 +130,11 @@ async function resolveInitScriptSource<Arg = unknown>(
   if (typeof script === 'function') {
     return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''});`;
   }
+  if (arg !== undefined) {
+    throw new Error('addInitScript only accepts an argument when script is a function');
+  }
   if (typeof script === 'string') {
-    return arg !== undefined ? `(${script})(${JSON.stringify(arg)});` : script;
+    return script;
   }
   if (script && typeof script === 'object') {
     if (typeof script.content === 'string') {
@@ -575,6 +579,11 @@ export class PageImpl implements Page {
     }
   }
 
+  private resolveNavTimeout(override?: number): number {
+    const raw = override ?? this.navigationTimeout;
+    return raw === 0 ? 300_000 : raw;
+  }
+
   private resolveUrl(target: string): string {
     if (!this.baseURL) return target;
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return target;
@@ -592,7 +601,7 @@ export class PageImpl implements Page {
       url: resolved,
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) {
@@ -618,7 +627,7 @@ export class PageImpl implements Page {
       direction: 'reload',
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -630,7 +639,7 @@ export class PageImpl implements Page {
       direction: 'back',
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -642,7 +651,7 @@ export class PageImpl implements Page {
       direction: 'forward',
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -679,12 +688,16 @@ export class PageImpl implements Page {
     arg?: Arg
   ): Promise<R> {
     await this.waitDialogReady();
-    const expression =
+    const wrapBox = typeof fn === 'function' || arg !== undefined;
+    const rawExpr =
       typeof fn === 'function'
         ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
         : arg !== undefined
           ? `(${fn})(${JSON.stringify(arg)})`
           : fn;
+    const expression = wrapBox
+      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()`
+      : rawExpr;
     const resp = await this.client.send(this.sessionId, 'eval', { expression });
     try {
       const uResp = await this.client.send(this.sessionId, 'locator_query', {
@@ -696,7 +709,16 @@ export class PageImpl implements Page {
     } catch {
       // Best-effort URL sync after evaluate
     }
-    return (resp.data?.payload ?? undefined) as R;
+    const rawPayload = resp.data?.payload;
+    if (wrapBox && rawPayload && typeof rawPayload === 'object') {
+      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
+        return undefined as R;
+      }
+      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
+        return (rawPayload as { __pr_val: R }).__pr_val;
+      }
+    }
+    return rawPayload as R;
   }
 
   async addInitScript<Arg = unknown>(
@@ -706,6 +728,7 @@ export class PageImpl implements Page {
     const resolved = await resolveInitScriptSource(script, arg);
     await this.client.send(this.sessionId, 'context_add_init_script', {
       script: resolved,
+      page_only: true,
     });
   }
 
@@ -713,7 +736,7 @@ export class PageImpl implements Page {
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
   ): Promise<void> {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveNavTimeout(options?.timeout);
     if (typeof url === 'function') {
       const start = Date.now();
       while (Date.now() - start < timeout) {
@@ -1418,7 +1441,15 @@ export class BrowserContextImpl implements BrowserContext {
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
   ): Promise<void> {
-    await this.primaryPage.addInitScript(script, arg);
+    const resolved = await resolveInitScriptSource(script, arg);
+    await this.primaryPage.client.send(
+      this.primaryPage.sessionId,
+      'context_add_init_script',
+      {
+        script: resolved,
+        page_only: false,
+      }
+    );
   }
 
   async storageState(options?: { path?: string }): Promise<StorageState> {

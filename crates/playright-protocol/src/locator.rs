@@ -315,3 +315,18 @@ pub enum RouteResolution {
         post_data_base64: Option<String>,
     },
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginStorageEntrySpec {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginStorageSeedSpec {
+    pub origin: String,
+    #[serde(default)]
+    pub local_storage: Vec<OriginStorageEntrySpec>,
+}

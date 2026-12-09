@@ -551,7 +551,8 @@ export interface ValueAssertions {
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
   toHaveLength(len: number): void;
-  toThrow(expected?: string | RegExp): void;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
 }
 
 export interface PollValueAssertions {
@@ -581,6 +582,10 @@ export interface ExpectFn {
     (actual: Locator): LocatorAssertions;
     (actual: Page): PageAssertions;
     (actual: unknown): ValueAssertions;
+    poll: <T>(
+      fn: () => T | Promise<T>,
+      options?: { timeout?: number; intervals?: number[]; message?: string }
+    ) => PollValueAssertions;
   };
   poll: <T>(
     fn: () => T | Promise<T>,

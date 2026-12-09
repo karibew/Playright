@@ -2,6 +2,9 @@
   "name": "@crewkit/playright",
   "version": "0.3.2",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/karibew/PlayRight.git"
@@ -28,12 +31,17 @@
       "bun": "./src/index.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "bin",
     "dist",
     "src",
+    "test.js",
+    "test.d.ts",
+    "README.md",
+    "LICENSE",
     "package.json"
   ],
   "scripts": {

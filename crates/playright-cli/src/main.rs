@@ -276,7 +276,7 @@ enum Subcommands {
     },
     /// Show playrightd status, RAM RSS, and tab pool metrics
     Status,
-    /// Run @playright/test E2E suite against warm playrightd
+    /// Run @crewkit/playright E2E suite against warm playrightd
     Test {
         targets: Vec<String>,
         #[arg(long)]
@@ -293,8 +293,10 @@ enum Subcommands {
         update_snapshots: bool,
         #[arg(long)]
         retries: Option<usize>,
+        #[arg(long)]
+        forbid_only: bool,
     },
-    /// Export recorded interactive session actions as a @playright/test spec file
+    /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
         output: Option<String>,
         #[arg(long)]
@@ -322,7 +324,7 @@ enum Subcommands {
         #[arg(long)]
         no_open: bool,
     },
-    /// Interactively record actions in a browser window into a @playright/test spec
+    /// Interactively record actions in a browser window into a @crewkit/playright spec
     Record {
         url: String,
         #[arg(short = 'o', long)]
@@ -372,7 +374,7 @@ enum Subcommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Upgrade playright binary, playright-webkit helper, @playright/test SDK, and agent skill
+    /// Upgrade playright binary, playright-webkit helper, @crewkit/playright SDK, and agent skill
     Upgrade {
         #[arg(long, default_value = "latest")]
         version: String,
@@ -381,7 +383,7 @@ enum Subcommands {
         #[arg(long)]
         check: bool,
     },
-    /// Verify Chromium, WebKit, @playright/test SDK, JS runtime, and runtime health
+    /// Verify Chromium, WebKit, @crewkit/playright SDK, JS runtime, and runtime health
     Doctor,
     /// Manage background playrightd daemon
     Daemon {
@@ -475,38 +477,158 @@ async fn ensure_daemon_headed_mode(paths: &RuntimePaths, suppress_log: bool) -> 
     Ok(())
 }
 
+#[cfg(unix)]
+fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let instance_lock_path = paths.runtime_dir.join("daemon-instance.lock");
+    if !instance_lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&instance_lock_path)
+    else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        return false;
+    }
+    let err = std::io::Error::last_os_error();
+    err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
+#[cfg(not(unix))]
+fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
+    paths.socket_path.exists()
+}
+
+#[cfg(target_os = "macos")]
+fn is_playright_pid(pid: libc::pid_t) -> bool {
+    if pid <= 1 || pid == std::process::id() as libc::pid_t {
+        return false;
+    }
+    extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return false;
+    }
+    let path_str = String::from_utf8_lossy(&buf[..len as usize]);
+    std::path::Path::new(path_str.as_ref())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("playright"))
+}
+
+#[cfg(target_os = "linux")]
+fn is_playright_pid(pid: libc::pid_t) -> bool {
+    if pid <= 1 || pid == std::process::id() as libc::pid_t {
+        return false;
+    }
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        if exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with("playright"))
+        {
+            return true;
+        }
+    }
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        if comm.trim().starts_with("playright") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn is_playright_pid(_pid: libc::pid_t) -> bool {
+    false
+}
+
 pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
     if !paths.socket_path.exists() && !paths.pid_path.exists() {
         return false;
     }
+
+    #[cfg(unix)]
+    let _op_lock = {
+        use std::os::unix::io::AsRawFd;
+        let _ = paths.ensure_dirs();
+        if let Ok(lock_file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.lock_path)
+        {
+            let lock_arc = std::sync::Arc::new(lock_file);
+            let lock_clone = std::sync::Arc::clone(&lock_arc);
+            let _ = tokio::task::spawn_blocking(move || unsafe {
+                let _ = libc::flock(lock_clone.as_raw_fd(), libc::LOCK_EX);
+            })
+            .await;
+            Some(lock_arc)
+        } else {
+            None
+        }
+    };
+
+    if !is_daemon_instance_locked(paths) {
+        let _ = std::fs::remove_file(&paths.socket_path);
+        let _ = std::fs::remove_file(&paths.pid_path);
+        return false;
+    }
+
     let mut graceful = false;
     if paths.socket_path.exists() {
-        if let Ok(resp) = send_command_no_retry(paths, "default", Command::Shutdown, false).await {
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            send_command_no_retry(paths, "default", Command::Shutdown, false),
+        )
+        .await
+        {
             graceful = resp.status == ResponseStatus::Ok;
-            for _ in 0..200 {
-                if !paths.socket_path.exists() {
+            for _ in 0..120 {
+                if !is_daemon_instance_locked(paths) && !paths.socket_path.exists() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         }
     }
+
     #[cfg(unix)]
-    if paths.pid_path.exists() {
+    if is_daemon_instance_locked(paths) && paths.pid_path.exists() {
         if let Ok(raw_pid) = std::fs::read_to_string(&paths.pid_path) {
             if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
-                if pid > 0 && unsafe { libc::kill(pid, 0) } == 0 {
+                if is_playright_pid(pid) && unsafe { libc::kill(pid, 0) } == 0 {
                     let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
                     for _ in 0..80 {
-                        if unsafe { libc::kill(pid, 0) } != 0 {
+                        if !is_daemon_instance_locked(paths) || unsafe { libc::kill(pid, 0) } != 0
+                        {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
-                    if unsafe { libc::kill(pid, 0) } == 0 {
+                    if is_daemon_instance_locked(paths) && unsafe { libc::kill(pid, 0) } == 0 {
                         let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
                         for _ in 0..40 {
-                            if unsafe { libc::kill(pid, 0) } != 0 {
+                            if !is_daemon_instance_locked(paths)
+                                || unsafe { libc::kill(pid, 0) } != 0
+                            {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -516,8 +638,11 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
             }
         }
     }
-    let _ = std::fs::remove_file(&paths.socket_path);
-    let _ = std::fs::remove_file(&paths.pid_path);
+
+    if !is_daemon_instance_locked(paths) {
+        let _ = std::fs::remove_file(&paths.socket_path);
+        let _ = std::fs::remove_file(&paths.pid_path);
+    }
     graceful
 }
 
@@ -703,6 +828,7 @@ async fn real_main() -> anyhow::Result<()> {
         reporter,
         update_snapshots,
         retries,
+        forbid_only,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -725,6 +851,7 @@ async fn real_main() -> anyhow::Result<()> {
                 },
                 update_snapshots,
                 retries,
+                forbid_only,
                 engine_override,
             },
         )

@@ -67,7 +67,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 | Install browser / doctor | `playright install chromium`, `playright upgrade`, `playright doctor` |
 | Install MCP config | `playright mcp install` (`--target all\|claude\|cursor\|windsurf`, `--config-path <path>`, `--print`) |
 | Export or record E2E spec | `playright export-test tests/flow.spec.ts`, `playright record http://localhost:3000 -o tests/flow.spec.ts` |
-| Run E2E test suite | `playright test --reporter=agent` |
+| Run `@crewkit/playright` E2E suite | `playright test --reporter=agent` |
 
 ## Built-In MCP Mode
 

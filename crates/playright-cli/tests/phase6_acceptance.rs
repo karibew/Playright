@@ -205,6 +205,43 @@ async fn handle_mock_release_conn(
             )
             .into_bytes(),
         )
+    } else if target_path == "/delayed-dom" {
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html>
+<html>
+<head><title>Delayed DOM</title></head>
+<body>
+  <div id="root">loading</div>
+  <script>
+    setTimeout(() => {
+      const btn = document.createElement('button');
+      btn.id = 'delayed-btn';
+      btn.textContent = 'Ready After 1800ms';
+      document.getElementById('root').appendChild(btn);
+    }, 1800);
+  </script>
+</body>
+</html>"#
+                .to_vec(),
+        )
+    } else if target_path == "/no-title-slow-img" {
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html>
+<html>
+<body>
+  <h1 id="ready-h1">Parsed With No Title</h1>
+  <img src="/slow-img" alt="pending" />
+</body>
+</html>"#
+                .to_vec(),
+        )
+    } else if target_path == "/slow-img" {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        ("200 OK", "image/gif", b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec())
     } else {
         ("404 Not Found", "text/plain", b"not found".to_vec())
     };
@@ -528,6 +565,25 @@ async fn p6_2_crewkit_npm_pack_soft_resolve_pure_node_and_vendor_bootstrap_e2e()
     let plat_tgz = plat_tgz.unwrap();
     let main_tgz = main_tgz.unwrap();
 
+    let main_tgz_list = StdCommand::new("tar")
+        .args(["-tzf", main_tgz.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(main_tgz_list.status.success());
+    let main_tgz_entries = String::from_utf8_lossy(&main_tgz_list.stdout);
+    for required_member in [
+        "package/README.md",
+        "package/LICENSE",
+        "package/test.js",
+        "package/test.d.ts",
+        "package/bin/playright.mjs",
+    ] {
+        assert!(
+            main_tgz_entries.lines().any(|l| l.trim() == required_member),
+            "main npm tarball missing {required_member}:\n{main_tgz_entries}"
+        );
+    }
+
     let tamper = Arc::new(AtomicBool::new(false));
     let (srv_url, _srv) =
         start_mock_release_server(archive_name, tag.clone(), rel_bytes, Arc::clone(&tamper)).await;
@@ -559,6 +615,19 @@ async fn p6_2_crewkit_npm_pack_soft_resolve_pure_node_and_vendor_bootstrap_e2e()
         "offline @crewkit/playright + platform pkg install failed: {}",
         String::from_utf8_lossy(&soft_inst.stderr)
     );
+    let installed_main_pkg: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            soft_consumer
+                .join("node_modules")
+                .join("@crewkit")
+                .join("playright")
+                .join("package.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(installed_main_pkg["publishConfig"]["access"], "public");
+
     std::fs::write(
         soft_consumer.join("playright.config.ts"),
         format!(
@@ -578,12 +647,26 @@ export default defineConfig({{
     )
     .unwrap();
     std::fs::write(
+        soft_consumer.join("tests").join("helper.ts"),
+        "export const EXPECTED_TITLE = 'NPM Bootstrap Ready';\n",
+    )
+    .unwrap();
+    std::fs::write(
         soft_consumer.join("tests").join("pure-node.spec.ts"),
-        r#"import { test, expect } from '@crewkit/playright';
+        r#"import { test, expect } from '@crewkit/playright/test';
+import { EXPECTED_TITLE } from './helper';
 
-test('pure Node.js executes @crewkit/playright inside node_modules without Bun', async ({ page }) => {
+test('pure Node.js executes @crewkit/playright/test + extensionless helper + toThrow', async ({ page }) => {
+  process.stdout.write('unterminated-prefix-');
+  expect(() => {
+    throw new TypeError('bad arg');
+  }).toThrow(TypeError);
+  expect(() => {
+    throw new Error('plain');
+  }).not.toThrow(TypeError);
+  expect(new Set(['alpha', 'beta'])).toContain('alpha');
   await page.goto('/app');
-  await expect(page.locator('#npm-title')).toHaveText('NPM Bootstrap Ready');
+  await expect(page.locator('#npm-title')).toHaveText(EXPECTED_TITLE);
 });
 "#,
     )
@@ -675,6 +758,36 @@ test('pure Node.js executes @crewkit/playright inside node_modules without Bun',
     );
 
     tamper.store(false, Ordering::Release);
+    // Also prove non-node_modules wrapper shim on PATH alongside `--omit=optional` cannot fork-bomb!
+    let vend_shim_dir = env.project_dir.join("vend-shim-bin");
+    std::fs::create_dir_all(&vend_shim_dir).unwrap();
+    std::fs::write(
+        vend_shim_dir.join("playright"),
+        format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", vend_bin.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        vend_shim_dir.join("playright"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let vend_path_env = format!(
+        "{}:{}",
+        vend_shim_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let shim_probe = env.run_in_dir(
+        &vend_bin,
+        &vendor_consumer,
+        &["--version"],
+        &[("PLAYRIGHT_RESOLVING_SYSTEM_BIN", "1")],
+    );
+    assert_eq!(
+        shim_probe.status.code(),
+        Some(2),
+        "playright.mjs must abort immediately with exit 2 on PLAYRIGHT_RESOLVING_SYSTEM_BIN=1"
+    );
+
     let vend_ver = env.run_ok_in(
         &vend_bin,
         &vendor_consumer,
@@ -682,9 +795,22 @@ test('pure Node.js executes @crewkit/playright inside node_modules without Bun',
         &[
             ("PLAYRIGHT_FORCE_VENDOR_DOWNLOAD", "1"),
             ("PLAYRIGHT_RELEASE_BASE_URL", &srv_url),
+            ("PATH", &vend_path_env),
         ],
     );
     assert_eq!(vend_ver.trim(), format!("playright {version}"));
+
+    // Without PLAYRIGHT_FORCE_VENDOR_DOWNLOAD, `vend-shim-bin` on PATH triggers `tryResolveSystemBinary()` first
+    let no_force_ver = env.run_ok_in(
+        &vend_bin,
+        &vendor_consumer,
+        &["--version"],
+        &[
+            ("PLAYRIGHT_RELEASE_BASE_URL", &srv_url),
+            ("PATH", &vend_path_env),
+        ],
+    );
+    assert_eq!(no_force_ver.trim(), format!("playright {version}"));
 
     let vendored_bin = vendor_consumer
         .join("node_modules")
@@ -723,9 +849,16 @@ async fn p6_3_codemod_full_playwright_project_migration_storage_state_and_relati
   "name": "pw-app",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
   "scripts": {
     "test:e2e": "npx playwright test --reporter=list",
-    "test:install": "npx playwright install --with-deps"
+    "test:install": "npx playwright install --with-deps webkit && echo ready"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.0"
@@ -744,13 +877,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: npx playwright install --with-deps
-      - run: npx playwright test
+      - run: "npx playwright install --with-deps && npx playwright test"
 "#,
     )
     .unwrap();
 
-    std::fs::write(legacy.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(legacy.join(".gitignore"), "node_modules/\n/test-results/\n").unwrap();
 
     let state_file = legacy.join("auth-state.json");
     std::fs::write(
@@ -800,11 +932,39 @@ export default defineConfig({{
         legacy.join("tests").join("migrated.spec.ts"),
         r#"import { test, expect } from '@playwright/test';
 
-test('codemod repo honors storageState & relative setInputFiles', async ({ page }) => {
+test('codemod repo honors one-shot storageState, multi-tab addInitScript & relative upload', async ({ context, page }) => {
   await page.goto('/app');
   await expect(page).not.toHaveTitle('Login Failed');
   await expect(page.locator('#auth-state')).toHaveText('authed');
   await expect(page.locator('#ls-state')).toHaveText('compact-dark');
+
+  // Verify storageState seeding did NOT pollute window.sessionStorage and stays cleared after logout
+  expect(await page.evaluate(() => window.sessionStorage.length)).toBe(0);
+  await page.evaluate(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  });
+  await page.reload();
+  await expect(page.locator('#ls-state')).toHaveText('empty');
+
+  const p2 = await context.newPage();
+  await p2.goto('/app');
+  await expect(p2.locator('#ls-state')).toHaveText('empty');
+
+  // Verify page-scoped async(arg)=>... initScript + context-scoped propagation to open tab
+  await page.addInitScript(async(v) => {
+    (window as unknown as Record<string, string>).__prPageOnly = v;
+  }, 'p1-only');
+  await context.addInitScript((v) => {
+    (window as unknown as Record<string, string>).__prCtxWide = v;
+  }, 'ctx-all');
+  await page.reload();
+  await p2.reload();
+  expect(await page.evaluate(() => (window as unknown as Record<string, string>).__prPageOnly)).toBe('p1-only');
+  expect(await page.evaluate(() => (window as unknown as Record<string, string>).__prCtxWide)).toBe('ctx-all');
+  expect(await p2.evaluate(() => (window as unknown as Record<string, string>).__prPageOnly ?? null)).toBeNull();
+  expect(await p2.evaluate(() => (window as unknown as Record<string, string>).__prCtxWide)).toBe('ctx-all');
+
   await page.locator('#file-in').setInputFiles('./fixtures/hello.txt');
   await expect(page.locator('#file-out')).toHaveText('uploaded:hello.txt');
 });
@@ -837,34 +997,189 @@ test('codemod repo honors storageState & relative setInputFiles', async ({ page 
     assert_eq!(res["updatedWorkflows"].as_array().unwrap().len(), 1);
     assert!(res["updatedGitignore"].as_str().is_some());
 
-    let pkg_after: Value =
-        serde_json::from_str(&std::fs::read_to_string(legacy.join("package.json")).unwrap())
-            .unwrap();
+    let pkg_raw_after = std::fs::read_to_string(legacy.join("package.json")).unwrap();
+    let pkg_after: Value = serde_json::from_str(&pkg_raw_after).unwrap();
     assert!(pkg_after["devDependencies"].get("@crewkit/playright").is_some());
     assert!(pkg_after["devDependencies"].get("@playwright/test").is_none());
     assert_eq!(pkg_after["scripts"]["test:e2e"], "playright test --reporter=list");
-    assert_eq!(pkg_after["scripts"]["test:install"], "playright install chromium");
+    assert_eq!(pkg_after["scripts"]["test:install"], "playright install webkit && echo ready");
+    // Preserve exact `"exports"` condition order (`types` -> `import` -> `default`)!
+    let idx_types = pkg_raw_after.find("\"types\"").unwrap();
+    let idx_import = pkg_raw_after.find("\"import\"").unwrap();
+    let idx_default = pkg_raw_after.find("\"default\"").unwrap();
+    assert!(idx_types < idx_import && idx_import < idx_default, "{pkg_raw_after}");
+    assert!(
+        !legacy.join("playwright.config.ts").exists(),
+        "codemod without --keep-playwright must remove legacy playwright.config.ts"
+    );
 
     let wf_after =
         std::fs::read_to_string(legacy.join(".github").join("workflows").join("e2e.yml")).unwrap();
-    assert!(wf_after.contains("npx @crewkit/playright install chromium"));
-    assert!(wf_after.contains("npx @crewkit/playright test"));
+    assert!(
+        wf_after.contains("- run: \"npx @crewkit/playright install chromium && npx @crewkit/playright test\""),
+        "workflow rewrite truncated chained command or quote:\n{wf_after}"
+    );
 
     let gi_after = std::fs::read_to_string(legacy.join(".gitignore")).unwrap();
     assert!(gi_after.contains(".playright/"));
+    assert_eq!(gi_after.matches("test-results/").count(), 1);
 
-    // Run `playright test --json` on the freshly codemodded project
+    // Run `playright test --json` on the freshly codemodded project under pure Node.js
     let test_raw = env.run_ok_in(
         Path::new(Phase6Env::bin()),
         &legacy,
         &["test", "--json"],
-        &[],
+        &[("PLAYRIGHT_JS_RUNTIME", "node")],
     );
     let test_json: Value = serde_json::from_str(&test_raw).unwrap();
     assert_eq!(test_json["stats"]["passed"], 1, "{test_raw}");
     assert_eq!(test_json["stats"]["failed"], 0, "{test_raw}");
 
-    println!(
-        "[PASS P6-3] `playright codemod` (package.json + config + specs + GH Actions + .gitignore) & storageState/relative-upload E2E passed"
+    // Also test CommonJS `playwright.config.cjs` translation (`module.exports`, `const { a: b }`, `__dirname`)
+    let cjs_repo = env.project_dir.join("pw-cjs");
+    std::fs::create_dir_all(&cjs_repo).unwrap();
+    std::fs::write(
+        cjs_repo.join("playwright.config.cjs"),
+        r#"const path = require('path');
+const { defineConfig: pwDefine } = require('@playwright/test');
+module.exports = pwDefine({
+  testDir: path.join(__dirname, 'tests'),
+});
+"#,
+    )
+    .unwrap();
+    let _ = env.run_ok_in(
+        Path::new(Phase6Env::bin()),
+        &env.project_dir,
+        &["codemod", "config", cjs_repo.to_str().unwrap()],
+        &[],
     );
+    let cjs_migrated = std::fs::read_to_string(cjs_repo.join("playright.config.ts")).unwrap();
+    assert!(cjs_migrated.contains("defineConfig as pwDefine"));
+    assert!(cjs_migrated.contains("createRequire as __prCreateRequire"));
+    assert!(cjs_migrated.contains("export default pwDefine"));
+
+    println!(
+        "[PASS P6-3] `playright codemod` (preserve_order, CJS, workflows, config cleanup) & one-shot storageState + multi-tab addInitScript E2E passed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p6_4_daemon_rpc_resilience_pid_safety_and_webkit_long_wait() {
+    use playright_protocol::framing::{read_frame, send_handshake, WireFormat};
+    use playright_protocol::{Command, ErrorCode, ResponseStatus, RpcRequest, RpcResponse, PROTOCOL_VERSION};
+    use tokio::io::AsyncWriteExt;
+
+    async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        writer.write_all(&(payload.len() as u32).to_le_bytes()).await?;
+        writer.write_all(payload).await?;
+        writer.flush().await
+    }
+
+    let env = Phase6Env::new("resilience");
+    let cli = Path::new(Phase6Env::bin());
+    let archive_name = format!("playright-{}.tar.gz", release_target());
+    let (base_url, _srv) =
+        start_mock_release_server(archive_name, "v0.0.0".into(), Vec::new(), Arc::new(AtomicBool::new(false))).await;
+
+    // 1. Safe `stop_daemon_cleanly`: stale PID pointing to a live unrelated process MUST NOT be killed
+    //    when daemon-instance.lock is NOT held!
+    let mut unrelated = StdCommand::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let unrelated_pid = unrelated.id();
+    let pid_file = env.runtime_dir.join("playrightd.pid");
+    std::fs::write(&pid_file, unrelated_pid.to_string()).unwrap();
+
+    let _ = env.run_in_dir(cli, &env.project_dir, &["daemon", "stop"], &[]);
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "playright daemon stop MUST NOT kill unrelated process matching stale PID!"
+    );
+    assert!(!pid_file.exists(), "stale pid file should be removed");
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+
+    // 2. Persistent UDS socket stays open on `InvalidRequest` AND `ProtocolVersionMismatch`
+    let _ = env.run_ok_in(cli, &env.project_dir, &["daemon", "start"], &[]);
+    let sock_path = env.runtime_dir.join("playrightd.sock");
+    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    send_handshake(&mut stream, WireFormat::Json).await.unwrap();
+
+    let bad_args = br#"{"protocol_version":1,"request_id":10,"session_id":"default","command":{"type":"click","args":{"x":"bad"}}}"#;
+    write_raw_frame(&mut stream, bad_args).await.unwrap();
+    let r1: RpcResponse = read_frame(&mut stream, WireFormat::Json).await.unwrap().unwrap();
+    assert_eq!(r1.status, ResponseStatus::Error);
+    assert_eq!(r1.error.unwrap().code, ErrorCode::InvalidRequest);
+
+    let bad_ver = br#"{"protocol_version":999,"request_id":11,"session_id":"default","command":{"type":"status"}}"#;
+    write_raw_frame(&mut stream, bad_ver).await.unwrap();
+    let r2: RpcResponse = read_frame(&mut stream, WireFormat::Json).await.unwrap().unwrap();
+    assert_eq!(r2.status, ResponseStatus::Error);
+    assert_eq!(r2.error.unwrap().code, ErrorCode::ProtocolVersionMismatch);
+
+    // Same persistent socket must still serve Status cleanly!
+    let status_req = serde_json::to_vec(&RpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: 12,
+        session_id: "default".to_string(),
+        client_pid: None,
+        command: Command::Status,
+    })
+    .unwrap();
+    write_raw_frame(&mut stream, &status_req).await.unwrap();
+    let r3: RpcResponse = read_frame(&mut stream, WireFormat::Json).await.unwrap().unwrap();
+    assert_eq!(r3.status, ResponseStatus::Ok, "socket dropped on decode error!");
+    drop(stream);
+
+    // 3. CLI `--forbid-only` rejects `describe.only` even when empty
+    let forbid_proj = env.project_dir.join("forbid-proj");
+    std::fs::create_dir_all(forbid_proj.join("tests")).unwrap();
+    std::fs::write(
+        forbid_proj.join("tests").join("only.spec.ts"),
+        "import { test } from '@crewkit/playright';\ntest.describe.only('empty', () => {});\n",
+    )
+    .unwrap();
+    let forbid_out = env.run_in_dir(cli, &forbid_proj, &["test", "--forbid-only"], &[]);
+    assert!(!forbid_out.status.success(), "--forbid-only must reject empty describe.only");
+
+    // 4. macOS WebKit: `> 1,500ms` delayed element wait + `not.toHaveTitle` with no `<title>` & slow image
+    #[cfg(target_os = "macos")]
+    {
+        let wk_proj = env.project_dir.join("wk-long");
+        std::fs::create_dir_all(wk_proj.join("tests")).unwrap();
+        std::fs::write(
+            wk_proj.join("playright.config.ts"),
+            format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\nexport default defineConfig({{ testDir: './tests', workers: 1, use: {{ baseURL: '{base_url}', engine: 'webkit' }} }});\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            wk_proj.join("tests").join("wk-wait.spec.ts"),
+            r#"import { test, expect } from '@crewkit/playright';
+
+test('WebKit waits past 1500ms and handles empty-title slow subresources', async ({ page }) => {
+  await page.goto('/delayed-dom');
+  await expect(page.locator('#delayed-btn')).toBeVisible({ timeout: 5000 });
+  await page.goto('/no-title-slow-img');
+  await expect(page).not.toHaveTitle('Login Failed', { timeout: 1000 });
+});
+"#,
+        )
+        .unwrap();
+        let wk_raw = env.run_ok_in(cli, &wk_proj, &["test", "--engine", "webkit", "--json"], &[]);
+        let wk_json: Value = serde_json::from_str(&wk_raw).unwrap();
+        assert_eq!(wk_json["stats"]["passed"], 1, "{wk_raw}");
+        assert_eq!(wk_json["stats"]["failed"], 0, "{wk_raw}");
+    }
+
+    let _ = env.run_ok_in(cli, &env.project_dir, &["daemon", "stop"], &[]);
+    println!("[PASS P6-4] PID-safe stop, persistent RPC errors, --forbid-only, and WebKit >1500ms wait verified");
 }

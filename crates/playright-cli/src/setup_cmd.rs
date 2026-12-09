@@ -5,7 +5,7 @@ use std::process::Command;
 
 use playright_cdp::discover_chrome_binary_for_mode;
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
-use playright_protocol::{Command as RpcCommand, ResponsePayload};
+use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -472,8 +472,26 @@ pub async fn run_doctor(
 
     // 2. daemon status (stale/wedged socket is a required failure)
     let daemon_check = if paths.socket_path.exists() {
-        match send_command(paths, "default", RpcCommand::Status, false).await {
-            Ok(resp) => match resp.data {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            send_command(paths, "default", RpcCommand::Status, false),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status == ResponseStatus::Error => {
+                let err_msg = resp
+                    .error
+                    .as_ref()
+                    .map(|e| format!("{:?}: {}", e.code, e.message))
+                    .unwrap_or_else(|| "daemon returned error".to_string());
+                DoctorCheck {
+                    name: "daemon",
+                    ok: false,
+                    required: true,
+                    detail: format!("{err_msg}; run `playright daemon stop`"),
+                }
+            }
+            Ok(Ok(resp)) => match resp.data {
                 Some(ResponsePayload::Status(st)) => {
                     let cli_ver = env!("CARGO_PKG_VERSION");
                     if st.daemon_version == cli_ver {
@@ -512,11 +530,17 @@ pub async fn run_doctor(
                     detail: "connected".to_string(),
                 },
             },
-            Err(e) => DoctorCheck {
+            Ok(Err(e)) => DoctorCheck {
                 name: "daemon",
                 ok: false,
                 required: true,
                 detail: format!("stale or unreachable socket ({e})"),
+            },
+            Err(_) => DoctorCheck {
+                name: "daemon",
+                ok: false,
+                required: true,
+                detail: "daemon status check timed out after 3s (wedged socket); run `playright daemon stop`".to_string(),
             },
         }
     } else {
@@ -941,7 +965,7 @@ fn github_api_token(url: &str) -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && !trimmed.contains(['\r', '\n', '"']) {
+            if !trimmed.is_empty() && !trimmed.contains(['\r', '\n', '"', '\\']) {
                 return Some(trimmed.to_string());
             }
         }
@@ -959,9 +983,12 @@ fn run_curl_command(
     use std::process::Stdio;
 
     let mut cmd = Command::new("curl");
+    cmd.arg("-q");
     cmd.arg("-fsSL");
     if url.starts_with("https://") {
         cmd.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    } else {
+        cmd.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
     }
     cmd.args(extra_args);
     let accept_val = accept_header.map(|h| format!("Accept: {h}"));
@@ -981,7 +1008,11 @@ fn run_curl_command(
             .spawn()
             .map_err(|e| anyhow::anyhow!("failed to invoke curl for {url}: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            writeln!(stdin, "header = \"Authorization: Bearer {tok}\"")?;
+            if let Err(e) = writeln!(stdin, "header = \"Authorization: Bearer {tok}\"") {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(e.into());
+                }
+            }
         }
         child
             .wait_with_output()
@@ -1002,9 +1033,17 @@ fn run_curl_command(
 }
 
 fn curl_fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
-    let token = github_api_token(url);
-    let accept = token.as_deref().map(|_| "application/vnd.github+json");
-    run_curl_command(url, &["--max-time", "60"], accept, token.as_deref())
+    if let Some(token) = github_api_token(url) {
+        if let Ok(bytes) = run_curl_command(
+            url,
+            &["--max-time", "60"],
+            Some("application/vnd.github+json"),
+            Some(&token),
+        ) {
+            return Ok(bytes);
+        }
+    }
+    run_curl_command(url, &["--max-time", "60"], None, None)
 }
 
 fn curl_download_file(url: &str, dest: &Path) -> anyhow::Result<()> {
@@ -1302,7 +1341,7 @@ impl Drop for DirCleanup {
     }
 }
 
-fn atomic_install_file_with_mode(src: &Path, dst: &Path, mode: u32) -> anyhow::Result<()> {
+fn stage_file_with_mode(src: &Path, dst: &Path, mode: u32) -> anyhow::Result<PathBuf> {
     let name = dst
         .file_name()
         .and_then(|s| s.to_str())
@@ -1343,10 +1382,31 @@ fn atomic_install_file_with_mode(src: &Path, dst: &Path, mode: u32) -> anyhow::R
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     }
-    std::fs::rename(&tmp, dst)?;
+    std::mem::forget(_tmp_guard);
+    Ok(tmp)
+}
+
+fn commit_staged_file(staged: &Path, dst: &Path, clear_xattr: bool) -> anyhow::Result<()> {
+    std::fs::rename(staged, dst)?;
+    if clear_xattr {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("xattr")
+                .args(["-cr", &dst.to_string_lossy()])
+                .status();
+        }
+    }
     Ok(())
 }
 
+fn atomic_install_file_with_mode(src: &Path, dst: &Path, mode: u32) -> anyhow::Result<()> {
+    let tmp = stage_file_with_mode(src, dst, mode)?;
+    let _tmp_guard = RemoveOnDrop(tmp.clone());
+    commit_staged_file(&tmp, dst, false)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
     atomic_install_file_with_mode(src, dst, 0o755)?;
     #[cfg(target_os = "macos")]
@@ -1667,20 +1727,24 @@ pub async fn run_upgrade(
 
     std::fs::create_dir_all(&bin_dir)?;
 
+    // Stage binary replacements inside bin_dir FIRST so write-permission or disk-space errors fail
+    // cleanly before mutating companion directories.
+    let staged_bin_tmp = stage_file_with_mode(&extracted_bin, &dst_bin, 0o755)?;
+    let _staged_bin_guard = RemoveOnDrop(staged_bin_tmp.clone());
+
     let extracted_webkit = extract_dir.join("bin").join("playright-webkit");
     let has_webkit = std::fs::symlink_metadata(&extracted_webkit)
         .map(|m| m.file_type().is_file())
         .unwrap_or(false);
-    let webkit_out = if has_webkit {
-        atomic_install_bin(&extracted_webkit, &dst_webkit)?;
-        Some(dst_webkit.to_string_lossy().to_string())
+    let staged_webkit_tmp = if has_webkit {
+        Some(stage_file_with_mode(&extracted_webkit, &dst_webkit, 0o755)?)
     } else {
-        dst_webkit
-            .exists()
-            .then(|| dst_webkit.to_string_lossy().to_string())
+        None
     };
+    let _staged_webkit_guard = staged_webkit_tmp.as_ref().map(|p| RemoveOnDrop(p.clone()));
 
     let extracted_sdk = extract_dir.join("sdk").join("test");
+    let mut sdk_backup_path: Option<PathBuf> = None;
     if extracted_sdk.join("package.json").is_file() {
         if let Some(sdk_parent) = sdk_dir.parent() {
             std::fs::create_dir_all(sdk_parent)?;
@@ -1689,23 +1753,24 @@ pub async fn run_upgrade(
             let sdk_backup = sdk_parent.join(format!(".test.backup-{pid}-{nonce}"));
             let mut stage_guard = DirCleanup(Some(sdk_stage.clone()));
             copy_dir_recursive(&extracted_sdk, &sdk_stage)?;
-            let had_existing = sdk_dir.exists();
+            let had_existing = std::fs::symlink_metadata(&sdk_dir).is_ok();
             if had_existing {
-                if sdk_backup.exists() {
-                    std::fs::remove_dir_all(&sdk_backup)?;
+                if std::fs::symlink_metadata(&sdk_backup).is_ok() {
+                    let _ = std::fs::remove_dir_all(&sdk_backup);
+                    let _ = std::fs::remove_file(&sdk_backup);
                 }
                 move_dir_robust(&sdk_dir, &sdk_backup)?;
+                sdk_backup_path = Some(sdk_backup.clone());
             }
             if let Err(e) = move_dir_robust(&sdk_stage, &sdk_dir) {
-                if had_existing && sdk_backup.exists() && !sdk_dir.exists() {
+                let _ = std::fs::remove_dir_all(&sdk_dir);
+                let _ = std::fs::remove_file(&sdk_dir);
+                if had_existing && std::fs::symlink_metadata(&sdk_backup).is_ok() {
                     let _ = move_dir_robust(&sdk_backup, &sdk_dir);
                 }
                 return Err(e);
             }
             stage_guard.0 = None;
-            if had_existing && sdk_backup.exists() {
-                let _ = std::fs::remove_dir_all(&sdk_backup);
-            }
         }
     }
 
@@ -1715,8 +1780,54 @@ pub async fn run_upgrade(
         atomic_install_file(&extracted_skill, &dst_skill)?;
     }
 
-    // Install main CLI binary last so its reported version always reflects updated companions.
-    atomic_install_bin(&extracted_bin, &dst_bin)?;
+    let webkit_backup_path = if let Some(ref wk_tmp) = staged_webkit_tmp {
+        let bak = if std::fs::symlink_metadata(&dst_webkit).is_ok() {
+            let p = dst_webkit.with_file_name(format!(".playright-webkit.bak.{}.{nonce}", std::process::id()));
+            std::fs::rename(&dst_webkit, &p)?;
+            Some(p)
+        } else {
+            None
+        };
+        if let Err(e) = commit_staged_file(wk_tmp, &dst_webkit, true) {
+            if let Some(ref b) = bak {
+                let _ = std::fs::rename(b, &dst_webkit);
+            }
+            if let Some(ref sdk_bak) = sdk_backup_path {
+                let _ = std::fs::remove_dir_all(&sdk_dir);
+                let _ = move_dir_robust(sdk_bak, &sdk_dir);
+            }
+            return Err(e);
+        }
+        bak
+    } else {
+        None
+    };
+
+    if let Err(e) = commit_staged_file(&staged_bin_tmp, &dst_bin, true) {
+        if let Some(ref wk_bak) = webkit_backup_path {
+            let _ = std::fs::rename(wk_bak, &dst_webkit);
+        }
+        if let Some(ref sdk_bak) = sdk_backup_path {
+            let _ = std::fs::remove_dir_all(&sdk_dir);
+            let _ = move_dir_robust(sdk_bak, &sdk_dir);
+        }
+        return Err(e);
+    }
+
+    if let Some(ref wk_bak) = webkit_backup_path {
+        let _ = std::fs::remove_file(wk_bak);
+    }
+    if let Some(ref sdk_bak) = sdk_backup_path {
+        let _ = std::fs::remove_dir_all(sdk_bak);
+    }
+
+    let webkit_out = if staged_webkit_tmp.is_some() || dst_webkit.exists() {
+        dst_webkit
+            .exists()
+            .then(|| dst_webkit.to_string_lossy().to_string())
+    } else {
+        None
+    };
 
     let rep = UpgradeReport {
         current_version,

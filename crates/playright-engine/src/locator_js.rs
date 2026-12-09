@@ -438,8 +438,10 @@ function __prEvalStep(roots, step, scopeRoots) {
 }
 
 function __prEvalChain(initialRoots, chain) {
-  const scopeRoots = initialRoots;
-  let current = initialRoots;
+  const roots = (initialRoots || []).filter(Boolean);
+  if (roots.length === 0) return [];
+  const scopeRoots = roots;
+  let current = roots;
   for (const step of (chain?.steps || [])) {
     current = __prEvalStep(current, step, scopeRoots);
   }
@@ -588,7 +590,7 @@ pub fn build_query_locator_js(
 
   if (QUERY.query === 'page_url') return window.location.href;
   if (QUERY.query === 'page_title') return document.title;
-  if (QUERY.query === 'page_content') return document.documentElement.outerHTML;
+  if (QUERY.query === 'page_content') return document.documentElement ? document.documentElement.outerHTML : '';
   if (QUERY.query === 'count') {{
     return __prEvalChain([document.documentElement], CHAIN).length;
   }}
@@ -885,6 +887,11 @@ fn build_assert_page_preamble_js(assertion: &PageAssertionKind, negate: bool) ->
       strict_violation: false,
       expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
       actual,
+      url: window.location.href,
+      title: document.title,
+      rs: document.readyState || 'complete',
+      hasBody: !!document.body,
+      hasTitleEl: !!document.querySelector('title'),
       message: passed ? '' : `expect(page).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{JSON.stringify(expectedStr)}}) failed`,
     }};
   }}"#

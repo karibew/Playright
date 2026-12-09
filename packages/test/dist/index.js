@@ -409,7 +409,12 @@ class LocatorImpl {
     await this.runAction({ action: "scroll_into_view" }, options?.timeout);
   }
   async setInputFiles(files, options) {
-    const arr = (Array.isArray(files) ? files : [files]).map((f) => path.resolve(f));
+    const arr = (Array.isArray(files) ? files : [files]).map((f) => {
+      if (typeof f !== "string" || !f.trim()) {
+        throw new Error("setInputFiles requires non-empty file path string(s)");
+      }
+      return path.resolve(f);
+    });
     await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
   }
   async textContent(options) {
@@ -627,12 +632,12 @@ function toCdpFetchPattern(pattern) {
 }
 function normalizeFnSource(raw) {
   const trimmed = raw.trim();
-  if (/^(?:async\s+)?function\b/.test(trimmed) || /^(?:async\s+)?\(/.test(trimmed) || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
+  if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed) || /^(?:async\s*)?\([^)]*\)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed) || /^\(/.test(trimmed)) {
     return trimmed;
   }
-  if (trimmed.startsWith("async ")) {
-    const rest = trimmed.slice("async ".length).trimStart();
-    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest)) {
+  if (/^async\b/.test(trimmed)) {
+    const rest = trimmed.slice("async".length).trimStart();
+    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest) || rest.startsWith("(")) {
       return `async function ${rest}`;
     }
   } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
@@ -644,8 +649,11 @@ async function resolveInitScriptSource(script, arg) {
   if (typeof script === "function") {
     return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
   }
+  if (arg !== undefined) {
+    throw new Error("addInitScript only accepts an argument when script is a function");
+  }
   if (typeof script === "string") {
-    return arg !== undefined ? `(${script})(${JSON.stringify(arg)});` : script;
+    return script;
   }
   if (script && typeof script === "object") {
     if (typeof script.content === "string") {
@@ -1001,6 +1009,10 @@ class PageImpl {
       this.claimedRequestSeqs.clear();
     } catch {}
   }
+  resolveNavTimeout(override) {
+    const raw = override ?? this.navigationTimeout;
+    return raw === 0 ? 300000 : raw;
+  }
   resolveUrl(target) {
     if (!this.baseURL)
       return target;
@@ -1016,7 +1028,7 @@ class PageImpl {
       url: resolved,
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout
+      timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
     const cap = resp.data?.payload;
     if (cap?.url) {
@@ -1038,7 +1050,7 @@ class PageImpl {
       direction: "reload",
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout
+      timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -1050,7 +1062,7 @@ class PageImpl {
       direction: "back",
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout
+      timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -1062,7 +1074,7 @@ class PageImpl {
       direction: "forward",
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? this.navigationTimeout
+      timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -1092,7 +1104,9 @@ class PageImpl {
   }
   async evaluate(fn, arg) {
     await this.waitDialogReady();
-    const expression = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const wrapBox = typeof fn === "function" || arg !== undefined;
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval", { expression });
     try {
       const uResp = await this.client.send(this.sessionId, "locator_query", {
@@ -1102,16 +1116,26 @@ class PageImpl {
         this.currentUrl = String(uResp.data.payload);
       }
     } catch {}
-    return resp.data?.payload ?? undefined;
+    const rawPayload = resp.data?.payload;
+    if (wrapBox && rawPayload && typeof rawPayload === "object") {
+      if ("__pr_undef" in rawPayload) {
+        return;
+      }
+      if ("__pr_val" in rawPayload) {
+        return rawPayload.__pr_val;
+      }
+    }
+    return rawPayload;
   }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
     await this.client.send(this.sessionId, "context_add_init_script", {
-      script: resolved
+      script: resolved,
+      page_only: true
     });
   }
   async waitForURL(url, options) {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveNavTimeout(options?.timeout);
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
@@ -1593,6 +1617,15 @@ class PageImpl {
 function getActiveExpectContext() {
   return globalThis.__playrightExpectContext ?? null;
 }
+function clearTransientErrorMeta(ctx) {
+  if (!ctx)
+    return;
+  ctx.lastFailedLocator = undefined;
+  ctx.lastExpected = undefined;
+  ctx.lastActual = undefined;
+  ctx.lastDiffPaths = undefined;
+  ctx.lastNearMatches = undefined;
+}
 function recordErrorMeta(err, locatorDesc) {
   const ctx = getActiveExpectContext();
   if (ctx) {
@@ -1631,6 +1664,9 @@ function handleSoftOrThrow(err, soft) {
 function makeLocatorAssertions(loc, negate, soft = false) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
+    if (!soft) {
+      clearTransientErrorMeta(getActiveExpectContext());
+    }
     try {
       await loc.client.send(loc.sessionId, "assert_locator", {
         locator: loc.chain,
@@ -1699,6 +1735,9 @@ function makeLocatorAssertions(loc, negate, soft = false) {
 function makePageAssertions(page, negate, soft = false) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
+    if (!soft) {
+      clearTransientErrorMeta(getActiveExpectContext());
+    }
     try {
       await page.client.send(page.sessionId, "assert_page", {
         assertion,
@@ -1731,6 +1770,9 @@ function makePageAssertions(page, negate, soft = false) {
 }
 async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeOpts, negate = false, soft = false) {
   const ctx = getActiveExpectContext();
+  if (!soft) {
+    clearTransientErrorMeta(ctx);
+  }
   let rawName;
   let opts;
   if (typeof nameOrOpts === "string") {
@@ -1773,13 +1815,20 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     }
   }
 }
-function makeValueAssertions(actual, negate, soft = false) {
+function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
   const check = (cond, message) => {
+    const ctx = getActiveExpectContext();
+    if (!soft && !inPoll) {
+      clearTransientErrorMeta(ctx);
+    }
     const ok = negate ? !cond : cond;
     if (!ok) {
-      const ctx = getActiveExpectContext();
-      if (ctx) {
-        ctx.lastActual = JSON.stringify(actual);
+      if (ctx && !inPoll) {
+        try {
+          ctx.lastActual = JSON.stringify(actual);
+        } catch {
+          ctx.lastActual = String(actual);
+        }
       }
       const err = new Error(negate ? `Expected NOT: ${message}` : message);
       handleSoftOrThrow(err, soft);
@@ -1787,9 +1836,11 @@ function makeValueAssertions(actual, negate, soft = false) {
   };
   return {
     get not() {
-      return makeValueAssertions(actual, !negate, soft);
+      return makeValueAssertions(actual, !negate, soft, inPoll);
     },
     toBe(expected) {
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(getActiveExpectContext());
       try {
         if (!negate) {
           assert.strictEqual(actual, expected);
@@ -1801,6 +1852,8 @@ function makeValueAssertions(actual, negate, soft = false) {
       }
     },
     toEqual(expected) {
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(getActiveExpectContext());
       try {
         if (!negate) {
           assert.deepEqual(actual, expected);
@@ -1812,6 +1865,8 @@ function makeValueAssertions(actual, negate, soft = false) {
       }
     },
     toStrictEqual(expected) {
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(getActiveExpectContext());
       try {
         if (!negate) {
           assert.deepStrictEqual(actual, expected);
@@ -1823,12 +1878,18 @@ function makeValueAssertions(actual, negate, soft = false) {
       }
     },
     toContain(expected) {
-      const has = typeof actual === "string" ? actual.includes(String(expected)) : Array.isArray(actual) ? actual.includes(expected) : false;
+      const has = typeof actual === "string" ? actual.includes(String(expected)) : Array.isArray(actual) ? actual.includes(expected) : actual instanceof Set ? actual.has(expected) : false;
       check(has, `Expected ${JSON.stringify(actual)} to contain ${JSON.stringify(expected)}`);
     },
     toMatch(expected) {
       const str = String(actual);
-      const ok = expected instanceof RegExp ? expected.test(str) : str.includes(expected);
+      let ok;
+      if (expected instanceof RegExp) {
+        expected.lastIndex = 0;
+        ok = expected.test(str);
+      } else {
+        ok = str.includes(expected);
+      }
       check(ok, `Expected ${JSON.stringify(str)} to match ${String(expected)}`);
     },
     toBeTruthy() {
@@ -1863,6 +1924,8 @@ function makeValueAssertions(actual, negate, soft = false) {
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
     },
     toThrow(expected) {
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(getActiveExpectContext());
       if (typeof actual !== "function") {
         handleSoftOrThrow(new Error("expect(fn).toThrow() requires a function"), soft);
         return;
@@ -1879,7 +1942,17 @@ function makeValueAssertions(actual, negate, soft = false) {
         if (expected === undefined)
           return true;
         const msg = errVal instanceof Error ? errVal.message : String(errVal);
-        return expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
+        if (expected instanceof RegExp) {
+          expected.lastIndex = 0;
+          return expected.test(msg);
+        }
+        if (typeof expected === "function") {
+          return errVal instanceof expected;
+        }
+        if (expected instanceof Error) {
+          return errVal instanceof expected.constructor && msg.includes(expected.message);
+        }
+        return msg.includes(String(expected));
       };
       if (!negate) {
         if (!didThrow) {
@@ -1896,27 +1969,42 @@ function makeValueAssertions(actual, negate, soft = false) {
     }
   };
 }
-function makePollAssertions(fn, negate, options) {
+function makePollAssertions(fn, negate, options, soft = false) {
   const pollRun = async (op) => {
-    const timeout = options?.timeout ?? getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+    const ctx = getActiveExpectContext();
+    if (!soft) {
+      clearTransientErrorMeta(ctx);
+    }
+    const timeout = options?.timeout ?? ctx?.defaultExpectTimeout ?? 5000;
     const intervals = options?.intervals ?? [50, 100, 150];
     const deadline = Date.now() + timeout;
     let attempt = 0;
     let lastErr;
+    let lastVal;
     while (true) {
       try {
         const val = await fn();
-        const assertions = makeValueAssertions(val, negate, false);
+        lastVal = val;
+        const assertions = makeValueAssertions(val, negate, false, true);
         op(assertions);
         return;
       } catch (err) {
         lastErr = err;
       }
       if (Date.now() >= deadline) {
-        if (options?.message) {
-          throw new Error(`${options.message}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+        if (ctx && !soft) {
+          try {
+            ctx.lastActual = JSON.stringify(lastVal);
+          } catch {
+            ctx.lastActual = String(lastVal);
+          }
         }
-        throw lastErr;
+        const terminalErr = options?.message ? new Error(`${options.message}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`) : lastErr;
+        if (soft) {
+          handleSoftOrThrow(terminalErr, true);
+          return;
+        }
+        throw terminalErr;
       }
       const waitMs = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
       await new Promise((r) => setTimeout(r, Math.min(waitMs, Math.max(1, deadline - Date.now()))));
@@ -1924,7 +2012,7 @@ function makePollAssertions(fn, negate, options) {
   };
   return {
     get not() {
-      return makePollAssertions(fn, !negate, options);
+      return makePollAssertions(fn, !negate, options, soft);
     },
     toBe: (expected) => pollRun((v) => v.toBe(expected)),
     toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
@@ -1952,8 +2040,11 @@ function expectImpl(actual, soft = false) {
   }
   return makeValueAssertions(actual, false, soft);
 }
+var softExpect = Object.assign((actual) => expectImpl(actual, true), {
+  poll: (fn, options) => makePollAssertions(fn, false, options, true)
+});
 var expect = Object.assign((actual) => expectImpl(actual, false), {
-  soft: (actual) => expectImpl(actual, true),
+  soft: softExpect,
   poll: (fn, options) => makePollAssertions(fn, false, options)
 });
 // src/runner.ts
@@ -1962,6 +2053,7 @@ function resetRegistry(file) {
     currentFile: file,
     nextId: 1,
     nextScopeId: 2,
+    hasOnly: false,
     tests: [],
     scopeStack: [
       {
@@ -2015,6 +2107,18 @@ function callerLine() {
   const stack = new Error().stack ?? "";
   const lines = stack.split(`
 `);
+  const currentFileNorm = getRegistry().currentFile.replace(/\\/g, "/");
+  for (let i = 1;i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line)
+      continue;
+    const norm = line.replace(/\\/g, "/");
+    if (norm.includes(currentFileNorm)) {
+      const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+      if (m)
+        return parseInt(m[1], 10);
+    }
+  }
   for (let i = 1;i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || isInternalFrame(line)) {
@@ -2051,6 +2155,9 @@ function buildTestFn(customFixtures, mode = {}) {
       beforeAllHooks: s.beforeAllHooks,
       afterAllHooks: s.afterAllHooks
     }));
+    if (mode.only || scopeOnly) {
+      reg.hasOnly = true;
+    }
     reg.tests.push({
       id: reg.nextId++,
       title: titleOrCond,
@@ -2075,6 +2182,9 @@ function buildTestFn(customFixtures, mode = {}) {
   const pushDescribe = (title, body, dMode) => {
     const reg = getRegistry();
     const parent = topScope();
+    if (mode.only || dMode.only) {
+      reg.hasOnly = true;
+    }
     reg.scopeStack.push({
       scopeId: reg.nextScopeId++,
       titlePath: [...parent.titlePath, title],

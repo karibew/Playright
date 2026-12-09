@@ -8,7 +8,8 @@ pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
     CookieInputSpec, InterceptedDialogPayload, InterceptedRequestPayload, LeaseContextOpts,
     LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, StringMatcher,
+    OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
+    SelectOptionSpec, StringMatcher,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -347,6 +348,11 @@ pub enum Command {
     ContextClearCookies,
     ContextAddInitScript {
         script: String,
+        #[serde(default)]
+        page_only: bool,
+    },
+    ContextSeedStorageOrigins {
+        origins: Vec<OriginStorageSeedSpec>,
     },
     ContextStorageState,
     ExportTest {

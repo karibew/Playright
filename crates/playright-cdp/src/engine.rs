@@ -36,6 +36,52 @@ use crate::transport::{CdpConnection, CdpEvent};
 
 type TelemetryMap = Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>;
 
+type OriginSeedMap = Arc<Mutex<HashMap<String, PendingOriginSeed>>>;
+
+fn extract_url_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let norm_authority = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        if let Some((host, tail)) = rest_v6.split_once(']') {
+            let port_part = tail.strip_prefix(':').unwrap_or("");
+            if (scheme_lc == "http" && port_part == "80")
+                || (scheme_lc == "https" && port_part == "443")
+                || port_part.is_empty()
+            {
+                format!("[{}]", host.to_ascii_lowercase())
+            } else {
+                format!("[{}]:{port_part}", host.to_ascii_lowercase())
+            }
+        } else {
+            host_port.to_ascii_lowercase()
+        }
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if (scheme_lc == "http" && port == "80")
+            || (scheme_lc == "https" && port == "443")
+            || port.is_empty()
+        {
+            host.to_ascii_lowercase()
+        } else {
+            format!("{}:{port}", host.to_ascii_lowercase())
+        }
+    } else {
+        host_port.to_ascii_lowercase()
+    };
+    Some(format!("{scheme_lc}://{norm_authority}"))
+}
+
+#[derive(Debug, Clone)]
+struct PendingOriginSeed {
+    script: String,
+    registered: Vec<(String, String)>,
+}
+
 #[derive(Debug)]
 struct TrackedRequest {
     method: String,
@@ -56,6 +102,7 @@ struct PageTelemetryState {
     active_dialog_id: Option<String>,
     dialog_queue: VecDeque<InterceptedDialogPayload>,
     dialog_notify: Arc<Notify>,
+    origin_seeds: Option<OriginSeedMap>,
 }
 
 impl PageTelemetryState {
@@ -72,6 +119,7 @@ impl PageTelemetryState {
             active_dialog_id: None,
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
+            origin_seeds: None,
         }
     }
 }
@@ -227,6 +275,10 @@ impl BrowserEngine for ChromiumEngine {
 
         let mut known = HashSet::new();
         known.insert(slot.target_id.clone());
+        let mut sessions = HashSet::new();
+        sessions.insert(slot.cdp_session_id.clone());
+        let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
+        slot.telemetry.lock().await.origin_seeds = Some(Arc::clone(&origin_seeds));
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
             browser_context_id: slot.browser_context_id,
@@ -240,6 +292,8 @@ impl BrowserEngine for ChromiumEngine {
             init_scripts: Arc::new(Mutex::new(Vec::new())),
             extra_headers: Arc::new(Mutex::new(opts.extra_headers.clone())),
             known_targets: Arc::new(Mutex::new(known)),
+            context_sessions: Arc::new(Mutex::new(sessions)),
+            origin_seeds,
             target_create_lock: Arc::new(Mutex::new(())),
         };
 
@@ -345,6 +399,8 @@ pub struct ChromiumContext {
     init_scripts: Arc<Mutex<Vec<String>>>,
     extra_headers: Arc<Mutex<BTreeMap<String, String>>>,
     known_targets: Arc<Mutex<HashSet<String>>>,
+    context_sessions: Arc<Mutex<HashSet<String>>>,
+    origin_seeds: OriginSeedMap,
     target_create_lock: Arc<Mutex<()>>,
 }
 
@@ -382,13 +438,18 @@ impl ChromiumContext {
             .ok_or_else(|| EngineError::Internal("missing child sessionId".into()))?
             .to_string();
 
-        let telemetry_state = PageTelemetryState::new();
+        let mut telemetry_state = PageTelemetryState::new();
+        telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
             .write()
             .await
             .insert(cdp_session_id.clone(), telemetry.clone());
+        self.context_sessions
+            .lock()
+            .await
+            .insert(cdp_session_id.clone());
 
         for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
             self.conn.call(Some(&cdp_session_id), domain, None).await?;
@@ -411,6 +472,43 @@ impl ChromiumContext {
                     Some(json!({ "source": sc })),
                 )
                 .await;
+        }
+
+        let pending_seeds: Vec<(String, String)> = {
+            self.origin_seeds
+                .lock()
+                .await
+                .iter()
+                .map(|(origin, entry)| (origin.clone(), entry.script.clone()))
+                .collect()
+        };
+        for (origin, sc) in pending_seeds {
+            if let Ok(res) = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": sc })),
+                )
+                .await
+            {
+                if let Some(id) = res["identifier"].as_str() {
+                    if let Some(entry) = self.origin_seeds.lock().await.get_mut(&origin) {
+                        entry
+                            .registered
+                            .push((cdp_session_id.clone(), id.to_string()));
+                    } else {
+                        let _ = self
+                            .conn
+                            .call(
+                                Some(&cdp_session_id),
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                Some(json!({ "identifier": id })),
+                            )
+                            .await;
+                    }
+                }
+            }
         }
 
         let headers = self.extra_headers.lock().await.clone();
@@ -439,6 +537,8 @@ impl ChromiumContext {
             init_scripts: Arc::clone(&self.init_scripts),
             extra_headers: Arc::clone(&self.extra_headers),
             known_targets: Arc::clone(&self.known_targets),
+            context_sessions: Arc::clone(&self.context_sessions),
+            origin_seeds: Arc::clone(&self.origin_seeds),
             target_create_lock: Arc::clone(&self.target_create_lock),
         };
         let _ = child.apply_viewport(&vp).await;
@@ -538,25 +638,107 @@ impl EngineContext for ChromiumContext {
 
     async fn add_init_script(&self, script: &str) -> Result<(), EngineError> {
         self.init_scripts.lock().await.push(script.to_string());
-        self.conn
-            .call(
-                Some(&self.cdp_session_id),
-                "Page.addScriptToEvaluateOnNewDocument",
-                Some(json!({ "source": script })),
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for sid in sids {
+            let res = self
+                .conn
+                .call(
+                    Some(&sid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": script })),
+                )
+                .await;
+            if sid == self.cdp_session_id {
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn seed_storage_origins(
+        &self,
+        origins: Vec<(String, Vec<(String, String)>)>,
+    ) -> Result<(), EngineError> {
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for (raw_origin, entries) in origins {
+            if entries.is_empty() {
+                continue;
+            }
+            let norm_origin =
+                extract_url_origin(&raw_origin).unwrap_or_else(|| raw_origin.trim().to_string());
+            let entries_json = serde_json::to_string(
+                &entries
+                    .iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect::<Vec<_>>(),
             )
-            .await?;
+            .map_err(|e| EngineError::Internal(e.to_string()))?;
+            let origin_json = serde_json::to_string(&norm_origin)
+                .map_err(|e| EngineError::Internal(e.to_string()))?;
+            let js = format!(
+                "(() => {{ try {{ if (window.location.origin === {origin_json}) {{ for (const item of {entries_json}) {{ window.localStorage.setItem(item.name, item.value); }} }} }} catch (_) {{}} }})();"
+            );
+            let mut registered = Vec::new();
+            for sid in &sids {
+                if let Some(id) = self
+                    .conn
+                    .call(
+                        Some(sid),
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        Some(json!({ "source": &js })),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|res| res["identifier"].as_str().map(str::to_string))
+                {
+                    registered.push((sid.clone(), id));
+                }
+            }
+            self.origin_seeds.lock().await.insert(
+                norm_origin,
+                PendingOriginSeed {
+                    script: js,
+                    registered,
+                },
+            );
+        }
         Ok(())
     }
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         *self.extra_headers.lock().await = headers.clone();
-        self.conn
-            .call(
-                Some(&self.cdp_session_id),
-                "Network.setExtraHTTPHeaders",
-                Some(json!({ "headers": headers })),
-            )
-            .await?;
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for sid in sids {
+            let res = self
+                .conn
+                .call(
+                    Some(&sid),
+                    "Network.setExtraHTTPHeaders",
+                    Some(json!({ "headers": &headers })),
+                )
+                .await;
+            if sid == self.cdp_session_id {
+                res?;
+            }
+        }
         Ok(())
     }
 
@@ -679,6 +861,10 @@ impl EngineContext for ChromiumContext {
                 )
                 .await;
         }
+        self.context_sessions
+            .lock()
+            .await
+            .remove(&self.cdp_session_id);
         self.page_dispatchers
             .write()
             .await
@@ -765,7 +951,10 @@ impl ChromiumPage {
         timeout_ms: u64,
         build_js: impl Fn(u64) -> String,
     ) -> Result<Value, EngineError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let zero_retry_deadline = start + Duration::from_millis(150);
+        let mut zero_retried = false;
         loop {
             let remaining_ms = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
@@ -774,11 +963,16 @@ impl ChromiumPage {
             let script = build_js(script_budget);
             match self.eval_json_with_timeout(&script, true, script_budget).await {
                 Ok(v) => return Ok(v),
-                Err(err)
-                    if Self::is_nav_interrupted(&err)
-                        && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                Err(err) if Self::is_nav_interrupted(&err) => {
+                    let now = tokio::time::Instant::now();
+                    if now < deadline || (timeout_ms == 0 && !zero_retried && now < zero_retry_deadline) {
+                        if timeout_ms == 0 {
+                            zero_retried = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
@@ -953,12 +1147,16 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
         let res = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
-            self.conn.call(
+            self.conn.call_with_timeout(
                 Some(&self.cdp_session_id),
                 "Page.navigate",
                 Some(json!({ "url": url })),
+                rpc_timeout,
             ),
         )
         .await
@@ -1022,10 +1220,38 @@ impl EnginePage for ChromiumPage {
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
-        self.conn
-            .call(Some(&self.cdp_session_id), "Page.reload", None)
-            .await?;
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.conn.call_with_timeout(
+                Some(&self.cdp_session_id),
+                "Page.reload",
+                None,
+                rpc_timeout,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            EngineError::coded(
+                ErrorCode::NavigationTimeout,
+                format!("reload timed out after {timeout_ms}ms"),
+                true,
+            )
+        })??;
         self.wait_nav_transition(None, ev_rx, timeout_ms).await
+    }
+
+    async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": script })),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError> {
@@ -1848,9 +2074,26 @@ impl EnginePage for ChromiumPage {
         query: &LocatorQueryKind,
         timeout_ms: u64,
     ) -> Result<Value, EngineError> {
-        let val = self
+        let val = match self
             .eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_nav_interrupted(&err) => match query {
+                LocatorQueryKind::Count => return Ok(json!(0)),
+                LocatorQueryKind::IsVisible
+                | LocatorQueryKind::IsEnabled
+                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
+                _ => {
+                    return Err(EngineError::coded(
+                        ErrorCode::ElementNotFound,
+                        format!("locator query interrupted across navigation: {err}"),
+                        true,
+                    ));
+                }
+            },
+            Err(err) => return Err(err),
+        };
         if matches!(
             query,
             LocatorQueryKind::PageUrl
@@ -1932,55 +2175,48 @@ impl EnginePage for ChromiumPage {
         let mut last_outcome: Option<AssertionOutcome> = None;
 
         loop {
-            if negate {
-                if let Ok(state) = self
-                    .eval_json(
-                        "({ href: window.location.href, title: document.title, rs: document.readyState })",
-                        false,
-                    )
-                    .await
-                {
-                    let rs = state["rs"].as_str().unwrap_or("complete");
-                    let href = state["href"].as_str().unwrap_or("");
-                    let title = state["title"].as_str().unwrap_or("");
-                    let indeterminate = (matches!(assertion, PageAssertionKind::ToHaveUrl { .. })
-                        && rs == "loading"
-                        && (href.is_empty() || href == "about:blank"))
-                        || (matches!(assertion, PageAssertionKind::ToHaveTitle { .. })
-                            && rs == "loading"
-                            && title.is_empty());
-                    if indeterminate {
-                        if tokio::time::Instant::now() < deadline {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                            continue;
-                        }
-                        return Ok(AssertionOutcome {
-                            passed: false,
-                            strict_violation: false,
-                            message: "page still loading initial document before negated assertion settled"
-                                .to_string(),
-                            expected: None,
-                            actual: Some(
-                                match assertion {
-                                    PageAssertionKind::ToHaveUrl { .. } => href,
-                                    PageAssertionKind::ToHaveTitle { .. } => title,
-                                }
-                                .to_string(),
-                            ),
-                        });
-                    }
-                }
-            }
-
             match self.eval_json(&script, false).await {
                 Ok(val) => {
                     let outcome = AssertionOutcome {
                         passed: val["passed"].as_bool().unwrap_or(false),
                         strict_violation: false,
-                        message: val["message"].as_str().unwrap_or("assertion failed").to_string(),
+                        message: val["message"]
+                            .as_str()
+                            .unwrap_or("assertion failed")
+                            .to_string(),
                         expected: val["expected"].as_str().map(ToString::to_string),
                         actual: val["actual"].as_str().map(ToString::to_string),
                     };
+
+                    if negate {
+                        let rs = val["rs"].as_str().unwrap_or("complete");
+                        let url_now = val["url"].as_str().unwrap_or("");
+                        let title_now = val["title"].as_str().unwrap_or("");
+                        let has_body = val["hasBody"].as_bool().unwrap_or(true);
+                        let has_title_el = val["hasTitleEl"].as_bool().unwrap_or(false);
+                        let blank_loading = rs == "loading"
+                            && (url_now.is_empty() || url_now == "about:blank");
+                        let title_loading = matches!(assertion, PageAssertionKind::ToHaveTitle { .. })
+                            && rs == "loading"
+                            && title_now.is_empty()
+                            && !has_title_el
+                            && !has_body;
+                        if blank_loading || title_loading {
+                            if tokio::time::Instant::now() < deadline {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            return Ok(AssertionOutcome {
+                                passed: false,
+                                strict_violation: false,
+                                message: "page still loading initial document before negated assertion settled"
+                                    .to_string(),
+                                expected: outcome.expected,
+                                actual: outcome.actual,
+                            });
+                        }
+                    }
+
                     if outcome.passed || tokio::time::Instant::now() >= deadline {
                         return Ok(outcome);
                     }
@@ -2591,11 +2827,31 @@ async fn cdp_event_router(
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                 if let Some(url) = ev.params["frame"]["url"].as_str() {
-                    let _ = state_arc.lock().await.events_tx.send(
-                        EngineRawEvent::FrameNavigated {
+                    let origin_opt = extract_url_origin(url);
+                    let (seeds_arc_opt, _sent) = {
+                        let guard = state_arc.lock().await;
+                        let s = guard.origin_seeds.clone();
+                        let _ = guard.events_tx.send(EngineRawEvent::FrameNavigated {
                             url: url.to_string(),
-                        },
-                    );
+                        });
+                        (s, ())
+                    };
+                    if let (Some(seeds_arc), Some(origin)) = (seeds_arc_opt, origin_opt) {
+                        if let Some(entry) = seeds_arc.lock().await.remove(&origin) {
+                            let conn_clone = conn.clone();
+                            tokio::spawn(async move {
+                                for (target_sid, script_id) in entry.registered {
+                                    let _ = conn_clone
+                                        .call(
+                                            Some(&target_sid),
+                                            "Page.removeScriptToEvaluateOnNewDocument",
+                                            Some(json!({ "identifier": script_id })),
+                                        )
+                                        .await;
+                                }
+                            });
+                        }
+                    }
                 }
             }
             "Target.targetCrashed" => {

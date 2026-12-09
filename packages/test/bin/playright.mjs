@@ -39,13 +39,46 @@ function isRegularFile(filePath) {
   }
 }
 
+function ensureExecutable(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+  } catch {
+    try {
+      fs.chmodSync(filePath, 0o755);
+    } catch {
+      // Ignore read-only filesystem errors; spawn will report clearly if non-executable
+    }
+  }
+}
+
+function resolveMatchingOptBinary(modDir) {
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(modDir, 'package.json'), 'utf8'));
+    if (String(meta.version || '').replace(/^v/, '') !== version) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  const candidate = path.join(modDir, 'bin', 'playright');
+  if (!isRegularFile(candidate)) {
+    return null;
+  }
+  ensureExecutable(candidate);
+  const webkitCandidate = path.join(modDir, 'bin', 'playright-webkit');
+  if (isRegularFile(webkitCandidate)) {
+    ensureExecutable(webkitCandidate);
+  }
+  return candidate;
+}
+
 function tryResolveOptionalPkg(pkgName) {
   try {
     const req = createRequire(import.meta.url);
     const pkgJsonPath = req.resolve(`${pkgName}/package.json`);
-    const candidate = path.join(path.dirname(pkgJsonPath), 'bin', 'playright');
-    if (isRegularFile(candidate)) {
-      return candidate;
+    const resolved = resolveMatchingOptBinary(path.dirname(pkgJsonPath));
+    if (resolved) {
+      return resolved;
     }
   } catch {
     // Package not found via require.resolve; try direct node_modules hoisting paths
@@ -53,15 +86,16 @@ function tryResolveOptionalPkg(pkgName) {
 
   const shortName = pkgName.replace(/^@crewkit\//, '');
   const lookupPaths = [
+    path.join(pkgRoot, 'node_modules', '@crewkit', shortName),
     path.join(pkgRoot, '..', shortName),
     path.join(pkgRoot, '..', '@crewkit', shortName),
     path.join(pkgRoot, '..', '..', shortName),
     path.join(pkgRoot, '..', '..', '@crewkit', shortName),
   ];
   for (const modDir of lookupPaths) {
-    const candidate = path.join(modDir, 'bin', 'playright');
-    if (isRegularFile(candidate)) {
-      return candidate;
+    const resolved = resolveMatchingOptBinary(modDir);
+    if (resolved) {
+      return resolved;
     }
   }
   return null;
@@ -254,19 +288,25 @@ function resolveWritableVendorRoot() {
 }
 
 function validateTarEntries(archivePath, archiveName) {
-  const listRes = spawnSync('tar', ['-tvzf', archivePath], { encoding: 'utf8' });
-  if (listRes.status !== 0) {
-    throw new Error(`tar -tvzf failed for ${archiveName}: ${listRes.stderr}`);
+  const typeRes = spawnSync('tar', ['-tvzf', archivePath], { encoding: 'utf8' });
+  if (typeRes.status !== 0) {
+    throw new Error(`tar -tvzf failed for ${archiveName}: ${typeRes.stderr}`);
   }
-  for (const rawLine of listRes.stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
+  for (const rawLine of typeRes.stdout.split(/\r?\n/)) {
+    const line = rawLine.trimStart();
     if (!line) continue;
     const typeChar = line[0];
     if (typeChar !== '-' && typeChar !== 'd') {
       throw new Error(`Unsafe tar member type rejected: ${line}`);
     }
-    const fields = line.split(/\s+/);
-    const cleaned = (fields.at(-1) || '').replace(/^\.\//, '');
+  }
+  const pathRes = spawnSync('tar', ['-tzf', archivePath], { encoding: 'utf8' });
+  if (pathRes.status !== 0) {
+    throw new Error(`tar -tzf failed for ${archiveName}: ${pathRes.stderr}`);
+  }
+  for (const rawEntry of pathRes.stdout.split(/\r?\n/)) {
+    const cleaned = rawEntry.replace(/^(\.\/)+/, '');
+    if (!cleaned || cleaned === '.') continue;
     if (cleaned.startsWith('/') || cleaned.split('/').includes('..')) {
       throw new Error(`Unsafe tar entry rejected: ${cleaned}`);
     }
@@ -350,9 +390,11 @@ async function ensureVendorBinary(info) {
 
     const extractDir = path.join(stageDir, 'out');
     fs.mkdirSync(extractDir, { recursive: true });
-    const extractRes = spawnSync('tar', ['-xzf', archivePath, '-C', extractDir], {
-      encoding: 'utf8',
-    });
+    const extractRes = spawnSync(
+      'tar',
+      ['-xzf', archivePath, '-C', extractDir, '--no-same-owner', '--no-same-permissions'],
+      { encoding: 'utf8' }
+    );
     if (extractRes.status !== 0) {
       throw new Error(`tar -xzf failed for ${archiveName}: ${extractRes.stderr}`);
     }
@@ -392,6 +434,10 @@ async function ensureVendorBinary(info) {
 }
 
 async function resolveBinaryPath() {
+  if (process.env.PLAYRIGHT_RESOLVING_SYSTEM_BIN === '1') {
+    process.exit(2);
+  }
+
   const overridePath = process.env.PLAYRIGHT_BINARY_PATH?.trim();
   if (overridePath) {
     if (!fs.existsSync(overridePath)) {
@@ -424,12 +470,29 @@ async function main() {
     },
   });
 
+  const forwardSignal = (sig) => {
+    try {
+      child.kill(sig);
+    } catch {
+      // Child already exited
+    }
+  };
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(sig, forwardSignal);
+  }
+
   child.on('error', (err) => {
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      process.off(sig, forwardSignal);
+    }
     console.error(`[playright] Failed launching ${binPath}: ${err.message}`);
     process.exit(1);
   });
 
   child.on('exit', (code, signal) => {
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      process.off(sig, forwardSignal);
+    }
     if (signal) {
       process.kill(process.pid, signal);
       return;

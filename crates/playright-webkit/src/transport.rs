@@ -383,6 +383,15 @@ async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Va
                 guard.dialog_notify.notify_one();
             }
         }
+        "target_crashed" => {
+            let reason = payload["reason"]
+                .as_str()
+                .unwrap_or("WebContent process terminated")
+                .to_string();
+            let _ = sink
+                .events_tx
+                .send(EngineRawEvent::TargetCrashed { reason });
+        }
         _ => {}
     }
 }

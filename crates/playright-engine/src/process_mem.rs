@@ -79,6 +79,55 @@ pub async fn webkit_footprint_bytes_async(
 
 /// Computes total physical memory footprint (on macOS via `proc_pid_rusage`, falling back to RSS)
 /// across `root_pid` and all descendant processes.
+#[cfg(target_os = "linux")]
+pub fn process_tree_rss_bytes(root_pid: u32) -> u64 {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut found_root = false;
+
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == root_pid {
+                found_root = true;
+            }
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
+                if let Some(rparen) = stat.rfind(") ") {
+                    let mut parts = stat[rparen + 2..].split_whitespace();
+                    let _state = parts.next();
+                    if let Some(Ok(ppid)) = parts.next().map(|s| s.parse::<u32>()) {
+                        children.entry(ppid).or_default().push(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_root {
+        return 0;
+    }
+
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_pid];
+    let mut total_bytes = 0u64;
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        total_bytes += pid_footprint_bytes(pid, 0);
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    total_bytes
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn process_tree_rss_bytes(root_pid: u32) -> u64 {
     let Ok(output) = Command::new("ps")
         .args(["-axo", "pid=,ppid=,rss="])
@@ -127,7 +176,10 @@ pub fn process_tree_rss_bytes(root_pid: u32) -> u64 {
 }
 
 pub fn single_process_rss_bytes(pid: u32) -> u64 {
-    let fallback_bytes = Command::new("ps")
+    if let Some(bytes) = pid_footprint_bytes_opt(pid) {
+        return bytes;
+    }
+    Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()
@@ -138,12 +190,11 @@ pub fn single_process_rss_bytes(pid: u32) -> u64 {
                 .ok()
         })
         .unwrap_or(0)
-        * 1024;
-    pid_footprint_bytes(pid, fallback_bytes)
+        * 1024
 }
 
 #[cfg(target_os = "macos")]
-pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
+fn pid_footprint_bytes_opt(pid: u32) -> Option<u64> {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::proc_pid_rusage(
@@ -153,14 +204,14 @@ pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
         )
     };
     if rc == 0 && info.ri_phys_footprint > 0 {
-        info.ri_phys_footprint
+        Some(info.ri_phys_footprint)
     } else {
-        fallback_bytes
+        None
     }
 }
 
 #[cfg(target_os = "linux")]
-pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
+fn pid_footprint_bytes_opt(pid: u32) -> Option<u64> {
     if let Ok(smaps) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
         for line in smaps.lines() {
             if let Some(rest) = line.strip_prefix("Pss:") {
@@ -169,7 +220,7 @@ pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
                 {
-                    return kb * 1024;
+                    return Some(kb * 1024);
                 }
             }
         }
@@ -179,7 +230,7 @@ pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
         let mut rss_shmem_kb: u64 = 0;
         for line in status.lines() {
             if line.starts_with("State:\tZ") || line.starts_with("State: Z") {
-                return 0;
+                return Some(0);
             }
             if let Some(rest) = line.strip_prefix("RssAnon:") {
                 if let Some(kb) = rest
@@ -200,13 +251,17 @@ pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
             }
         }
         if let Some(anon) = rss_anon_kb {
-            return (anon + rss_shmem_kb) * 1024;
+            return Some((anon + rss_shmem_kb) * 1024);
         }
     }
-    fallback_bytes
+    None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn pid_footprint_bytes(_pid: u32, fallback_bytes: u64) -> u64 {
-    fallback_bytes
+fn pid_footprint_bytes_opt(_pid: u32) -> Option<u64> {
+    None
+}
+
+pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
+    pid_footprint_bytes_opt(pid).unwrap_or(fallback_bytes)
 }

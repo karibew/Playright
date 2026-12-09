@@ -40,6 +40,15 @@ export function getActiveExpectContext(): ActiveExpectContext | null {
   return ((globalThis as Record<string, unknown>).__playrightExpectContext as ActiveExpectContext | null | undefined) ?? null;
 }
 
+function clearTransientErrorMeta(ctx: ActiveExpectContext | null): void {
+  if (!ctx) return;
+  ctx.lastFailedLocator = undefined;
+  ctx.lastExpected = undefined;
+  ctx.lastActual = undefined;
+  ctx.lastDiffPaths = undefined;
+  ctx.lastNearMatches = undefined;
+}
+
 function recordErrorMeta(err: unknown, locatorDesc?: string): never {
   const ctx = getActiveExpectContext();
   if (ctx) {
@@ -146,7 +155,8 @@ export interface ValueAssertions {
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
   toHaveLength(len: number): void;
-  toThrow(expected?: string | RegExp): void;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
 }
 
 export interface PollValueAssertions {
@@ -176,6 +186,9 @@ function makeLocatorAssertions(
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
   const runAssert = async (assertion: unknown, timeout?: number) => {
+    if (!soft) {
+      clearTransientErrorMeta(getActiveExpectContext());
+    }
     try {
       await loc.client.send(loc.sessionId, 'assert_locator', {
         locator: loc.chain,
@@ -298,6 +311,9 @@ function makePageAssertions(
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
   const runAssert = async (assertion: unknown, timeout?: number) => {
+    if (!soft) {
+      clearTransientErrorMeta(getActiveExpectContext());
+    }
     try {
       await page.client.send(page.sessionId, 'assert_page', {
         assertion,
@@ -370,6 +386,9 @@ async function runMatchScreenshot(
   soft = false
 ): Promise<void> {
   const ctx = getActiveExpectContext();
+  if (!soft) {
+    clearTransientErrorMeta(ctx);
+  }
   let rawName: string;
   let opts: VisualDiffOptions | undefined;
   if (typeof nameOrOpts === 'string') {
@@ -430,14 +449,22 @@ async function runMatchScreenshot(
 function makeValueAssertions(
   actual: unknown,
   negate: boolean,
-  soft = false
+  soft = false,
+  inPoll = false
 ): ValueAssertions {
   const check = (cond: boolean, message: string) => {
+    const ctx = getActiveExpectContext();
+    if (!soft && !inPoll) {
+      clearTransientErrorMeta(ctx);
+    }
     const ok = negate ? !cond : cond;
     if (!ok) {
-      const ctx = getActiveExpectContext();
-      if (ctx) {
-        ctx.lastActual = JSON.stringify(actual);
+      if (ctx && !inPoll) {
+        try {
+          ctx.lastActual = JSON.stringify(actual);
+        } catch {
+          ctx.lastActual = String(actual);
+        }
       }
       const err = new Error(negate ? `Expected NOT: ${message}` : message);
       handleSoftOrThrow(err, soft);
@@ -446,9 +473,10 @@ function makeValueAssertions(
 
   return {
     get not() {
-      return makeValueAssertions(actual, !negate, soft);
+      return makeValueAssertions(actual, !negate, soft, inPoll);
     },
     toBe(expected) {
+      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
       try {
         if (!negate) {
           assert.strictEqual(actual, expected);
@@ -460,6 +488,7 @@ function makeValueAssertions(
       }
     },
     toEqual(expected) {
+      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
       try {
         if (!negate) {
           assert.deepEqual(actual, expected);
@@ -471,6 +500,7 @@ function makeValueAssertions(
       }
     },
     toStrictEqual(expected) {
+      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
       try {
         if (!negate) {
           assert.deepStrictEqual(actual, expected);
@@ -487,15 +517,20 @@ function makeValueAssertions(
           ? actual.includes(String(expected))
           : Array.isArray(actual)
             ? actual.includes(expected)
-            : false;
+            : actual instanceof Set
+              ? actual.has(expected)
+              : false;
       check(has, `Expected ${JSON.stringify(actual)} to contain ${JSON.stringify(expected)}`);
     },
     toMatch(expected) {
       const str = String(actual);
-      const ok =
-        expected instanceof RegExp
-          ? expected.test(str)
-          : str.includes(expected);
+      let ok: boolean;
+      if (expected instanceof RegExp) {
+        expected.lastIndex = 0;
+        ok = expected.test(str);
+      } else {
+        ok = str.includes(expected);
+      }
       check(ok, `Expected ${JSON.stringify(str)} to match ${String(expected)}`);
     },
     toBeTruthy() {
@@ -530,6 +565,7 @@ function makeValueAssertions(
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
     },
     toThrow(expected) {
+      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
       if (typeof actual !== 'function') {
         handleSoftOrThrow(new Error('expect(fn).toThrow() requires a function'), soft);
         return;
@@ -545,7 +581,20 @@ function makeValueAssertions(
       const matchesExpected = (errVal: unknown): boolean => {
         if (expected === undefined) return true;
         const msg = errVal instanceof Error ? errVal.message : String(errVal);
-        return expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
+        if (expected instanceof RegExp) {
+          expected.lastIndex = 0;
+          return expected.test(msg);
+        }
+        if (typeof expected === 'function') {
+          return errVal instanceof expected;
+        }
+        if (expected instanceof Error) {
+          return (
+            errVal instanceof (expected.constructor as new (...args: unknown[]) => unknown) &&
+            msg.includes(expected.message)
+          );
+        }
+        return msg.includes(String(expected));
       };
       if (!negate) {
         if (!didThrow) {
@@ -577,6 +626,10 @@ export interface ExpectFn {
     (actual: Locator): LocatorAssertions;
     (actual: Page): PageAssertions;
     (actual: unknown): ValueAssertions;
+    poll: <T>(
+      fn: () => T | Promise<T>,
+      options?: { timeout?: number; intervals?: number[]; message?: string }
+    ) => PollValueAssertions;
   };
   poll: <T>(
     fn: () => T | Promise<T>,
@@ -587,28 +640,46 @@ export interface ExpectFn {
 function makePollAssertions<T>(
   fn: () => T | Promise<T>,
   negate: boolean,
-  options?: { timeout?: number; intervals?: number[]; message?: string }
+  options?: { timeout?: number; intervals?: number[]; message?: string },
+  soft = false
 ): PollValueAssertions {
   const pollRun = async (op: (v: ValueAssertions) => void): Promise<void> => {
-    const timeout = options?.timeout ?? getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+    const ctx = getActiveExpectContext();
+    if (!soft) {
+      clearTransientErrorMeta(ctx);
+    }
+    const timeout = options?.timeout ?? ctx?.defaultExpectTimeout ?? 5000;
     const intervals = options?.intervals ?? [50, 100, 150];
     const deadline = Date.now() + timeout;
     let attempt = 0;
     let lastErr: unknown;
+    let lastVal: unknown;
     while (true) {
       try {
         const val = await fn();
-        const assertions = makeValueAssertions(val, negate, false);
+        lastVal = val;
+        const assertions = makeValueAssertions(val, negate, false, true);
         op(assertions);
         return;
       } catch (err) {
         lastErr = err;
       }
       if (Date.now() >= deadline) {
-        if (options?.message) {
-          throw new Error(`${options.message}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+        if (ctx && !soft) {
+          try {
+            ctx.lastActual = JSON.stringify(lastVal);
+          } catch {
+            ctx.lastActual = String(lastVal);
+          }
         }
-        throw lastErr;
+        const terminalErr = options?.message
+          ? new Error(`${options.message}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`)
+          : lastErr;
+        if (soft) {
+          handleSoftOrThrow(terminalErr, true);
+          return;
+        }
+        throw terminalErr;
       }
       const waitMs = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
       await new Promise((r) => setTimeout(r, Math.min(waitMs, Math.max(1, deadline - Date.now()))));
@@ -617,7 +688,7 @@ function makePollAssertions<T>(
 
   return {
     get not() {
-      return makePollAssertions(fn, !negate, options);
+      return makePollAssertions(fn, !negate, options, soft);
     },
     toBe: (expected) => pollRun((v) => v.toBe(expected)),
     toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
@@ -650,10 +721,20 @@ function expectImpl(
   return makeValueAssertions(actual, false, soft);
 }
 
+const softExpect = Object.assign(
+  (actual: unknown) => expectImpl(actual, true),
+  {
+    poll: <T>(
+      fn: () => T | Promise<T>,
+      options?: { timeout?: number; intervals?: number[]; message?: string }
+    ) => makePollAssertions(fn, false, options, true),
+  }
+) as ExpectFn['soft'];
+
 export const expect: ExpectFn = Object.assign(
   ((actual: unknown) => expectImpl(actual, false)) as ExpectFn,
   {
-    soft: ((actual: unknown) => expectImpl(actual, true)) as ExpectFn['soft'],
+    soft: softExpect,
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }

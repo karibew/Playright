@@ -367,7 +367,12 @@ export class LocatorImpl implements Locator {
     files: string | string[],
     options?: TimeoutOption
   ): Promise<void> {
-    const arr = (Array.isArray(files) ? files : [files]).map((f) => path.resolve(f));
+    const arr = (Array.isArray(files) ? files : [files]).map((f) => {
+      if (typeof f !== 'string' || !f.trim()) {
+        throw new Error('setInputFiles requires non-empty file path string(s)');
+      }
+      return path.resolve(f);
+    });
     await this.runAction(
       { action: 'set_input_files', files: arr },
       options?.timeout

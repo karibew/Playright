@@ -207,6 +207,35 @@ impl EngineContext for WebKitContext {
         Ok(())
     }
 
+    async fn seed_storage_origins(
+        &self,
+        origins: Vec<(String, Vec<(String, String)>)>,
+    ) -> Result<(), EngineError> {
+        if origins.is_empty() {
+            return Ok(());
+        }
+        let payload: Vec<Value> = origins
+            .into_iter()
+            .map(|(origin, entries)| {
+                let ls: Vec<Value> = entries
+                    .into_iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect();
+                json!({ "origin": origin, "localStorage": ls })
+            })
+            .collect();
+        self.transport
+            .call(
+                "seed_storage_origins",
+                json!({
+                    "context_id": self.context_id,
+                    "origins": payload,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         self.transport
             .call(
@@ -435,33 +464,36 @@ impl WebKitPage {
         await_promise: bool,
         build_js: impl Fn(u64) -> String,
     ) -> Result<Value, EngineError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let zero_retry_deadline = start + Duration::from_millis(150);
+        let mut zero_retried = false;
         loop {
             let remaining_ms = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .as_millis() as u64;
             let script_budget = if timeout_ms == 0 { 0 } else { remaining_ms.max(50) };
-            let slice_ms = if await_promise && script_budget > 1_500 {
-                script_budget.min(1_500)
-            } else {
-                script_budget
-            };
             let rpc_timeout = if await_promise {
-                slice_ms.saturating_add(500).max(1_000)
+                script_budget.saturating_add(5_000).max(5_000)
             } else {
-                2_500
+                5_000
             };
-            let script = build_js(slice_ms);
+            let script = build_js(script_budget);
             match self
                 .eval_in_world_with_timeout(world, &script, await_promise, rpc_timeout)
                 .await
             {
                 Ok(v) => return Ok(v),
-                Err(err)
-                    if Self::is_eval_interrupted_by_nav(&err)
-                        && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                    let now = tokio::time::Instant::now();
+                    if now < deadline || (timeout_ms == 0 && !zero_retried && now < zero_retry_deadline) {
+                        if timeout_ms == 0 {
+                            zero_retried = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
@@ -476,15 +508,19 @@ impl EnginePage for WebKitPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
         let res = self
             .transport
-            .call(
+            .call_with_timeout(
                 "navigate",
                 json!({
                     "page_id": self.page_id,
                     "url": url,
                     "timeout_ms": timeout_ms,
                 }),
+                rpc_timeout,
             )
             .await
             .map_err(|e| {
@@ -501,30 +537,55 @@ impl EnginePage for WebKitPage {
     }
 
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
         self.transport
-            .call(
+            .call_with_timeout(
                 "go_back",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
+                rpc_timeout,
             )
             .await?;
         Ok(())
     }
 
     async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
         self.transport
-            .call(
+            .call_with_timeout(
                 "go_forward",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
+                rpc_timeout,
             )
             .await?;
         Ok(())
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
         self.transport
-            .call(
+            .call_with_timeout(
                 "reload",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
+                rpc_timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "add_page_init_script",
+                json!({
+                    "page_id": self.page_id,
+                    "script": script,
+                }),
             )
             .await?;
         Ok(())
@@ -1208,11 +1269,28 @@ impl EnginePage for WebKitPage {
         if matches!(query, LocatorQueryKind::PageTitle) {
             return Ok(Value::String(self.current_title().await?));
         }
-        let val = self
+        let val = match self
             .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
                 build_query_locator_js(chain, query, rem)
             })
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_eval_interrupted_by_nav(&err) => match query {
+                LocatorQueryKind::Count => return Ok(json!(0)),
+                LocatorQueryKind::IsVisible
+                | LocatorQueryKind::IsEnabled
+                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
+                _ => {
+                    return Err(EngineError::coded(
+                        ErrorCode::ElementNotFound,
+                        format!("locator query interrupted across navigation: {err}"),
+                        true,
+                    ));
+                }
+            },
+            Err(err) => return Err(err),
+        };
         if matches!(
             query,
             LocatorQueryKind::PageContent | LocatorQueryKind::Count
@@ -1293,84 +1371,86 @@ impl EnginePage for WebKitPage {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let mut last_outcome: Option<AssertionOutcome> = None;
         let mut last_actual: Option<String> = None;
+        let is_url_assert = matches!(assertion, PageAssertionKind::ToHaveUrl { .. });
 
         loop {
-            let mut indeterminate_loading = false;
-            match self.current_url_title_loading().await {
-                Ok((url, title, is_loading)) => {
-                    let is_url_assert = matches!(assertion, PageAssertionKind::ToHaveUrl { .. });
-                    let actual_now = if is_url_assert { url.clone() } else { title.clone() };
-                    last_actual = Some(actual_now);
-
-                    let waiting_blank = is_loading && (url.is_empty() || url == "about:blank");
-                    let waiting_neg_title = negate && !is_url_assert && is_loading && title.is_empty();
-                    if waiting_blank || waiting_neg_title {
-                        indeterminate_loading = true;
-                        if tokio::time::Instant::now() < deadline {
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                            continue;
-                        }
-                        if negate {
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: "page still loading initial document before negated assertion settled".to_string(),
-                                expected: None,
-                                actual: last_actual,
-                            });
-                        }
+            match self
+                .eval_in_world_with_timeout("playright", &script, false, 1_000)
+                .await
+            {
+                Ok(val) => {
+                    let outcome = AssertionOutcome {
+                        passed: val["passed"].as_bool().unwrap_or(false),
+                        strict_violation: false,
+                        message: val["message"]
+                            .as_str()
+                            .unwrap_or("assertion failed")
+                            .to_string(),
+                        expected: val["expected"].as_str().map(ToString::to_string),
+                        actual: val["actual"].as_str().map(ToString::to_string),
+                    };
+                    if let Some(ref act) = outcome.actual {
+                        last_actual = Some(act.clone());
                     }
-                }
-                Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
-                Err(_) => {}
-            }
 
-            if !(negate && indeterminate_loading) {
-                match self
-                    .eval_in_world_with_timeout("playright", &script, false, 1_000)
-                    .await
-                {
-                    Ok(val) => {
-                        let outcome = AssertionOutcome {
-                            passed: val["passed"].as_bool().unwrap_or(false),
-                            strict_violation: false,
-                            message: val["message"]
-                                .as_str()
-                                .unwrap_or("assertion failed")
-                                .to_string(),
-                            expected: val["expected"].as_str().map(ToString::to_string),
-                            actual: val["actual"].as_str().map(ToString::to_string),
+                    if negate {
+                        let rs = val["rs"].as_str().unwrap_or("complete");
+                        let url_now = val["url"].as_str().unwrap_or("");
+                        let title_now = val["title"].as_str().unwrap_or("");
+                        let has_body = val["hasBody"].as_bool().unwrap_or(true);
+                        let has_title_el = val["hasTitleEl"].as_bool().unwrap_or(false);
+                        let blank_loading = if url_now.is_empty() || url_now == "about:blank" {
+                            match self.current_url_title_loading().await {
+                                Ok((_, _, wk_loading)) => wk_loading || rs == "loading",
+                                Err(err) if matches!(err, EngineError::Disconnected(_)) => {
+                                    return Err(err);
+                                }
+                                Err(_) => rs == "loading",
+                            }
+                        } else {
+                            false
                         };
-                        if outcome.passed || tokio::time::Instant::now() >= deadline {
-                            return Ok(outcome);
-                        }
-                        last_outcome = Some(outcome);
-                    }
-                    Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
-                    Err(err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            if let Some(outcome) = last_outcome {
-                                return Ok(outcome);
+                        let title_loading = !is_url_assert
+                            && title_now.is_empty()
+                            && rs == "loading"
+                            && !has_title_el
+                            && !has_body;
+                        if blank_loading || title_loading {
+                            if tokio::time::Instant::now() < deadline {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                continue;
                             }
                             return Ok(AssertionOutcome {
                                 passed: false,
                                 strict_violation: false,
-                                message: format!("page assertion failed: {err}"),
-                                expected: None,
-                                actual: last_actual,
+                                message: "page still loading initial document before negated assertion settled"
+                                    .to_string(),
+                                expected: outcome.expected,
+                                actual: outcome.actual,
                             });
                         }
                     }
+
+                    if outcome.passed || tokio::time::Instant::now() >= deadline {
+                        return Ok(outcome);
+                    }
+                    last_outcome = Some(outcome);
                 }
-            } else if tokio::time::Instant::now() >= deadline {
-                return Ok(AssertionOutcome {
-                    passed: false,
-                    strict_violation: false,
-                    message: "page still loading initial document before negated assertion settled"
-                        .to_string(),
-                    expected: None,
-                    actual: last_actual,
-                });
+                Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
+                Err(err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        if let Some(outcome) = last_outcome {
+                            return Ok(outcome);
+                        }
+                        return Ok(AssertionOutcome {
+                            passed: false,
+                            strict_violation: false,
+                            message: format!("page assertion failed: {err}"),
+                            expected: None,
+                            actual: last_actual,
+                        });
+                    }
+                }
             }
 
             if tokio::time::Instant::now() >= deadline {

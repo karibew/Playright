@@ -174,31 +174,53 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
         args.push("--disable-dev-shm-usage".to_string());
-        let env_truthy = |key: &str| -> bool {
-            std::env::var(key).ok().is_some_and(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "" | "0" | "false" | "no"
-                )
-            })
+        let env_bool = |key: &str| -> Option<bool> {
+            let raw = std::env::var(key).ok()?;
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                Some(false)
+            } else {
+                Some(true)
+            }
         };
         let proc_flag_eq = |path: &str, expected: &str| -> bool {
             std::fs::read_to_string(path)
                 .map(|s| s.trim() == expected)
                 .unwrap_or(false)
         };
-        let in_container = std::path::Path::new("/.dockerenv").exists()
-            || std::path::Path::new("/run/.containerenv").exists();
-        let seccomp_enforced = std::fs::read_to_string("/proc/self/status")
-            .map(|s| s.lines().any(|l| l.trim() == "Seccomp:\t2" || l.trim() == "Seccomp: 2"))
-            .unwrap_or(false);
-        let needs_no_sandbox = unsafe { libc::geteuid() == 0 }
-            || env_truthy("PLAYRIGHT_NO_SANDBOX")
-            || env_truthy("CI")
-            || proc_flag_eq("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1")
-            || proc_flag_eq("/proc/sys/kernel/unprivileged_userns_clone", "0")
-            || proc_flag_eq("/proc/sys/user/max_user_namespaces", "0")
-            || (in_container && seccomp_enforced);
+        let needs_no_sandbox = if let Some(explicit) = env_bool("PLAYRIGHT_NO_SANDBOX") {
+            explicit
+        } else {
+            let in_container = std::path::Path::new("/.dockerenv").exists()
+                || std::path::Path::new("/run/.containerenv").exists()
+                || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
+                || std::fs::read_to_string("/proc/self/cgroup")
+                    .map(|cg| {
+                        cg.contains("docker")
+                            || cg.contains("containerd")
+                            || cg.contains("kubepods")
+                            || cg.contains("crio")
+                            || cg.contains("lxc")
+                    })
+                    .unwrap_or(false);
+            let proc_status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let seccomp_enforced = proc_status
+                .lines()
+                .any(|l| matches!(l.trim(), "Seccomp:\t2" | "Seccomp: 2"));
+            let has_cap_sys_admin = proc_status.lines().any(|l| {
+                l.strip_prefix("CapEff:")
+                    .and_then(|rest| u64::from_str_radix(rest.trim(), 16).ok())
+                    .is_some_and(|caps| (caps & (1u64 << 21)) != 0)
+            });
+            unsafe { libc::geteuid() == 0 }
+                || env_bool("CI") == Some(true)
+                || proc_flag_eq("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1")
+                || proc_flag_eq("/proc/sys/kernel/unprivileged_userns_clone", "0")
+                || proc_flag_eq("/proc/sys/user/max_user_namespaces", "0")
+                || ((in_container || !has_cap_sys_admin) && seccomp_enforced)
+        };
         if needs_no_sandbox {
             args.push("--no-sandbox".to_string());
         }

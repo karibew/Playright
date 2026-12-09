@@ -101,15 +101,30 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             Err(e) => {
                 debug!("request decode error ({fmt:?}): {e}");
                 if let Some(hdr) = hdr_opt {
+                    let err_msg = e.to_string();
+                    let code = if err_msg.contains("unknown variant") {
+                        ErrorCode::ProtocolVersionMismatch
+                    } else {
+                        ErrorCode::InvalidRequest
+                    };
+                    let detail = if code == ErrorCode::ProtocolVersionMismatch {
+                        format!(
+                            "incompatible client request schema for daemon v{}: {e}",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                    } else {
+                        format!("invalid request arguments: {e}")
+                    };
                     send_rpc_decode_error(
                         &mut writer,
                         fmt,
                         hdr.request_id,
                         hdr.session_id,
-                        ErrorCode::ProtocolVersionMismatch,
-                        format!("incompatible client request schema for daemon v{}: {e}", env!("CARGO_PKG_VERSION")),
+                        code,
+                        detail,
                     )
                     .await;
+                    continue;
                 }
                 break;
             }
@@ -2415,18 +2430,106 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
-        Command::ContextAddInitScript { script } => {
+        Command::ContextAddInitScript { script, page_only } => {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
-            let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            let (root_sid, ctx, page) = {
+                let mut entry = arc.lock().await;
+                if let Err(e) = state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                {
+                    return (Err(e), None);
+                }
+                let root = entry
+                    .parent_session_id
+                    .clone()
+                    .unwrap_or_else(|| session_id.clone());
                 let live = entry.live.as_ref().unwrap();
-                live.context
-                    .add_init_script(&script)
+                (root, Arc::clone(&live.context), Arc::clone(&live.page))
+            };
+            let res = async {
+                if page_only {
+                    page.add_page_init_script(&script)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                } else {
+                    let target_ctx = if root_sid != session_id {
+                        let root_arc_opt = state.sessions.lock().await.get(&root_sid).cloned();
+                        if let Some(root_arc) = root_arc_opt {
+                            let root_entry = root_arc.lock().await;
+                            root_entry
+                                .live
+                                .as_ref()
+                                .map(|l| Arc::clone(&l.context))
+                                .unwrap_or_else(|| Arc::clone(&ctx))
+                        } else {
+                            Arc::clone(&ctx)
+                        }
+                    } else {
+                        Arc::clone(&ctx)
+                    };
+                    target_ctx
+                        .add_init_script(&script)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                Ok(ResponsePayload::Ack {
+                    message: "init script added".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextSeedStorageOrigins { origins } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let (root_sid, ctx) = {
+                let mut entry = arc.lock().await;
+                if let Err(e) = state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                {
+                    return (Err(e), None);
+                }
+                let root = entry
+                    .parent_session_id
+                    .clone()
+                    .unwrap_or_else(|| session_id.clone());
+                let live = entry.live.as_ref().unwrap();
+                (root, Arc::clone(&live.context))
+            };
+            let res = async {
+                let target_ctx = if root_sid != session_id {
+                    let root_arc_opt = state.sessions.lock().await.get(&root_sid).cloned();
+                    if let Some(root_arc) = root_arc_opt {
+                        let root_entry = root_arc.lock().await;
+                        root_entry
+                            .live
+                            .as_ref()
+                            .map(|l| Arc::clone(&l.context))
+                            .unwrap_or_else(|| Arc::clone(&ctx))
+                    } else {
+                        Arc::clone(&ctx)
+                    }
+                } else {
+                    Arc::clone(&ctx)
+                };
+                let pairs: Vec<(String, Vec<(String, String)>)> = origins
+                    .into_iter()
+                    .map(|o| {
+                        let kv = o
+                            .local_storage
+                            .into_iter()
+                            .map(|e| (e.name, e.value))
+                            .collect();
+                        (o.origin, kv)
+                    })
+                    .collect();
+                target_ctx
+                    .seed_storage_origins(pairs)
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 Ok(ResponsePayload::Ack {
-                    message: "init script added".to_string(),
+                    message: "storage origins seeded".to_string(),
                 })
             }
             .await;

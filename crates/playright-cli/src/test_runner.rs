@@ -21,6 +21,7 @@ pub struct TestCmdOpts {
     pub reporter: Option<String>,
     pub update_snapshots: bool,
     pub retries: Option<usize>,
+    pub forbid_only: bool,
     pub engine_override: Option<EngineKind>,
 }
 
@@ -82,6 +83,7 @@ struct WorkerJobPayload {
     engine_override: Option<EngineKind>,
     update_snapshots: bool,
     retries: usize,
+    forbid_only: bool,
     results_dir: String,
 }
 
@@ -202,7 +204,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
     }
 
-    let (spec_files, line_filters) = discover_specs(&cwd, &opts.targets, cfg_meta.test_dir.as_deref())?;
+    let config_dir = config_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .unwrap_or(&cwd);
+    let (spec_files, line_filters) = discover_specs(&cwd, config_dir, &opts.targets, cfg_meta.test_dir.as_deref())?;
     if spec_files.is_empty() {
         eprintln!("No test files found matching *.spec.ts / *.test.ts");
         for mut s in managed_servers.into_iter().rev() {
@@ -212,6 +218,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
 
     let reporters = choose_reporters(opts.reporter.as_deref(), cfg_meta.reporter.as_ref());
+    let machine_stdout = reporters.iter().any(|r| r == "json" || r == "junit");
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
     let results_dir = cwd.join("test-results");
 
@@ -270,6 +277,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 engine_override: opts.engine_override,
                 update_snapshots: opts.update_snapshots,
                 retries,
+                forbid_only: opts.forbid_only,
                 results_dir: results_dir.to_string_lossy().to_string(),
             };
             let rt_bin = runtime_bin.clone();
@@ -278,7 +286,16 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             let p_dir = pkg_dir.clone();
 
             join_handles.push(tokio::spawn(async move {
-                run_single_worker(&rt_bin, is_bun, &ws_path, &nm_root, &p_dir, &job).await
+                run_single_worker(
+                    &rt_bin,
+                    is_bun,
+                    &ws_path,
+                    &nm_root,
+                    &p_dir,
+                    &job,
+                    machine_stdout,
+                )
+                .await
             }));
         }
 
@@ -313,6 +330,64 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     Ok(if any_failed { 1 } else { 0 })
 }
 
+fn build_node_path_env(node_modules_root: &Path) -> std::ffi::OsString {
+    let mut entries = vec![node_modules_root.to_path_buf()];
+    if let Some(existing) = std::env::var_os("NODE_PATH") {
+        entries.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(entries).unwrap_or_else(|_| node_modules_root.as_os_str().to_os_string())
+}
+
+fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
+    let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let hook_code = format!(
+        r#"import {{ registerHooks }} from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import {{ fileURLToPath, pathToFileURL }} from 'node:url';
+const TARGET_URL = pathToFileURL({index_json}).href;
+const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
+registerHooks({{
+  resolve(specifier, ctx, next) {{
+    if (PR_SPECS.has(specifier)) {{
+      return {{ url: TARGET_URL, shortCircuit: true }};
+    }}
+    try {{
+      return next(specifier, ctx);
+    }} catch (err) {{
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {{
+        const parentDir = path.dirname(fileURLToPath(ctx.parentURL));
+        const raw = path.resolve(parentDir, specifier);
+        const candidates = [
+          raw + '.ts',
+          raw + '.tsx',
+          raw + '.mts',
+          raw + '.cts',
+          path.join(raw, 'index.ts'),
+          path.join(raw, 'index.tsx'),
+          path.join(raw, 'index.mts'),
+        ];
+        if (raw.endsWith('.js')) candidates.push(raw.slice(0, -3) + '.ts');
+        if (raw.endsWith('.mjs')) candidates.push(raw.slice(0, -4) + '.mts');
+        if (raw.endsWith('.jsx')) candidates.push(raw.slice(0, -4) + '.tsx');
+        for (const c of candidates) {{
+          if (fs.existsSync(c)) {{
+            return {{ url: pathToFileURL(c).href, shortCircuit: true }};
+          }}
+        }}
+      }}
+      throw err;
+    }}
+  }}
+}});"#
+    );
+    format!(
+        "--import=data:text/javascript;base64,{}",
+        encode_base64(hook_code.as_bytes())
+    )
+}
+
 async fn run_single_worker(
     runtime_bin: &str,
     is_bun: bool,
@@ -320,30 +395,17 @@ async fn run_single_worker(
     node_modules_root: &Path,
     pkg_dir: &Path,
     job: &WorkerJobPayload,
+    machine_stdout: bool,
 ) -> anyhow::Result<(Vec<TestResultEvent>, Option<String>)> {
     let mut cmd = TokioCommand::new(runtime_bin);
-    let node_path_val = match std::env::var("NODE_PATH") {
-        Ok(existing) if !existing.is_empty() => {
-            format!("{}:{existing}", node_modules_root.display())
-        }
-        _ => node_modules_root.display().to_string(),
-    };
-    cmd.env("NODE_PATH", node_path_val);
+    cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
 
     if is_bun {
         cmd.arg("--no-install");
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        let hook_code = format!(
-            "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; const TARGET_URL = pathToFileURL({:?}).href; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@crewkit/playright' || specifier === '@crewkit/playright/test' || specifier === '@playright/test') return {{ url: TARGET_URL, shortCircuit: true }}; return next(specifier, ctx); }} }});",
-            pkg_index.to_string_lossy()
-        );
-        let data_url = format!(
-            "data:text/javascript;base64,{}",
-            encode_base64(hook_code.as_bytes())
-        );
-        cmd.arg(format!("--import={data_url}"));
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
     }
 
     cmd.arg(worker_script);
@@ -366,10 +428,19 @@ async fn run_single_worker(
     let mut events = Vec::new();
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(json_str) = line.strip_prefix("__PR_EVENT__:") {
+        if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
+            if !prefix.is_empty() {
+                if machine_stdout {
+                    eprintln!("{prefix}");
+                } else {
+                    println!("{prefix}");
+                }
+            }
             if let Ok(ev) = serde_json::from_str::<TestResultEvent>(json_str) {
                 events.push(ev);
             }
+        } else if machine_stdout {
+            eprintln!("{line}");
         } else {
             println!("{line}");
         }
@@ -430,12 +501,12 @@ pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyh
         }
     }
 
-    for anc in cwd.ancestors() {
-        for sub in [
-            Path::new("@crewkit").join("playright"),
-            Path::new("@playright").join("test"),
-        ] {
-            let cand = anc.join("node_modules").join(sub);
+    for sub in [
+        Path::new("@crewkit").join("playright"),
+        Path::new("@playright").join("test"),
+    ] {
+        for anc in cwd.ancestors() {
+            let cand = anc.join("node_modules").join(&sub);
             if cand.join("package.json").exists() {
                 return Ok(cand.canonicalize().unwrap_or(cand));
             }
@@ -481,6 +552,12 @@ fn ensure_symlink_alias(link_path: &Path, pkg_dir: &Path) -> anyhow::Result<bool
         // Real installed package already present; keep untouched
         return Ok(false);
     }
+    if let (Ok(cur_canon), Ok(target_canon)) = (link_path.canonicalize(), pkg_dir.canonicalize()) {
+        if cur_canon == target_canon {
+            // Preserve valid relative symlinks (e.g. pnpm virtual store links).
+            return Ok(false);
+        }
+    }
     if let Some(parent) = link_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -524,27 +601,63 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
     Ok(nm_root)
 }
 
+fn node_meets_min_version(node_bin: &str) -> Result<(), String> {
+    let out = std::process::Command::new(node_bin)
+        .args(["-p", "process.versions.node"])
+        .output()
+        .map_err(|e| format!("failed checking Node.js version: {e}"))?;
+    if !out.status.success() {
+        return Err("failed querying Node.js version".to_string());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut parts = raw.split('.');
+    let maj = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let min = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    if (maj, min, pat) >= (22, 18, 0) {
+        Ok(())
+    } else {
+        Err(format!(
+            "found Node v{raw}, which lacks unflagged TypeScript + registerHooks support (requires Node.js >= 22.18.0 or Bun)"
+        ))
+    }
+}
+
 fn detect_js_runtime() -> anyhow::Result<(String, bool)> {
     let candidates: Vec<String> = match std::env::var("PLAYRIGHT_JS_RUNTIME") {
         Ok(pref) if !pref.trim().is_empty() => vec![pref.trim().to_string()],
         _ => vec!["bun".to_string(), "node".to_string()],
     };
+    let mut rejection_notes = Vec::new();
     for bin in candidates {
-        if Path::new(&bin).is_absolute() && Path::new(&bin).exists() {
-            let is_bun = bin.ends_with("/bun") || bin == "bun";
-            return Ok((bin, is_bun));
-        }
-        if let Ok(out) = std::process::Command::new("which").arg(&bin).output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    let is_bun = bin == "bun" || s.ends_with("/bun");
-                    return Ok((s, is_bun));
+        let resolved_opt = if Path::new(&bin).is_absolute() && Path::new(&bin).exists() {
+            Some(bin.clone())
+        } else {
+            let path_var = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path_var).find_map(|dir| {
+                let p = dir.join(&bin);
+                p.is_file().then(|| p.to_string_lossy().to_string())
+            })
+        };
+        if let Some(resolved) = resolved_opt {
+            let file_name = Path::new(&resolved)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let is_bun = file_name == "bun" || file_name.starts_with("bun.");
+            if !is_bun {
+                if let Err(reason) = node_meets_min_version(&resolved) {
+                    rejection_notes.push(reason);
+                    continue;
                 }
             }
+            return Ok((resolved, is_bun));
         }
     }
-    anyhow::bail!("neither `bun` nor `node` found on PATH for running @playright/test specs")
+    if !rejection_notes.is_empty() {
+        anyhow::bail!("{}", rejection_notes.join("; "));
+    }
+    anyhow::bail!("neither `bun` nor Node.js >= 22.18.0 found on PATH for running @crewkit/playright specs")
 }
 
 fn find_config_path(cwd: &Path, explicit: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
@@ -556,15 +669,19 @@ fn find_config_path(cwd: &Path, explicit: Option<&str>) -> anyhow::Result<Option
         }
         return Ok(Some(abs));
     }
-    for name in [
-        "playright.config.ts",
-        "playright.config.mts",
-        "playright.config.js",
-        "playright.config.mjs",
-    ] {
-        let cand = cwd.join(name);
-        if cand.exists() {
-            return Ok(Some(cand));
+    for anc in cwd.ancestors() {
+        for name in [
+            "playright.config.ts",
+            "playright.config.mts",
+            "playright.config.cts",
+            "playright.config.js",
+            "playright.config.mjs",
+            "playright.config.cjs",
+        ] {
+            let cand = anc.join(name);
+            if cand.exists() {
+                return Ok(Some(cand));
+            }
         }
     }
     Ok(None)
@@ -578,19 +695,12 @@ async fn load_config_metadata(
     pkg_dir: &Path,
 ) -> anyhow::Result<LoadedConfigMeta> {
     let mut cmd = TokioCommand::new(runtime_bin);
-    cmd.env("NODE_PATH", node_modules_root);
+    cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
     if is_bun {
         cmd.arg("--no-install");
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        let hook_code = format!(
-            "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; const TARGET_URL = pathToFileURL({:?}).href; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@crewkit/playright' || specifier === '@crewkit/playright/test' || specifier === '@playright/test') return {{ url: TARGET_URL, shortCircuit: true }}; return next(specifier, ctx); }} }});",
-            pkg_index.to_string_lossy()
-        );
-        cmd.arg(format!(
-            "--import=data:text/javascript;base64,{}",
-            encode_base64(hook_code.as_bytes())
-        ));
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
     }
     let script = format!(
         "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); console.log('__PR_CONFIG__:' + JSON.stringify(m.default ?? m));",
@@ -622,8 +732,24 @@ async fn load_config_metadata(
     Ok(meta)
 }
 
+fn split_spec_target_line(raw: &str) -> (&str, Option<u32>) {
+    if let Some((left, right)) = raw.rsplit_once(':') {
+        if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) {
+            // Support both `file.spec.ts:line` and `file.spec.ts:line:col`
+            if let Some((left2, mid)) = left.rsplit_once(':') {
+                if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()) {
+                    return (left2, mid.parse::<u32>().ok());
+                }
+            }
+            return (left, right.parse::<u32>().ok());
+        }
+    }
+    (raw, None)
+}
+
 fn discover_specs(
     cwd: &Path,
+    config_dir: &Path,
     targets: &[String],
     config_test_dir: Option<&str>,
 ) -> anyhow::Result<(Vec<PathBuf>, HashMap<String, u32>)> {
@@ -633,23 +759,27 @@ fn discover_specs(
 
     if targets.is_empty() {
         let base_dir = if let Some(td) = config_test_dir {
-            cwd.join(td)
+            let td_path = Path::new(td);
+            if td_path.is_absolute() {
+                td_path.to_path_buf()
+            } else {
+                config_dir.join(td_path)
+            }
+        } else if config_dir.join("tests").exists() {
+            config_dir.join("tests")
+        } else if config_dir.join("e2e").exists() {
+            config_dir.join("e2e")
         } else if cwd.join("tests").exists() {
             cwd.join("tests")
         } else if cwd.join("e2e").exists() {
             cwd.join("e2e")
         } else {
-            cwd.to_path_buf()
+            config_dir.to_path_buf()
         };
         walk_specs(&base_dir, &mut files, &mut seen);
     } else {
         for raw in targets {
-            let (path_str, line_opt) = match raw.rsplit_once(':') {
-                Some((left, right)) if right.chars().all(|c| c.is_ascii_digit()) && !right.is_empty() => {
-                    (left, right.parse::<u32>().ok())
-                }
-                _ => (raw.as_str(), None),
-            };
+            let (path_str, line_opt) = split_spec_target_line(raw);
             let p = PathBuf::from(path_str);
             let abs = if p.is_absolute() { p } else { cwd.join(p) };
             if abs.is_dir() {
@@ -662,6 +792,8 @@ fn discover_specs(
                 if seen.insert(canon.clone()) {
                     files.push(canon);
                 }
+            } else {
+                anyhow::bail!("test target not found: {}", abs.display());
             }
         }
     }
@@ -699,10 +831,18 @@ fn is_spec_file(name: &str) -> bool {
         || name.ends_with(".test.ts")
         || name.ends_with(".spec.mts")
         || name.ends_with(".test.mts")
+        || name.ends_with(".spec.cts")
+        || name.ends_with(".test.cts")
+        || name.ends_with(".spec.tsx")
+        || name.ends_with(".test.tsx")
         || name.ends_with(".spec.js")
         || name.ends_with(".test.js")
         || name.ends_with(".spec.mjs")
         || name.ends_with(".test.mjs")
+        || name.ends_with(".spec.cjs")
+        || name.ends_with(".test.cjs")
+        || name.ends_with(".spec.jsx")
+        || name.ends_with(".test.jsx")
 }
 
 fn normalize_reporter_name(raw: &str) -> String {

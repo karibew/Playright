@@ -33,6 +33,24 @@ pub async fn send_command_no_retry(
     resp.ok_or_else(|| anyhow::anyhow!("playrightd closed connection without response"))
 }
 
+fn is_idempotent_for_replay(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Ping
+            | Command::Status
+            | Command::Snap(_)
+            | Command::AuthList
+            | Command::ListSessions
+            | Command::GetConsole { clear: false, .. }
+            | Command::GetNetwork { clear: false, .. }
+            | Command::ContextGetCookies { .. }
+            | Command::ContextStorageState
+            | Command::LocatorQuery { .. }
+            | Command::AssertPage { .. }
+            | Command::AssertLocator { .. }
+    )
+}
+
 pub async fn send_command(
     paths: &RuntimePaths,
     session_id: &str,
@@ -49,12 +67,30 @@ pub async fn send_command(
                         .as_ref()
                         .is_some_and(|e| e.code == ErrorCode::ProtocolVersionMismatch)
             }
-            Err(err) => err
-                .to_string()
-                .contains("playrightd closed connection without response"),
+            Err(err) => {
+                err.to_string()
+                    .contains("playrightd closed connection without response")
+                    && is_idempotent_for_replay(&command)
+            }
         };
         if should_restart {
-            let _ = crate::stop_daemon_cleanly(paths).await;
+            let already_upgraded = tokio::time::timeout(
+                Duration::from_secs(1),
+                send_command_no_retry(paths, "default", Command::Status, false),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|r| match r.data {
+                Some(playright_protocol::ResponsePayload::Status(st)) => {
+                    Some(st.daemon_version == env!("CARGO_PKG_VERSION"))
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+            if !already_upgraded {
+                let _ = crate::stop_daemon_cleanly(paths).await;
+            }
             return send_command_no_retry(paths, session_id, command, true).await;
         }
     }

@@ -256,6 +256,10 @@ pub trait EngineContext: Send + Sync {
     async fn set_cookies(&self, cookies: Vec<CookieRecord>) -> Result<(), EngineError>;
     async fn get_cookies(&self) -> Result<Vec<CookieRecord>, EngineError>;
     async fn add_init_script(&self, script: &str) -> Result<(), EngineError>;
+    async fn seed_storage_origins(
+        &self,
+        origins: Vec<(String, Vec<(String, String)>)>,
+    ) -> Result<(), EngineError>;
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
     async fn clear_cookies(&self) -> Result<(), EngineError>;
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError>;
@@ -286,6 +290,7 @@ pub trait EnginePage: Send + Sync {
     async fn set_allow_popups(&self, _enabled: bool) -> Result<(), EngineError> {
         Ok(())
     }
+    async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError>;
 
     async fn extract_interactive(
         &self,

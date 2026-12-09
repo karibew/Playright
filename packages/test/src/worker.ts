@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { setActiveExpectContext } from './expect.ts';
 import { DaemonSocketClient, PlayRightRpcError } from './ipc.ts';
 import { APIRequestContextImpl, BrowserContextImpl, PageImpl } from './page.ts';
-import { resetRegistry, type RegisteredTest, type TestScopeHooks } from './runner.ts';
+import { resetRegistry, type RegisteredTest, type SuiteRegistry, type TestScopeHooks } from './runner.ts';
 import type { PlayRightConfig, PlayRightUseOptions, TestInfo } from './types.ts';
 
 interface WorkerJob {
@@ -19,6 +19,7 @@ interface WorkerJob {
   engineOverride?: 'chromium' | 'webkit' | null;
   updateSnapshots: boolean;
   retries: number;
+  forbidOnly?: boolean;
   resultsDir: string;
 }
 
@@ -177,19 +178,23 @@ async function main(): Promise<void> {
   const hookFailures: unknown[] = [];
 
   try {
+    const loadedSuites: Array<{ absFile: string; rawFile: string; reg: SuiteRegistry }> = [];
     for (const file of job.specFiles) {
       const absFile = path.resolve(file);
       const reg = resetRegistry(absFile);
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
+        throw new Error(
+          `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
+        );
+      }
+      loadedSuites.push({ absFile, rawFile: file, reg });
+    }
 
+    for (const { absFile, rawFile: file, reg } of loadedSuites) {
       const fileLineFilter =
         job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
-      if (config.forbidOnly && hasOnly) {
-        throw new Error(
-          `forbidOnly is enabled in configuration, but test.only was found in ${absFile}`
-        );
-      }
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only) return false;
         if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
@@ -330,77 +335,6 @@ async function main(): Promise<void> {
                 ),
             };
 
-            const leaseResp = await client.send('default', 'lease_test_context', {
-              engine,
-              viewport: useOpts.viewport
-                ? {
-                    width: useOpts.viewport.width,
-                    height: useOpts.viewport.height,
-                    device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
-                  }
-                : undefined,
-              color_scheme: useOpts.colorScheme,
-              locale: useOpts.locale,
-              timezone_id: useOpts.timezoneId,
-              extra_headers: useOpts.extraHTTPHeaders ?? {},
-              as_profile: useOpts.as,
-            });
-            const sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
-
-            const page = new PageImpl(client, job.socketPath, sessionId, {
-              baseURL: useOpts.baseURL,
-              actionTimeout: useOpts.actionTimeout,
-              navigationTimeout: useOpts.navigationTimeout,
-              settleMode: useOpts.settleMode,
-            });
-            const context = new BrowserContextImpl(page);
-            if (useOpts.storageState !== undefined) {
-              const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
-              const rawState =
-                typeof useOpts.storageState === 'string'
-                  ? (JSON.parse(
-                      await fs.readFile(path.resolve(configDir, useOpts.storageState), 'utf8')
-                    ) as {
-                      cookies?: Array<{
-                        name: string;
-                        value: string;
-                        domain?: string;
-                        path?: string;
-                        expires?: number;
-                        httpOnly?: boolean;
-                        secure?: boolean;
-                        sameSite?: 'Strict' | 'Lax' | 'None';
-                      }>;
-                      origins?: Array<{
-                        origin: string;
-                        localStorage: Array<{ name: string; value: string }>;
-                      }>;
-                    })
-                  : useOpts.storageState;
-              if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
-                await context.addCookies(rawState.cookies);
-              }
-              if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-                const originsJson = JSON.stringify(rawState.origins);
-                await page.addInitScript(`(() => {
-  try {
-    if (window.sessionStorage && window.sessionStorage.getItem('__pr_storage_state_applied') === '1') return;
-    const origins = ${originsJson};
-    const match = origins.find((o) => o && o.origin === window.location.origin);
-    if (match && Array.isArray(match.localStorage)) {
-      for (const item of match.localStorage) {
-        if (item && typeof item.name === 'string') {
-          window.localStorage.setItem(item.name, String(item.value ?? ''));
-        }
-      }
-      if (window.sessionStorage) {
-        window.sessionStorage.setItem('__pr_storage_state_applied', '1');
-      }
-    }
-  } catch (_) {}
-})();`);
-              }
-            }
             const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
 
             const expectCtx = {
@@ -420,9 +354,79 @@ async function main(): Promise<void> {
             };
             setActiveExpectContext(expectCtx);
 
+            let sessionId: string | null = null;
+            let context: BrowserContextImpl | null = null;
             let failedErr: unknown = null;
             let skippedDynamic = false;
+            let failureSomPath: string | undefined;
+            let telemetryEvents: Array<Record<string, unknown>> = [];
+
             try {
+              const leaseResp = await client.send('default', 'lease_test_context', {
+                engine,
+                viewport: useOpts.viewport
+                  ? {
+                      width: useOpts.viewport.width,
+                      height: useOpts.viewport.height,
+                      device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+                    }
+                  : undefined,
+                color_scheme: useOpts.colorScheme,
+                locale: useOpts.locale,
+                timezone_id: useOpts.timezoneId,
+                extra_headers: useOpts.extraHTTPHeaders ?? {},
+                as_profile: useOpts.as,
+              });
+              sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
+
+              const page = new PageImpl(client, job.socketPath, sessionId, {
+                baseURL: useOpts.baseURL,
+                actionTimeout: useOpts.actionTimeout,
+                navigationTimeout: useOpts.navigationTimeout,
+                settleMode: useOpts.settleMode,
+              });
+              context = new BrowserContextImpl(page);
+
+              if (useOpts.storageState !== undefined) {
+                const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
+                const rawState =
+                  typeof useOpts.storageState === 'string'
+                    ? (JSON.parse(
+                        await fs.readFile(path.resolve(configDir, useOpts.storageState), 'utf8')
+                      ) as {
+                        cookies?: Array<{
+                          name: string;
+                          value: string;
+                          domain?: string;
+                          path?: string;
+                          expires?: number;
+                          httpOnly?: boolean;
+                          secure?: boolean;
+                          sameSite?: 'Strict' | 'Lax' | 'None';
+                        }>;
+                        origins?: Array<{
+                          origin: string;
+                          localStorage: Array<{ name: string; value: string }>;
+                        }>;
+                      })
+                    : useOpts.storageState;
+                if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
+                  await context.addCookies(rawState.cookies);
+                }
+                if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
+                  const origins = rawState.origins.filter(
+                    (o) =>
+                      o &&
+                      typeof o.origin === 'string' &&
+                      Array.isArray(o.localStorage) &&
+                      o.localStorage.length > 0
+                  );
+                  if (origins.length > 0) {
+                    await client.send(sessionId, 'context_seed_storage_origins', { origins });
+                  }
+                }
+              }
+
               const effectiveTimeout = t.timeoutMs ?? config.timeout ?? 30_000;
               await runWithFixtures(t, { page, context, request }, testInfo, effectiveTimeout);
             } catch (err) {
@@ -433,7 +437,13 @@ async function main(): Promise<void> {
               }
             } finally {
               setActiveExpectContext(null);
-              await context.close();
+              if (context) {
+                try {
+                  await context.close();
+                } catch {
+                  // Best-effort cleanup
+                }
+              }
             }
 
             if (!skippedDynamic && expectCtx.softErrors.length > 0) {
@@ -452,17 +462,21 @@ async function main(): Promise<void> {
               }
             }
 
-            let failureSomPath: string | undefined;
-            if (failedErr && useOpts.screenshot !== 'off') {
-              await fs.mkdir(outputDir, { recursive: true });
-              failureSomPath = path.join(outputDir, 'failure-som.webp');
+            if (sessionId) {
+              try {
+                if (failedErr && useOpts.screenshot !== 'off') {
+                  await fs.mkdir(outputDir, { recursive: true });
+                  failureSomPath = path.join(outputDir, 'failure-som.webp');
+                }
+                const relResp = await client.send(sessionId, 'release_test_context', {
+                  capture_failure_snap: failureSomPath,
+                });
+                telemetryEvents =
+                  ((relResp.data?.payload as Array<Record<string, unknown>>) ?? []);
+              } catch {
+                // Best-effort release if daemon closed session
+              }
             }
-
-            const relResp = await client.send(sessionId, 'release_test_context', {
-              capture_failure_snap: failureSomPath,
-            });
-            const telemetryEvents =
-              ((relResp.data?.payload as Array<Record<string, unknown>>) ?? []);
 
             const durationMs = Date.now() - started;
 

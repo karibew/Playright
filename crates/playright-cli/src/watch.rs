@@ -297,7 +297,7 @@ const WATCH_HTML: &str = r##"<!doctype html>
           <pre class="log" id="st-con"></pre>
         </div>
         <div class="box" id="export-box" style="display:none">
-          <h4>Exported @playright/test Spec</h4>
+          <h4>Exported @crewkit/playright Spec</h4>
           <pre class="log" id="st-export"></pre>
         </div>
       </div>

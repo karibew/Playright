@@ -59,6 +59,7 @@ export interface SuiteRegistry {
   currentFile: string;
   nextId: number;
   nextScopeId: number;
+  hasOnly: boolean;
   tests: RegisteredTest[];
   scopeStack: DescribeScope[];
 }
@@ -68,6 +69,7 @@ export function resetRegistry(file: string): SuiteRegistry {
     currentFile: file,
     nextId: 1,
     nextScopeId: 2,
+    hasOnly: false,
     tests: [],
     scopeStack: [
       {
@@ -135,6 +137,16 @@ function isInternalFrame(rawLine: string): boolean {
 function callerLine(): number {
   const stack = new Error().stack ?? '';
   const lines = stack.split('\n');
+  const currentFileNorm = getRegistry().currentFile.replace(/\\/g, '/');
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const norm = line.replace(/\\/g, '/');
+    if (norm.includes(currentFileNorm)) {
+      const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+      if (m) return parseInt(m[1], 10);
+    }
+  }
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || isInternalFrame(line)) {
@@ -218,6 +230,9 @@ function buildTestFn<Fixtures>(
       afterAllHooks: s.afterAllHooks,
     }));
 
+    if (mode.only || scopeOnly) {
+      reg.hasOnly = true;
+    }
     reg.tests.push({
       id: reg.nextId++,
       title: titleOrCond,
@@ -248,6 +263,9 @@ function buildTestFn<Fixtures>(
   ) => {
     const reg = getRegistry();
     const parent = topScope();
+    if (mode.only || dMode.only) {
+      reg.hasOnly = true;
+    }
     reg.scopeStack.push({
       scopeId: reg.nextScopeId++,
       titlePath: [...parent.titlePath, title],

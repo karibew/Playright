@@ -116,8 +116,10 @@ pub fn run_init(
     let has_config = [
         "playright.config.ts",
         "playright.config.mts",
+        "playright.config.cts",
         "playright.config.js",
         "playright.config.mjs",
+        "playright.config.cjs",
     ]
     .iter()
     .any(|name| target_dir.join(name).exists());
@@ -215,7 +217,9 @@ pub fn run_codemod(
 
     let mut updated_specs = Vec::new();
     let mut warnings = Vec::new();
-    if transform.runs_imports() {
+    let mut has_bare_playwright_imports = false;
+    let mut has_playwright_signals = false;
+    {
         let mut candidate_files = Vec::new();
         collect_source_files(&target_dir, &mut candidate_files);
 
@@ -223,13 +227,30 @@ pub fn run_codemod(
             let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            collect_unsupported_warnings(&path, &content, &mut warnings);
+            if uses_bare_playwright_package(&content) {
+                has_bare_playwright_imports = true;
+                has_playwright_signals = true;
+                if transform.runs_imports() {
+                    warnings.push(CodemodWarning {
+                        file: path.to_string_lossy().to_string(),
+                        line: 1,
+                        pattern: "from 'playwright'".to_string(),
+                        message: "Direct `playwright` package imports found; kept `playwright` dependency (prefer `@crewkit/playright` test fixtures).".to_string(),
+                    });
+                }
+            }
             let rewritten = rewrite_playwright_imports(&content);
             if rewritten != content {
-                if !dry_run {
-                    std::fs::write(&path, rewritten)?;
+                has_playwright_signals = true;
+                if transform.runs_imports() {
+                    collect_unsupported_warnings(&path, &content, &mut warnings);
+                    if !dry_run {
+                        std::fs::write(&path, rewritten)?;
+                    }
+                    updated_specs.push(path.to_string_lossy().to_string());
                 }
-                updated_specs.push(path.to_string_lossy().to_string());
+            } else if transform.runs_imports() && content.contains("@crewkit/playright") {
+                collect_unsupported_warnings(&path, &content, &mut warnings);
             }
         }
     }
@@ -239,8 +260,10 @@ pub fn run_codemod(
         let has_out_cfg = [
             "playright.config.ts",
             "playright.config.mts",
+            "playright.config.cts",
             "playright.config.js",
             "playright.config.mjs",
+            "playright.config.cjs",
         ]
         .iter()
         .any(|name| target_dir.join(name).exists());
@@ -248,17 +271,31 @@ pub fn run_codemod(
             for (legacy, out_name) in [
                 ("playwright.config.ts", "playright.config.ts"),
                 ("playwright.config.mts", "playright.config.mts"),
+                ("playwright.config.cts", "playright.config.ts"),
                 ("playwright.config.mjs", "playright.config.mjs"),
                 ("playwright.config.js", "playright.config.ts"),
                 ("playwright.config.cjs", "playright.config.ts"),
             ] {
                 let legacy_path = target_dir.join(legacy);
                 if legacy_path.exists() {
+                    has_playwright_signals = true;
                     let raw = std::fs::read_to_string(&legacy_path)?;
+                    collect_unsupported_warnings(&legacy_path, &raw, &mut warnings);
+                    if raw.contains("Desktop Firefox") {
+                        warnings.push(CodemodWarning {
+                            file: legacy_path.to_string_lossy().to_string(),
+                            line: 1,
+                            pattern: "Desktop Firefox".to_string(),
+                            message: "Firefox is not supported; mapped Desktop Firefox preset to engine: 'chromium'.".to_string(),
+                        });
+                    }
                     let translated = translate_playwright_config(&raw);
                     let out_cfg = target_dir.join(out_name);
                     if !dry_run {
                         std::fs::write(&out_cfg, translated)?;
+                        if !keep_playwright {
+                            let _ = std::fs::remove_file(&legacy_path);
+                        }
                     }
                     created_config = Some(out_cfg.to_string_lossy().to_string());
                     break;
@@ -268,7 +305,13 @@ pub fn run_codemod(
     }
 
     let updated_package_json = if transform.runs_package_json() {
-        rewrite_package_json(&target_dir, keep_playwright, dry_run)?
+        rewrite_package_json(
+            &target_dir,
+            keep_playwright,
+            has_playwright_signals || !updated_specs.is_empty() || created_config.is_some(),
+            has_bare_playwright_imports,
+            dry_run,
+        )?
     } else {
         None
     };
@@ -280,10 +323,21 @@ pub fn run_codemod(
         updated_gitignore = update_gitignore(&target_dir, dry_run)?;
     }
 
-    let linked_sdk = if dry_run {
+    let linked_sdk = if dry_run || transform == CodemodTransform::Ci {
         None
     } else {
-        link_local_sdk(&target_dir, paths)?
+        match link_local_sdk(&target_dir, paths) {
+            Ok(linked) => linked,
+            Err(err) => {
+                warnings.push(CodemodWarning {
+                    file: target_dir.join("node_modules").to_string_lossy().to_string(),
+                    line: 1,
+                    pattern: "link_local_sdk".to_string(),
+                    message: format!("Could not link local @crewkit/playright SDK: {err}"),
+                });
+                None
+            }
+        }
     };
 
     let report = CodemodReport {
@@ -382,48 +436,179 @@ fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<C
     }
 }
 
+fn is_cmd_boundary_before(s: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = s[..idx].chars().next_back().unwrap_or(' ');
+    prev.is_whitespace() || matches!(prev, '"' | '\'' | '&' | '|' | ';' | '=' | '(' | ':')
+}
+
+fn token_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '&' | '|' | ';' | ')') {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn rewrite_playwright_command_line(raw: &str, ci_mode: bool) -> String {
+    let mut out = raw.to_string();
+
+    // First rewrite any explicit `--config=playwright.config.*` / `-c playwright.config.*`
+    out = out
+        .replace("--config=playwright.config.", "--config=playright.config.")
+        .replace("--config playwright.config.", "--config playright.config.")
+        .replace("-c playwright.config.", "-c playright.config.");
+
+    const PREFIXES: &[&str] = &["npx ", "bunx ", "pnpm exec ", "pnpm ", "yarn ", ""];
+    let mut result = String::with_capacity(out.len() + 32);
+    let mut i = 0usize;
+
+    while i < out.len() {
+        let rest = &out[i..];
+        let mut matched = false;
+        if is_cmd_boundary_before(&out, i) {
+            for &prefix in PREFIXES {
+                if !rest.starts_with(prefix) {
+                    continue;
+                }
+                let after_prefix = &rest[prefix.len()..];
+                if let Some(after_pw) = after_prefix.strip_prefix("playwright ") {
+                    let after_pw_trimmed = after_pw.trim_start_matches(' ');
+                    let ws_after_pw = after_pw.len() - after_pw_trimmed.len();
+                    let sub_end = token_end(after_pw_trimmed, 0);
+                    let subcmd = &after_pw_trimmed[..sub_end];
+                    if subcmd == "install-deps" {
+                        let consumed = prefix.len() + "playwright ".len() + ws_after_pw + sub_end;
+                        result.push_str("echo \"playright: no OS deps required\"");
+                        i += consumed;
+                        matched = true;
+                        break;
+                    } else if subcmd == "install" {
+                        let mut scan = sub_end;
+                        let mut browser = "chromium";
+                        while scan < after_pw_trimmed.len() {
+                            let ws_start = scan;
+                            while scan < after_pw_trimmed.len()
+                                && after_pw_trimmed.as_bytes()[scan] == b' '
+                            {
+                                scan += 1;
+                            }
+                            if scan == ws_start || scan >= after_pw_trimmed.len() {
+                                scan = ws_start;
+                                break;
+                            }
+                            let tok_e = token_end(after_pw_trimmed, scan);
+                            let tok = &after_pw_trimmed[scan..tok_e];
+                            if matches!(
+                                tok,
+                                "--with-deps"
+                                    | "--only-shell"
+                                    | "--force"
+                                    | "--dry-run"
+                                    | "chromium"
+                                    | "chromium-headless-shell"
+                                    | "chrome"
+                                    | "webkit"
+                                    | "firefox"
+                                    | "msedge"
+                            ) {
+                                if tok == "webkit" {
+                                    browser = "webkit";
+                                } else if tok == "chrome-headless-shell" || tok == "chromium-headless-shell" {
+                                    browser = "chrome-headless-shell";
+                                } else if tok == "chromium" || tok == "chrome" {
+                                    browser = "chromium";
+                                }
+                                scan = tok_e;
+                            } else {
+                                scan = ws_start;
+                                break;
+                            }
+                        }
+                        let consumed = prefix.len() + "playwright ".len() + ws_after_pw + scan;
+                        if ci_mode {
+                            if prefix.starts_with("bunx") {
+                                result.push_str("bunx @crewkit/playright install ");
+                            } else {
+                                result.push_str("npx @crewkit/playright install ");
+                            }
+                        } else {
+                            result.push_str("playright install ");
+                        }
+                        result.push_str(browser);
+                        i += consumed;
+                        matched = true;
+                        break;
+                    } else if subcmd == "test" {
+                        let consumed = prefix.len() + "playwright ".len() + ws_after_pw + sub_end;
+                        if ci_mode {
+                            if prefix.starts_with("bunx") {
+                                result.push_str("bunx @crewkit/playright test");
+                            } else {
+                                result.push_str("npx @crewkit/playright test");
+                            }
+                        } else {
+                            result.push_str("playright test");
+                        }
+                        i += consumed;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = out[i..].chars().next().unwrap();
+            result.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    result
+}
+
 fn rewrite_package_script(script: &str) -> String {
-    let mut s = script.to_string();
-    for pat in [
-        "npx playwright install --with-deps",
-        "npx playwright install",
-        "bunx playwright install --with-deps",
-        "bunx playwright install",
-        "pnpm exec playwright install --with-deps",
-        "pnpm exec playwright install",
-        "pnpm playwright install --with-deps",
-        "pnpm playwright install",
-        "playwright install --with-deps",
-        "playwright install",
-    ] {
-        if s.contains(pat) {
-            s = s.replace(pat, "playright install chromium");
+    rewrite_playwright_command_line(script, false)
+}
+
+fn detect_json_indent(raw: &str) -> &'static [u8] {
+    for line in raw.lines().skip(1) {
+        if line.starts_with('\t') {
+            return b"\t";
+        }
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if spaces >= 4 {
+            return b"    ";
+        }
+        if spaces == 2 {
+            return b"  ";
         }
     }
-    for pat in [
-        "npx playwright test",
-        "bunx playwright test",
-        "pnpm exec playwright test",
-        "pnpm playwright test",
-        "yarn playwright test",
-    ] {
-        if s.contains(pat) {
-            s = s.replace(pat, "playright test");
-        }
-    }
-    if s == "playwright test" {
-        s = "playright test".to_string();
-    } else if let Some(rest) = s.strip_prefix("playwright test ") {
-        s = format!("playright test {rest}");
-    } else if s.contains("&& playwright test") {
-        s = s.replace("&& playwright test", "&& playright test");
-    }
-    s
+    b"  "
+}
+
+fn format_json_preserving_indent(val: &Value, raw: &str) -> anyhow::Result<String> {
+    let indent = detect_json_indent(raw);
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(indent);
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    serde::Serialize::serialize(val, &mut ser)?;
+    let mut s = String::from_utf8(buf)?;
+    s.push('\n');
+    Ok(s)
 }
 
 fn rewrite_package_json(
     target_dir: &Path,
     keep_playwright: bool,
+    has_playwright_signals: bool,
+    has_bare_playwright_imports: bool,
     dry_run: bool,
 ) -> anyhow::Result<Option<String>> {
     let pkg_path = target_dir.join("package.json");
@@ -439,14 +624,33 @@ fn rewrite_package_json(
     };
 
     let mut changed = false;
-    let has_in_deps = obj
+    let crew_in_deps = obj
         .get("dependencies")
         .and_then(|v| v.as_object())
         .is_some_and(|m| m.contains_key("@crewkit/playright"));
-    let has_in_dev = obj
+    let crew_in_dev = obj
         .get("devDependencies")
         .and_then(|v| v.as_object())
         .is_some_and(|m| m.contains_key("@crewkit/playright"));
+
+    let pw_test_in_deps = obj
+        .get("dependencies")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.contains_key("@playwright/test"));
+    let pw_test_in_dev = obj
+        .get("devDependencies")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.contains_key("@playwright/test"));
+    let has_pw_pkg = pw_test_in_deps
+        || pw_test_in_dev
+        || obj
+            .get("dependencies")
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key("playwright"))
+        || obj
+            .get("devDependencies")
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key("playwright"));
 
     let desired_ver = format!("^{}", env!("CARGO_PKG_VERSION"));
 
@@ -456,23 +660,14 @@ fn rewrite_package_json(
                 if deps.remove("@playwright/test").is_some() {
                     changed = true;
                 }
-                if deps.remove("playwright").is_some() {
+                if !has_bare_playwright_imports && deps.remove("playwright").is_some() {
                     changed = true;
                 }
             }
         }
     }
 
-    if !has_in_deps && !has_in_dev {
-        let dev_deps = obj
-            .entry("devDependencies".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(dev_obj) = dev_deps.as_object_mut() {
-            dev_obj.insert("@crewkit/playright".to_string(), Value::String(desired_ver));
-            changed = true;
-        }
-    }
-
+    let mut script_changed = false;
     if let Some(scripts) = obj.get_mut("scripts").and_then(|v| v.as_object_mut()) {
         for (_, script_val) in scripts.iter_mut() {
             if let Some(orig) = script_val.as_str() {
@@ -480,8 +675,27 @@ fn rewrite_package_json(
                 if next != orig {
                     *script_val = Value::String(next);
                     changed = true;
+                    script_changed = true;
                 }
             }
+        }
+    }
+
+    if !crew_in_deps
+        && !crew_in_dev
+        && (has_playwright_signals || has_pw_pkg || script_changed)
+    {
+        let target_key = if pw_test_in_deps && !pw_test_in_dev {
+            "dependencies"
+        } else {
+            "devDependencies"
+        };
+        let deps = obj
+            .entry(target_key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(deps_obj) = deps.as_object_mut() {
+            deps_obj.insert("@crewkit/playright".to_string(), Value::String(desired_ver));
+            changed = true;
         }
     }
 
@@ -489,7 +703,7 @@ fn rewrite_package_json(
         return Ok(None);
     }
     if !dry_run {
-        let formatted = format!("{}\n", serde_json::to_string_pretty(&val)?);
+        let formatted = format_json_preserving_indent(&val, &raw)?;
         std::fs::write(&pkg_path, formatted)?;
     }
     Ok(Some(pkg_path.to_string_lossy().to_string()))
@@ -498,45 +712,7 @@ fn rewrite_package_json(
 fn rewrite_workflow_content(raw: &str) -> String {
     let mut lines = Vec::new();
     for line in raw.lines() {
-        let mut out = line.to_string();
-        for install_pat in [
-            "npx playwright install --with-deps",
-            "npx playwright install",
-            "bunx playwright install --with-deps",
-            "bunx playwright install",
-            "pnpm exec playwright install --with-deps",
-            "pnpm exec playwright install",
-            "pnpm playwright install --with-deps",
-            "pnpm playwright install",
-        ] {
-            if let Some(idx) = out.find(install_pat) {
-                let prefix = &out[..idx];
-                let replacement = if install_pat.starts_with("bunx") {
-                    "bunx @crewkit/playright install chromium"
-                } else {
-                    "npx @crewkit/playright install chromium"
-                };
-                out = format!("{prefix}{replacement}");
-                break;
-            }
-        }
-        for test_pat in [
-            "npx playwright test",
-            "bunx playwright test",
-            "pnpm exec playwright test",
-            "pnpm playwright test",
-            "yarn playwright test",
-        ] {
-            if out.contains(test_pat) {
-                let replacement = if test_pat.starts_with("bunx") {
-                    "bunx @crewkit/playright test"
-                } else {
-                    "npx @crewkit/playright test"
-                };
-                out = out.replace(test_pat, replacement);
-            }
-        }
-        lines.push(out);
+        lines.push(rewrite_playwright_command_line(line, true));
     }
     let mut joined = lines.join("\n");
     if raw.ends_with('\n') {
@@ -581,14 +757,17 @@ fn update_gitignore(target_dir: &Path, dry_run: bool) -> anyhow::Result<Option<S
         return Ok(None);
     }
     let raw = std::fs::read_to_string(&gi_path)?;
-    let existing: Vec<&str> = raw.lines().map(|l| l.trim()).collect();
+    let existing: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim().trim_start_matches('/').to_string())
+        .collect();
     let mut additions = Vec::new();
-    if !existing.iter().any(|l| *l == ".playright/" || *l == ".playright") {
+    if !existing.iter().any(|l| l == ".playright/" || l == ".playright") {
         additions.push(".playright/");
     }
     if !existing
         .iter()
-        .any(|l| *l == "test-results/" || *l == "test-results")
+        .any(|l| l == "test-results/" || l == "test-results")
     {
         additions.push("test-results/");
     }
@@ -699,10 +878,18 @@ fn collect_spec_files(dir: &Path, out: &mut Vec<PathBuf>) {
             || name.ends_with(".test.ts")
             || name.ends_with(".spec.mts")
             || name.ends_with(".test.mts")
+            || name.ends_with(".spec.cts")
+            || name.ends_with(".test.cts")
+            || name.ends_with(".spec.tsx")
+            || name.ends_with(".test.tsx")
             || name.ends_with(".spec.js")
             || name.ends_with(".test.js")
             || name.ends_with(".spec.mjs")
             || name.ends_with(".test.mjs")
+            || name.ends_with(".spec.cjs")
+            || name.ends_with(".test.cjs")
+            || name.ends_with(".spec.jsx")
+            || name.ends_with(".test.jsx")
         {
             out.push(p);
         }
@@ -747,22 +934,134 @@ fn collect_source_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn uses_bare_playwright_package(input: &str) -> bool {
+    [
+        "from 'playwright'",
+        "from \"playwright\"",
+        "import 'playwright'",
+        "import \"playwright\"",
+        "import('playwright')",
+        "import(\"playwright\")",
+        "require('playwright')",
+        "require(\"playwright\")",
+    ]
+    .iter()
+    .any(|pat| input.contains(pat))
+}
+
 fn rewrite_playwright_imports(input: &str) -> String {
-    input
+    let mut s = input
+        .replace("@playwright/test/test", "@crewkit/playright/test")
         .replace("from '@playwright/test'", "from '@crewkit/playright'")
         .replace("from \"@playwright/test\"", "from \"@crewkit/playright\"")
+        .replace("import '@playwright/test'", "import '@crewkit/playright'")
+        .replace("import \"@playwright/test\"", "import \"@crewkit/playright\"")
         .replace("import('@playwright/test')", "import('@crewkit/playright')")
         .replace("import(\"@playwright/test\")", "import(\"@crewkit/playright\")")
         .replace("require('@playwright/test')", "require('@crewkit/playright')")
         .replace("require(\"@playwright/test\")", "require(\"@crewkit/playright\")")
+        .replace(
+            "require.resolve('@playwright/test')",
+            "require.resolve('@crewkit/playright')",
+        )
+        .replace(
+            "require.resolve(\"@playwright/test\")",
+            "require.resolve(\"@crewkit/playright\")",
+        );
+
+    // Collapse spaced/multiline dynamic `import( '@playwright/test' )` / `require( '@playwright/test' )`
+    for (needle_q, repl_q) in [
+        ("'@playwright/test'", "'@crewkit/playright'"),
+        ("\"@playwright/test\"", "\"@crewkit/playright\""),
+    ] {
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        while let Some(rel_idx) = s[cursor..].find(needle_q) {
+            let abs_idx = cursor + rel_idx;
+            let before = &s[..abs_idx];
+            let trimmed_before = before.trim_end();
+            let is_module_call_or_from = trimmed_before.ends_with("from")
+                || trimmed_before.ends_with("import")
+                || trimmed_before.ends_with("import(")
+                || trimmed_before.ends_with("require(")
+                || trimmed_before.ends_with("require.resolve(");
+            if is_module_call_or_from {
+                out.push_str(&s[cursor..abs_idx]);
+                out.push_str(repl_q);
+                cursor = abs_idx + needle_q.len();
+            } else {
+                out.push_str(&s[cursor..abs_idx + needle_q.len()]);
+                cursor = abs_idx + needle_q.len();
+            }
+        }
+        out.push_str(&s[cursor..]);
+        s = out;
+    }
+    s
+}
+
+fn convert_cjs_destructure_aliases(lhs: &str) -> String {
+    let trimmed = lhs.trim();
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let parts: Vec<String> = inner
+            .split(',')
+            .map(|seg| seg.trim())
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| {
+                if let Some((orig, alias)) = seg.split_once(':') {
+                    format!("{} as {}", orig.trim(), alias.trim())
+                } else {
+                    seg.to_string()
+                }
+            })
+            .collect();
+        format!("{{ {} }}", parts.join(", "))
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collapse_multiline_require_decl(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for needle in [
+        "require('@crewkit/playright')",
+        "require(\"@crewkit/playright\")",
+    ] {
+        while let Some(req_idx) = s.find(needle) {
+            // Search backwards on a small slice for `const ` / `let ` / `var ` containing newlines
+            let prefix = &s[..req_idx];
+            let decl_start = ["const ", "let ", "var "]
+                .iter()
+                .filter_map(|kw| prefix.rfind(kw))
+                .max();
+            let Some(ds) = decl_start else {
+                break;
+            };
+            let span = &s[ds..req_idx];
+            if !span.contains('\n') || !span.contains('=') || span.contains(';') {
+                break;
+            }
+            let collapsed_span = span
+                .lines()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut next = String::with_capacity(s.len());
+            next.push_str(&s[..ds]);
+            next.push_str(&collapsed_span);
+            next.push_str(&s[req_idx..]);
+            s = next;
+        }
+    }
+    s
 }
 
 fn translate_playwright_config(raw: &str) -> String {
-    let mut s = rewrite_playwright_imports(raw);
+    let s0 = collapse_multiline_require_decl(&rewrite_playwright_imports(raw));
 
-    // Convert simple CommonJS config imports/exports when migrating playwright.config.js -> playright.config.ts
+    // Convert CommonJS config imports/exports when migrating playwright.config.{js,cjs} -> playright.config.ts
     let mut converted_lines = Vec::new();
-    for line in s.lines() {
+    for line in s0.lines() {
         let t = line.trim();
         if let Some(rest) = t
             .strip_prefix("const ")
@@ -776,10 +1075,17 @@ fn translate_playwright_config(raw: &str) -> String {
                 {
                     let indent_len = line.len() - line.trim_start().len();
                     let indent = &line[..indent_len];
-                    converted_lines.push(format!(
-                        "{indent}import {} from '@crewkit/playright';",
-                        lhs.trim()
-                    ));
+                    let lhs_t = lhs.trim();
+                    if lhs_t.starts_with('{') && lhs_t.ends_with('}') {
+                        converted_lines.push(format!(
+                            "{indent}import {} from '@crewkit/playright';",
+                            convert_cjs_destructure_aliases(lhs_t)
+                        ));
+                    } else {
+                        converted_lines.push(format!(
+                            "{indent}import * as {lhs_t} from '@crewkit/playright';"
+                        ));
+                    }
                     continue;
                 }
             }
@@ -795,7 +1101,7 @@ fn translate_playwright_config(raw: &str) -> String {
         }
         converted_lines.push(line.to_string());
     }
-    s = converted_lines.join("\n");
+    let mut s = converted_lines.join("\n");
     if raw.ends_with('\n') {
         s.push('\n');
     }
@@ -829,6 +1135,21 @@ fn translate_playwright_config(raw: &str) -> String {
                 "import { devices, defineConfig } from \"@crewkit/playright\"",
                 "import { defineConfig } from \"@crewkit/playright\"",
             );
+    }
+
+    let needs_cjs_shim = s.contains("export default")
+        && (s.contains("require(") || s.contains("__dirname") || s.contains("__filename"))
+        && !s.contains("__prCreateRequire");
+    if needs_cjs_shim {
+        let shim = "\
+import { createRequire as __prCreateRequire } from 'node:module';
+import { fileURLToPath as __prFileURLToPath } from 'node:url';
+import __prPath from 'node:path';
+const require = __prCreateRequire(import.meta.url);
+const __filename = __prFileURLToPath(import.meta.url);
+const __dirname = __prPath.dirname(__filename);
+";
+        s = format!("{shim}{s}");
     }
     s
 }

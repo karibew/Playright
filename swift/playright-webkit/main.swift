@@ -148,7 +148,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var viewportWidth: Int
     var viewportHeight: Int
     var deviceScaleFactor: Double
+    var rootContextId: String
     var userInitScripts: [String] = []
+    var pendingStorageOrigins: [String: [[String: String]]] = [:]
     var extraHeaders: [String: String]
     var routePatterns: [String] = []
     var inFlight: [String: String] = [:]
@@ -189,6 +191,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         injectedConfiguration: WKWebViewConfiguration? = nil
     ) {
         self.contextId = contextId
+        self.rootContextId = contextId
         self.pageId = pageId
         self.viewportWidth = max(1, width)
         self.viewportHeight = max(1, height)
@@ -275,10 +278,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             parent.popupQueue.removeAll { $0.0 == contextId }
             parentHost = nil
         }
-        for (_, pending) in pendingRoutes {
-            pending.replyHandler(["resolution": "abort", "error_reason": "page closed"], nil)
-        }
-        pendingRoutes.removeAll()
+        abortPendingRoutes(reason: "page closed")
         clearPendingDialogs()
         controller.removeAllUserScripts()
         controller.removeScriptMessageHandler(forName: "prTelemetry", contentWorld: .page)
@@ -298,6 +298,38 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         window.setContentSize(NSSize(width: self.viewportWidth, height: self.viewportHeight))
         webView.frame = frame
         window.layoutIfNeeded()
+    }
+
+    private func abortPendingRoutes(reason: String) {
+        guard !pendingRoutes.isEmpty else { return }
+        let drained = pendingRoutes
+        pendingRoutes.removeAll()
+        for (_, pending) in drained {
+            pending.replyHandler(["resolution": "abort", "error_reason": reason], nil)
+        }
+    }
+
+    static func isNonBlankUrl(_ raw: String?) -> Bool {
+        guard let u = raw, !u.isEmpty, u != "about:blank" else { return false }
+        return true
+    }
+
+    static func normalizedOrigin(_ raw: String?) -> String? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !s.isEmpty,
+              let comps = URLComponents(string: s),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if let port = comps.port {
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                return "\(scheme)://\(host)"
+            }
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
     }
 
     func addInitScript(_ script: String) {
@@ -652,6 +684,25 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         for s in userInitScripts {
             controller.addUserScript(WKUserScript(source: s, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
+
+        if !pendingStorageOrigins.isEmpty, let seedJson = encodeJsonString(pendingStorageOrigins) {
+            let seedJs = """
+            (() => {
+              try {
+                const map = \(seedJson);
+                const items = map[window.location.origin];
+                if (Array.isArray(items)) {
+                  for (const it of items) {
+                    if (it && typeof it.name === 'string') {
+                      window.localStorage.setItem(it.name, String(it.value ?? ''));
+                    }
+                  }
+                }
+              } catch (_) {}
+            })();
+            """
+            controller.addUserScript(WKUserScript(source: seedJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
     }
 
     // MARK: - Navigation
@@ -737,21 +788,31 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        sawNavigationActivity = true
+        if Self.isNonBlankUrl(webView.url?.absoluteString) {
+            sawNavigationActivity = true
+            if let origin = Self.normalizedOrigin(webView.url?.absoluteString) {
+                server?.consumePendingStorageOrigin(rootContextId: rootContextId, origin: origin)
+            }
+        }
         inFlight.removeAll()
+        abortPendingRoutes(reason: "navigation committed")
         failPendingEvals(reason: "navigation committed during JS evaluation")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         inFlight.removeAll()
+        abortPendingRoutes(reason: "WebContent process terminated")
         clearPendingDialogs()
         failPendingEvals(reason: "WebContent process terminated during JS evaluation")
+        server?.emitEvent(event: "target_crashed", pageId: pageId, payload: ["reason": "WebContent process terminated"])
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 6, userInfo: [NSLocalizedDescriptionKey: "WebContent process terminated"])))
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        sawNavigationActivity = true
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
+        if Self.isNonBlankUrl(finalUrl) {
+            sawNavigationActivity = true
+        }
         let title = webView.title ?? ""
         server?.emitEvent(event: "frame_navigated", pageId: pageId, payload: ["url": finalUrl])
         completePendingNavigation(.success((finalUrl, title)))
@@ -768,7 +829,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        sawNavigationActivity = true
+        if Self.isNonBlankUrl(navigationAction.request.url?.absoluteString) {
+            sawNavigationActivity = true
+        }
         if navigationAction.targetFrame == nil && !allowPopups {
             if let reqUrl = navigationAction.request.url,
                !reqUrl.absoluteString.isEmpty,
@@ -1686,10 +1749,12 @@ final class WebKitServer {
             sharedDataStore: parent.dataStore,
             injectedConfiguration: configuration
         )
-        if !parent.userInitScripts.isEmpty {
+        if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
             host.userInitScripts = parent.userInitScripts
+            host.pendingStorageOrigins = parent.pendingStorageOrigins
             host.rebuildUserScripts()
         }
+        host.rootContextId = parent.rootContextId
         host.parentHost = parent
         host.allowPopups = parent.allowPopups
         while parent.popupQueue.count >= 16 {
@@ -1700,6 +1765,14 @@ final class WebKitServer {
         pages[pageId] = host
         parent.popupQueue.append((ctxId, pageId))
         return host
+    }
+
+    func consumePendingStorageOrigin(rootContextId: String, origin: String) {
+        for h in contexts.values where !h.isDisposed && h.rootContextId == rootContextId {
+            if h.pendingStorageOrigins.removeValue(forKey: origin) != nil {
+                h.rebuildUserScripts()
+            }
+        }
     }
 
     @discardableResult
@@ -1888,10 +1961,13 @@ final class WebKitServer {
                 server: self,
                 sharedDataStore: parent.dataStore
             )
-            if !parent.userInitScripts.isEmpty {
+            if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
                 childHost.userInitScripts = parent.userInitScripts
+                childHost.pendingStorageOrigins = parent.pendingStorageOrigins
                 childHost.rebuildUserScripts()
             }
+            childHost.rootContextId = parent.rootContextId
+            childHost.parentHost = parent
             childHost.allowPopups = parent.allowPopups
             contexts[childCtxId] = childHost
             pages[childPageId] = childHost
@@ -1912,8 +1988,50 @@ final class WebKitServer {
                 sendErr(id: reqId, message: "invalid add_init_script args", to: clientFd)
                 return
             }
-            host.addInitScript(script)
+            let root = host.rootContextId
+            for h in contexts.values where !h.isDisposed && h.rootContextId == root {
+                h.addInitScript(script)
+            }
             sendOk(id: reqId, result: ["added": true], to: clientFd)
+
+        case "add_page_init_script":
+            guard let page = pageFor(params), let script = params["script"] as? String else {
+                sendErr(id: reqId, message: "invalid add_page_init_script args", to: clientFd)
+                return
+            }
+            page.addInitScript(script)
+            sendOk(id: reqId, result: ["added": true], to: clientFd)
+
+        case "seed_storage_origins":
+            guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId],
+                  let rawOrigins = params["origins"] as? [[String: Any]] else {
+                sendErr(id: reqId, message: "invalid seed_storage_origins args", to: clientFd)
+                return
+            }
+            var parsed: [String: [[String: String]]] = [:]
+            for item in rawOrigins {
+                guard let rawOrig = item["origin"] as? String else { continue }
+                let normOrig = WebKitPageHost.normalizedOrigin(rawOrig) ?? rawOrig
+                let entries = item["localStorage"] as? [[String: Any]] ?? []
+                var cleanEntries: [[String: String]] = []
+                for e in entries {
+                    if let name = e["name"] as? String {
+                        let val = (e["value"] as? String) ?? String(describing: e["value"] ?? "")
+                        cleanEntries.append(["name": name, "value": val])
+                    }
+                }
+                if !cleanEntries.isEmpty {
+                    parsed[normOrig, default: []].append(contentsOf: cleanEntries)
+                }
+            }
+            let root = host.rootContextId
+            for h in contexts.values where !h.isDisposed && h.rootContextId == root {
+                for (orig, ents) in parsed {
+                    h.pendingStorageOrigins[orig, default: []].append(contentsOf: ents)
+                }
+                h.rebuildUserScripts()
+            }
+            sendOk(id: reqId, result: ["seeded": parsed.count], to: clientFd)
 
         case "set_extra_headers":
             guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
@@ -1921,7 +2039,10 @@ final class WebKitServer {
                 return
             }
             let hdrs = params["headers"] as? [String: String] ?? [:]
-            host.updateExtraHeaders(hdrs)
+            let root = host.rootContextId
+            for h in contexts.values where !h.isDisposed && h.rootContextId == root {
+                h.updateExtraHeaders(hdrs)
+            }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
         case "navigate":
@@ -2142,7 +2263,13 @@ final class WebKitServer {
 
 // MARK: - Parent Process Watchdog & Entrypoint
 
-private func startParentWatchdog(parentPid: pid_t, shmRing: ShmRing, socketPath: String) {
+private func unlinkAllShmSlots(prefix: String) {
+    for i in 0..<kShmSlotCount {
+        _ = pr_shm_unlink("\(prefix)_\(i)")
+    }
+}
+
+private func startParentWatchdog(parentPid: pid_t, shmPrefix: String, socketPath: String) {
     guard parentPid > 1 else { return }
     let q = DispatchQueue(label: "pr.wk.watchdog", qos: .utility)
     let kq = kqueue()
@@ -2158,7 +2285,7 @@ private func startParentWatchdog(parentPid: pid_t, shmRing: ShmRing, socketPath:
     )
     let rc = kevent(kq, &kev, 1, nil, 0, nil)
     if rc < 0 || getppid() == 1 || kill(parentPid, 0) != 0 {
-        shmRing.cleanup()
+        unlinkAllShmSlots(prefix: shmPrefix)
         unlink(socketPath)
         _exit(0)
     }
@@ -2171,6 +2298,7 @@ private func startParentWatchdog(parentPid: pid_t, shmRing: ShmRing, socketPath:
             }
             break
         }
+        unlinkAllShmSlots(prefix: shmPrefix)
         unlink(socketPath)
         _exit(0)
     }
@@ -2208,7 +2336,7 @@ func runApp() {
     let (socketPath, parentPid, shmPrefix) = parseArgs()
     do {
         let shmRing = try ShmRing(prefix: shmPrefix)
-        startParentWatchdog(parentPid: parentPid, shmRing: shmRing, socketPath: socketPath)
+        startParentWatchdog(parentPid: parentPid, shmPrefix: shmPrefix, socketPath: socketPath)
 
         signal(SIGPIPE, SIG_IGN)
         let server = WebKitServer(socketPath: socketPath, shmRing: shmRing)

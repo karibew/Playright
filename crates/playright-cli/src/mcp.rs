@@ -408,7 +408,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "playright_export_test",
-            "description": "Export recorded session actions as a @playright/test TypeScript spec file.",
+            "description": "Export recorded session actions as a @crewkit/playright TypeScript spec file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

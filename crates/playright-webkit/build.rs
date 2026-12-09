@@ -47,10 +47,15 @@ fn main() {
 
     if env::var("PROFILE").as_deref() == Ok("release") {
         let _ = Command::new("strip").arg(&built_bin).status();
-        let _ = Command::new("codesign")
+        let cs = Command::new("codesign")
             .args(["-s", "-", "--force"])
             .arg(&built_bin)
-            .status();
+            .status()
+            .expect("failed to invoke codesign for playright-webkit helper");
+        assert!(
+            cs.success(),
+            "codesign failed for playright-webkit helper"
+        );
     }
 
     // Copy adjacent to target/<profile>/playright for standalone binary distribution via atomic rename.
@@ -63,8 +68,10 @@ fn main() {
     {
         let sibling = profile_dir.join("playright-webkit");
         let tmp_sibling = profile_dir.join(format!("playright-webkit.tmp.{}", std::process::id()));
-        if std::fs::copy(&built_bin, &tmp_sibling).is_ok() {
-            let _ = std::fs::rename(&tmp_sibling, &sibling);
+        if std::fs::copy(&built_bin, &tmp_sibling).is_ok()
+            && std::fs::rename(&tmp_sibling, &sibling).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp_sibling);
         }
     }
 

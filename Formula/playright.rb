@@ -30,6 +30,7 @@ class Playright < Formula
     url "https://github.com/karibew/PlayRight.git", branch: "main"
     depends_on "node" => :build
     depends_on "rust" => :build
+    uses_from_macos "swift" => :build
   end
 
   def install
@@ -39,6 +40,9 @@ class Playright < Formula
       bin.install "target/release/playright"
       bin.install "target/release/playright-webkit" if File.exist?("target/release/playright-webkit")
       (pkgshare/"sdk/test").install "packages/test/package.json"
+      (pkgshare/"sdk/test").install "packages/test/test.js" if File.exist?("packages/test/test.js")
+      (pkgshare/"sdk/test").install "packages/test/test.d.ts" if File.exist?("packages/test/test.d.ts")
+      (pkgshare/"sdk/test/bin").install "packages/test/bin/playright.mjs" if File.exist?("packages/test/bin/playright.mjs")
       (pkgshare/"sdk/test/dist").install Dir["packages/test/dist/*"]
       (pkgshare/"sdk/test/src").install Dir["packages/test/src/*"]
       (pkgshare/"skills/playright").install "skills/playright/SKILL.md" if File.exist?("skills/playright/SKILL.md")
@@ -48,6 +52,7 @@ class Playright < Formula
       (pkgshare/"sdk/test").install Dir["sdk/test/*"]
       (pkgshare/"skills/playright").install "skills/playright/SKILL.md" if File.exist?("skills/playright/SKILL.md")
     end
+    chmod 0755, pkgshare/"sdk/test/bin/playright.mjs" if File.exist?(pkgshare/"sdk/test/bin/playright.mjs")
   end
 
   test do

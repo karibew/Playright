@@ -180,9 +180,9 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 
 <a id="e2e-runner"></a>
 
-## Zero-Cold-Start `@playright/test`, Agent Failure Capsules & `export-test`
+## Zero-Cold-Start `@crewkit/playright`, Agent Failure Capsules & `export-test`
 
-`@playright/test` ([`packages/test`](packages/test)) ships a full drop-in TypeScript testing framework backed by `playrightd` over Unix domain sockets—with **Bun** primary execution and zero-config **Node 26** native TypeScript fallback:
+`@crewkit/playright` ([`packages/test`](packages/test)) ships a full drop-in TypeScript testing framework backed by `playrightd` over Unix domain sockets—with **Bun** primary execution and zero-config **Node.js (>=22.18.0)** native TypeScript fallback:
 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
 - **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 4 reporters (`terminal`, `agent`, `json`, `junit`).
@@ -237,7 +237,7 @@ playright test tests/checkout.spec.ts --workers=4
 On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight compiles a **`241 KB`** Swift 6 binary (`playright-webkit`, built automatically by `cargo build`) that runs system **`WebKit.framework`**, **JavaScriptCore**, and **Metal** directly from the macOS `dyld` shared cache:
 
 - **Zero Dock Icon & Zero Focus Stealing**: Runs with `NSApplication.setActivationPolicy(.prohibited)` in headless offscreen buffered `NSWindow` hosts so Safari layout, Retina `2.0x` fonts, CSS `:hover`, and `requestAnimationFrame` run cleanly without hijacking focus.
-- **POSIX Shared Memory Ring (`12 ms` Retina Captures)**: `WKWebView.takeSnapshot` renders via Metal into raw RGBA inside a locked 4-slot 16 MB POSIX `shm_open` (`O_EXCL` + eager Darwin `shm_unlink`) ring—Rust reads, masks, overlays `@refs`, and encodes WebP with zero PNG/Base64 hops.
+- **POSIX Shared Memory Ring (`12 ms` Retina Captures)**: `WKWebView.takeSnapshot` renders via Metal into raw RGBA inside a locked 4-slot 32 MB POSIX `shm_open` (`O_EXCL` + eager Darwin `shm_unlink`) ring—Rust reads, masks, overlays `@refs`, and encodes WebP with zero PNG/Base64 hops.
 - **Genuine `isTrusted === true` Native Input & Modal-Free Uploads**: Synthesizes AppKit `NSEvent` pointer/keyboard events and hooks `WKUIDelegate` file panels so React 19 controlled inputs, Radix UI menus, `Escape` handlers, and `<input type="file">` uploads behave identically to a real Safari user.
 - **Lazy Launch**: If you only use Chromium, `playright-webkit` never spawns (`0 MB` overhead). If you only use WebKit, Chromium never spawns (**`201.3 MB`** total WebKit tree RSS for 4 live contexts).
 
@@ -248,7 +248,7 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 ## Architecture, Memory Lifecycle & Hardening Guarantees
 
 <p align="center">
-  <img src="./docs/assets/architecture-pipeline.svg" alt="PlayRight system architecture diagram showing CLI, MCP, and @playright/test clients connecting over a 0600 Unix socket to playrightd, managing Hot/Frozen/Cold tabs and dispatching across Chromium CDP and Swift 6 WKWebView/Metal." width="100%" />
+  <img src="./docs/assets/architecture-pipeline.svg" alt="PlayRight system architecture diagram showing CLI, MCP, and @crewkit/playright clients connecting over a 0600 Unix socket to playrightd, managing Hot/Frozen/Cold tabs and dispatching across Chromium CDP and Swift 6 WKWebView/Metal." width="100%" />
 </p>
 
 <details>
@@ -326,9 +326,9 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `status` | `[--json]` | Inspect `playrightd` PID, uptime, Chromium/WebKit PIDs, RSS & tab counts |
 | `daemon` | `start \| stop \| restart \| logs` | Explicit daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
 | `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@crewkit/playright` workspace link |
-| `codemod` | `[transform] [path] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
+| `codemod` | `[transform] [path] [--dir <path>] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
 | `migrate` | `[--dir <path>] [--dry-run] [--keep-playwright]` | Alias for `playright codemod playwright-to-playright` |
-| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
+| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
@@ -404,7 +404,7 @@ PlayRight/
 | :--- | :--- | :--- |
 | **Core Architecture** | Framing protocol (`'M'`/`'J'`), session resolution precedence, Hot/Frozen/Cold state machine, `config.toml` | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | **Phase 1 — Daemon & CLI** | `flock` auto-spawn, FD 3/4 CDP pipe, HMR smart settle, SoM WebP capsules, `playright do`, Auth Vault, `playright mcp` | [phase-1-core-daemon-and-agent-cli.md](docs/specs/phase-1-core-daemon-and-agent-cli.md) |
-| **Phase 2 — `@playright/test`** | Drop-in TS SDK (`1.65s` / 20 tests), `MutationObserver` waits, Rust YIQ `toMatchScreenshot`, Failure Capsules, `export-test`, `record` | [phase-2-e2e-test-runner-and-recorder.md](docs/specs/phase-2-e2e-test-runner-and-recorder.md) |
+| **Phase 2 — `@crewkit/playright`** | Drop-in TS SDK (`1.65s` / 20 tests), `MutationObserver` waits, Rust YIQ `toMatchScreenshot`, Failure Capsules, `export-test`, `record` | [phase-2-e2e-test-runner-and-recorder.md](docs/specs/phase-2-e2e-test-runner-and-recorder.md) |
 | **Phase 3 — Native WebKit** | `BrowserEngine` trait, `241 KB` Swift 6 helper, `12 ms` Metal + POSIX SHM capture, `isTrusted` `NSEvent`, `--engine both`, `diff-engines` | [phase-3-webkit-native-dual-engine.md](docs/specs/phase-3-webkit-native-dual-engine.md) |
 | **Hardening Pass** | `umask 077` / `0600` locks, Shadow DOM & scoped `and`/`or`, `O_EXCL` SHM wraparound, UDS lease reaping, crash recovery | [hardening_acceptance.rs](crates/playright-cli/tests/hardening_acceptance.rs) |
 | **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/phase4_acceptance.rs) |
