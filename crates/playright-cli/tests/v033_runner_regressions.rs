@@ -397,10 +397,13 @@ test('emulateMedia switches colour scheme, motion and media type', async ({{ pag
   await expect(page.locator('#name')).toHaveCSS('color', 'rgb(1, 2, 3)');
   await page.emulateMedia({{ media: 'print' }});
   await expect(page.locator('#name')).toHaveCSS('color', 'rgb(9, 9, 9)');
-  await page.emulateMedia({{ media: null, colorScheme: 'light', reducedMotion: null }});
+  // `null` goes back to the system's own preference, which a CI machine may set to "reduce":
+  // the preference is named here so the assertion does not depend on the host.
+  await page.emulateMedia({{ media: null, colorScheme: 'light', reducedMotion: 'no-preference' }});
   expect(await bg()).toBe('rgb(255, 255, 255)');
   await expect(page.locator('#name')).not.toHaveCSS('color', 'rgb(9, 9, 9)');
   await expect(page.locator('#name')).not.toHaveCSS('color', 'rgb(1, 2, 3)');
+  await page.emulateMedia({{ reducedMotion: null }});
 }});
 
 test('waitForLoadState waits for the network to go idle', async ({{ page }}) => {{
