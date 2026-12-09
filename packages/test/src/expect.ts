@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { abortableDelay, isTestAbortedError, PlayRightRpcError } from './ipc.ts';
+import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
 import type {
@@ -206,6 +207,17 @@ function fmtValue(v: unknown): string {
   }
 }
 
+/** The `assert_locator` payload for `toMatchAriaSnapshot`, or a Playwright-worded error. */
+function ariaSnapshotAssertion(expected: unknown): unknown {
+  if (typeof expected !== 'string') {
+    throw new Error(
+      'toMatchAriaSnapshot() needs an inline template string: snapshot files (.aria.yml) are not supported yet'
+    );
+  }
+  const source = unshiftAriaTemplate(expected);
+  return { assert: 'to_match_aria_snapshot', template: parseAriaTemplate(source), expected: source };
+}
+
 export interface LocatorAssertions {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;
@@ -233,6 +245,11 @@ export interface LocatorAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
+  /**
+   * Matches the element's accessibility tree against a YAML template, partially as in
+   * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
+   */
+  toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
   /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
   toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
   /** Compares a computed CSS property (`getComputedStyle`) of the element. */
@@ -254,6 +271,8 @@ export interface PageAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
+  /** `toMatchAriaSnapshot` on the page's `<body>`. */
+  toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
@@ -488,6 +507,25 @@ function makeLocatorAssertions(
     },
     toHaveCount: (count, opts) =>
       runAssert({ assert: 'to_have_count', count }, opts?.timeout),
+    toMatchAriaSnapshot: async (expected, opts) => {
+      let assertion: unknown;
+      try {
+        assertion = ariaSnapshotAssertion(expected);
+      } catch (err) {
+        if (!soft) clearTransientErrorMeta(getActiveExpectContext());
+        const detail = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(
+          `expect(locator).${negate ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nError: ${detail}`
+        );
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+      return runAssert(assertion, opts?.timeout);
+    },
     toMatchScreenshot: (nameOrOpts, opts) =>
       runMatchScreenshot(
         loc.client,
@@ -542,6 +580,8 @@ function makePageAssertions(
     get not() {
       return makePageAssertions(page, !negate, soft);
     },
+    toMatchAriaSnapshot: (expected, opts) =>
+      makeLocatorAssertions(page.locator('body') as unknown as LocatorImpl, negate, soft).toMatchAriaSnapshot(expected, opts),
     toHaveURL: (urlOrRegExp, opts) => {
       if (typeof urlOrRegExp === 'function') {
         const predicate = urlOrRegExp;

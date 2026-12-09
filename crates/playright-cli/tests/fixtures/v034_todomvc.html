@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Todo fixture</title>
+<style>
+  body { font: 14px sans-serif; margin: 0 auto; max-width: 550px; background: #f5f5f5; }
+  .todoapp { background: #fff; margin: 130px 0 40px 0; position: relative; }
+  .todoapp h1 { position: absolute; top: -100px; width: 100%; font-size: 60px; text-align: center; margin: 0; }
+  .new-todo { position: relative; margin: 0; width: 100%; font-size: 24px; padding: 16px 16px 16px 60px; box-sizing: border-box; border: none; }
+  .main { position: relative; z-index: 2; border-top: 1px solid #e6e6e6; }
+  .toggle-all { width: 1px; height: 1px; border: none; opacity: 0; position: absolute; right: 100%; bottom: 100%; }
+  .toggle-all + label { width: 60px; height: 34px; font-size: 0; position: absolute; top: -52px; left: -13px; transform: rotate(90deg); }
+  .toggle-all + label:before { content: '❯'; font-size: 22px; color: #e6e6e6; padding: 10px 27px 10px 27px; }
+  .toggle-all:checked + label:before { color: #737373; }
+  .todo-list { margin: 0; padding: 0; list-style: none; }
+  .todo-list li { position: relative; font-size: 24px; border-bottom: 1px solid #ededed; }
+  .todo-list li .toggle { text-align: center; width: 40px; height: auto; position: absolute; top: 0; bottom: 0; margin: auto 0; border: none; -webkit-appearance: none; appearance: none; opacity: 0; }
+  .todo-list li .toggle + label { background: no-repeat center left; }
+  .todo-list li label { word-break: break-all; padding: 15px 15px 15px 60px; display: block; line-height: 1.2; }
+  .todo-list li.completed label { color: #d9d9d9; text-decoration: line-through; }
+  .todo-list li .destroy { display: none; position: absolute; top: 0; right: 10px; bottom: 0; width: 40px; height: 40px; margin: auto 0; font-size: 30px; border: 0; background: none; }
+  .todo-list li .destroy:after { content: '×'; }
+  .todo-list li:hover .destroy { display: block; }
+  .todo-list li .edit { display: none; }
+  .footer { padding: 10px 15px; height: 20px; text-align: center; border-top: 1px solid #e6e6e6; }
+  .todo-count { float: left; text-align: left; }
+  .filters { margin: 0; padding: 0; list-style: none; position: absolute; right: 0; left: 0; }
+  .filters li { display: inline; }
+  .filters li a { margin: 3px; padding: 3px 7px; text-decoration: none; }
+  .clear-completed { float: right; position: relative; line-height: 19px; cursor: pointer; border: 0; background: none; }
+  .info { margin: 65px auto 0; font-size: 11px; text-align: center; }
+</style></head>
+<body>
+  <div style="background-color: #ffee5b; padding: 0.75rem 1rem; text-align: center;">This is a local fixture, not the <a href="https://todomvc.com/">real TodoMVC app.</a></div>
+  <section class="todoapp"><div>
+    <header class="header"><h1>todos</h1><input class="new-todo" placeholder="What needs to be done?" autofocus></header>
+    <section class="main" hidden>
+      <input id="toggle-all" class="toggle-all" type="checkbox">
+      <label for="toggle-all">Mark all as complete</label>
+      <ul class="todo-list"></ul>
+    </section>
+    <footer class="footer" hidden>
+      <span class="todo-count"><strong>0</strong> items left</span>
+      <ul class="filters">
+        <li><a href="#/" class="selected">All</a></li>
+        <li><a href="#/active">Active</a></li>
+        <li><a href="#/completed">Completed</a></li>
+      </ul>
+      <button class="clear-completed">Clear completed</button>
+    </footer>
+  </div></section>
+  <footer class="info"><p>Double-click to edit a todo</p><p>Part of <a href="http://todomvc.com">TodoMVC</a></p></footer>
+<script>
+  // Minimal TodoMVC: rows are keyed and updated in place, like the React demo.
+  let todos = [];
+  let nextId = 1;
+  const $ = (s) => document.querySelector(s);
+  const list = $('.todo-list');
+  const rows = new Map();
+  function row(todo) {
+    let li = rows.get(todo.id);
+    if (!li) {
+      li = document.createElement('li');
+      li.dataset.testid = 'todo-item';
+      li.innerHTML = '<div class="view"><input aria-label="Toggle Todo" class="toggle" type="checkbox">'
+        + '<label data-testid="todo-title"></label><button aria-label="Delete" class="destroy"></button></div>'
+        + '<input aria-label="Edit" class="edit">';
+      li.querySelector('.toggle').addEventListener('change', (e) => { todo.completed = e.target.checked; render(); });
+      li.querySelector('.destroy').addEventListener('click', () => { todos = todos.filter(t => t !== todo); render(); });
+      rows.set(todo.id, li);
+    }
+    li.className = todo.completed ? 'completed' : '';
+    li.querySelector('.toggle').checked = todo.completed;
+    li.querySelector('label').textContent = todo.title;
+    li.querySelector('.edit').value = todo.title;
+    return li;
+  }
+  function render() {
+    const filter = location.hash.replace('#/', '');
+    const shown = todos.filter(t => filter === 'active' ? !t.completed : filter === 'completed' ? t.completed : true);
+    for (const [id, li] of rows) {
+      if (!todos.some(t => t.id === id)) { li.remove(); rows.delete(id); }
+    }
+    shown.forEach((t, i) => {
+      const li = row(t);
+      if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null);
+    });
+    while (list.children.length > shown.length) list.lastElementChild.remove();
+    const left = todos.filter(t => !t.completed).length;
+    $('.main').hidden = todos.length === 0;
+    $('.footer').hidden = todos.length === 0;
+    $('.toggle-all').checked = todos.length > 0 && left === 0;
+    $('.todo-count').innerHTML = '<strong>' + left + '</strong> ' + (left === 1 ? 'item' : 'items') + ' left';
+    $('.clear-completed').style.display = todos.length - left > 0 ? '' : 'none';
+  }
+  $('.new-todo').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const title = e.target.value.trim();
+    if (!title) return;
+    todos.push({ id: nextId++, title, completed: false });
+    e.target.value = '';
+    render();
+  });
+  $('.toggle-all').addEventListener('change', (e) => { todos.forEach(t => { t.completed = e.target.checked; }); render(); });
+  $('.clear-completed').addEventListener('click', () => { todos = todos.filter(t => !t.completed); render(); });
+  window.addEventListener('hashchange', render);
+  render();
+</script>
+</body></html>

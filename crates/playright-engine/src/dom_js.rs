@@ -142,13 +142,14 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim().slice(0, 80);
     if (el.id) {{
       const lbl = doc.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
-      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim().slice(0, 80);
+      const lblText = lbl ? withPseudoText(lbl, lbl.innerText).replace(/\s+/g, ' ').trim() : '';
+      if (lblText) return lblText.slice(0, 80);
     }}
     const closestLbl = el.closest('label');
     if (closestLbl) {{
       const clone = closestLbl.cloneNode(true);
       clone.querySelectorAll('input,select,textarea').forEach(n => n.remove());
-      const txt = clone.innerText?.trim();
+      const txt = withPseudoText(closestLbl, clone.innerText).replace(/\s+/g, ' ').trim();
       if (txt) return txt.slice(0, 80);
     }}
     for (const attr of ['placeholder', 'title', 'alt']) {{
@@ -158,7 +159,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase()) && el.value) {{
       return el.value.trim().slice(0, 80);
     }}
-    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const txt = withPseudoText(el, el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
     return txt.slice(0, 80);
   }}
 
@@ -465,13 +466,14 @@ pub fn build_resolve_selector_js(
       const esc = CSS.escape(el.id);
       const localLbl = rootNode?.querySelector ? rootNode.querySelector(`label[for="${{esc}}"]`) : null;
       const lbl = localLbl || doc.querySelector(`label[for="${{esc}}"]`);
-      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim().slice(0, 80);
+      const lblText = lbl ? withPseudoText(lbl, lbl.innerText).replace(/\s+/g, ' ').trim() : '';
+      if (lblText) return lblText.slice(0, 80);
     }}
     const closestLbl = el.closest ? el.closest('label') : null;
     if (closestLbl && closestLbl !== el) {{
       const clone = closestLbl.cloneNode(true);
       clone.querySelectorAll('input,select,textarea').forEach(n => n.remove());
-      const txt = (clone.innerText || clone.textContent || '').trim();
+      const txt = withPseudoText(closestLbl, clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
       if (txt) return txt.slice(0, 80);
     }}
     for (const a of ['placeholder', 'title', 'alt']) {{
@@ -481,7 +483,7 @@ pub fn build_resolve_selector_js(
     if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase()) && el.value) {{
       return el.value.trim().slice(0, 80);
     }}
-    return clip(el.innerText || el.textContent || '');
+    return clip(withPseudoText(el, el.innerText || el.textContent || ''));
   }}
 
 {ROLE_INFERENCE_JS}
@@ -722,7 +724,9 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient) {
   if (r1.width <= 0 || r1.height <= 0) return { status: 'not_visible' };
   const elWin = el.ownerDocument?.defaultView || window;
   const style = elWin.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden' || (!force && parseFloat(style.opacity) === 0)) {
+  // Opacity does not count, as in Playwright: an `opacity: 0` checkbox drawn by its label is
+  // still the control that takes the click.
+  if (style.display === 'none' || style.visibility === 'hidden') {
     return { status: 'not_visible' };
   }
 
@@ -910,6 +914,24 @@ pub const ROLE_INFERENCE_JS: &str = r#"  const INTERACTIVE_ROLES = new Set([
       return 'textbox';
     }
     return '';
+  }
+  // `el`'s own `::before` / `::after` text around `text`, as accessible names include it
+  // (TodoMVC's "❯Mark all as complete"). Only quoted strings count; non-inline pseudo-elements
+  // are set apart by spaces.
+  function withPseudoText(el, text) {
+    const part = (which) => {
+      let st = null;
+      try { st = ((el.ownerDocument && el.ownerDocument.defaultView) || window).getComputedStyle(el, which); } catch (_) {}
+      if (!st || st.display === 'none' || st.visibility === 'hidden') return '';
+      const c = st.content || '';
+      // A single quoted string only: `"(" attr(x) ")"` and other multi-token values carry no
+      // plain text here (the locator engine's CSS parser handles those).
+      const m = c.match(/^(["'])((?:\\.|(?!\1)[^\\])*)\1$/);
+      if (!m) return '';
+      const t = m[2].replace(/\\(.)/g, '$1');
+      return (st.display || 'inline') === 'inline' ? t : ` ${t} `;
+    };
+    return part('::before') + (text || '') + part('::after');
   }"#;
 
 /// Page-side predicate `(el) => boolean`: does this field hold a credential (password,

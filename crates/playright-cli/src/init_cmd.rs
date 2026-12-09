@@ -281,10 +281,14 @@ pub fn run_codemod(
                     has_playwright_signals = true;
                     let raw = std::fs::read_to_string(&legacy_path)?;
                     collect_unsupported_warnings(&legacy_path, &raw, &mut warnings);
-                    if raw.contains("Desktop Firefox") {
+                    // Only a preset the config really uses: commented-out projects are common.
+                    let firefox_line = mask_js_comments(&raw)
+                        .lines()
+                        .position(|l| l.contains("Desktop Firefox"));
+                    if let Some(idx) = firefox_line {
                         warnings.push(CodemodWarning {
                             file: legacy_path.to_string_lossy().to_string(),
-                            line: 1,
+                            line: idx + 1,
                             pattern: "Desktop Firefox".to_string(),
                             message: "Firefox is not supported; mapped Desktop Firefox preset to engine: 'chromium'.".to_string(),
                         });
@@ -422,7 +426,7 @@ fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<C
         ),
     ];
 
-    for (idx, line) in content.lines().enumerate() {
+    for (idx, line) in mask_js_comments(content).lines().enumerate() {
         for (pat, msg) in PATTERNS {
             if line.contains(pat) {
                 warnings.push(CodemodWarning {
@@ -434,6 +438,59 @@ fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<C
             }
         }
     }
+}
+
+/// `src` with the text of every `//` and `/* */` comment replaced by spaces, newlines kept, so
+/// line numbers still hold. Quotes and template literals are skipped over, so a `//` inside a
+/// URL string is not taken for a comment. Used for detection only: never written back.
+fn mask_js_comments(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            out.push_str("  ");
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            if i < chars.len() {
+                out.push_str("  ");
+                i += 2;
+            }
+        } else if c == '\'' || c == '"' || c == '`' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() && chars[i] != c {
+                // A plain quote cannot span lines: stop there rather than swallow the file.
+                if chars[i] == '\n' && c != '`' {
+                    break;
+                }
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == c {
+                out.push(c);
+                i += 1;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn is_cmd_boundary_before(s: &str, idx: usize) -> bool {
@@ -1152,4 +1209,30 @@ const __dirname = __prPath.dirname(__filename);
         s = format!("{shim}{s}");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_masking_keeps_code_strings_and_lines() {
+        let src = "const a = 'http://x'; // Desktop Firefox\n/* Desktop\n Firefox */ b(\"//no\");\n";
+        let masked = mask_js_comments(src);
+        assert_eq!(masked.lines().count(), src.lines().count());
+        assert!(masked.contains("'http://x'"));
+        assert!(masked.contains("b(\"//no\");"));
+        assert!(!masked.contains("Firefox"));
+    }
+
+    #[test]
+    fn commented_out_firefox_project_raises_no_warning() {
+        let src = "projects: [\n  { name: 'chromium', use: { ...devices['Desktop Chrome'] } },\n  // {\n  //   use: { ...devices['Desktop Firefox'] },\n  // },\n  /* firefox.launch( */\n]\n";
+        let mut warnings = Vec::new();
+        collect_unsupported_warnings(Path::new("cfg.ts"), src, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!mask_js_comments(src).contains("Desktop Firefox"));
+        let live = "projects: [{ use: { ...devices['Desktop Firefox'] } }]\n";
+        assert!(mask_js_comments(live).contains("Desktop Firefox"));
+    }
 }

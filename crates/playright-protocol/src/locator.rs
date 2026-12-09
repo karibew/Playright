@@ -150,6 +150,15 @@ pub enum LocatorStep {
         disabled: Option<bool>,
         #[serde(default)]
         level: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expanded: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<bool>,
+        /// Also match elements outside the accessibility tree (`display: none`, `aria-hidden`…).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_hidden: bool,
     },
     Text {
         matcher: StringMatcher,
@@ -279,6 +288,8 @@ pub enum LocatorQueryKind {
         #[serde(default)]
         full_page: bool,
     },
+    /// The single match's aria tree as YAML, as Playwright's `locator.ariaSnapshot()` prints it.
+    AriaSnapshot,
     /// Runs `expression` (a JS function source) as `fn(element, arg)` on the single match.
     Evaluate {
         expression: String,
@@ -335,6 +346,13 @@ pub enum LocatorAssertionKind {
     },
     ToHaveCount {
         count: usize,
+    },
+    /// Playwright's `toMatchAriaSnapshot`: `template` is the parsed YAML template (the shape of
+    /// Playwright's `AriaTemplateNode`), `expected` its source, for the failure message.
+    ToMatchAriaSnapshot {
+        template: serde_json::Value,
+        #[serde(default)]
+        expected: String,
     },
 }
 

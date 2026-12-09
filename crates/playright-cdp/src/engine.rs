@@ -25,7 +25,7 @@ use tracing::warn;
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
 use crate::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
+    build_query_locator_js, build_resolve_strict_locator_js, extract_resilient_selector_fn_js,
 };
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
@@ -2654,7 +2654,7 @@ impl EnginePage for ChromiumPage {
                 "Runtime.callFunctionOn",
                 Some(json!({
                     "objectId": obj_id,
-                    "functionDeclaration": EXTRACT_RESILIENT_SELECTOR_FN_JS,
+                    "functionDeclaration": extract_resilient_selector_fn_js(),
                     "arguments": [{ "value": fallback_css }],
                     "returnByValue": true,
                 })),
