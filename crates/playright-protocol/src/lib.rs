@@ -345,6 +345,9 @@ pub enum Command {
         cookies: Vec<CookieInputSpec>,
     },
     ContextClearCookies,
+    ContextAddInitScript {
+        script: String,
+    },
     ContextStorageState,
     ExportTest {
         #[serde(default)]
@@ -764,6 +767,8 @@ pub struct DaemonStatus {
     pub max_hot_tabs: usize,
     #[serde(default)]
     pub headed: bool,
+    #[serde(default)]
+    pub daemon_version: String,
 }
 
 /// Validates a session identifier against path traversal and control characters.

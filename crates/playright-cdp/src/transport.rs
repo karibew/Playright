@@ -207,6 +207,17 @@ impl CdpConnection {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, EngineError> {
+        self.call_with_timeout(session_id, method, params, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, EngineError> {
         if !self.is_alive() {
             return Err(EngineError::Disconnected(
                 "Chromium CDP pipe is closed".to_string(),
@@ -235,7 +246,7 @@ impl CdpConnection {
             ));
         }
 
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(EngineError::Disconnected(
                 "CDP connection dropped while awaiting reply".to_string(),

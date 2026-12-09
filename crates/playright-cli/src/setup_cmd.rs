@@ -202,21 +202,60 @@ fn validate_cft_version(version: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_local_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    authority.starts_with("127.0.0.1:")
+        || authority == "127.0.0.1"
+        || authority.starts_with("localhost:")
+        || authority == "localhost"
+        || authority.starts_with("[::1]:")
+        || authority == "[::1]"
+}
+
 fn validate_download_url(url: &str, allow_local_http: bool) -> anyhow::Result<()> {
-    if url.is_empty() || url.starts_with('-') {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         anyhow::bail!("invalid download URL '{url}'");
     }
-    if url.starts_with("https://") {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        anyhow::bail!("download URL missing scheme: '{url}'");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        anyhow::bail!("invalid authority in download URL '{url}'");
+    }
+    if scheme.eq_ignore_ascii_case("https") {
         return Ok(());
     }
-    if allow_local_http
-        && (url.starts_with("http://127.0.0.1:")
-            || url.starts_with("http://localhost:")
-            || url.starts_with("http://[::1]:"))
-    {
+    if allow_local_http && scheme.eq_ignore_ascii_case("http") && is_local_http_url(url) {
         return Ok(());
     }
-    anyhow::bail!("download URL must use https:// scheme: '{url}'");
+    anyhow::bail!("download URL must use https:// scheme: '{url}'")
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or(raw.trim())
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
 fn install_chromium_shell(
@@ -226,7 +265,7 @@ fn install_chromium_shell(
 ) -> anyhow::Result<InstallReport> {
     let platform = resolve_cft_platform()?;
     let env_manifest = std::env::var("PLAYRIGHT_CFT_MANIFEST_URL").ok();
-    let allow_local_http = env_manifest.is_some();
+    let allow_local_http = env_manifest.as_deref().is_some_and(is_local_http_url);
     let manifest_url = env_manifest.unwrap_or_else(|| DEFAULT_CFT_MANIFEST_URL.to_string());
     validate_download_url(&manifest_url, allow_local_http)?;
 
@@ -435,17 +474,37 @@ pub async fn run_doctor(
     let daemon_check = if paths.socket_path.exists() {
         match send_command(paths, "default", RpcCommand::Status, false).await {
             Ok(resp) => match resp.data {
-                Some(ResponsePayload::Status(st)) => DoctorCheck {
-                    name: "daemon",
-                    ok: true,
-                    required: true,
-                    detail: format!(
-                        "running pid={} mode={} rss={:.1} MB",
-                        st.daemon_pid,
-                        if st.headed { "headed" } else { "headless" },
-                        st.total_rss_bytes as f64 / (1024.0 * 1024.0)
-                    ),
-                },
+                Some(ResponsePayload::Status(st)) => {
+                    let cli_ver = env!("CARGO_PKG_VERSION");
+                    if st.daemon_version == cli_ver {
+                        DoctorCheck {
+                            name: "daemon",
+                            ok: true,
+                            required: true,
+                            detail: format!(
+                                "running v{} pid={} mode={} rss={:.1} MB",
+                                st.daemon_version,
+                                st.daemon_pid,
+                                if st.headed { "headed" } else { "headless" },
+                                st.total_rss_bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                        }
+                    } else {
+                        let found = if st.daemon_version.is_empty() {
+                            "unknown"
+                        } else {
+                            &st.daemon_version
+                        };
+                        DoctorCheck {
+                            name: "daemon",
+                            ok: false,
+                            required: true,
+                            detail: format!(
+                                "daemon version mismatch (daemon={found}, cli={cli_ver}); run `playright daemon stop`"
+                            ),
+                        }
+                    }
+                }
                 _ => DoctorCheck {
                     name: "daemon",
                     ok: true,
@@ -522,7 +581,7 @@ pub async fn run_doctor(
     };
     checks.push(wk_check);
 
-    // 5. @playright/test SDK
+    // 5. @crewkit/playright SDK
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let sdk_check = match resolve_test_package_dir(&cwd, paths) {
         Ok(pkg) => {
@@ -861,19 +920,80 @@ fn resolve_cft_platform() -> anyhow::Result<&'static str> {
     }
 }
 
-fn curl_fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+fn url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.starts_with('[') {
+        authority.split(']').next().map(|h| &h[1..])
+    } else {
+        authority.split(':').next()
+    }
+}
+
+fn github_api_token(url: &str) -> Option<String> {
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let host = url_host(url)?;
+    if !host.eq_ignore_ascii_case("api.github.com") {
+        return None;
+    }
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.contains(['\r', '\n', '"']) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn run_curl_command(
+    url: &str,
+    extra_args: &[&str],
+    accept_header: Option<&str>,
+    bearer_token: Option<&str>,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "60"]);
+    cmd.arg("-fsSL");
     if url.starts_with("https://") {
-        cmd.args(["--proto", "=https", "--tlsv1.2"]);
+        cmd.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    }
+    cmd.args(extra_args);
+    let accept_val = accept_header.map(|h| format!("Accept: {h}"));
+    if let Some(ref hdr) = accept_val {
+        cmd.args(["-H", hdr]);
+    }
+    if bearer_token.is_some() {
+        cmd.args(["--config", "-"]);
     }
     cmd.args(["--", url]);
-    let out = cmd
-        .output()
-        .map_err(|e| anyhow::anyhow!("failed to invoke curl for {url}: {e}"))?;
+
+    let out = if let Some(tok) = bearer_token {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("failed to invoke curl for {url}: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            writeln!(stdin, "header = \"Authorization: Bearer {tok}\"")?;
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| anyhow::anyhow!("failed waiting for curl on {url}: {e}"))?
+    } else {
+        cmd.output()
+            .map_err(|e| anyhow::anyhow!("failed to invoke curl for {url}: {e}"))?
+    };
+
     if !out.status.success() {
         anyhow::bail!(
-            "curl failed fetching {url} ({}): {}",
+            "curl failed for {url} ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
@@ -881,23 +1001,41 @@ fn curl_fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+fn curl_fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    let token = github_api_token(url);
+    let accept = token.as_deref().map(|_| "application/vnd.github+json");
+    run_curl_command(url, &["--max-time", "60"], accept, token.as_deref())
+}
+
 fn curl_download_file(url: &str, dest: &Path) -> anyhow::Result<()> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "300"]);
-    if url.starts_with("https://") {
-        cmd.args(["--proto", "=https", "--tlsv1.2"]);
-    }
-    cmd.args(["-o", &dest.to_string_lossy(), "--", url]);
-    let out = cmd
-        .output()
-        .map_err(|e| anyhow::anyhow!("failed to invoke curl downloading {url}: {e}"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "curl failed downloading {url} ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let dest_str = dest.to_string_lossy().to_string();
+    run_curl_command(url, &["--max-time", "300", "-o", &dest_str], None, None)?;
+    Ok(())
+}
+
+fn curl_download_github_api_asset_bytes(asset_url: &str) -> anyhow::Result<Vec<u8>> {
+    let token = github_api_token(asset_url).ok_or_else(|| {
+        anyhow::anyhow!("GitHub token required for private release asset {asset_url}")
+    })?;
+    run_curl_command(
+        asset_url,
+        &["--max-time", "120"],
+        Some("application/octet-stream"),
+        Some(&token),
+    )
+}
+
+fn curl_download_github_api_asset(asset_url: &str, dest: &Path) -> anyhow::Result<()> {
+    let token = github_api_token(asset_url).ok_or_else(|| {
+        anyhow::anyhow!("GitHub token required for private release asset {asset_url}")
+    })?;
+    let dest_str = dest.to_string_lossy().to_string();
+    run_curl_command(
+        asset_url,
+        &["--max-time", "300", "-o", &dest_str],
+        Some("application/octet-stream"),
+        Some(&token),
+    )?;
     Ok(())
 }
 
@@ -925,7 +1063,12 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         unix_mode = (info.external_attr >> 16)
         if stat.S_ISLNK(unix_mode):
             continue
-        norm = os.path.normpath(info.filename)
+        raw_name = info.filename
+        while raw_name.startswith('./'):
+            raw_name = raw_name[2:]
+        if not raw_name or raw_name == '.':
+            continue
+        norm = os.path.normpath(raw_name)
         if norm.startswith('..') or os.path.isabs(norm):
             raise RuntimeError(f'unsafe ZIP entry path: {info.filename}')
         target = os.path.realpath(os.path.join(dest, norm))
@@ -943,11 +1086,11 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
                 if not chunk:
                     break
                 out.write(chunk)
-        perm = unix_mode & 0o777
+        perm = unix_mode & 0o755
         if perm:
             os.chmod(target, perm)
 "#;
-    if let Ok(out) = Command::new("python3")
+    match Command::new("python3")
         .args([
             "-c",
             py_script,
@@ -956,12 +1099,18 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         ])
         .output()
     {
-        if out.status.success() {
-            return Ok(());
+        Ok(out) => {
+            if out.status.success() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "ZIP extraction failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("unsafe ZIP") || stderr.contains("ZIP slip") {
-            anyhow::bail!("ZIP extraction aborted: {}", stderr.trim());
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            anyhow::bail!("failed to invoke `python3` for ZIP extraction: {e}");
         }
     }
 
@@ -1015,7 +1164,9 @@ with tarfile.open(arch_path, 'r:gz') as tf:
     for member in tf.getmembers():
         if member.issym() or member.islnk() or member.isdev() or member.isfifo() or member.ischr() or member.isblk():
             continue
-        raw_name = member.name.lstrip('./') if member.name.startswith('./') else member.name
+        raw_name = member.name
+        while raw_name.startswith('./'):
+            raw_name = raw_name[2:]
         if not raw_name or raw_name == '.':
             continue
         norm = os.path.normpath(raw_name)
@@ -1041,11 +1192,11 @@ with tarfile.open(arch_path, 'r:gz') as tf:
                 if not chunk:
                     break
                 out.write(chunk)
-        perm = member.mode & 0o777
+        perm = member.mode & 0o755
         if perm:
             os.chmod(target, perm)
 "#;
-    if let Ok(out) = Command::new("python3")
+    match Command::new("python3")
         .args([
             "-c",
             py_script,
@@ -1054,12 +1205,40 @@ with tarfile.open(arch_path, 'r:gz') as tf:
         ])
         .output()
     {
-        if out.status.success() {
-            return Ok(());
+        Ok(out) => {
+            if out.status.success() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "tar extraction failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("unsafe tar") || stderr.contains("tar path escaped") {
-            anyhow::bail!("tar extraction aborted: {}", stderr.trim());
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            anyhow::bail!("failed to invoke `python3` for tar extraction: {e}");
+        }
+    }
+
+    let type_out = Command::new("tar")
+        .args(["-tvzf", &archive_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("neither `python3` nor `tar` could inspect archive: {e}"))?;
+    if !type_out.status.success() {
+        anyhow::bail!(
+            "tar verbose listing failed for {}: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&type_out.stderr)
+        );
+    }
+    let verbose_listing = String::from_utf8_lossy(&type_out.stdout);
+    for line in verbose_listing.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('-') && !trimmed.starts_with('d') {
+            anyhow::bail!("unsafe non-regular tar entry rejected: '{trimmed}'");
         }
     }
 
@@ -1076,8 +1255,10 @@ with tarfile.open(arch_path, 'r:gz') as tf:
     }
     let listing = String::from_utf8_lossy(&list_out.stdout);
     for entry in listing.lines() {
-        let trimmed = entry.trim();
-        let cleaned = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        let mut cleaned = entry.trim();
+        while let Some(stripped) = cleaned.strip_prefix("./") {
+            cleaned = stripped;
+        }
         if cleaned.starts_with('/')
             || cleaned
                 .split('/')
@@ -1103,23 +1284,71 @@ with tarfile.open(arch_path, 'r:gz') as tf:
     Ok(())
 }
 
-fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct DirCleanup(Option<PathBuf>);
+
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn atomic_install_file_with_mode(src: &Path, dst: &Path, mode: u32) -> anyhow::Result<()> {
     let name = dst
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("playright");
-    let tmp = dst.with_file_name(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
-    std::fs::copy(src, &tmp)?;
+    let pid = std::process::id();
+    let (mut dst_f, tmp) = (0..16u32)
+        .find_map(|attempt| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = dst.with_file_name(format!(".{name}.tmp.{pid}.{nonce}.{attempt}"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => Some(Ok((f, candidate))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .transpose()?
+        .ok_or_else(|| {
+            anyhow::anyhow!("failed to allocate unique temp file next to {}", dst.display())
+        })?;
+
+    let _tmp_guard = RemoveOnDrop(tmp.clone());
+    let mut src_f = std::fs::File::open(src)?;
+    std::io::copy(&mut src_f, &mut dst_f)?;
+    dst_f.sync_all()?;
+    drop(dst_f);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     }
     std::fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    atomic_install_file_with_mode(src, dst, 0o755)?;
     #[cfg(target_os = "macos")]
     {
         let _ = Command::new("xattr")
@@ -1129,7 +1358,49 @@ fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn run_upgrade(
+fn atomic_install_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    atomic_install_file_with_mode(src, dst, 0o644)
+}
+
+fn resolve_release_json_for_tag(
+    tag: &str,
+    prefetched: Option<&Value>,
+    env_api: Option<&str>,
+    allow_local_http: bool,
+) -> anyhow::Result<Value> {
+    if let Some(v) = prefetched {
+        return Ok(v.clone());
+    }
+    let tag_api_url = if let Some(api) = env_api {
+        api.to_string()
+    } else {
+        format!(
+            "{}/tags/{tag}",
+            DEFAULT_RELEASE_API_URL
+                .strip_suffix("/latest")
+                .unwrap_or(DEFAULT_RELEASE_API_URL)
+        )
+    };
+    validate_download_url(&tag_api_url, allow_local_http)?;
+    let bytes = curl_fetch_bytes(&tag_api_url)?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow::anyhow!("failed to parse GitHub release metadata from {tag_api_url}: {e}")
+    })
+}
+
+fn find_release_asset_api_url(release_json: &Value, asset_name: &str) -> anyhow::Result<String> {
+    release_json["assets"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| item["name"].as_str() == Some(asset_name))
+                .and_then(|item| item["url"].as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("GitHub release metadata missing asset '{asset_name}'"))
+}
+
+pub async fn run_upgrade(
     paths: &RuntimePaths,
     requested_version: &str,
     force: bool,
@@ -1149,6 +1420,15 @@ pub fn run_upgrade(
             if exe_str.contains("/Cellar/playright/") || canon_str.contains("/Cellar/playright/") {
                 anyhow::bail!(
                     "PlayRight is managed by Homebrew; run `brew upgrade playright` (or pass `--force` to override)"
+                );
+            }
+            if exe_str.contains("/node_modules/")
+                || canon_str.contains("/node_modules/")
+                || exe_str.contains("\\node_modules\\")
+                || canon_str.contains("\\node_modules\\")
+            {
+                anyhow::bail!(
+                    "PlayRight is managed by npm; upgrade via your package manager (`npm i -D @crewkit/playright@latest`, or pass `--force` to override)"
                 );
             }
         }
@@ -1179,28 +1459,35 @@ pub fn run_upgrade(
     let env_base = std::env::var("PLAYRIGHT_RELEASE_BASE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let allow_local_http = env_api.is_some() || env_base.is_some();
+    let allow_local_http = env_api.as_deref().is_some_and(is_local_http_url)
+        || env_base.as_deref().is_some_and(is_local_http_url);
 
-    let target_version = if requested_version.trim().eq_ignore_ascii_case("latest") {
-        let api_url = env_api.unwrap_or_else(|| DEFAULT_RELEASE_API_URL.to_string());
-        validate_download_url(&api_url, allow_local_http)?;
-        let api_bytes = curl_fetch_bytes(&api_url)?;
-        let api_json: Value = serde_json::from_slice(&api_bytes).map_err(|e| {
-            anyhow::anyhow!("failed to parse GitHub release metadata from {api_url}: {e}")
-        })?;
-        let tag_raw = api_json["tag_name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("release API response missing tag_name"))?;
-        let valid_tag = validate_release_tag(tag_raw)?;
-        valid_tag.strip_prefix('v').unwrap_or(&valid_tag).to_string()
-    } else {
-        let valid = validate_release_tag(requested_version)?;
-        valid.strip_prefix('v').unwrap_or(&valid).to_string()
-    };
+    let (target_version, prefetched_release_json) =
+        if requested_version.trim().eq_ignore_ascii_case("latest") {
+            let api_url = env_api
+                .clone()
+                .unwrap_or_else(|| DEFAULT_RELEASE_API_URL.to_string());
+            validate_download_url(&api_url, allow_local_http)?;
+            let api_bytes = curl_fetch_bytes(&api_url)?;
+            let api_json: Value = serde_json::from_slice(&api_bytes).map_err(|e| {
+                anyhow::anyhow!("failed to parse GitHub release metadata from {api_url}: {e}")
+            })?;
+            let tag_raw = api_json["tag_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("release API response missing tag_name"))?;
+            let valid_tag = validate_release_tag(tag_raw)?;
+            (
+                valid_tag.strip_prefix('v').unwrap_or(&valid_tag).to_string(),
+                Some(api_json),
+            )
+        } else {
+            let valid = validate_release_tag(requested_version)?;
+            (valid.strip_prefix('v').unwrap_or(&valid).to_string(), None)
+        };
 
     let tag = format!("v{target_version}");
-    let base_url = if let Some(b) = env_base {
+    let base_url = if let Some(ref b) = env_base {
         let trimmed = b.trim_end_matches('/');
         if trimmed.ends_with(&format!("/{tag}")) {
             trimmed.to_string()
@@ -1211,12 +1498,24 @@ pub fn run_upgrade(
         format!("{DEFAULT_RELEASE_DOWNLOAD_BASE_URL}/{tag}")
     };
 
-    let update_available = current_version != target_version;
+    let (update_available, same_version) = match (
+        parse_semver_tuple(&current_version),
+        parse_semver_tuple(&target_version),
+    ) {
+        (Some(cur), Some(tgt)) => (tgt > cur, tgt == cur),
+        _ => (current_version != target_version, current_version == target_version),
+    };
     let dst_bin = bin_dir.join("playright");
     let dst_webkit = bin_dir.join("playright-webkit");
     let dst_skill = skills_dir.join("SKILL.md");
+    let companions_missing = dst_bin.exists()
+        && (!sdk_dir.join("package.json").is_file()
+            || !sdk_dir.join("dist").join("index.js").is_file()
+            || !dst_skill.is_file()
+            || (cfg!(target_os = "macos") && !dst_webkit.is_file()));
 
-    if check_only || (!force && !update_available) {
+    let should_install = force || update_available || (same_version && companions_missing);
+    if check_only || !should_install {
         let rep = UpgradeReport {
             current_version,
             target_version,
@@ -1274,12 +1573,39 @@ pub fn run_upgrade(
     validate_download_url(&sums_url, allow_local_http)?;
     validate_download_url(&archive_url, allow_local_http)?;
 
-    let sums_bytes = curl_fetch_bytes(&sums_url)?;
+    let mut cached_release_json: Option<Value> = None;
+    let can_use_github_api_assets =
+        env_base.is_none() && github_api_token(DEFAULT_RELEASE_API_URL).is_some();
+
+    let sums_bytes = match curl_fetch_bytes(&sums_url) {
+        Ok(b) => b,
+        Err(direct_err) => {
+            if can_use_github_api_assets {
+                let rel_json = resolve_release_json_for_tag(
+                    &tag,
+                    prefetched_release_json.as_ref(),
+                    env_api.as_deref(),
+                    allow_local_http,
+                )?;
+                let asset_url = find_release_asset_api_url(&rel_json, "SHA256SUMS")?;
+                validate_download_url(&asset_url, false)?;
+                let bytes = curl_download_github_api_asset_bytes(&asset_url)?;
+                cached_release_json = Some(rel_json);
+                bytes
+            } else {
+                return Err(direct_err);
+            }
+        }
+    };
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected_sha = sums_text
         .lines()
         .find_map(|line| {
-            let mut parts = line.split_whitespace();
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let mut parts = trimmed.split_whitespace();
             let hash = parts.next()?;
             let file = parts.next()?.trim_start_matches('*');
             if file == archive_name {
@@ -1296,7 +1622,24 @@ pub fn run_upgrade(
     }
 
     let archive_path = staging.join(&archive_name);
-    curl_download_file(&archive_url, &archive_path)?;
+    if let Err(direct_err) = curl_download_file(&archive_url, &archive_path) {
+        if can_use_github_api_assets {
+            let rel_json = match cached_release_json.as_ref() {
+                Some(v) => v.clone(),
+                None => resolve_release_json_for_tag(
+                    &tag,
+                    prefetched_release_json.as_ref(),
+                    env_api.as_deref(),
+                    allow_local_http,
+                )?,
+            };
+            let asset_url = find_release_asset_api_url(&rel_json, &archive_name)?;
+            validate_download_url(&asset_url, false)?;
+            curl_download_github_api_asset(&asset_url, &archive_path)?;
+        } else {
+            return Err(direct_err);
+        }
+    }
     let actual_sha = sha256_file_hex(&archive_path)?;
     if actual_sha != expected_sha {
         anyhow::bail!(
@@ -1318,17 +1661,11 @@ pub fn run_upgrade(
         );
     }
 
-    if paths.socket_path.exists() {
-        if let Ok(cur_exe) = std::env::current_exe() {
-            let _ = Command::new(cur_exe)
-                .args(["daemon", "stop"])
-                .env("PLAYRIGHT_RUNTIME_DIR", &paths.runtime_dir)
-                .output();
-        }
+    if paths.socket_path.exists() || paths.pid_path.exists() {
+        let _ = crate::stop_daemon_cleanly(paths).await;
     }
 
     std::fs::create_dir_all(&bin_dir)?;
-    atomic_install_bin(&extracted_bin, &dst_bin)?;
 
     let extracted_webkit = extract_dir.join("bin").join("playright-webkit");
     let has_webkit = std::fs::symlink_metadata(&extracted_webkit)
@@ -1347,20 +1684,39 @@ pub fn run_upgrade(
     if extracted_sdk.join("package.json").is_file() {
         if let Some(sdk_parent) = sdk_dir.parent() {
             std::fs::create_dir_all(sdk_parent)?;
-            let sdk_stage = sdk_parent.join(format!(".test.staging-{}-{nonce}", std::process::id()));
+            let pid = std::process::id();
+            let sdk_stage = sdk_parent.join(format!(".test.staging-{pid}-{nonce}"));
+            let sdk_backup = sdk_parent.join(format!(".test.backup-{pid}-{nonce}"));
+            let mut stage_guard = DirCleanup(Some(sdk_stage.clone()));
             copy_dir_recursive(&extracted_sdk, &sdk_stage)?;
-            if sdk_dir.exists() {
-                std::fs::remove_dir_all(&sdk_dir)?;
+            let had_existing = sdk_dir.exists();
+            if had_existing {
+                if sdk_backup.exists() {
+                    std::fs::remove_dir_all(&sdk_backup)?;
+                }
+                move_dir_robust(&sdk_dir, &sdk_backup)?;
             }
-            move_dir_robust(&sdk_stage, &sdk_dir)?;
+            if let Err(e) = move_dir_robust(&sdk_stage, &sdk_dir) {
+                if had_existing && sdk_backup.exists() && !sdk_dir.exists() {
+                    let _ = move_dir_robust(&sdk_backup, &sdk_dir);
+                }
+                return Err(e);
+            }
+            stage_guard.0 = None;
+            if had_existing && sdk_backup.exists() {
+                let _ = std::fs::remove_dir_all(&sdk_backup);
+            }
         }
     }
 
     let extracted_skill = extract_dir.join("skills").join("playright").join("SKILL.md");
     if extracted_skill.is_file() {
         std::fs::create_dir_all(&skills_dir)?;
-        std::fs::copy(&extracted_skill, &dst_skill)?;
+        atomic_install_file(&extracted_skill, &dst_skill)?;
     }
+
+    // Install main CLI binary last so its reported version always reflects updated companions.
+    atomic_install_bin(&extracted_bin, &dst_bin)?;
 
     let rep = UpgradeReport {
         current_version,

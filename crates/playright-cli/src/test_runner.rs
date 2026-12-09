@@ -239,7 +239,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     let mut all_results: Vec<TestResultEvent> = Vec::new();
     let mut worker_crashed = false;
-    let worker_script = resolve_worker_entrypoint(&pkg_dir);
+    let worker_script = resolve_worker_entrypoint(&pkg_dir, is_bun);
 
     for (project_name, project_use) in projects {
         let chunk_count = worker_count.min(spec_files.len()).max(1);
@@ -334,9 +334,9 @@ async fn run_single_worker(
     if is_bun {
         cmd.arg("--no-install");
     } else {
-        let pkg_index = resolve_index_entrypoint(pkg_dir);
+        let pkg_index = resolve_index_entrypoint(pkg_dir, false);
         let hook_code = format!(
-            "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@playright/test') return {{ url: pathToFileURL({:?}).href, shortCircuit: true }}; return next(specifier, ctx); }} }});",
+            "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; const TARGET_URL = pathToFileURL({:?}).href; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@crewkit/playright' || specifier === '@crewkit/playright/test' || specifier === '@playright/test') return {{ url: TARGET_URL, shortCircuit: true }}; return next(specifier, ctx); }} }});",
             pkg_index.to_string_lossy()
         );
         let data_url = format!(
@@ -388,21 +388,34 @@ async fn run_single_worker(
     Ok((events, None))
 }
 
-fn resolve_worker_entrypoint(pkg_dir: &Path) -> PathBuf {
+fn is_inside_node_modules(pkg_dir: &Path) -> bool {
+    pkg_dir.components().any(|c| c.as_os_str() == "node_modules")
+}
+
+fn resolve_worker_entrypoint(pkg_dir: &Path, is_bun: bool) -> PathBuf {
+    let dist_worker = pkg_dir.join("dist").join("worker.js");
     let src_worker = pkg_dir.join("src").join("worker.ts");
+    // Node.js rejects TS stripping under node_modules (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING)
+    // and older Node LTS versions do not support unflagged `.ts` execution.
+    if (!is_bun || is_inside_node_modules(pkg_dir)) && dist_worker.exists() {
+        return dist_worker;
+    }
     if src_worker.exists() {
         src_worker
     } else {
-        pkg_dir.join("dist").join("worker.js")
+        dist_worker
     }
 }
 
-fn resolve_index_entrypoint(pkg_dir: &Path) -> PathBuf {
+fn resolve_index_entrypoint(pkg_dir: &Path, is_bun: bool) -> PathBuf {
+    let dist_index = pkg_dir.join("dist").join("index.js");
     let src_index = pkg_dir.join("src").join("index.ts");
+    if (!is_bun || is_inside_node_modules(pkg_dir)) && dist_index.exists() {
+        return dist_index;
+    }
     if pkg_dir.join("src").join("worker.ts").exists() && src_index.exists() {
         return src_index;
     }
-    let dist_index = pkg_dir.join("dist").join("index.js");
     if dist_index.exists() {
         return dist_index;
     }
@@ -417,9 +430,16 @@ pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyh
         }
     }
 
-    let local_nm = cwd.join("node_modules").join("@playright").join("test");
-    if local_nm.join("package.json").exists() {
-        return Ok(local_nm.canonicalize().unwrap_or(local_nm));
+    for anc in cwd.ancestors() {
+        for sub in [
+            Path::new("@crewkit").join("playright"),
+            Path::new("@playright").join("test"),
+        ] {
+            let cand = anc.join("node_modules").join(sub);
+            if cand.join("package.json").exists() {
+                return Ok(cand.canonicalize().unwrap_or(cand));
+            }
+        }
     }
 
     // Prefer workspace/binary-adjacent packages over stale global ~/.playright/sdk/test during local development
@@ -453,56 +473,54 @@ pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyh
         }
     }
 
-    anyhow::bail!("could not locate @playright/test package; run install.sh or set PLAYRIGHT_TEST_PKG_DIR")
+    anyhow::bail!("could not locate @crewkit/playright package; run install.sh or set PLAYRIGHT_TEST_PKG_DIR")
+}
+
+fn ensure_symlink_alias(link_path: &Path, pkg_dir: &Path) -> anyhow::Result<bool> {
+    if link_path.exists() && std::fs::read_link(link_path).is_err() {
+        // Real installed package already present; keep untouched
+        return Ok(false);
+    }
+    if let Some(parent) = link_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let needs_link = match std::fs::read_link(link_path) {
+        Ok(cur) => cur != pkg_dir,
+        Err(_) => true,
+    };
+    if needs_link {
+        if std::fs::symlink_metadata(link_path).is_ok() {
+            let _ = std::fs::remove_file(link_path);
+            let _ = std::fs::remove_dir_all(link_path);
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(pkg_dir, link_path)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(crate) fn ensure_project_sdk_symlink(
     project_dir: &Path,
     pkg_dir: &Path,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let link_path = project_dir.join("node_modules").join("@playright").join("test");
-    if link_path.exists() && std::fs::read_link(&link_path).is_err() {
-        // Real installed package already present; keep untouched
-        return Ok(None);
+    let primary_link = project_dir.join("node_modules").join("@crewkit").join("playright");
+    let legacy_link = project_dir.join("node_modules").join("@playright").join("test");
+    let created_primary = ensure_symlink_alias(&primary_link, pkg_dir)?;
+    let _ = ensure_symlink_alias(&legacy_link, pkg_dir)?;
+    if created_primary {
+        Ok(Some(primary_link))
+    } else {
+        Ok(None)
     }
-    if let Some(parent) = link_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let needs_link = match std::fs::read_link(&link_path) {
-        Ok(cur) => cur != pkg_dir,
-        Err(_) => true,
-    };
-    if needs_link {
-        if std::fs::symlink_metadata(&link_path).is_ok() {
-            let _ = std::fs::remove_file(&link_path);
-            let _ = std::fs::remove_dir_all(&link_path);
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(pkg_dir, &link_path)?;
-        return Ok(Some(link_path));
-    }
-    Ok(None)
 }
 
 fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Result<PathBuf> {
     let nm_root = paths.runtime_dir.join("node_modules");
-    let scope_dir = nm_root.join("@playright");
-    std::fs::create_dir_all(&scope_dir)?;
-    let link_path = scope_dir.join("test");
-
-    let needs_link = match std::fs::read_link(&link_path) {
-        Ok(cur) => cur != pkg_dir,
-        Err(_) => true,
-    };
-    if needs_link {
-        if link_path.exists() || std::fs::symlink_metadata(&link_path).is_ok() {
-            let _ = std::fs::remove_file(&link_path);
-            let _ = std::fs::remove_dir_all(&link_path);
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(pkg_dir, &link_path)?;
-    }
-
+    let primary_link = nm_root.join("@crewkit").join("playright");
+    let legacy_link = nm_root.join("@playright").join("test");
+    let _ = ensure_symlink_alias(&primary_link, pkg_dir)?;
+    let _ = ensure_symlink_alias(&legacy_link, pkg_dir)?;
     Ok(nm_root)
 }
 
@@ -564,9 +582,9 @@ async fn load_config_metadata(
     if is_bun {
         cmd.arg("--no-install");
     } else {
-        let pkg_index = resolve_index_entrypoint(pkg_dir);
+        let pkg_index = resolve_index_entrypoint(pkg_dir, false);
         let hook_code = format!(
-            "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@playright/test') return {{ url: pathToFileURL({:?}).href, shortCircuit: true }}; return next(specifier, ctx); }} }});",
+            "import {{ registerHooks }} from 'node:module'; import {{ pathToFileURL }} from 'node:url'; const TARGET_URL = pathToFileURL({:?}).href; registerHooks({{ resolve(specifier, ctx, next) {{ if (specifier === '@crewkit/playright' || specifier === '@crewkit/playright/test' || specifier === '@playright/test') return {{ url: TARGET_URL, shortCircuit: true }}; return next(specifier, ctx); }} }});",
             pkg_index.to_string_lossy()
         );
         cmd.arg(format!(

@@ -53,7 +53,7 @@ pub fn compile_exported_test(
         entries.push(item.clone());
     }
 
-    let mut out = String::from("import { test, expect } from '@playright/test';\n\n");
+    let mut out = String::from("import { test, expect } from '@crewkit/playright';\n\n");
     if let Some(profile) = auth_profile {
         out.push_str(&format!(
             "test.use({{ as: {} }});\n\n",

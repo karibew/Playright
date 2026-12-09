@@ -136,6 +136,7 @@ export interface PlayRightUseOptions {
   extraHTTPHeaders?: Record<string, string>;
   actionTimeout?: number;
   navigationTimeout?: number;
+  storageState?: string | StorageState;
   settleMode?: 'smart' | 'load' | 'none';
   screenshot?: 'off' | 'on' | 'only-on-failure';
   snapshotDir?: string;
@@ -408,6 +409,10 @@ export interface Page {
   content(): Promise<string>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
+  addInitScript<Arg = unknown>(
+    script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
+    arg?: Arg
+  ): Promise<void>;
   waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
@@ -466,6 +471,10 @@ export interface BrowserContext {
   cookies(urls?: string | string[]): Promise<Cookie[]>;
   addCookies(cookies: AddCookieInput[]): Promise<void>;
   clearCookies(): Promise<void>;
+  addInitScript<Arg = unknown>(
+    script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
+    arg?: Arg
+  ): Promise<void>;
   storageState(options?: { path?: string }): Promise<StorageState>;
   close(): Promise<void>;
 }

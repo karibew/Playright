@@ -80,10 +80,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
+pub async fn read_raw_frame_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
-    format: WireFormat,
-) -> Result<Option<T>, FramingError> {
+) -> Result<Option<Vec<u8>>, FramingError> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -96,17 +95,33 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
     }
     let mut payload = vec![0u8; len];
     match reader.read_exact(&mut payload).await {
-        Ok(_) => {}
+        Ok(_) => Ok(Some(payload)),
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(FramingError::UnexpectedEof);
+            Err(FramingError::UnexpectedEof)
         }
-        Err(err) => return Err(FramingError::Io(err)),
+        Err(err) => Err(FramingError::Io(err)),
     }
+}
+
+pub fn decode_frame_slice<T: DeserializeOwned>(
+    format: WireFormat,
+    payload: &[u8],
+) -> Result<T, FramingError> {
     let value = match format {
-        WireFormat::MsgPack => rmp_serde::from_slice(&payload)?,
-        WireFormat::Json => serde_json::from_slice(&payload)?,
+        WireFormat::MsgPack => rmp_serde::from_slice(payload)?,
+        WireFormat::Json => serde_json::from_slice(payload)?,
     };
-    Ok(Some(value))
+    Ok(value)
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    format: WireFormat,
+) -> Result<Option<T>, FramingError> {
+    let Some(payload) = read_raw_frame_bytes(reader).await? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_frame_slice(format, &payload)?))
 }
 
 #[cfg(test)]

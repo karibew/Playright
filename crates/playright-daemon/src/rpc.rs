@@ -7,7 +7,9 @@ use std::time::Instant;
 use playright_engine::{
     ActionPointResult, CaptureOptions, CookieRecord, EngineError, HibernatedTabState,
 };
-use playright_protocol::framing::{read_frame, read_handshake, write_frame};
+use playright_protocol::framing::{
+    decode_frame_slice, read_handshake, read_raw_frame_bytes, write_frame, WireFormat,
+};
 use playright_protocol::{
     Command, ContextCapsule, CookieInputSpec, ElementRefSummary, ErrorCode, LocatorActionKind,
     MouseButton, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
@@ -22,6 +24,34 @@ use crate::recorder::{compile_exported_test, RecordedActionKind};
 use crate::session::{CodedAppError, CodedAppErrorDetails, DaemonState};
 use crate::settle::wait_for_smart_settle;
 
+#[derive(serde::Deserialize)]
+struct RpcRequestHeader {
+    protocol_version: u16,
+    request_id: u64,
+    session_id: String,
+}
+
+async fn send_rpc_decode_error(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    fmt: WireFormat,
+    request_id: u64,
+    session_id: String,
+    code: ErrorCode,
+    message: String,
+) {
+    let resp = RpcResponse {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id,
+        status: ResponseStatus::Error,
+        elapsed_ms: 0,
+        data: None,
+        telemetry_delta: None,
+        error: Some(CodedAppError::simple(code, message, false).into_rpc()),
+    };
+    let _ = write_frame(writer, fmt, &resp).await;
+}
+
 pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let (mut reader, mut writer) = stream.into_split();
     let fmt = match read_handshake(&mut reader).await {
@@ -35,8 +65,8 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let mut leased_test_sessions: HashSet<String> = HashSet::new();
 
     loop {
-        let req: RpcRequest = match read_frame(&mut reader, fmt).await {
-            Ok(Some(r)) => r,
+        let raw = match read_raw_frame_bytes(&mut reader).await {
+            Ok(Some(b)) => b,
             Ok(None) => break,
             Err(e) => {
                 debug!("frame read error ({fmt:?}): {e}");
@@ -46,31 +76,61 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
 
         state.touch_activity().await;
         let started = Instant::now();
+
+        let hdr_opt = decode_frame_slice::<RpcRequestHeader>(fmt, &raw).ok();
+        if let Some(ref hdr) = hdr_opt {
+            if hdr.protocol_version != PROTOCOL_VERSION {
+                send_rpc_decode_error(
+                    &mut writer,
+                    fmt,
+                    hdr.request_id,
+                    hdr.session_id.clone(),
+                    ErrorCode::ProtocolVersionMismatch,
+                    format!(
+                        "client protocol v{} != daemon protocol v{PROTOCOL_VERSION}",
+                        hdr.protocol_version
+                    ),
+                )
+                .await;
+                continue;
+            }
+        }
+
+        let req: RpcRequest = match decode_frame_slice(fmt, &raw) {
+            Ok(r) => r,
+            Err(e) => {
+                debug!("request decode error ({fmt:?}): {e}");
+                if let Some(hdr) = hdr_opt {
+                    send_rpc_decode_error(
+                        &mut writer,
+                        fmt,
+                        hdr.request_id,
+                        hdr.session_id,
+                        ErrorCode::ProtocolVersionMismatch,
+                        format!("incompatible client request schema for daemon v{}: {e}", env!("CARGO_PKG_VERSION")),
+                    )
+                    .await;
+                }
+                break;
+            }
+        };
+
         let req_id = req.request_id;
         let session_id = req.session_id.clone();
 
         if req.protocol_version != PROTOCOL_VERSION {
-            let resp = RpcResponse {
-                protocol_version: PROTOCOL_VERSION,
-                request_id: req_id,
+            send_rpc_decode_error(
+                &mut writer,
+                fmt,
+                req_id,
                 session_id,
-                status: ResponseStatus::Error,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                data: None,
-                telemetry_delta: None,
-                error: Some(
-                    CodedAppError::simple(
-                        ErrorCode::ProtocolVersionMismatch,
-                        format!(
-                            "client protocol v{} != daemon protocol v{PROTOCOL_VERSION}",
-                            req.protocol_version
-                        ),
-                        false,
-                    )
-                    .into_rpc(),
+                ErrorCode::ProtocolVersionMismatch,
+                format!(
+                    "client protocol v{} != daemon protocol v{PROTOCOL_VERSION}",
+                    req.protocol_version
                 ),
-            };
-            let _ = write_frame(&mut writer, fmt, &resp).await;
+            )
+            .await;
             continue;
         }
 
@@ -2350,6 +2410,23 @@ async fn dispatch_command(
                     .map_err(CodedAppError::from_engine)?;
                 Ok(ResponsePayload::Ack {
                     message: "cookies cleared".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextAddInitScript { script } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .add_init_script(&script)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "init script added".to_string(),
                 })
             }
             .await;

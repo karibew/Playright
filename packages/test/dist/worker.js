@@ -1,11 +1,11 @@
 // src/worker.ts
 import fs3 from "node:fs/promises";
-import path3 from "node:path";
+import path4 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/expect.ts
 import assert from "node:assert/strict";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // src/ipc.ts
 import net from "node:net";
@@ -175,6 +175,7 @@ class DaemonSocketClient {
 
 // src/locator.ts
 import fs from "node:fs/promises";
+import path from "node:path";
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -413,7 +414,7 @@ class LocatorImpl {
     await this.runAction({ action: "scroll_into_view" }, options?.timeout);
   }
   async setInputFiles(files, options) {
-    const arr = Array.isArray(files) ? files : [files];
+    const arr = (Array.isArray(files) ? files : [files]).map((f) => path.resolve(f));
     await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
   }
   async textContent(options) {
@@ -458,6 +459,7 @@ class LocatorImpl {
     });
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
+      await fs.mkdir(path.dirname(options.path), { recursive: true });
       await fs.writeFile(options.path, buf);
     }
     return buf;
@@ -570,7 +572,7 @@ function fmtMatcher(m) {
 
 // src/page.ts
 import fs2 from "node:fs/promises";
-import path from "node:path";
+import path2 from "node:path";
 function globToRegex(glob) {
   let out = "";
   for (let i = 0;i < glob.length; i++) {
@@ -642,6 +644,23 @@ function normalizeFnSource(raw) {
     return `function ${trimmed}`;
   }
   return trimmed;
+}
+async function resolveInitScriptSource(script, arg) {
+  if (typeof script === "function") {
+    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
+  }
+  if (typeof script === "string") {
+    return arg !== undefined ? `(${script})(${JSON.stringify(arg)});` : script;
+  }
+  if (script && typeof script === "object") {
+    if (typeof script.content === "string") {
+      return script.content;
+    }
+    if (typeof script.path === "string") {
+      return await fs2.readFile(path2.resolve(script.path), "utf8");
+    }
+  }
+  throw new Error("addInitScript requires a function, string, or { path | content }");
 }
 var PAGE_BRAND = Symbol.for("playright.PageImpl");
 function isPageLike(val) {
@@ -721,6 +740,7 @@ class PageImpl {
   sessionId;
   baseURL;
   defaultTimeout;
+  navigationTimeout;
   settleMode;
   socketPath;
   initOptions;
@@ -755,10 +775,12 @@ class PageImpl {
     this.initOptions = {
       baseURL: options.baseURL,
       actionTimeout: options.actionTimeout,
+      navigationTimeout: options.navigationTimeout,
       settleMode: options.settleMode
     };
     this.baseURL = options.baseURL;
     this.defaultTimeout = options.actionTimeout ?? 5000;
+    this.navigationTimeout = options.navigationTimeout ?? 15000;
     this.settleMode = options.settleMode ?? "smart";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
@@ -999,7 +1021,7 @@ class PageImpl {
       url: resolved,
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000
+      timeout_ms: options?.timeout ?? this.navigationTimeout
     });
     const cap = resp.data?.payload;
     if (cap?.url) {
@@ -1021,7 +1043,7 @@ class PageImpl {
       direction: "reload",
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000
+      timeout_ms: options?.timeout ?? this.navigationTimeout
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -1033,7 +1055,7 @@ class PageImpl {
       direction: "back",
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000
+      timeout_ms: options?.timeout ?? this.navigationTimeout
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -1045,7 +1067,7 @@ class PageImpl {
       direction: "forward",
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000
+      timeout_ms: options?.timeout ?? this.navigationTimeout
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -1086,6 +1108,12 @@ class PageImpl {
       }
     } catch {}
     return resp.data?.payload ?? undefined;
+  }
+  async addInitScript(script, arg) {
+    const resolved = await resolveInitScriptSource(script, arg);
+    await this.client.send(this.sessionId, "context_add_init_script", {
+      script: resolved
+    });
   }
   async waitForURL(url, options) {
     const timeout = options?.timeout ?? 15000;
@@ -1414,7 +1442,7 @@ class PageImpl {
     const res = resp.data?.payload;
     const bytes = new Uint8Array(Buffer.from(res.base64, "base64"));
     if (options?.path) {
-      await fs2.mkdir(path.dirname(options.path), { recursive: true });
+      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
       await fs2.writeFile(options.path, bytes);
     }
     return bytes;
@@ -1683,6 +1711,9 @@ class BrowserContextImpl {
   async clearCookies() {
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_cookies");
   }
+  async addInitScript(script, arg) {
+    await this.primaryPage.addInitScript(script, arg);
+  }
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
     const raw = resp.data?.payload ?? {};
@@ -1691,7 +1722,7 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs2.mkdir(path.dirname(options.path), { recursive: true });
+      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
       await fs2.writeFile(options.path, JSON.stringify(state, null, 2));
     }
     return state;
@@ -1930,13 +1961,13 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path2.dirname(specFile);
-  const specBase = path2.basename(specFile);
+  const specDir = path3.dirname(specFile);
+  const specBase = path3.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
-  const baselinePath = path2.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
-  const artifactDir = ctx?.testInfo.outputDir ?? path2.join(process.cwd(), "test-results", safeName);
+  const baselinePath = path3.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+  const artifactDir = ctx?.testInfo.outputDir ?? path3.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -2051,7 +2082,8 @@ function makeValueAssertions(actual, negate, soft = false) {
     },
     toThrow(expected) {
       if (typeof actual !== "function") {
-        throw new Error("expect(fn).toThrow() requires a function");
+        handleSoftOrThrow(new Error("expect(fn).toThrow() requires a function"), soft);
+        return;
       }
       let threw = undefined;
       let didThrow = false;
@@ -2061,18 +2093,23 @@ function makeValueAssertions(actual, negate, soft = false) {
         didThrow = true;
         threw = e;
       }
-      if (!negate && !didThrow) {
-        throw new Error("Expected function to throw, but it did not");
-      }
-      if (negate && didThrow) {
-        throw new Error(`Expected function not to throw, but threw ${String(threw)}`);
-      }
-      if (!negate && expected !== undefined) {
-        const msg = threw instanceof Error ? threw.message : String(threw);
-        const ok = expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
-        if (!ok) {
-          throw new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`);
+      const matchesExpected = (errVal) => {
+        if (expected === undefined)
+          return true;
+        const msg = errVal instanceof Error ? errVal.message : String(errVal);
+        return expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
+      };
+      if (!negate) {
+        if (!didThrow) {
+          handleSoftOrThrow(new Error("Expected function to throw, but it did not"), soft);
+          return;
         }
+        if (!matchesExpected(threw)) {
+          const msg = threw instanceof Error ? threw.message : String(threw);
+          handleSoftOrThrow(new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`), soft);
+        }
+      } else if (didThrow && matchesExpected(threw)) {
+        handleSoftOrThrow(new Error(`Expected function not to throw matching ${expected ?? "any"}, but threw ${String(threw)}`), soft);
       }
     }
   };
@@ -2191,7 +2228,7 @@ function mergedTimeoutMs() {
 }
 function isInternalFrame(rawLine) {
   const norm = rawLine.replace(/\\/g, "/");
-  return norm.includes("node:internal") || norm.includes("/node_modules/") || norm.includes("/@playright/test/") || norm.includes("/packages/test/src/") || norm.includes("/packages/test/dist/") || norm.includes("/sdk/test/src/") || norm.includes("/sdk/test/dist/");
+  return norm.includes("node:internal") || norm.includes("/node_modules/") || norm.includes("/@crewkit/playright/") || norm.includes("/@playright/test/") || norm.includes("/packages/test/src/") || norm.includes("/packages/test/dist/") || norm.includes("/sdk/test/src/") || norm.includes("/sdk/test/dist/");
 }
 function callerLine() {
   const stack = new Error().stack ?? "";
@@ -2441,11 +2478,14 @@ async function main() {
   const hookFailures = [];
   try {
     for (const file of job.specFiles) {
-      const absFile = path3.resolve(file);
+      const absFile = path4.resolve(file);
       const reg = resetRegistry(absFile);
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
       const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      if (config.forbidOnly && hasOnly) {
+        throw new Error(`forbidOnly is enabled in configuration, but test.only was found in ${absFile}`);
+      }
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only)
           return false;
@@ -2547,10 +2587,10 @@ async function main() {
           let finalEvent = null;
           for (let attempt = 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
-            const slugParts = [path3.basename(absFile, ".ts"), ...t.titlePath, projectName];
+            const slugParts = [path4.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
-            const outputDir = path3.join(job.resultsDir, slugify(slugParts));
+            const outputDir = path4.join(job.resultsDir, slugify(slugParts));
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -2560,7 +2600,7 @@ async function main() {
               projectName,
               project: { name: projectName },
               outputDir,
-              snapshotPath: (...segments) => path3.join(path3.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path3.basename(absFile), ...segments)
+              snapshotPath: (...segments) => path4.join(path4.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path4.basename(absFile), ...segments)
             };
             const leaseResp = await client.send("default", "lease_test_context", {
               engine,
@@ -2579,9 +2619,37 @@ async function main() {
             const page = new PageImpl(client, job.socketPath, sessionId, {
               baseURL: useOpts.baseURL,
               actionTimeout: useOpts.actionTimeout,
+              navigationTimeout: useOpts.navigationTimeout,
               settleMode: useOpts.settleMode
             });
             const context = new BrowserContextImpl(page);
+            if (useOpts.storageState !== undefined) {
+              const configDir = job.configPath ? path4.dirname(job.configPath) : process.cwd();
+              const rawState = typeof useOpts.storageState === "string" ? JSON.parse(await fs3.readFile(path4.resolve(configDir, useOpts.storageState), "utf8")) : useOpts.storageState;
+              if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
+                await context.addCookies(rawState.cookies);
+              }
+              if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
+                const originsJson = JSON.stringify(rawState.origins);
+                await page.addInitScript(`(() => {
+  try {
+    if (window.sessionStorage && window.sessionStorage.getItem('__pr_storage_state_applied') === '1') return;
+    const origins = ${originsJson};
+    const match = origins.find((o) => o && o.origin === window.location.origin);
+    if (match && Array.isArray(match.localStorage)) {
+      for (const item of match.localStorage) {
+        if (item && typeof item.name === 'string') {
+          window.localStorage.setItem(item.name, String(item.value ?? ''));
+        }
+      }
+      if (window.sessionStorage) {
+        window.sessionStorage.setItem('__pr_storage_state_applied', '1');
+      }
+    }
+  } catch (_) {}
+})();`);
+              }
+            }
             const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
             const expectCtx = {
               testInfo,
@@ -2628,7 +2696,7 @@ ${softSummary}`);
             let failureSomPath;
             if (failedErr && useOpts.screenshot !== "off") {
               await fs3.mkdir(outputDir, { recursive: true });
-              failureSomPath = path3.join(outputDir, "failure-som.webp");
+              failureSomPath = path4.join(outputDir, "failure-som.webp");
             }
             const relResp = await client.send(sessionId, "release_test_context", {
               capture_failure_snap: failureSomPath

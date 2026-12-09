@@ -240,6 +240,16 @@ impl WebKitTransport {
     }
 
     pub async fn call(&self, op: &str, params: Value) -> Result<Value, EngineError> {
+        self.call_with_timeout(op, params, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        op: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, EngineError> {
         if !self.is_alive() {
             return Err(EngineError::Disconnected(
                 "playright-webkit helper disconnected".into(),
@@ -265,10 +275,10 @@ impl WebKitTransport {
             ));
         }
 
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(msg))) => {
-                let code = if msg.contains("timed out") {
+                let code = if msg.contains("navigation timed out") {
                     ErrorCode::NavigationTimeout
                 } else {
                     ErrorCode::ScriptEvaluationError
@@ -303,6 +313,7 @@ impl WebKitTransport {
             for _ in 0..10 {
                 if let Ok(Some(_)) = c.try_wait() {
                     let _ = std::fs::remove_file(&self.socket_path);
+                    self.unlink_shm_slots();
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

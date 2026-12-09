@@ -1,31 +1,35 @@
 class Playright < Formula
-  desc "Dual-engine agent-native browser runtime and @playright/test runner"
+  desc "Dual-engine agent-native browser runtime and @crewkit/playright test runner"
   homepage "https://github.com/karibew/PlayRight"
-  version "0.3.1"
+  version "0.3.2"
   license "MIT"
-
-  head do
-    url "https://github.com/karibew/PlayRight.git", branch: "main"
-    depends_on "node" => :build
-    depends_on "rust" => :build
-  end
 
   on_macos do
     on_arm do
       url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-aarch64-apple-darwin.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_intel do
       url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-x86_64-apple-darwin.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
     on_arm do
       url "https://github.com/karibew/PlayRight/releases/download/v#{version}/playright-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
+  end
+
+  head do
+    url "https://github.com/karibew/PlayRight.git", branch: "main"
+    depends_on "node" => :build
+    depends_on "rust" => :build
   end
 
   def install

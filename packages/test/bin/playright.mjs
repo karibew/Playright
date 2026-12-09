@@ -10,13 +10,13 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
 const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
-const version = String(pkgMeta.version || '0.3.1').replace(/^v/, '');
+const version = String(pkgMeta.version || '0.3.2').replace(/^v/, '');
 
 const PLATFORM_MAP = {
-  'darwin:arm64': { pkg: '@playright/cli-darwin-arm64', target: 'aarch64-apple-darwin' },
-  'darwin:x64': { pkg: '@playright/cli-darwin-x64', target: 'x86_64-apple-darwin' },
-  'linux:x64': { pkg: '@playright/cli-linux-x64', target: 'x86_64-unknown-linux-gnu' },
-  'linux:arm64': { pkg: '@playright/cli-linux-arm64', target: 'aarch64-unknown-linux-gnu' },
+  'darwin:arm64': { pkg: '@crewkit/playright-darwin-arm64', target: 'aarch64-apple-darwin' },
+  'darwin:x64': { pkg: '@crewkit/playright-darwin-x64', target: 'x86_64-apple-darwin' },
+  'linux:x64': { pkg: '@crewkit/playright-linux-x64', target: 'x86_64-unknown-linux-gnu' },
+  'linux:arm64': { pkg: '@crewkit/playright-linux-arm64', target: 'aarch64-unknown-linux-gnu' },
 };
 
 function getPlatformInfo() {
@@ -24,7 +24,7 @@ function getPlatformInfo() {
   const info = PLATFORM_MAP[key];
   if (!info) {
     throw new Error(
-      `Unsupported platform for @playright/test native binary: ${process.platform}/${process.arch}`
+      `Unsupported platform for @crewkit/playright native binary: ${process.platform}/${process.arch}`
     );
   }
   return info;
@@ -48,33 +48,69 @@ function tryResolveOptionalPkg(pkgName) {
       return candidate;
     }
   } catch {
-    // Optional native binary package not installed
+    // Package not found via require.resolve; try direct node_modules hoisting paths
+  }
+
+  const shortName = pkgName.replace(/^@crewkit\//, '');
+  const lookupPaths = [
+    path.join(pkgRoot, '..', shortName),
+    path.join(pkgRoot, '..', '@crewkit', shortName),
+    path.join(pkgRoot, '..', '..', shortName),
+    path.join(pkgRoot, '..', '..', '@crewkit', shortName),
+  ];
+  for (const modDir of lookupPaths) {
+    const candidate = path.join(modDir, 'bin', 'playright');
+    if (isRegularFile(candidate)) {
+      return candidate;
+    }
   }
   return null;
 }
 
 function tryResolveSystemBinary() {
-  if (process.env.PLAYRIGHT_FORCE_VENDOR_DOWNLOAD === '1') {
+  if (
+    process.env.PLAYRIGHT_FORCE_VENDOR_DOWNLOAD === '1' ||
+    process.env.PLAYRIGHT_RESOLVING_SYSTEM_BIN === '1'
+  ) {
     return null;
   }
+
   const candidates = [];
   const homeLocal = path.join(os.homedir(), '.local', 'bin', 'playright');
   if (fs.existsSync(homeLocal)) {
     candidates.push(homeLocal);
   }
-  const whichOut = spawnSync('which', ['playright'], { encoding: 'utf8' });
-  if (whichOut.status === 0) {
-    const resolved = whichOut.stdout.trim();
-    if (resolved && !candidates.includes(resolved)) {
-      candidates.push(resolved);
+
+  const rawPath = process.env.PATH || '';
+  for (const dirEntry of rawPath.split(path.delimiter)) {
+    if (!dirEntry) continue;
+    const norm = dirEntry.replace(/\\/g, '/');
+    if (
+      norm === 'node_modules' ||
+      norm.startsWith('node_modules/') ||
+      norm.includes('/node_modules/') ||
+      norm.endsWith('/node_modules')
+    ) {
+      continue;
+    }
+    const cand = path.join(dirEntry, 'playright');
+    if (fs.existsSync(cand) && !candidates.includes(cand)) {
+      candidates.push(cand);
     }
   }
+
   const selfReal = fs.realpathSync(fileURLToPath(import.meta.url));
+  const probeEnv = { ...process.env, PLAYRIGHT_RESOLVING_SYSTEM_BIN: '1' };
   for (const cand of candidates) {
     try {
       const real = fs.realpathSync(cand);
       if (real === selfReal) continue;
-      const verOut = spawnSync(cand, ['--version'], { encoding: 'utf8', timeout: 3000 });
+      if (real.replace(/\\/g, '/').includes('/node_modules/')) continue;
+      const verOut = spawnSync(cand, ['--version'], {
+        encoding: 'utf8',
+        timeout: 3000,
+        env: probeEnv,
+      });
       if (verOut.status === 0 && verOut.stdout.trim() === `playright ${version}`) {
         return cand;
       }
@@ -86,32 +122,108 @@ function tryResolveSystemBinary() {
 }
 
 function validateDownloadUrl(rawUrl, allowLocalHttp) {
-  if (rawUrl.startsWith('https://')) {
-    return;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error(`Refusing malformed PlayRight download URL: ${rawUrl}`);
+  }
+  if (u.username !== '' || u.password !== '') {
+    throw new Error(`Refusing PlayRight download URL with embedded credentials: ${rawUrl}`);
+  }
+  if (u.protocol === 'https:') {
+    return u;
   }
   if (
     allowLocalHttp &&
-    (rawUrl.startsWith('http://127.0.0.1:') ||
-      rawUrl.startsWith('http://localhost:') ||
-      rawUrl.startsWith('http://[::1]:'))
+    u.protocol === 'http:' &&
+    ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)
   ) {
-    return;
+    return u;
   }
   throw new Error(`Refusing insecure PlayRight download URL: ${rawUrl}`);
 }
 
-async function fetchBytes(url) {
-  const res = await fetch(url, { redirect: 'follow' });
+function isLocalHttpUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return (
+      u.protocol === 'http:' &&
+      u.username === '' &&
+      u.password === '' &&
+      ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchBytes(url, allowLocalHttp, extraHeaders = undefined) {
+  validateDownloadUrl(url, allowLocalHttp);
+  const res = await fetch(url, {
+    redirect: 'follow',
+    headers: extraHeaders,
+  });
+  if (res.url) {
+    validateDownloadUrl(res.url, allowLocalHttp);
+  }
   if (!res.ok) {
-    throw new Error(`Failed downloading ${url}: HTTP ${res.status} ${res.statusText}`);
+    const err = new Error(`Failed downloading ${url}: HTTP ${res.status} ${res.statusText}`);
+    err.status = res.status;
+    throw err;
   }
   return Buffer.from(await res.arrayBuffer());
+}
+
+async function fetchReleaseAssetViaGithubApi(tag, assetName) {
+  const token = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+  if (!token) {
+    return null;
+  }
+  const metaBuf = await fetchBytes(
+    `https://api.github.com/repos/karibew/PlayRight/releases/tags/${encodeURIComponent(tag)}`,
+    false,
+    {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'playright-npm-wrapper',
+    }
+  );
+  const meta = JSON.parse(metaBuf.toString('utf8'));
+  const asset = (meta.assets || []).find((a) => a && a.name === assetName);
+  if (!asset || !asset.url) {
+    throw new Error(`GitHub Release ${tag} does not contain asset ${assetName}`);
+  }
+  const assetUrl = String(asset.url);
+  validateDownloadUrl(assetUrl, false);
+  // Follow redirects manually so Authorization header is NOT forwarded to S3 presigned URLs.
+  const firstRes = await fetch(assetUrl, {
+    redirect: 'manual',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/octet-stream',
+      'User-Agent': 'playright-npm-wrapper',
+    },
+  });
+  if (firstRes.status >= 300 && firstRes.status < 400) {
+    const loc = firstRes.headers.get('location');
+    if (!loc) {
+      throw new Error(`GitHub asset redirect missing Location header for ${assetName}`);
+    }
+    return await fetchBytes(loc, false);
+  }
+  if (!firstRes.ok) {
+    throw new Error(
+      `Failed downloading ${assetName} via GitHub API: HTTP ${firstRes.status} ${firstRes.statusText}`
+    );
+  }
+  return Buffer.from(await firstRes.arrayBuffer());
 }
 
 function parseSha256Sums(text, archiveName) {
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!trimmed || trimmed.startsWith('#')) continue;
     const parts = trimmed.split(/\s+/);
     if (parts.length < 2) continue;
     const digest = parts[0].toLowerCase();
@@ -126,16 +238,70 @@ function parseSha256Sums(text, archiveName) {
   throw new Error(`Missing SHA256SUMS entry for ${archiveName}`);
 }
 
+function resolveWritableVendorRoot() {
+  const pkgVendor = path.join(pkgRoot, '.vendor');
+  try {
+    fs.mkdirSync(pkgVendor, { recursive: true, mode: 0o755 });
+    fs.accessSync(pkgVendor, fs.constants.W_OK | fs.constants.X_OK);
+    return pkgVendor;
+  } catch {
+    const runtimeRoot =
+      process.env.PLAYRIGHT_RUNTIME_DIR?.trim() || path.join(os.homedir(), '.playright');
+    const fallbackVendor = path.join(runtimeRoot, 'vendor');
+    fs.mkdirSync(fallbackVendor, { recursive: true, mode: 0o700 });
+    return fallbackVendor;
+  }
+}
+
+function validateTarEntries(archivePath, archiveName) {
+  const listRes = spawnSync('tar', ['-tvzf', archivePath], { encoding: 'utf8' });
+  if (listRes.status !== 0) {
+    throw new Error(`tar -tvzf failed for ${archiveName}: ${listRes.stderr}`);
+  }
+  for (const rawLine of listRes.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const typeChar = line[0];
+    if (typeChar !== '-' && typeChar !== 'd') {
+      throw new Error(`Unsafe tar member type rejected: ${line}`);
+    }
+    const fields = line.split(/\s+/);
+    const cleaned = (fields.at(-1) || '').replace(/^\.\//, '');
+    if (cleaned.startsWith('/') || cleaned.split('/').includes('..')) {
+      throw new Error(`Unsafe tar entry rejected: ${cleaned}`);
+    }
+  }
+}
+
+function removeIfBrokenInstallDir(dirPath, expectedBinPath) {
+  if (fs.existsSync(dirPath) && !isRegularFile(expectedBinPath)) {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  }
+}
+
 async function ensureVendorBinary(info) {
-  const vendorRoot = path.join(pkgRoot, '.vendor');
-  const installDir = path.join(vendorRoot, `v${version}-${info.target}`);
+  const primaryVendor = path.join(pkgRoot, '.vendor');
+  const runtimeVendor = path.join(
+    process.env.PLAYRIGHT_RUNTIME_DIR?.trim() || path.join(os.homedir(), '.playright'),
+    'vendor'
+  );
+  const subDir = `v${version}-${info.target}`;
+  for (const base of [primaryVendor, runtimeVendor]) {
+    const existing = path.join(base, subDir, 'bin', 'playright');
+    if (isRegularFile(existing)) {
+      return existing;
+    }
+  }
+
+  const vendorRoot = resolveWritableVendorRoot();
+  const installDir = path.join(vendorRoot, subDir);
   const binPath = path.join(installDir, 'bin', 'playright');
   if (isRegularFile(binPath)) {
     return binPath;
   }
 
   const customBase = process.env.PLAYRIGHT_RELEASE_BASE_URL?.trim();
-  const allowLocalHttp = Boolean(customBase);
+  const allowLocalHttp = customBase ? isLocalHttpUrl(customBase) : false;
   const rawBase = (customBase || 'https://github.com/karibew/PlayRight/releases/download').replace(
     /\/+$/,
     ''
@@ -148,15 +314,31 @@ async function ensureVendorBinary(info) {
   validateDownloadUrl(sumsUrl, allowLocalHttp);
   validateDownloadUrl(archiveUrl, allowLocalHttp);
 
-  fs.mkdirSync(vendorRoot, { recursive: true, mode: 0o700 });
   const stageDir = path.join(vendorRoot, `.staging-${process.pid}-${Date.now()}`);
   fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
   const archivePath = path.join(stageDir, archiveName);
 
   try {
-    const sumsBuf = await fetchBytes(sumsUrl);
+    let sumsBuf;
+    try {
+      sumsBuf = await fetchBytes(sumsUrl, allowLocalHttp);
+    } catch (err) {
+      if (!customBase && err?.status === 404) {
+        sumsBuf = await fetchReleaseAssetViaGithubApi(tag, 'SHA256SUMS');
+      }
+      if (!sumsBuf) throw err;
+    }
     const expectedSha = parseSha256Sums(sumsBuf.toString('utf8'), archiveName);
-    const archiveBuf = await fetchBytes(archiveUrl);
+
+    let archiveBuf;
+    try {
+      archiveBuf = await fetchBytes(archiveUrl, allowLocalHttp);
+    } catch (err) {
+      if (!customBase && err?.status === 404) {
+        archiveBuf = await fetchReleaseAssetViaGithubApi(tag, archiveName);
+      }
+      if (!archiveBuf) throw err;
+    }
     const actualSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
     if (actualSha !== expectedSha) {
       throw new Error(
@@ -164,18 +346,7 @@ async function ensureVendorBinary(info) {
       );
     }
     fs.writeFileSync(archivePath, archiveBuf);
-
-    const listRes = spawnSync('tar', ['-tzf', archivePath], { encoding: 'utf8' });
-    if (listRes.status !== 0) {
-      throw new Error(`tar -tzf failed for ${archiveName}: ${listRes.stderr}`);
-    }
-    for (const entry of listRes.stdout.split(/\r?\n/)) {
-      const cleaned = entry.trim().replace(/^\.\//, '');
-      if (!cleaned) continue;
-      if (cleaned.startsWith('/') || cleaned.split('/').includes('..')) {
-        throw new Error(`Unsafe tar entry rejected: ${entry}`);
-      }
-    }
+    validateTarEntries(archivePath, archiveName);
 
     const extractDir = path.join(stageDir, 'out');
     fs.mkdirSync(extractDir, { recursive: true });
@@ -194,16 +365,24 @@ async function ensureVendorBinary(info) {
     const stagedWebkit = path.join(extractDir, 'bin', 'playright-webkit');
     if (isRegularFile(stagedWebkit)) {
       fs.chmodSync(stagedWebkit, 0o755);
+    } else if (fs.existsSync(stagedWebkit)) {
+      fs.rmSync(stagedWebkit, { force: true });
     }
     if (process.platform === 'darwin') {
       spawnSync('xattr', ['-cr', extractDir], { stdio: 'ignore' });
     }
 
+    removeIfBrokenInstallDir(installDir, binPath);
     try {
       fs.renameSync(extractDir, installDir);
     } catch (renameErr) {
       if (!isRegularFile(binPath)) {
-        throw renameErr;
+        removeIfBrokenInstallDir(installDir, binPath);
+        try {
+          fs.renameSync(extractDir, installDir);
+        } catch {
+          throw renameErr;
+        }
       }
     }
     return binPath;
@@ -225,11 +404,6 @@ async function resolveBinaryPath() {
   const optBin = tryResolveOptionalPkg(info.pkg);
   if (optBin) {
     return optBin;
-  }
-
-  const vendorBin = path.join(pkgRoot, '.vendor', `v${version}-${info.target}`, 'bin', 'playright');
-  if (isRegularFile(vendorBin)) {
-    return vendorBin;
   }
 
   const sysBin = tryResolveSystemBinary();

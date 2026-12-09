@@ -63,7 +63,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 | Run JS expression | `playright eval "document.title"` |
 | Check logs & RAM | `playright console --errors`, `playright network --errors`, `playright status` |
 | Dual-engine Safari check | `playright open http://localhost:3000 --engine both`, `playright diff-engines` |
-| Init / migrate project | `playright init --yes`, `playright migrate` |
+| Init / codemod project | `playright init --yes`, `playright codemod .` |
 | Install browser / doctor | `playright install chromium`, `playright upgrade`, `playright doctor` |
 | Install MCP config | `playright mcp install` (`--target all\|claude\|cursor\|windsurf`, `--config-path <path>`, `--print`) |
 | Export or record E2E spec | `playright export-test tests/flow.spec.ts`, `playright record http://localhost:3000 -o tests/flow.spec.ts` |

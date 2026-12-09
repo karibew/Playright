@@ -185,6 +185,11 @@ async function main(): Promise<void> {
       const fileLineFilter =
         job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      if (config.forbidOnly && hasOnly) {
+        throw new Error(
+          `forbidOnly is enabled in configuration, but test.only was found in ${absFile}`
+        );
+      }
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only) return false;
         if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
@@ -345,9 +350,57 @@ async function main(): Promise<void> {
             const page = new PageImpl(client, job.socketPath, sessionId, {
               baseURL: useOpts.baseURL,
               actionTimeout: useOpts.actionTimeout,
+              navigationTimeout: useOpts.navigationTimeout,
               settleMode: useOpts.settleMode,
             });
             const context = new BrowserContextImpl(page);
+            if (useOpts.storageState !== undefined) {
+              const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
+              const rawState =
+                typeof useOpts.storageState === 'string'
+                  ? (JSON.parse(
+                      await fs.readFile(path.resolve(configDir, useOpts.storageState), 'utf8')
+                    ) as {
+                      cookies?: Array<{
+                        name: string;
+                        value: string;
+                        domain?: string;
+                        path?: string;
+                        expires?: number;
+                        httpOnly?: boolean;
+                        secure?: boolean;
+                        sameSite?: 'Strict' | 'Lax' | 'None';
+                      }>;
+                      origins?: Array<{
+                        origin: string;
+                        localStorage: Array<{ name: string; value: string }>;
+                      }>;
+                    })
+                  : useOpts.storageState;
+              if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
+                await context.addCookies(rawState.cookies);
+              }
+              if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
+                const originsJson = JSON.stringify(rawState.origins);
+                await page.addInitScript(`(() => {
+  try {
+    if (window.sessionStorage && window.sessionStorage.getItem('__pr_storage_state_applied') === '1') return;
+    const origins = ${originsJson};
+    const match = origins.find((o) => o && o.origin === window.location.origin);
+    if (match && Array.isArray(match.localStorage)) {
+      for (const item of match.localStorage) {
+        if (item && typeof item.name === 'string') {
+          window.localStorage.setItem(item.name, String(item.value ?? ''));
+        }
+      }
+      if (window.sessionStorage) {
+        window.sessionStorage.setItem('__pr_storage_state_applied', '1');
+      }
+    }
+  } catch (_) {}
+})();`);
+              }
+            }
             const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
 
             const expectCtx = {

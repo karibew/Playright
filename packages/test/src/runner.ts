@@ -123,6 +123,7 @@ function isInternalFrame(rawLine: string): boolean {
   return (
     norm.includes('node:internal') ||
     norm.includes('/node_modules/') ||
+    norm.includes('/@crewkit/playright/') ||
     norm.includes('/@playright/test/') ||
     norm.includes('/packages/test/src/') ||
     norm.includes('/packages/test/dist/') ||

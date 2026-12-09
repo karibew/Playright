@@ -531,7 +531,8 @@ function makeValueAssertions(
     },
     toThrow(expected) {
       if (typeof actual !== 'function') {
-        throw new Error('expect(fn).toThrow() requires a function');
+        handleSoftOrThrow(new Error('expect(fn).toThrow() requires a function'), soft);
+        return;
       }
       let threw: unknown = undefined;
       let didThrow = false;
@@ -541,19 +542,28 @@ function makeValueAssertions(
         didThrow = true;
         threw = e;
       }
-      if (!negate && !didThrow) {
-        throw new Error('Expected function to throw, but it did not');
-      }
-      if (negate && didThrow) {
-        throw new Error(`Expected function not to throw, but threw ${String(threw)}`);
-      }
-      if (!negate && expected !== undefined) {
-        const msg = threw instanceof Error ? threw.message : String(threw);
-        const ok =
-          expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
-        if (!ok) {
-          throw new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`);
+      const matchesExpected = (errVal: unknown): boolean => {
+        if (expected === undefined) return true;
+        const msg = errVal instanceof Error ? errVal.message : String(errVal);
+        return expected instanceof RegExp ? expected.test(msg) : msg.includes(expected);
+      };
+      if (!negate) {
+        if (!didThrow) {
+          handleSoftOrThrow(new Error('Expected function to throw, but it did not'), soft);
+          return;
         }
+        if (!matchesExpected(threw)) {
+          const msg = threw instanceof Error ? threw.message : String(threw);
+          handleSoftOrThrow(
+            new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`),
+            soft
+          );
+        }
+      } else if (didThrow && matchesExpected(threw)) {
+        handleSoftOrThrow(
+          new Error(`Expected function not to throw matching ${expected ?? 'any'}, but threw ${String(threw)}`),
+          soft
+        );
       }
     },
   };

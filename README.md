@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Rust_Static_Binary-8.2_MB-10B981?style=flat-square&labelColor=060911" alt="8.2 MB Rust Static Binary" />
   <img src="https://img.shields.io/badge/Swift_6_WKWebView_%2B_Metal-241_KB-8B5CF6?style=flat-square&labelColor=060911" alt="241 KB Swift 6 WKWebView + Metal Helper" />
   <img src="https://img.shields.io/badge/15_Parallel_Sessions-550.1_MB_RAM-059669?style=flat-square&labelColor=060911" alt="15 Parallel Sessions at 550.1 MB RSS" />
-  <img src="https://img.shields.io/badge/Drop--in-%40playright%2Ftest-3B82F6?style=flat-square&labelColor=060911" alt="Drop-in @playright/test" />
+  <img src="https://img.shields.io/badge/Drop--in-%40crewkit%2Fplayright-3B82F6?style=flat-square&labelColor=060911" alt="Drop-in @crewkit/playright" />
   <img src="https://img.shields.io/badge/Built--in_MCP-12_Tools-F59E0B?style=flat-square&labelColor=060911" alt="12 Built-in MCP Tools" />
   <img src="https://img.shields.io/badge/Platform-macOS_%2B_Linux-334155?style=flat-square&labelColor=060911" alt="macOS and Linux" />
 </p>
@@ -15,7 +15,7 @@
   <a href="#thirty-seconds">30-Second Tour</a> &nbsp;·&nbsp;
   <a href="#benchmarks">Measured Benchmarks</a> &nbsp;·&nbsp;
   <a href="#vision-capsules">Vision &amp; Batching</a> &nbsp;·&nbsp;
-  <a href="#e2e-runner">@playright/test</a> &nbsp;·&nbsp;
+  <a href="#e2e-runner">@crewkit/playright</a> &nbsp;·&nbsp;
   <a href="#dual-engine">Dual-Engine WebKit</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#quickstart">Quickstart &amp; CLI</a> &nbsp;·&nbsp;
@@ -24,7 +24,7 @@
 
 ---
 
-**PlayRight** replaces *N* redundant Node.js drivers and ~7.8 GB of idle browser trees with **one `8.2 MB` static Rust control plane (`playrightd`)**, vision-first Set-of-Mark Context Capsules (~300 tokens), a drop-in **`@playright/test`** runner faster end-to-end than Playwright's cold boot alone, and a **`241 KB`** zero-download macOS `WKWebView` + Metal backend.
+**PlayRight** replaces *N* redundant Node.js drivers and ~7.8 GB of idle browser trees with **one `8.2 MB` static Rust control plane (`playrightd`)**, vision-first Set-of-Mark Context Capsules (~300 tokens), a drop-in **`@crewkit/playright`** runner faster end-to-end than Playwright's cold boot alone, and a **`241 KB`** zero-download macOS `WKWebView` + Metal backend.
 
 <br />
 
@@ -40,7 +40,7 @@
       <h3>TypeScript E2E Suites</h3>
       <strong>20 parallel tests in 1.65s</strong>
       <br /><br />
-      Swap one import line from <code>@playwright/test</code> to <code>@playright/test</code>. Tests lease standby contexts over a <code>0600</code> Unix socket, run in-page <code>MutationObserver</code> assertions, compute native Rust YIQ visual diffs, and emit copy-paste-free <strong>Agent Failure Capsules</strong>.
+      Swap one import line from <code>@playwright/test</code> to <code>@crewkit/playright</code> (or run <code>npx @crewkit/playright@latest codemod .</code>). Tests lease standby contexts over a <code>0600</code> Unix socket, run in-page <code>MutationObserver</code> assertions, compute native Rust YIQ visual diffs, and emit copy-paste-free <strong>Agent Failure Capsules</strong>.
     </td>
     <td width="33%" valign="top">
       <h3>Chrome + Safari Parity</h3>
@@ -71,7 +71,7 @@ playright open http://localhost:3000/billing --as admin --session feat-billing
 
 ```diff
 - import { test, expect } from '@playwright/test';
-+ import { test, expect } from '@playright/test';
++ import { test, expect } from '@crewkit/playright';
 
   test.use({ as: 'customer' });
 
@@ -272,8 +272,11 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 
 ```bash
 # Native NPM / Bun install (resolves optional platform binary or SHA-256 verified binary)
-bun add -d @playright/test && bunx playright test
-# Or with npm: npm i -D @playright/test && npx playright test
+bun add -d @crewkit/playright && bunx @crewkit/playright test
+# Or with npm: npm i -D @crewkit/playright && npx @crewkit/playright test
+
+# One-command Playwright codemod (rewrites specs, playwright.config.*, package.json scripts & CI workflows)
+npx @crewkit/playright@latest codemod .
 
 # Homebrew (using Formula/playright.rb) or local installer / source build
 brew install --HEAD --formula ./Formula/playright.rb
@@ -290,8 +293,8 @@ playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports 
 Initialize a fresh project or migrate an existing Playwright suite in one command:
 
 ```bash
-playright init --yes       # creates playright.config.ts, tests/example.spec.ts & links @playright/test
-playright migrate          # rewrites @playwright/test imports & translates playwright.config.*
+playright init --yes       # creates playright.config.ts, tests/example.spec.ts & links @crewkit/playright
+playright codemod .        # rewrites specs, playwright.config.*, package.json, CI workflows & .gitignore
 playright watch            # opens Live Mission Control web dashboard for all running agent tabs
 ```
 
@@ -305,14 +308,14 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `snap` | `[--full] [--raw] [--cached] [--no-som] [--out <path>]` | Capture SoM WebP frame + refresh `@refs` (`--out` resolves relative to caller CWD) |
 | `watch` | `[--port <n>] [--no-open]` | Launch token-authenticated Live Mission Control grid, clickable WebP canvas & logs |
 | `click` | `<target> [--button left\|right\|middle] [--dbl] [--force] [--snap]` | Click `@ref` or locator with 6-step actionability & 5-point hit-test |
-| `fill` | `<target> <value> [--clear] [--snap]` | Clear and fill controlled inputs (`input` + `change` safe for React/Vue) |
+| `fill` | `<target> <value> [--clear \| --no-clear] [--snap]` | Clear and fill controlled inputs (`input` + `change` safe for React/Vue) |
 | `type` | `<target> <text> [--delay <ms>] [--snap]` | Key-by-key typing (`keyDown`/`char`/`keyUp`) for command palettes & autocomplete |
 | `press` | `<key> [--target <ref>] [--snap]` | Dispatch key chords (`Enter`, `Escape`, `Meta+k`, `Shift+Tab`) |
 | `select` | `<target> <value_or_label> [--snap]` | Select `<option>` by value or visible label |
 | `check` / `uncheck` | `<target> [--snap]` | Idempotently toggle checkbox or switch state |
 | `hover` | `<target> [--snap]` | Move pointer to element center for hover menus & tooltips |
 | `scroll` | `[--dir down\|up\|left\|right] [--px <n>] [--to <target>] [--snap]` | Scroll viewport or nearest scrollable container |
-| `upload` | `<target> <file_path...>` | Attach local files directly to `<input type="file">` without OS dialogs |
+| `upload` | `<target> <file_path...> [--snap]` | Attach local files directly to `<input type="file">` without OS dialogs |
 | `wait` | `[--text <str>] [--url <glob>] [--selector <sel>] [--ms <n>]` | Wait explicitly for text, route transitions, or selector visibility |
 | `eval` | `<js_expression>` | Evaluate async JS (`await` supported) and return JSON |
 | `back` / `forward` / `reload` | `[--snap]` | History navigation with HMR-aware Smart Settle |
@@ -322,14 +325,15 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `sessions` | `list \| close [<id>\|--all] \| pin \| unpin` | Inspect session states (`HOT`/`FROZEN`/`COLD`), RSS footprint, pin or close tabs |
 | `status` | `[--json]` | Inspect `playrightd` PID, uptime, Chromium/WebKit PIDs, RSS & tab counts |
 | `daemon` | `start \| stop \| restart \| logs` | Explicit daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
-| `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@playright/test` workspace link |
-| `migrate` | `[--dir <path>] [--dry-run]` | Migrate an existing Playwright repository (`playwright.config.*` & specs) to `@playright/test` |
-| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [-u]` | Run `@playright/test` `.spec.ts` suites against warm daemon contexts |
-| `export-test` | `<out.spec.ts> [--session <id>] [--name <title>] [--assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
-| `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@playright/test` |
-| `diff-engines` | `[--session <id>] [--threshold <f>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
+| `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@crewkit/playright` workspace link |
+| `codemod` | `[transform] [path] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
+| `migrate` | `[--dir <path>] [--dry-run] [--keep-playwright]` | Alias for `playright codemod playwright-to-playright` |
+| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
+| `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
+| `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
+| `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
 | `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run]` | Download & verify managed `chrome-headless-shell` into `~/.playright/browsers` (and check macOS WebKit) |
-| `upgrade` | `[--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for CLI binary, WebKit helper, `@playright/test` SDK & skill |
+| `upgrade` | `[--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for CLI binary, WebKit helper, `@crewkit/playright` SDK & skill |
 | `doctor` | `[--headed] [--json]` | Run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
 | `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
 
@@ -380,12 +384,12 @@ PlayRight/
 │   ├── playright-cdp/                  # Zero-port FD 3/4 CDP pipe transport & Chromium supervisor
 │   ├── playright-vision/               # Set-of-Mark compositor, WebP encoding, YIQ perceptual diff
 │   ├── playright-daemon/               # playrightd: LRU pool, smart settle, recorder, auth vault
-│   └── playright-cli/                  # Static binary (CLI, Mission Control, init/migrate, MCP, runner)
-│       └── tests/                      # phase1..phase5 & hardening_acceptance suites
+│   └── playright-cli/                  # Static binary (CLI, Mission Control, init/codemod, MCP, runner)
+│       └── tests/                      # phase1..phase6 & hardening_acceptance suites
 ├── swift/
 │   └── playright-webkit/               # Swift 6 macOS WKWebView + Metal + POSIX SHM IPC helper
 ├── packages/
-│   └── test/                           # @playright/test SDK (locators, expect, fixtures, runner)
+│   └── test/                           # @crewkit/playright SDK (locators, expect, fixtures, runner, bin)
 ├── skills/
 │   └── playright/                      # SKILL.md agent operating manual
 └── docs/
@@ -405,7 +409,7 @@ PlayRight/
 | **Hardening Pass** | `umask 077` / `0600` locks, Shadow DOM & scoped `and`/`or`, `O_EXCL` SHM wraparound, UDS lease reaping, crash recovery | [hardening_acceptance.rs](crates/playright-cli/tests/hardening_acceptance.rs) |
 | **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/phase4_acceptance.rs) |
 | **Phase 5 — Zero-Friction & Enterprise Parity** | `install`, `doctor`, `mcp install`, `Formula/playright.rb`, nested `frameLocator`, interactive `dialog`, `popup`/multi-page, `storageState`, `dragTo` on Chromium & WebKit | [phase5_acceptance.rs](crates/playright-cli/tests/phase5_acceptance.rs) |
-| **Phase 6 — Native NPM & Self-Upgrade** | `@playright/test` CLI wrapper (`bunx`/`npx`), multi-platform `@playright/cli-*` packager, `playright upgrade` (SHA-256), cross-platform Linux + macOS E2E CI | [phase6_acceptance.rs](crates/playright-cli/tests/phase6_acceptance.rs) |
+| **Phase 6 — Native NPM, Codemod & Hardening** | `@crewkit/playright` soft-resolve wrapper, `@crewkit/playright-*` binaries, `playright codemod`, pure Node `node_modules` runner, daemon handshake & `upgrade` | [phase6_acceptance.rs](crates/playright-cli/tests/phase6_acceptance.rs) |
 
 ---
 

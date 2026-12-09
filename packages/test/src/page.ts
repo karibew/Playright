@@ -122,6 +122,27 @@ function normalizeFnSource(raw: string): string {
   return trimmed;
 }
 
+async function resolveInitScriptSource<Arg = unknown>(
+  script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
+  arg?: Arg
+): Promise<string> {
+  if (typeof script === 'function') {
+    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''});`;
+  }
+  if (typeof script === 'string') {
+    return arg !== undefined ? `(${script})(${JSON.stringify(arg)});` : script;
+  }
+  if (script && typeof script === 'object') {
+    if (typeof script.content === 'string') {
+      return script.content;
+    }
+    if (typeof script.path === 'string') {
+      return await fs.readFile(path.resolve(script.path), 'utf8');
+    }
+  }
+  throw new Error('addInitScript requires a function, string, or { path | content }');
+}
+
 export const PAGE_BRAND = Symbol.for('playright.PageImpl');
 
 export function isPageLike(val: unknown): val is PageImpl {
@@ -222,6 +243,7 @@ export class DialogImpl implements Dialog {
 export interface PageInitOptions {
   baseURL?: string;
   actionTimeout?: number;
+  navigationTimeout?: number;
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
@@ -233,6 +255,7 @@ export class PageImpl implements Page {
   readonly sessionId: string;
   readonly baseURL?: string;
   readonly defaultTimeout: number;
+  readonly navigationTimeout: number;
   readonly settleMode: string;
   readonly socketPath: string;
   readonly initOptions: PageInitOptions;
@@ -274,10 +297,12 @@ export class PageImpl implements Page {
     this.initOptions = {
       baseURL: options.baseURL,
       actionTimeout: options.actionTimeout,
+      navigationTimeout: options.navigationTimeout,
       settleMode: options.settleMode,
     };
     this.baseURL = options.baseURL;
     this.defaultTimeout = options.actionTimeout ?? 5000;
+    this.navigationTimeout = options.navigationTimeout ?? 15000;
     this.settleMode = options.settleMode ?? 'smart';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
@@ -567,7 +592,7 @@ export class PageImpl implements Page {
       url: resolved,
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000,
+      timeout_ms: options?.timeout ?? this.navigationTimeout,
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) {
@@ -593,7 +618,7 @@ export class PageImpl implements Page {
       direction: 'reload',
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000,
+      timeout_ms: options?.timeout ?? this.navigationTimeout,
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -605,7 +630,7 @@ export class PageImpl implements Page {
       direction: 'back',
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000,
+      timeout_ms: options?.timeout ?? this.navigationTimeout,
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -617,7 +642,7 @@ export class PageImpl implements Page {
       direction: 'forward',
       snap: false,
       strict_settle: false,
-      timeout_ms: options?.timeout ?? 15000,
+      timeout_ms: options?.timeout ?? this.navigationTimeout,
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -672,6 +697,16 @@ export class PageImpl implements Page {
       // Best-effort URL sync after evaluate
     }
     return (resp.data?.payload ?? undefined) as R;
+  }
+
+  async addInitScript<Arg = unknown>(
+    script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
+    arg?: Arg
+  ): Promise<void> {
+    const resolved = await resolveInitScriptSource(script, arg);
+    await this.client.send(this.sessionId, 'context_add_init_script', {
+      script: resolved,
+    });
   }
 
   async waitForURL(
@@ -1377,6 +1412,13 @@ export class BrowserContextImpl implements BrowserContext {
 
   async clearCookies(): Promise<void> {
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
+  }
+
+  async addInitScript<Arg = unknown>(
+    script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
+    arg?: Arg
+  ): Promise<void> {
+    await this.primaryPage.addInitScript(script, arg);
   }
 
   async storageState(options?: { path?: string }): Promise<StorageState> {

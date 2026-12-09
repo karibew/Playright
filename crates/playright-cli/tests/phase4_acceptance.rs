@@ -479,7 +479,7 @@ async fn p4_1_watch_mission_control_dashboard_and_remote_actions() {
     .await;
     let exp_json: Value = serde_json::from_slice(&exp_body).unwrap();
     let code_str = exp_json["data"]["payload"]["code"].as_str().unwrap_or("");
-    assert!(code_str.contains("@playright/test"), "{exp_json}");
+    assert!(code_str.contains("@crewkit/playright"), "{exp_json}");
 
     println!("[PASS P4-1] Mission Control (`playright watch`): 403 auth gate, WebP streaming, remote click_at, auth_save, and export_test passed");
 }
@@ -570,7 +570,7 @@ async fn p4_2_auth_login_takeover_and_headful_recorder() {
         String::from_utf8_lossy(&rec_out.stderr)
     );
     let rec_code = std::fs::read_to_string(&rec_spec).unwrap();
-    assert!(rec_code.contains("@playright/test"), "{rec_code}");
+    assert!(rec_code.contains("@crewkit/playright"), "{rec_code}");
     assert!(rec_code.contains("test.use({ as: \"vip\" })"), "{rec_code}");
     assert!(rec_code.contains("recorded vip flow"), "{rec_code}");
     assert!(rec_code.contains("fill(\"demo@playright.dev\")"), "{rec_code}");
@@ -611,8 +611,8 @@ async fn p4_3_init_migrate_and_dist_sdk_verification() {
     assert!(init_dir.join("tests").join("example.spec.ts").exists());
     assert!(init_dir
         .join("node_modules")
-        .join("@playright")
-        .join("test")
+        .join("@crewkit")
+        .join("playright")
         .exists());
 
     // 3. Test `playright migrate` on a legacy Playwright project and run `playright test`
@@ -647,7 +647,7 @@ test('migrated Playwright spec executes cleanly', async ({{ page }}) => {{
 
     env.run_ok(&["migrate", "--dir", mig_dir.to_str().unwrap()]);
     let migrated_spec = std::fs::read_to_string(mig_dir.join("tests").join("legacy.spec.ts")).unwrap();
-    assert!(migrated_spec.contains("@playright/test"), "{migrated_spec}");
+    assert!(migrated_spec.contains("@crewkit/playright"), "{migrated_spec}");
     assert!(mig_dir.join("playright.config.ts").exists());
 
     let run_out = env.run_in_dir(&mig_dir, &["test", "--json"]);

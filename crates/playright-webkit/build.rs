@@ -47,9 +47,13 @@ fn main() {
 
     if env::var("PROFILE").as_deref() == Ok("release") {
         let _ = Command::new("strip").arg(&built_bin).status();
+        let _ = Command::new("codesign")
+            .args(["-s", "-", "--force"])
+            .arg(&built_bin)
+            .status();
     }
 
-    // Copy adjacent to target/<profile>/playright for standalone binary distribution.
+    // Copy adjacent to target/<profile>/playright for standalone binary distribution via atomic rename.
     // Older Cargo uses target/<profile>/build/<pkg>-<hash>/out while newer Cargo uses
     // target/<profile>/build/<pkg>/<hash>/out; climbing to `build`'s parent handles both.
     if let Some(profile_dir) = out_dir
@@ -58,7 +62,10 @@ fn main() {
         .and_then(|b| b.parent())
     {
         let sibling = profile_dir.join("playright-webkit");
-        let _ = std::fs::copy(&built_bin, &sibling);
+        let tmp_sibling = profile_dir.join(format!("playright-webkit.tmp.{}", std::process::id()));
+        if std::fs::copy(&built_bin, &tmp_sibling).is_ok() {
+            let _ = std::fs::rename(&tmp_sibling, &sibling);
+        }
     }
 
     println!(

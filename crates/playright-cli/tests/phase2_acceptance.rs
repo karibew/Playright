@@ -452,7 +452,7 @@ test('surfaces HTTP 422 and console error in failure capsule', async ({ page }) 
         "exported checkout flow",
     ]);
     let exported_code = std::fs::read_to_string(&exported_path).unwrap();
-    assert!(exported_code.contains("import { test, expect } from '@playright/test'"));
+    assert!(exported_code.contains("import { test, expect } from '@crewkit/playright'"));
     assert!(exported_code.contains(r#"test.use({ as: "customer" })"#));
     assert!(exported_code.contains("toHaveURL"));
     env.run_ok(&["test", exported_path.to_str().unwrap()]);

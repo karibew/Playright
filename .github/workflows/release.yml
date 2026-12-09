@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-release:
@@ -29,6 +29,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release tag matches Cargo.toml and package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          cargo_txt = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_txt, re.M)
+          assert m, "Cargo.toml missing workspace.package.version"
+          cargo_ver = m.group(1)
+          pkg_ver = json.load(open("packages/test/package.json", encoding="utf-8"))["version"]
+          if tag_ver != cargo_ver or tag_ver != pkg_ver:
+            raise SystemExit(f"Version mismatch: tag={tag_ver} Cargo.toml={cargo_ver} package.json={pkg_ver}")
+          print(f"Verified version parity: {tag_ver}")
+          PY
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -36,24 +51,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Build @playright/test SDK
+      - name: Build @crewkit/playright SDK
         run: node packages/test/scripts/build.mjs
       - name: Build Rust release binary
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package tarball
         shell: bash
         run: |
+          set -euo pipefail
           STAGE="stage/playright-${{ matrix.target }}"
           mkdir -p "$STAGE/bin" "$STAGE/sdk/test" "$STAGE/skills/playright"
           cp "target/${{ matrix.target }}/release/playright" "$STAGE/bin/playright"
-          if [ "${{ matrix.include_webkit }}" = "true" ] && [ -f "target/${{ matrix.target }}/release/playright-webkit" ]; then
+          if [ "${{ matrix.include_webkit }}" = "true" ]; then
+            if [ ! -f "target/${{ matrix.target }}/release/playright-webkit" ]; then
+              echo "::error::Missing required macOS helper binary playright-webkit"
+              exit 1
+            fi
             cp "target/${{ matrix.target }}/release/playright-webkit" "$STAGE/bin/playright-webkit"
           fi
           cp packages/test/package.json "$STAGE/sdk/test/package.json"
           cp -R packages/test/dist "$STAGE/sdk/test/dist"
           cp -R packages/test/src "$STAGE/sdk/test/src"
           cp skills/playright/SKILL.md "$STAGE/skills/playright/SKILL.md"
-          tar -C "$STAGE" -czf "playright-${{ matrix.target }}.tar.gz" .
+          COPYFILE_DISABLE=1 tar -C "$STAGE" -czf "playright-${{ matrix.target }}.tar.gz" .
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
@@ -63,6 +83,8 @@ jobs:
     needs: build-release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -87,7 +109,7 @@ jobs:
           for plat in ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]:
             arc = f"playright-{plat}.tar.gz"
             if arc in sums:
-              pat = rf'(url\s+"[^"]*{re.escape(arc)}")'
+              pat = rf'(url\s+"[^"]*{re.escape(arc)}")(?:\s*\n\s*sha256\s+"[0-9a-fA-F]*")?'
               rb = re.sub(pat, rf'\1\n      sha256 "{sums[arc]}"', rb)
           with open("playright.rb", "w") as out:
             out.write(rb)
@@ -119,10 +141,10 @@ jobs:
           pattern: dist-*
           path: artifacts
           merge-multiple: true
-      - name: Build @playright/test SDK & pack multi-platform npm tarballs
+      - name: Build @crewkit/playright SDK & pack multi-platform npm tarballs
         run: |
           node packages/test/scripts/build.mjs
-          node packages/test/scripts/pack-npm.mjs --artifacts-dir artifacts --out-dir npm-dist --version "${GITHUB_REF_NAME#v}"
+          node packages/test/scripts/pack-npm.mjs --artifacts-dir artifacts --out-dir npm-dist --version "${GITHUB_REF_NAME#v}" --require-all
       - uses: actions/upload-artifact@v4
         with:
           name: npm-packages
@@ -133,6 +155,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          set -euo pipefail
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
             echo "NPM_TOKEN secret is not configured; packed 5 npm tarballs into workflow artifact npm-packages."
             exit 0
@@ -141,7 +164,41 @@ jobs:
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
             const manifest = JSON.parse(fs.readFileSync("npm-dist/manifest.json", "utf8"));
-            for (const file of manifest.packages) {
-              execFileSync("npm", ["publish", "npm-dist/" + file, "--access", "public"], { stdio: "inherit" });
+            const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+            for (let idx = 0; idx < manifest.packages.length; idx++) {
+              const file = manifest.packages[idx];
+              const tgzPath = "npm-dist/" + file;
+              const isMain = !file.includes("darwin-") && !file.includes("linux-");
+              let pkgName = "";
+              if (file.startsWith("crewkit-playright-darwin-arm64")) pkgName = "@crewkit/playright-darwin-arm64";
+              else if (file.startsWith("crewkit-playright-darwin-x64")) pkgName = "@crewkit/playright-darwin-x64";
+              else if (file.startsWith("crewkit-playright-linux-x64")) pkgName = "@crewkit/playright-linux-x64";
+              else if (file.startsWith("crewkit-playright-linux-arm64")) pkgName = "@crewkit/playright-linux-arm64";
+              else pkgName = "@crewkit/playright";
+              try {
+                execFileSync("npm", ["view", `${pkgName}@${manifest.version}`, "version"], { stdio: "ignore" });
+                console.log(`Already published ${pkgName}@${manifest.version}, skipping.`);
+                continue;
+              } catch {}
+              let ok = false;
+              for (let attempt = 1; attempt <= 3; attempt++) {
+                try {
+                  console.log(`Publishing ${file} (attempt ${attempt}/3)...`);
+                  execFileSync("npm", ["publish", tgzPath, "--access", "public"], { stdio: "inherit" });
+                  ok = true;
+                  break;
+                } catch (err) {
+                  if (attempt < 3) {
+                    console.log("Publish failed, retrying in 10s...");
+                    sleep(10000);
+                  }
+                }
+              }
+              if (!ok) {
+                throw new Error(`Failed to publish ${file} after 3 attempts`);
+              }
+              if (!isMain && idx < manifest.packages.length - 1) {
+                sleep(5000);
+              }
             }
           '

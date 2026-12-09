@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { DaemonSocketClient } from './ipc.ts';
 import type {
   AriaRole,
@@ -366,7 +367,7 @@ export class LocatorImpl implements Locator {
     files: string | string[],
     options?: TimeoutOption
   ): Promise<void> {
-    const arr = Array.isArray(files) ? files : [files];
+    const arr = (Array.isArray(files) ? files : [files]).map((f) => path.resolve(f));
     await this.runAction(
       { action: 'set_input_files', files: arr },
       options?.timeout
@@ -433,6 +434,7 @@ export class LocatorImpl implements Locator {
     });
     const buf = Buffer.from(res.base64, 'base64');
     if (options?.path) {
+      await fs.mkdir(path.dirname(options.path), { recursive: true });
       await fs.writeFile(options.path, buf);
     }
     return buf;

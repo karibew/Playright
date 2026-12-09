@@ -17,7 +17,7 @@ use playright_protocol::{
     ViewportConfig, WaitOpts,
 };
 
-use crate::client::{connect, send_command};
+use crate::client::{connect, send_command, send_command_no_retry};
 use crate::format::format_response_human;
 use crate::session_id::resolve_session_id;
 
@@ -137,8 +137,16 @@ enum Subcommands {
     Fill {
         target: String,
         value: String,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set
+        )]
         clear: bool,
+        #[arg(long, conflicts_with = "clear")]
+        no_clear: bool,
         #[arg(long)]
         snap: bool,
     },
@@ -326,19 +334,34 @@ enum Subcommands {
         #[arg(long, hide = true)]
         headless_test: bool,
     },
-    /// Initialize playright.config.ts, tests/example.spec.ts, and @playright/test link
+    /// Initialize playright.config.ts, tests/example.spec.ts, and @crewkit/playright link
     Init {
         #[arg(long, short = 'y')]
         yes: bool,
         #[arg(long)]
         dir: Option<String>,
     },
-    /// Migrate an existing Playwright repository to @playright/test
+    /// Run automated Playwright -> @crewkit/playright codemods (e.g. `npx @crewkit/playright codemod .`)
+    Codemod {
+        /// Transform (`playwright-to-playright`, `imports`, `config`, `package-json`, `ci`) or target directory
+        transform: Option<String>,
+        /// Target directory when a transform name is explicitly given
+        path: Option<String>,
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        keep_playwright: bool,
+    },
+    /// Migrate an existing Playwright repository to @crewkit/playright (alias for `codemod`)
     Migrate {
         #[arg(long)]
         dir: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        keep_playwright: bool,
     },
     /// Download managed Chromium headless shell under ~/.playright/browsers/
     Install {
@@ -437,18 +460,12 @@ async fn ensure_daemon_headed_mode(paths: &RuntimePaths, suppress_log: bool) -> 
     if !paths.socket_path.exists() {
         return Ok(());
     }
-    let Ok(resp) = send_command(paths, "default", Command::Status, false).await else {
+    let Ok(resp) = send_command_no_retry(paths, "default", Command::Status, false).await else {
         return Ok(());
     };
     if let Some(ResponsePayload::Status(st)) = resp.data {
         if !st.headed {
-            let _ = send_command(paths, "default", Command::Shutdown, false).await;
-            for _ in 0..80 {
-                if !paths.socket_path.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+            let _ = stop_daemon_cleanly(paths).await;
             let _ = connect(paths, true).await?;
             if !suppress_log {
                 eprintln!("[playright] switched playrightd to --headed mode (existing sessions preserved)");
@@ -456,6 +473,52 @@ async fn ensure_daemon_headed_mode(paths: &RuntimePaths, suppress_log: bool) -> 
         }
     }
     Ok(())
+}
+
+pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
+    if !paths.socket_path.exists() && !paths.pid_path.exists() {
+        return false;
+    }
+    let mut graceful = false;
+    if paths.socket_path.exists() {
+        if let Ok(resp) = send_command_no_retry(paths, "default", Command::Shutdown, false).await {
+            graceful = resp.status == ResponseStatus::Ok;
+            for _ in 0..200 {
+                if !paths.socket_path.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+    }
+    #[cfg(unix)]
+    if paths.pid_path.exists() {
+        if let Ok(raw_pid) = std::fs::read_to_string(&paths.pid_path) {
+            if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
+                if pid > 0 && unsafe { libc::kill(pid, 0) } == 0 {
+                    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+                    for _ in 0..80 {
+                        if unsafe { libc::kill(pid, 0) } != 0 {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    if unsafe { libc::kill(pid, 0) } == 0 {
+                        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                        for _ in 0..40 {
+                            if unsafe { libc::kill(pid, 0) } != 0 {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&paths.socket_path);
+    let _ = std::fs::remove_file(&paths.pid_path);
+    graceful
 }
 
 #[tokio::main]
@@ -476,8 +539,10 @@ async fn real_main() -> anyhow::Result<()> {
     let uses_daemon = !matches!(
         cli.command,
         Subcommands::Init { .. }
+            | Subcommands::Codemod { .. }
             | Subcommands::Migrate { .. }
             | Subcommands::Install { .. }
+            | Subcommands::Upgrade { .. }
             | Subcommands::Doctor
             | Subcommands::Mcp {
                 action: Some(_),
@@ -549,7 +614,7 @@ async fn real_main() -> anyhow::Result<()> {
         check,
     } = cli.command
     {
-        return setup_cmd::run_upgrade(&paths, &version, force, check, cli.json, cli.quiet);
+        return setup_cmd::run_upgrade(&paths, &version, force, check, cli.json, cli.quiet).await;
     }
 
     if let Subcommands::Watch { port, no_open } = cli.command {
@@ -560,8 +625,32 @@ async fn real_main() -> anyhow::Result<()> {
         return init_cmd::run_init(&paths, yes, dir.as_deref(), cli.json);
     }
 
-    if let Subcommands::Migrate { dir, dry_run } = cli.command {
-        return init_cmd::run_migrate(&paths, dir.as_deref(), dry_run, cli.json);
+    if let Subcommands::Codemod {
+        transform,
+        path,
+        dir,
+        dry_run,
+        keep_playwright,
+    } = cli.command
+    {
+        return init_cmd::run_codemod(
+            &paths,
+            transform.as_deref(),
+            path.as_deref(),
+            dir.as_deref(),
+            dry_run,
+            keep_playwright,
+            cli.json,
+        );
+    }
+
+    if let Subcommands::Migrate {
+        dir,
+        dry_run,
+        keep_playwright,
+    } = cli.command
+    {
+        return init_cmd::run_migrate(&paths, dir.as_deref(), dry_run, keep_playwright, cli.json);
     }
 
     if let Subcommands::Auth {
@@ -728,11 +817,12 @@ async fn real_main() -> anyhow::Result<()> {
             target,
             value,
             clear,
+            no_clear,
             snap,
         } => Command::Fill(FillOpts {
             target,
             value,
-            clear,
+            clear: if no_clear { false } else { clear },
             snap,
             strict_settle,
             timeout_ms: timeout,
@@ -965,6 +1055,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Init { .. }
+        | Subcommands::Codemod { .. }
         | Subcommands::Migrate { .. } => {
             unreachable!()
         }
@@ -1031,43 +1122,28 @@ async fn handle_daemon_cmd(
             Ok(())
         }
         DaemonSubcommand::Stop => {
-            if !paths.socket_path.exists() {
+            if !paths.socket_path.exists() && !paths.pid_path.exists() {
                 if !json {
                     println!("playrightd is not running.");
                 }
                 return Ok(());
             }
-            match send_command(paths, "default", Command::Shutdown, false).await {
-                Ok(resp) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
-                    } else {
-                        println!("{}", format_response_human(&resp));
-                    }
-                    // Wait briefly for socket cleanup
-                    for _ in 0..40 {
-                        if !paths.socket_path.exists() {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&paths.socket_path);
-                }
+            let _ = stop_daemon_cleanly(paths).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "ok",
+                        "message": "daemon stopped"
+                    }))?
+                );
+            } else {
+                println!("daemon stopped");
             }
             Ok(())
         }
         DaemonSubcommand::Restart => {
-            if paths.socket_path.exists() {
-                let _ = send_command(paths, "default", Command::Shutdown, false).await;
-                for _ in 0..40 {
-                    if !paths.socket_path.exists() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-            }
+            let _ = stop_daemon_cleanly(paths).await;
             let _ = connect(paths, true).await?;
             let resp = send_command(paths, "default", Command::Status, false).await?;
             if json {

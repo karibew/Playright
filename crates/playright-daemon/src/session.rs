@@ -1824,6 +1824,7 @@ impl DaemonState {
             prewarmed_contexts: prewarmed,
             max_hot_tabs: self.effective_max_hot_tabs(),
             headed: !self.config.engines.chromium.headless,
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 

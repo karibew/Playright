@@ -715,6 +715,76 @@ pub struct ChromiumPage {
 }
 
 impl ChromiumPage {
+    async fn eval_json_with_timeout(
+        &self,
+        script: &str,
+        await_promise: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, EngineError> {
+        let rpc_timeout = Duration::from_millis(timeout_ms)
+            .saturating_add(Duration::from_secs(5))
+            .max(Duration::from_secs(30));
+        let res = self
+            .conn
+            .call_with_timeout(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": script,
+                    "awaitPromise": await_promise,
+                    "returnByValue": true,
+                })),
+                rpc_timeout,
+            )
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        Ok(res["result"]["value"].clone())
+    }
+
+    fn is_nav_interrupted(err: &EngineError) -> bool {
+        let msg = err.to_string();
+        msg.contains("Execution context was destroyed")
+            || msg.contains("Cannot find context")
+            || msg.contains("Inspected target navigated or closed")
+    }
+
+    async fn eval_with_nav_retry(
+        &self,
+        timeout_ms: u64,
+        build_js: impl Fn(u64) -> String,
+    ) -> Result<Value, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let script_budget = if timeout_ms == 0 { 0 } else { remaining_ms.max(50) };
+            let script = build_js(script_budget);
+            match self.eval_json_with_timeout(&script, true, script_budget).await {
+                Ok(v) => return Ok(v),
+                Err(err)
+                    if Self::is_nav_interrupted(&err)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     async fn wait_load_event(&self, timeout_ms: u64) -> Result<(), EngineError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
@@ -1002,32 +1072,7 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
-        let res = self
-            .conn
-            .call(
-                Some(&self.cdp_session_id),
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": script,
-                    "awaitPromise": await_promise,
-                    "returnByValue": true,
-                })),
-            )
-            .await?;
-
-        if let Some(exc) = res.get("exceptionDetails") {
-            let msg = exc["exception"]["description"]
-                .as_str()
-                .or_else(|| exc["text"].as_str())
-                .unwrap_or("JS evaluation error");
-            return Err(EngineError::coded(
-                ErrorCode::ScriptEvaluationError,
-                msg.to_string(),
-                false,
-            ));
-        }
-
-        Ok(res["result"]["value"].clone())
+        self.eval_json_with_timeout(script, await_promise, 25_000).await
     }
 
     async fn extract_interactive(
@@ -1720,8 +1765,18 @@ impl EnginePage for ChromiumPage {
         force: bool,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
-        let script = build_resolve_strict_locator_js(chain, force, timeout_ms);
-        let val = self.eval_json(&script, true).await?;
+        let val = match self
+            .eval_with_nav_retry(timeout_ms, |rem| {
+                build_resolve_strict_locator_js(chain, force, rem)
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_nav_interrupted(&err) => {
+                return Ok(ActionPointResult::NotFound);
+            }
+            Err(err) => return Err(err),
+        };
         let status = val["status"].as_str().unwrap_or("not_found");
         match status {
             "ready" => {
@@ -1793,8 +1848,9 @@ impl EnginePage for ChromiumPage {
         query: &LocatorQueryKind,
         timeout_ms: u64,
     ) -> Result<Value, EngineError> {
-        let script = build_query_locator_js(chain, query, timeout_ms);
-        let val = self.eval_json(&script, true).await?;
+        let val = self
+            .eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
+            .await?;
         if matches!(
             query,
             LocatorQueryKind::PageUrl
@@ -1838,8 +1894,24 @@ impl EnginePage for ChromiumPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_locator_js(chain, assertion, negate, timeout_ms);
-        let val = self.eval_json(&script, true).await?;
+        let val = match self
+            .eval_with_nav_retry(timeout_ms, |rem| {
+                build_assert_locator_js(chain, assertion, negate, rem)
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_nav_interrupted(&err) => {
+                return Ok(AssertionOutcome {
+                    passed: false,
+                    strict_violation: false,
+                    message: format!("locator assertion timed out across navigation: {err}"),
+                    expected: None,
+                    actual: None,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         Ok(AssertionOutcome {
             passed: val["passed"].as_bool().unwrap_or(false),
             strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
@@ -1860,6 +1932,46 @@ impl EnginePage for ChromiumPage {
         let mut last_outcome: Option<AssertionOutcome> = None;
 
         loop {
+            if negate {
+                if let Ok(state) = self
+                    .eval_json(
+                        "({ href: window.location.href, title: document.title, rs: document.readyState })",
+                        false,
+                    )
+                    .await
+                {
+                    let rs = state["rs"].as_str().unwrap_or("complete");
+                    let href = state["href"].as_str().unwrap_or("");
+                    let title = state["title"].as_str().unwrap_or("");
+                    let indeterminate = (matches!(assertion, PageAssertionKind::ToHaveUrl { .. })
+                        && rs == "loading"
+                        && (href.is_empty() || href == "about:blank"))
+                        || (matches!(assertion, PageAssertionKind::ToHaveTitle { .. })
+                            && rs == "loading"
+                            && title.is_empty());
+                    if indeterminate {
+                        if tokio::time::Instant::now() < deadline {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        return Ok(AssertionOutcome {
+                            passed: false,
+                            strict_violation: false,
+                            message: "page still loading initial document before negated assertion settled"
+                                .to_string(),
+                            expected: None,
+                            actual: Some(
+                                match assertion {
+                                    PageAssertionKind::ToHaveUrl { .. } => href,
+                                    PageAssertionKind::ToHaveTitle { .. } => title,
+                                }
+                                .to_string(),
+                            ),
+                        });
+                    }
+                }
+            }
+
             match self.eval_json(&script, false).await {
                 Ok(val) => {
                     let outcome = AssertionOutcome {
@@ -1874,17 +1986,22 @@ impl EnginePage for ChromiumPage {
                     }
                     last_outcome = Some(outcome);
                 }
+                Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
                 Err(err) => {
                     if tokio::time::Instant::now() >= deadline {
                         if let Some(outcome) = last_outcome {
                             return Ok(outcome);
                         }
+                        let actual = match assertion {
+                            PageAssertionKind::ToHaveUrl { .. } => self.current_url().await.ok(),
+                            PageAssertionKind::ToHaveTitle { .. } => self.current_title().await.ok(),
+                        };
                         return Ok(AssertionOutcome {
                             passed: false,
                             strict_violation: false,
                             message: format!("page assertion failed: {err}"),
                             expected: None,
-                            actual: self.current_url().await.ok(),
+                            actual,
                         });
                     }
                 }

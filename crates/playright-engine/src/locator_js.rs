@@ -620,10 +620,11 @@ pub fn build_query_locator_js(
   }};
 
   const immediate = evalImmediate();
-  if (immediate.ok || immediate.strict_violation) return immediate;
+  if (immediate.ok || TIMEOUT_MS <= 0) return immediate;
 
   return await new Promise((resolve) => {{
     let done = false;
+    let last = immediate;
     const finish = (v) => {{
       if (done) return;
       done = true;
@@ -635,7 +636,8 @@ pub fn build_query_locator_js(
     const check = () => {{
       try {{
         const res = evalImmediate();
-        if (res.ok || res.strict_violation) finish(res);
+        last = res;
+        if (res.ok) finish(res);
       }} catch (_) {{}}
     }};
     const obs = new MutationObserver(check);
@@ -643,7 +645,7 @@ pub fn build_query_locator_js(
       obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
     }}
     const iv = setInterval(check, 60);
-    const tm = setTimeout(() => finish({{ not_found: true }}), TIMEOUT_MS);
+    const tm = setTimeout(() => finish(last.strict_violation ? last : {{ not_found: true }}), TIMEOUT_MS);
   }});
 }})()"#
     )
@@ -829,7 +831,7 @@ pub fn build_assert_locator_js(
   }}
 
   const immediate = evaluateOnce();
-  if (immediate.passed || immediate.strict_violation) return immediate;
+  if (immediate.passed || TIMEOUT_MS <= 0) return immediate;
 
   return await new Promise((resolve) => {{
     let done = false;
@@ -849,7 +851,7 @@ pub fn build_assert_locator_js(
       try {{
         const r = evaluateOnce();
         last = r;
-        if (r.passed || r.strict_violation) finish(r);
+        if (r.passed) finish(r);
       }} catch (_) {{}}
     }};
     const obs = new MutationObserver(check);

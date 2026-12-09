@@ -9,10 +9,10 @@ use playright_daemon::config::RuntimePaths;
 use playright_protocol::framing::{
     read_frame, send_handshake, write_frame, WireFormat,
 };
-use playright_protocol::{Command, RpcRequest, RpcResponse, PROTOCOL_VERSION};
+use playright_protocol::{Command, ErrorCode, ResponseStatus, RpcRequest, RpcResponse, PROTOCOL_VERSION};
 use tokio::net::UnixStream;
 
-pub async fn send_command(
+pub async fn send_command_no_retry(
     paths: &RuntimePaths,
     session_id: &str,
     command: Command,
@@ -31,6 +31,34 @@ pub async fn send_command(
     write_frame(&mut stream, WireFormat::MsgPack, &req).await?;
     let resp: Option<RpcResponse> = read_frame(&mut stream, WireFormat::MsgPack).await?;
     resp.ok_or_else(|| anyhow::anyhow!("playrightd closed connection without response"))
+}
+
+pub async fn send_command(
+    paths: &RuntimePaths,
+    session_id: &str,
+    command: Command,
+    auto_spawn: bool,
+) -> anyhow::Result<RpcResponse> {
+    let first = send_command_no_retry(paths, session_id, command.clone(), auto_spawn).await;
+    if auto_spawn {
+        let should_restart = match &first {
+            Ok(resp) => {
+                resp.status == ResponseStatus::Error
+                    && resp
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == ErrorCode::ProtocolVersionMismatch)
+            }
+            Err(err) => err
+                .to_string()
+                .contains("playrightd closed connection without response"),
+        };
+        if should_restart {
+            let _ = crate::stop_daemon_cleanly(paths).await;
+            return send_command_no_retry(paths, session_id, command, true).await;
+        }
+    }
+    first
 }
 
 pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<UnixStream> {

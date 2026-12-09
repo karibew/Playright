@@ -157,6 +157,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var allowPopups: Bool = false
     var popupQueue: [(String, String)] = []
     var interceptDialogs: Bool = false
+    var sawNavigationActivity: Bool = false
+    var isDisposed: Bool = false
 
     private struct PendingEval {
         let workItem: DispatchWorkItem
@@ -164,6 +166,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     private weak var server: WebKitServer?
+    weak var parentHost: WebKitPageHost?
     private var navCompletion: ((Result<(String, String), Error>) -> Void)?
     private var navTimeoutWorkItem: DispatchWorkItem?
     private var nextEvalId: UInt64 = 1
@@ -264,8 +267,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func dispose() {
+        isDisposed = true
         failPendingEvals(reason: "page disposed")
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 2, userInfo: [NSLocalizedDescriptionKey: "page disposed"])))
+        inFlight.removeAll()
+        if let parent = parentHost {
+            parent.popupQueue.removeAll { $0.0 == contextId }
+            parentHost = nil
+        }
         for (_, pending) in pendingRoutes {
             pending.replyHandler(["resolution": "abort", "error_reason": "page closed"], nil)
         }
@@ -728,14 +737,20 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        sawNavigationActivity = true
+        inFlight.removeAll()
         failPendingEvals(reason: "navigation committed during JS evaluation")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        inFlight.removeAll()
+        clearPendingDialogs()
         failPendingEvals(reason: "WebContent process terminated during JS evaluation")
+        completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 6, userInfo: [NSLocalizedDescriptionKey: "WebContent process terminated"])))
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        sawNavigationActivity = true
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
         let title = webView.title ?? ""
         server?.emitEvent(event: "frame_navigated", pageId: pageId, payload: ["url": finalUrl])
@@ -743,16 +758,23 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        sawNavigationActivity = true
         completePendingNavigation(.failure(error))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        sawNavigationActivity = true
         completePendingNavigation(.failure(error))
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        sawNavigationActivity = true
         if navigationAction.targetFrame == nil && !allowPopups {
-            webView.load(navigationAction.request)
+            if let reqUrl = navigationAction.request.url,
+               !reqUrl.absoluteString.isEmpty,
+               reqUrl.absoluteString != "about:blank" {
+                webView.load(navigationAction.request)
+            }
             decisionHandler(.cancel)
             return
         }
@@ -779,13 +801,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if !allowPopups {
-            webView.load(navigationAction.request)
+            if let reqUrl = navigationAction.request.url,
+               !reqUrl.absoluteString.isEmpty,
+               reqUrl.absoluteString != "about:blank" {
+                webView.load(navigationAction.request)
+            }
             return nil
         }
         let req = navigationAction.request
         if let child = server?.createPopupHost(parent: self, configuration: configuration) {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak child] in
-                guard let c = child else { return }
+                guard let c = child, !c.isDisposed, !c.sawNavigationActivity else { return }
                 let curUrl = c.webView.url?.absoluteString ?? ""
                 if !c.webView.isLoading && (curUrl.isEmpty || curUrl == "about:blank"),
                    let reqUrl = req.url,
@@ -1664,6 +1690,7 @@ final class WebKitServer {
             host.userInitScripts = parent.userInitScripts
             host.rebuildUserScripts()
         }
+        host.parentHost = parent
         host.allowPopups = parent.allowPopups
         while parent.popupQueue.count >= 16 {
             let (oldCtxId, _) = parent.popupQueue.removeFirst()
@@ -2137,8 +2164,13 @@ private func startParentWatchdog(parentPid: pid_t, shmRing: ShmRing, socketPath:
     }
     q.async {
         var out = Darwin.kevent()
-        _ = kevent(kq, nil, 0, &out, 1, nil)
-        shmRing.cleanup()
+        while true {
+            let n = kevent(kq, nil, 0, &out, 1, nil)
+            if n < 0 && errno == EINTR {
+                continue
+            }
+            break
+        }
         unlink(socketPath)
         _exit(0)
     }

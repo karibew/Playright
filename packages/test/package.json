@@ -1,6 +1,6 @@
 {
-  "name": "@playright/test",
-  "version": "0.3.1",
+  "name": "@crewkit/playright",
+  "version": "0.3.2",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -9,12 +9,21 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "description": "Zero-cold-start Playwright-compatible E2E test SDK backed by playrightd",
+  "description": "Zero-cold-start Playwright-compatible E2E test SDK and browser runtime backed by playrightd",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "bin": {
     "playright": "./bin/playright.mjs"
   },
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
+      "bun": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./test": {
       "types": "./dist/index.d.ts",
       "bun": "./src/index.ts",
       "import": "./dist/index.js",

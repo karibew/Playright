@@ -13,7 +13,8 @@ function parseArgs(argv) {
   const opts = {
     artifactsDir: null,
     outDir: path.resolve(pkgRoot, '..', '..', 'npm-dist'),
-    version: String(pkgJson.version || '0.3.1').replace(/^v/, ''),
+    version: String(pkgJson.version || '0.3.2').replace(/^v/, ''),
+    requireAll: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -23,6 +24,8 @@ function parseArgs(argv) {
       opts.outDir = path.resolve(argv[++i]);
     } else if (a === '--version' && argv[i + 1]) {
       opts.version = String(argv[++i]).replace(/^v/, '');
+    } else if (a === '--require-all') {
+      opts.requireAll = true;
     }
   }
   if (!opts.artifactsDir) {
@@ -33,38 +36,67 @@ function parseArgs(argv) {
 
 const PLATFORMS = [
   {
-    name: '@playright/cli-darwin-arm64',
-    dirName: 'cli-darwin-arm64',
+    name: '@crewkit/playright-darwin-arm64',
+    dirName: 'playright-darwin-arm64',
     target: 'aarch64-apple-darwin',
     os: ['darwin'],
     cpu: ['arm64'],
     hasWebkit: true,
   },
   {
-    name: '@playright/cli-darwin-x64',
-    dirName: 'cli-darwin-x64',
+    name: '@crewkit/playright-darwin-x64',
+    dirName: 'playright-darwin-x64',
     target: 'x86_64-apple-darwin',
     os: ['darwin'],
     cpu: ['x64'],
     hasWebkit: true,
   },
   {
-    name: '@playright/cli-linux-x64',
-    dirName: 'cli-linux-x64',
+    name: '@crewkit/playright-linux-x64',
+    dirName: 'playright-linux-x64',
     target: 'x86_64-unknown-linux-gnu',
     os: ['linux'],
     cpu: ['x64'],
     hasWebkit: false,
   },
   {
-    name: '@playright/cli-linux-arm64',
-    dirName: 'cli-linux-arm64',
+    name: '@crewkit/playright-linux-arm64',
+    dirName: 'playright-linux-arm64',
     target: 'aarch64-unknown-linux-gnu',
     os: ['linux'],
     cpu: ['arm64'],
     hasWebkit: false,
   },
 ];
+
+function validateTarArchiveSafe(tarballPath) {
+  const listRes = spawnSync('tar', ['-tvzf', tarballPath], { encoding: 'utf8' });
+  if (listRes.status !== 0) {
+    throw new Error(`tar -tvzf failed for ${tarballPath}: ${listRes.stderr}`);
+  }
+  for (const rawLine of listRes.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const typeChar = line[0];
+    if (typeChar !== '-' && typeChar !== 'd') {
+      throw new Error(`Unsafe tar member type rejected in ${tarballPath}: ${line}`);
+    }
+    const fields = line.split(/\s+/);
+    const entryName = (fields.at(-1) || '').replace(/^\.\//, '');
+    if (entryName.startsWith('/') || entryName.split('/').includes('..')) {
+      throw new Error(`Unsafe tar entry path rejected in ${tarballPath}: ${entryName}`);
+    }
+  }
+}
+
+function isRegularFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 function npmPackDir(dir, outDir) {
   const res = spawnSync('npm', ['pack', '--pack-destination', outDir, '--json'], {
@@ -91,11 +123,15 @@ function main() {
   try {
     const optionalDeps = {};
     for (const p of PLATFORMS) {
-      optionalDeps[p.name] = opts.version;
       const tarball = path.join(opts.artifactsDir, `playright-${p.target}.tar.gz`);
       if (!fs.existsSync(tarball)) {
+        if (opts.requireAll) {
+          throw new Error(`Missing required platform release tarball: ${tarball}`);
+        }
         continue;
       }
+
+      validateTarArchiveSafe(tarball);
 
       const pkgStage = path.join(stageRoot, p.dirName);
       const extractDir = path.join(stageRoot, `extract-${p.dirName}`);
@@ -110,8 +146,8 @@ function main() {
       const binDest = path.join(pkgStage, 'bin');
       fs.mkdirSync(binDest, { recursive: true });
       const playrightSrc = path.join(extractDir, 'bin', 'playright');
-      if (!fs.existsSync(playrightSrc)) {
-        throw new Error(`Tarball ${tarball} missing bin/playright`);
+      if (!isRegularFile(playrightSrc)) {
+        throw new Error(`Tarball ${tarball} missing regular file bin/playright`);
       }
       const playrightDst = path.join(binDest, 'playright');
       fs.copyFileSync(playrightSrc, playrightDst);
@@ -119,11 +155,12 @@ function main() {
 
       if (p.hasWebkit) {
         const wkSrc = path.join(extractDir, 'bin', 'playright-webkit');
-        if (fs.existsSync(wkSrc)) {
-          const wkDst = path.join(binDest, 'playright-webkit');
-          fs.copyFileSync(wkSrc, wkDst);
-          fs.chmodSync(wkDst, 0o755);
+        if (!isRegularFile(wkSrc)) {
+          throw new Error(`macOS tarball ${tarball} missing regular file bin/playright-webkit`);
         }
+        const wkDst = path.join(binDest, 'playright-webkit');
+        fs.copyFileSync(wkSrc, wkDst);
+        fs.chmodSync(wkDst, 0o755);
       }
 
       fs.writeFileSync(
@@ -148,11 +185,12 @@ function main() {
         'utf8'
       );
 
+      optionalDeps[p.name] = opts.version;
       const tgzPath = npmPackDir(pkgStage, opts.outDir);
       packedFiles.push(tgzPath);
     }
 
-    const testStage = path.join(stageRoot, 'playright-test');
+    const testStage = path.join(stageRoot, 'playright-main');
     fs.mkdirSync(testStage, { recursive: true });
     for (const sub of ['bin', 'dist', 'src']) {
       fs.cpSync(path.join(pkgRoot, sub), path.join(testStage, sub), { recursive: true });

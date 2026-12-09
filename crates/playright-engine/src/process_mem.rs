@@ -161,18 +161,46 @@ pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
 
 #[cfg(target_os = "linux")]
 pub fn pid_footprint_bytes(pid: u32, fallback_bytes: u64) -> u64 {
-    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("RssAnon:") {
-                let kb = rest
+    if let Ok(smaps) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        for line in smaps.lines() {
+            if let Some(rest) = line.strip_prefix("Pss:") {
+                if let Some(kb) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if kb > 0 {
+                {
                     return kb * 1024;
                 }
             }
+        }
+    }
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        let mut rss_anon_kb: Option<u64> = None;
+        let mut rss_shmem_kb: u64 = 0;
+        for line in status.lines() {
+            if line.starts_with("State:\tZ") || line.starts_with("State: Z") {
+                return 0;
+            }
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    rss_anon_kb = Some(kb);
+                }
+            } else if let Some(rest) = line.strip_prefix("RssShmem:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    rss_shmem_kb = kb;
+                }
+            }
+        }
+        if let Some(anon) = rss_anon_kb {
+            return (anon + rss_shmem_kb) * 1024;
         }
     }
     fallback_bytes
