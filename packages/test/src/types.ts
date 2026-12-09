@@ -101,6 +101,10 @@ export type LocatorStepPayload =
       checked?: boolean;
       disabled?: boolean;
       level?: number;
+      pressed?: boolean;
+      expanded?: boolean;
+      selected?: boolean;
+      include_hidden?: boolean;
     }
   | { kind: 'text'; matcher: StringMatcherPayload; exact?: boolean }
   | { kind: 'label'; matcher: StringMatcherPayload; exact?: boolean }
@@ -220,7 +224,12 @@ export interface ByRoleOptions {
   exact?: boolean;
   checked?: boolean;
   disabled?: boolean;
+  expanded?: boolean;
+  /** Also match elements outside the accessibility tree (`display: none`, `aria-hidden`…). */
+  includeHidden?: boolean;
   level?: number;
+  pressed?: boolean;
+  selected?: boolean;
 }
 
 export interface TimeoutOption {
@@ -297,6 +306,8 @@ export interface Locator {
   setInputFiles(files: string | string[], options?: TimeoutOption): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
+  /** The element's accessibility tree as YAML, the form `toMatchAriaSnapshot` templates use. */
+  ariaSnapshot(options?: TimeoutOption): Promise<string>;
   innerText(options?: TimeoutOption): Promise<string>;
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;

@@ -441,6 +441,13 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     let cwd = std::env::current_dir()?;
     let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
+    // A project an earlier codemod linked keeps a `@playright/test` alias that the next
+    // `npm install` prunes together with `.bin/playright`: drop it once the package itself is
+    // installed there.
+    let project_nm = cwd.join("node_modules");
+    if project_nm.join("@crewkit").join("playright").join("package.json").exists() {
+        remove_stale_legacy_alias(&project_nm, &pkg_dir);
+    }
     let node_modules_root = ensure_runtime_symlink(paths, &pkg_dir)?;
     let (runtime_bin, is_bun) = detect_js_runtime()?;
 
@@ -1053,14 +1060,58 @@ pub(crate) fn ensure_project_sdk_symlink(
     pkg_dir: &Path,
 ) -> anyhow::Result<Option<PathBuf>> {
     let primary_link = project_dir.join("node_modules").join("@crewkit").join("playright");
-    let legacy_link = project_dir.join("node_modules").join("@playright").join("test");
+    // No `@playright/test` alias inside a project: npm sees it as an extraneous package
+    // declaring the same `playright` bin, and its next install prunes both the alias and
+    // `node_modules/.bin/playright`. Legacy imports resolve through the runner's loader hook.
+    remove_stale_legacy_alias(&project_dir.join("node_modules"), pkg_dir);
     let created_primary = ensure_symlink_alias(&primary_link, pkg_dir)?;
-    let _ = ensure_symlink_alias(&legacy_link, pkg_dir)?;
     if created_primary {
         Ok(Some(primary_link))
     } else {
         Ok(None)
     }
+}
+
+/// Removes the `node_modules/@playright/test` alias earlier versions created in a project, and
+/// nothing else: only a symlink with the absolute target those versions wrote, resolving to the
+/// SDK, in a project whose `package.json` does not declare `@playright/test`. Package managers
+/// write relative links (pnpm, `file:` dependencies) or real directories; those stay.
+pub(crate) fn remove_stale_legacy_alias(node_modules: &Path, pkg_dir: &Path) {
+    let scope = node_modules.join("@playright");
+    let legacy = scope.join("test");
+    let Ok(target) = std::fs::read_link(&legacy) else {
+        return;
+    };
+    if !target.is_absolute() {
+        return;
+    }
+    let ours = matches!(
+        (legacy.canonicalize(), pkg_dir.canonicalize()),
+        (Ok(cur), Ok(pkg)) if cur == pkg
+    );
+    if !ours {
+        return;
+    }
+    if let Some(project) = node_modules.parent() {
+        if let Ok(raw) = std::fs::read_to_string(project.join("package.json")) {
+            if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let declared = [
+                    "dependencies",
+                    "devDependencies",
+                    "optionalDependencies",
+                    "peerDependencies",
+                ]
+                .iter()
+                .any(|k| manifest[*k].get("@playright/test").is_some());
+                if declared {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&legacy);
+    // Only drops the scope directory when it is now empty.
+    let _ = std::fs::remove_dir(&scope);
 }
 
 fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Result<PathBuf> {

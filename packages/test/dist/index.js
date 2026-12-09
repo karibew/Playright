@@ -289,6 +289,539 @@ ${frames}`;
   }
 }
 
+// src/ariaTemplate.ts
+function unshiftAriaTemplate(snapshot) {
+  const lines = snapshot.split(`
+`);
+  let prefix = 100;
+  for (const line of lines) {
+    if (!line.trim())
+      continue;
+    const m = line.match(/^(\s*)/);
+    if (m && m[1].length < prefix)
+      prefix = m[1].length;
+  }
+  return lines.filter((t) => t.trim()).map((line) => line.substring(prefix)).join(`
+`);
+}
+function normalizeWhitespace(text) {
+  return text.replace(/[\u200b\u00ad]/g, "").replace(/[\r\n\s\t]+/g, " ").trim();
+}
+function textValue(value) {
+  return { raw: value, normalized: normalizeWhitespace(value) };
+}
+
+class YamlError extends Error {
+}
+function resolvePlain(raw) {
+  if (raw === "" || raw === "~" || /^(null|Null|NULL)$/.test(raw))
+    return null;
+  if (/^(true|True|TRUE)$/.test(raw))
+    return true;
+  if (/^(false|False|FALSE)$/.test(raw))
+    return false;
+  if (/^[-+]?(0|[1-9][0-9]*)$/.test(raw))
+    return Number(raw);
+  if (/^0o[0-7]+$/.test(raw))
+    return parseInt(raw.slice(2), 8);
+  if (/^0x[0-9a-fA-F]+$/.test(raw))
+    return parseInt(raw.slice(2), 16);
+  if (/^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$/.test(raw))
+    return Number(raw);
+  if (/^[-+]?\.(inf|Inf|INF)$/.test(raw))
+    return raw.startsWith("-") ? -Infinity : Infinity;
+  if (/^\.(nan|NaN|NAN)$/.test(raw))
+    return NaN;
+  return raw;
+}
+var DQ_ESCAPES = {
+  "0": "\x00",
+  a: "\x07",
+  b: "\b",
+  t: "\t",
+  "\t": "\t",
+  n: `
+`,
+  v: "\v",
+  f: "\f",
+  r: "\r",
+  e: "\x1B",
+  " ": " ",
+  '"': '"',
+  "/": "/",
+  "\\": "\\",
+  N: "",
+  _: " ",
+  L: "\u2028",
+  P: "\u2029"
+};
+function readScalar(text, pos, lineNo, asKey) {
+  const ch = text[pos];
+  if (ch === '"') {
+    let out = "";
+    let i2 = pos + 1;
+    for (;; ) {
+      if (i2 >= text.length)
+        throw new YamlError(`Missing closing "quote at line ${lineNo}`);
+      const c = text[i2];
+      if (c === '"') {
+        i2++;
+        break;
+      }
+      if (c === "\\") {
+        const n = text[i2 + 1];
+        if (n === "x" || n === "u" || n === "U") {
+          const len = n === "x" ? 2 : n === "u" ? 4 : 8;
+          const hex = text.slice(i2 + 2, i2 + 2 + len);
+          if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
+            throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i2 += 2 + len;
+          continue;
+        }
+        if (n === undefined || !(n in DQ_ESCAPES))
+          throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
+        out += DQ_ESCAPES[n];
+        i2 += 2;
+        continue;
+      }
+      out += c;
+      i2++;
+    }
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+  }
+  if (ch === "'") {
+    let out = "";
+    let i2 = pos + 1;
+    for (;; ) {
+      if (i2 >= text.length)
+        throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
+      if (text[i2] === "'") {
+        if (text[i2 + 1] === "'") {
+          out += "'";
+          i2 += 2;
+          continue;
+        }
+        i2++;
+        break;
+      }
+      out += text[i2++];
+    }
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+  }
+  if (ch === "[" || ch === "{")
+    throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
+  if (ch === "|" || ch === ">")
+    throw new YamlError(`Block scalars are not supported in aria templates (line ${lineNo})`);
+  if (ch === "&" || ch === "*" || ch === "!")
+    throw new YamlError(`Anchors, aliases and tags are not supported in aria templates (line ${lineNo})`);
+  let i = pos;
+  while (i < text.length) {
+    if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
+      break;
+    if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+      if (asKey)
+        break;
+      throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
+    }
+    i++;
+  }
+  const raw = text.slice(pos, i).trimEnd();
+  return { value: { kind: "scalar", value: resolvePlain(raw), line: lineNo }, end: pos + raw.length };
+}
+function skipSpaces(text, pos) {
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t"))
+    pos++;
+  return pos;
+}
+function atLineEnd(text, pos) {
+  const p = skipSpaces(text, pos);
+  return p >= text.length || text[p] === "#";
+}
+
+class YamlReader {
+  lines;
+  i = 0;
+  constructor(source) {
+    this.lines = [];
+    source.split(/\r\n|\n|\r/).forEach((raw, idx) => {
+      if (/\t/.test(raw.match(/^\s*/)[0]))
+        throw new YamlError(`Tabs are not allowed as indentation (line ${idx + 1})`);
+      const text = raw.trimEnd();
+      const trimmed = text.trimStart();
+      if (!trimmed || trimmed.startsWith("#"))
+        return;
+      this.lines.push({ indent: text.length - trimmed.length, text: trimmed, no: idx + 1 });
+    });
+  }
+  parseDocument() {
+    if (!this.lines.length)
+      return null;
+    const first = this.lines[0];
+    let node;
+    if (isSeqLine(first.text))
+      node = this.parseSeq(first.indent);
+    else
+      node = this.parseMapOrScalar(first.indent);
+    if (this.i < this.lines.length) {
+      const l = this.lines[this.i];
+      throw new YamlError(`Unexpected content at line ${l.no}: ${l.text}`);
+    }
+    return node;
+  }
+  parseSeq(indent) {
+    const seq = { kind: "seq", items: [], line: this.lines[this.i].no };
+    while (this.i < this.lines.length) {
+      const l = this.lines[this.i];
+      if (l.indent < indent)
+        break;
+      if (l.indent > indent)
+        throw new YamlError(`Bad indentation of a sequence entry (line ${l.no})`);
+      if (!isSeqLine(l.text))
+        break;
+      const rest = l.text.slice(1);
+      const contentOffset = rest.length - rest.trimStart().length + 1;
+      const content = l.text.slice(contentOffset);
+      const itemCol = indent + contentOffset;
+      if (!content) {
+        this.i++;
+        const next = this.lines[this.i];
+        if (next && next.indent > indent) {
+          seq.items.push(isSeqLine(next.text) ? this.parseSeq(next.indent) : this.parseMapOrScalar(next.indent));
+        } else {
+          seq.items.push({ kind: "scalar", value: null, line: l.no });
+        }
+        continue;
+      }
+      if (isSeqLine(content))
+        throw new YamlError(`Nested sequences on one line are not supported in aria templates (line ${l.no})`);
+      this.lines[this.i] = { indent: itemCol, text: content, no: l.no };
+      seq.items.push(this.parseMapOrScalar(itemCol));
+    }
+    return seq;
+  }
+  parseMapOrScalar(indent) {
+    const l = this.lines[this.i];
+    const { value: first, end } = readScalar(l.text, 0, l.no, true);
+    const afterKey = skipSpaces(l.text, end);
+    if (l.text[afterKey] !== ":") {
+      if (!atLineEnd(l.text, end))
+        throw new YamlError(`Unexpected content at line ${l.no}: ${l.text}`);
+      this.i++;
+      const next = this.lines[this.i];
+      if (next && next.indent > indent)
+        throw new YamlError(`Multi-line scalars are not supported in aria templates (line ${next.no})`);
+      return first;
+    }
+    const map = { kind: "map", entries: [], line: l.no };
+    for (;; ) {
+      const cur = this.lines[this.i];
+      const { value: key, end: keyEnd } = readScalar(cur.text, 0, cur.no, true);
+      const colon = skipSpaces(cur.text, keyEnd);
+      if (cur.text[colon] !== ":")
+        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
+      const valueStart = skipSpaces(cur.text, colon + 1);
+      this.i++;
+      let value;
+      if (valueStart < cur.text.length && cur.text[valueStart] !== "#") {
+        const read = readScalar(cur.text, valueStart, cur.no, false);
+        if (!atLineEnd(cur.text, read.end))
+          throw new YamlError(`Unexpected content at line ${cur.no}: ${cur.text}`);
+        value = read.value;
+        const next = this.lines[this.i];
+        if (next && next.indent > indent)
+          throw new YamlError(`Multi-line scalars are not supported in aria templates (line ${next.no})`);
+      } else {
+        const next = this.lines[this.i];
+        if (next && isSeqLine(next.text) && next.indent >= indent)
+          value = this.parseSeq(next.indent);
+        else if (next && next.indent > indent)
+          value = this.parseMapOrScalar(next.indent);
+        else
+          value = { kind: "scalar", value: null, line: cur.no };
+      }
+      map.entries.push({ key, value });
+      const after = this.lines[this.i];
+      if (!after || after.indent !== indent || isSeqLine(after.text))
+        break;
+    }
+    return map;
+  }
+}
+function isSeqLine(text) {
+  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
+}
+
+class ParserError extends Error {
+  pos;
+  constructor(message, pos) {
+    super(message);
+    this.pos = pos;
+  }
+}
+
+class KeyParser {
+  input;
+  pos = 0;
+  length;
+  static parse(text) {
+    try {
+      return new KeyParser(text).parseKey();
+    } catch (e) {
+      if (e instanceof ParserError)
+        throw new Error(e.message + `:
+
+` + text + `
+` + " ".repeat(e.pos) + `^
+`);
+      throw e;
+    }
+  }
+  constructor(input) {
+    this.input = input;
+    this.length = input.length;
+  }
+  peek() {
+    return this.input[this.pos] || "";
+  }
+  next() {
+    return this.pos < this.length ? this.input[this.pos++] : null;
+  }
+  eof() {
+    return this.pos >= this.length;
+  }
+  isWhitespace() {
+    return !this.eof() && /\s/.test(this.peek());
+  }
+  skipWhitespace() {
+    while (this.isWhitespace())
+      this.pos++;
+  }
+  readIdentifier(type) {
+    if (this.eof())
+      this.throwError(`Unexpected end of input when expecting ${type}`);
+    const start = this.pos;
+    while (!this.eof() && /[a-zA-Z]/.test(this.peek()))
+      this.pos++;
+    return this.input.slice(start, this.pos);
+  }
+  readString() {
+    let result = "";
+    let escaped = false;
+    while (!this.eof()) {
+      const ch = this.next();
+      if (escaped) {
+        result += ch;
+        escaped = false;
+      } else if (ch === "\\")
+        escaped = true;
+      else if (ch === '"')
+        return result;
+      else
+        result += ch;
+    }
+    this.throwError("Unterminated string");
+  }
+  throwError(message, offset = 0) {
+    throw new ParserError(message, offset || this.pos);
+  }
+  readRegex() {
+    let result = "";
+    let escaped = false;
+    let insideClass = false;
+    while (!this.eof()) {
+      const ch = this.next();
+      if (escaped) {
+        result += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+        result += ch;
+      } else if (ch === "/" && !insideClass) {
+        try {
+          new RegExp(result);
+        } catch (e) {
+          this.throwError(`Invalid regular expression /${result}/: ${e.message}`);
+        }
+        return { pattern: result };
+      } else if (ch === "[") {
+        insideClass = true;
+        result += ch;
+      } else if (ch === "]" && insideClass) {
+        result += ch;
+        insideClass = false;
+      } else
+        result += ch;
+    }
+    this.throwError("Unterminated regex");
+  }
+  readStringOrRegex() {
+    const ch = this.peek();
+    if (ch === '"') {
+      this.next();
+      return normalizeWhitespace(this.readString());
+    }
+    if (ch === "/") {
+      this.next();
+      return this.readRegex();
+    }
+    return null;
+  }
+  readAttributes(result) {
+    let errorPos = this.pos;
+    for (;; ) {
+      this.skipWhitespace();
+      if (this.peek() !== "[")
+        break;
+      this.next();
+      this.skipWhitespace();
+      errorPos = this.pos;
+      const flagName = this.readIdentifier("attribute");
+      this.skipWhitespace();
+      let flagValue = "";
+      if (this.peek() === "=") {
+        this.next();
+        this.skipWhitespace();
+        errorPos = this.pos;
+        while (this.peek() !== "]" && !this.isWhitespace() && !this.eof())
+          flagValue += this.next();
+      }
+      this.skipWhitespace();
+      if (this.peek() !== "]")
+        this.throwError("Expected ]");
+      this.next();
+      this.applyAttribute(result, flagName, flagValue || "true", errorPos);
+    }
+  }
+  parseKey() {
+    this.skipWhitespace();
+    const role = this.readIdentifier("role");
+    this.skipWhitespace();
+    const name = this.readStringOrRegex() || "";
+    const result = { kind: "role", role, name };
+    this.readAttributes(result);
+    this.skipWhitespace();
+    if (!this.eof())
+      this.throwError("Unexpected input");
+    return result;
+  }
+  applyAttribute(node, key, value, errorPos) {
+    const check = (ok, message) => {
+      if (!ok)
+        this.throwError(message, errorPos);
+    };
+    switch (key) {
+      case "checked":
+        check(value === "true" || value === "false" || value === "mixed", 'Value of "checked" attribute must be a boolean or "mixed"');
+        node.checked = value === "true" ? true : value === "false" ? false : "mixed";
+        return;
+      case "disabled":
+        check(value === "true" || value === "false", 'Value of "disabled" attribute must be a boolean');
+        node.disabled = value === "true";
+        return;
+      case "expanded":
+        check(value === "true" || value === "false", 'Value of "expanded" attribute must be a boolean');
+        node.expanded = value === "true";
+        return;
+      case "active":
+        check(value === "true" || value === "false", 'Value of "active" attribute must be a boolean');
+        node.active = value === "true";
+        return;
+      case "invalid":
+        check(value === "true" || value === "false" || value === "grammar" || value === "spelling", 'Value of "invalid" attribute must be a boolean, "grammar" or "spelling"');
+        node.invalid = value === "true" ? true : value === "false" ? false : value;
+        return;
+      case "level":
+        check(!isNaN(Number(value)), 'Value of "level" attribute must be a number');
+        node.level = Number(value);
+        return;
+      case "pressed":
+        check(value === "true" || value === "false" || value === "mixed", 'Value of "pressed" attribute must be a boolean or "mixed"');
+        node.pressed = value === "true" ? true : value === "false" ? false : "mixed";
+        return;
+      case "selected":
+        check(value === "true" || value === "false", 'Value of "selected" attribute must be a boolean');
+        node.selected = value === "true";
+        return;
+    }
+    check(false, `Unsupported attribute [${key}]`);
+  }
+}
+function parseAriaTemplate(text) {
+  let doc;
+  try {
+    doc = new YamlReader(text).parseDocument();
+  } catch (e) {
+    if (e instanceof YamlError)
+      throw new Error(e.message);
+    throw e;
+  }
+  if (!doc || doc.kind !== "seq")
+    throw new Error('Aria snapshot must be a YAML sequence, elements starting with " -"');
+  const convertSeq = (container, seq) => {
+    for (const item of seq.items) {
+      if (item.kind === "scalar" && typeof item.value === "string") {
+        container.children = container.children || [];
+        container.children.push(KeyParser.parse(item.value));
+        continue;
+      }
+      if (item.kind === "map") {
+        convertMap(container, item);
+        continue;
+      }
+      throw new Error("Sequence items should be strings or maps");
+    }
+  };
+  const convertMap = (container, map) => {
+    for (const { key, value } of map.entries) {
+      container.children = container.children || [];
+      if (typeof key.value !== "string")
+        throw new Error("Only string keys are supported");
+      if (key.value === "text") {
+        if (value.kind !== "scalar" || typeof value.value !== "string")
+          throw new Error("Text value should be a string");
+        container.children.push({ kind: "text", text: textValue(value.value) });
+        continue;
+      }
+      if (key.value === "/children") {
+        if (value.kind !== "scalar" || value.value !== "contain" && value.value !== "equal" && value.value !== "deep-equal") {
+          throw new Error('Strict value should be "contain", "equal" or "deep-equal"');
+        }
+        container.containerMode = value.value;
+        continue;
+      }
+      if (key.value.startsWith("/")) {
+        if (value.kind !== "scalar" || typeof value.value !== "string")
+          throw new Error("Property value should be a string");
+        container.props = container.props ?? {};
+        container.props[key.value.slice(1)] = textValue(value.value);
+        continue;
+      }
+      const childNode = KeyParser.parse(key.value);
+      if (value.kind === "scalar") {
+        const type = typeof value.value;
+        if (value.value === null || type !== "string" && type !== "number" && type !== "boolean") {
+          throw new Error("Node value should be a string or a sequence");
+        }
+        container.children.push({ ...childNode, children: [{ kind: "text", text: textValue(String(value.value)) }] });
+        continue;
+      }
+      if (value.kind === "seq") {
+        container.children.push(childNode);
+        convertSeq(childNode, value);
+        continue;
+      }
+      throw new Error("Map values should be strings or sequences");
+    }
+  };
+  const fragment = { kind: "role", role: "fragment" };
+  convertSeq(fragment, doc);
+  if (fragment.children?.length === 1 && (!fragment.containerMode || fragment.containerMode === "contain")) {
+    return fragment.children[0];
+  }
+  return fragment;
+}
+
 // src/locator.ts
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -346,7 +879,11 @@ class LocatorImpl {
       exact: options?.exact,
       checked: options?.checked,
       disabled: options?.disabled,
-      level: options?.level
+      level: options?.level,
+      pressed: options?.pressed,
+      expanded: options?.expanded,
+      selected: options?.selected,
+      include_hidden: options?.includeHidden || undefined
     });
   }
   getByText(text, options) {
@@ -570,6 +1107,9 @@ class LocatorImpl {
   }
   async textContent(options) {
     return this.runQuery({ query: "text_content" }, options?.timeout);
+  }
+  async ariaSnapshot(options) {
+    return this.runQuery({ query: "aria_snapshot" }, options?.timeout);
   }
   async innerText(options) {
     return this.runQuery({ query: "inner_text" }, options?.timeout);
@@ -2082,6 +2622,13 @@ function fmtValue(v) {
     return String(v);
   }
 }
+function ariaSnapshotAssertion(expected) {
+  if (typeof expected !== "string") {
+    throw new Error("toMatchAriaSnapshot() needs an inline template string: snapshot files (.aria.yml) are not supported yet");
+  }
+  const source = unshiftAriaTemplate(expected);
+  return { assert: "to_match_aria_snapshot", template: parseAriaTemplate(source), expected: source };
+}
 function makeLocatorAssertions(loc, negate, soft = false) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
@@ -2196,6 +2743,26 @@ function makeLocatorAssertions(loc, negate, soft = false) {
       return runAssert({ assert: "to_have_class", expected: matchers, match_all: matchAll }, opts?.timeout);
     },
     toHaveCount: (count, opts) => runAssert({ assert: "to_have_count", count }, opts?.timeout),
+    toMatchAriaSnapshot: async (expected, opts) => {
+      let assertion;
+      try {
+        assertion = ariaSnapshotAssertion(expected);
+      } catch (err) {
+        if (!soft)
+          clearTransientErrorMeta(getActiveExpectContext());
+        const detail = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot(expected) failed
+
+Error: ${detail}`);
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+      return runAssert(assertion, opts?.timeout);
+    },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
   };
@@ -2226,6 +2793,7 @@ function makePageAssertions(page, negate, soft = false) {
     get not() {
       return makePageAssertions(page, !negate, soft);
     },
+    toMatchAriaSnapshot: (expected, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expected, opts),
     toHaveURL: (urlOrRegExp, opts) => {
       if (typeof urlOrRegExp === "function") {
         const predicate = urlOrRegExp;

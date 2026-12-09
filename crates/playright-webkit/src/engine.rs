@@ -11,7 +11,7 @@ use playright_engine::dom_js::{
 };
 use playright_engine::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
+    build_query_locator_js, build_resolve_strict_locator_js, extract_resilient_selector_fn_js,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
@@ -1621,6 +1621,7 @@ impl EnginePage for WebKitPage {
         fallback_css: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let extract_js = extract_resilient_selector_fn_js();
         let js = format!(
             r#"(() => {{
   const css = {css_json};
@@ -1629,7 +1630,7 @@ impl EnginePage for WebKitPage {
     ? locEl
     : ((css ? document.querySelector(css) : null) || locEl);
   if (!el) return null;
-  return ({EXTRACT_RESILIENT_SELECTOR_FN_JS}).call(el, css);
+  return ({extract_js}).call(el, css);
 }})()"#
         );
         let val = self.eval_in_world("playright", &js, false).await?;

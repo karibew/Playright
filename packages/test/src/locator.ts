@@ -108,6 +108,10 @@ export class LocatorImpl implements Locator {
       checked: options?.checked,
       disabled: options?.disabled,
       level: options?.level,
+      pressed: options?.pressed,
+      expanded: options?.expanded,
+      selected: options?.selected,
+      include_hidden: options?.includeHidden || undefined,
     });
   }
 
@@ -438,6 +442,10 @@ export class LocatorImpl implements Locator {
 
   async textContent(options?: TimeoutOption): Promise<string | null> {
     return this.runQuery<string | null>({ query: 'text_content' }, options?.timeout);
+  }
+
+  async ariaSnapshot(options?: TimeoutOption): Promise<string> {
+    return this.runQuery<string>({ query: 'aria_snapshot' }, options?.timeout);
   }
 
   async innerText(options?: TimeoutOption): Promise<string> {

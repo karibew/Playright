@@ -182,7 +182,12 @@ export interface ByRoleOptions {
   exact?: boolean;
   checked?: boolean;
   disabled?: boolean;
+  expanded?: boolean;
+  /** Also match elements outside the accessibility tree (`display: none`, `aria-hidden`…). */
+  includeHidden?: boolean;
   level?: number;
+  pressed?: boolean;
+  selected?: boolean;
 }
 
 export interface TimeoutOption {
@@ -259,6 +264,8 @@ export interface Locator {
   setInputFiles(files: string | string[], options?: TimeoutOption): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
+  /** The element's accessibility tree as YAML, the form `toMatchAriaSnapshot` templates use. */
+  ariaSnapshot(options?: TimeoutOption): Promise<string>;
   innerText(options?: TimeoutOption): Promise<string>;
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;
@@ -603,6 +610,11 @@ export interface LocatorAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
+  /**
+   * Matches the element's accessibility tree against a YAML template, partially as in
+   * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
+   */
+  toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
   /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
   toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
   /** Compares a computed CSS property (`getComputedStyle`) of the element. */
@@ -624,6 +636,8 @@ export interface PageAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
+  /** `toMatchAriaSnapshot` on the page's `<body>`. */
+  toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
