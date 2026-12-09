@@ -628,6 +628,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
             next_id,
             &sid,
             Command::Open(OpenOpts {
+                wait_until: None,
                 url: format!("{base_url}/shadow"),
                 engine: Some(engine),
                 as_profile: None,

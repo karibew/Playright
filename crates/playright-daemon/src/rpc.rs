@@ -21,7 +21,10 @@ use tracing::{debug, warn};
 
 use crate::auth::{list_profiles, load_profile, remove_profile};
 use crate::recorder::{compile_exported_test, RecordedActionKind};
-use crate::session::{CodedAppError, CodedAppErrorDetails, DaemonState};
+use crate::session::{
+    focused_field_is_secret, is_character_key, locator_near_matches, typed_field_is_secret, CodedAppError, CodedAppErrorDetails, DaemonState,
+    SessionEntry,
+};
 use crate::settle::wait_for_smart_settle;
 
 #[derive(serde::Deserialize)]
@@ -48,6 +51,7 @@ async fn send_rpc_decode_error(
         data: None,
         telemetry_delta: None,
         error: Some(CodedAppError::simple(code, message, false).into_rpc()),
+        telemetry_total_recorded: None,
     };
     let _ = write_frame(writer, fmt, &resp).await;
 }
@@ -163,6 +167,16 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             } => Some(session_id.clone()),
             _ => None,
         };
+        // Counted before dispatch because `--clear` empties the stream while answering.
+        let telemetry_total_recorded = match &req.command {
+            Command::GetConsole { .. } => {
+                count_recorded_telemetry(&state, &session_id, TelemetryStream::Console).await
+            }
+            Command::GetNetwork { .. } => {
+                count_recorded_telemetry(&state, &session_id, TelemetryStream::Network).await
+            }
+            _ => None,
+        };
         let (result, telemetry_delta) = dispatch_command(&state, req, started).await;
 
         if is_lease {
@@ -186,6 +200,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 data: Some(payload),
                 telemetry_delta,
                 error: None,
+                telemetry_total_recorded,
             },
             Err(err) => RpcResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -196,6 +211,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 data: None,
                 telemetry_delta,
                 error: Some(err.into_rpc()),
+                telemetry_total_recorded: None,
             },
         };
 
@@ -217,6 +233,63 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     for sid in leased_test_sessions {
         state.close_session(&sid).await;
     }
+}
+
+#[derive(Clone, Copy)]
+enum TelemetryStream {
+    Console,
+    Network,
+}
+
+/// Names the locator in "matched 0 elements" failures and attaches elements that plausibly
+/// are what it meant.
+async fn enrich_locator_error<T>(
+    res: Result<T, CodedAppError>,
+    entry: &SessionEntry,
+    locator: &playright_protocol::LocatorChain,
+) -> Result<T, CodedAppError> {
+    let mut err = match res {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    let zero = err.message.contains("matched 0 elements");
+    if zero && !err.message.contains(": ") {
+        err.message = format!("{}: {}", err.message, locator.describe());
+    }
+    let wants_near = zero
+        || matches!(err.code, ErrorCode::ElementNotFound | ErrorCode::AssertionFailed);
+    let has_near = err.details.as_ref().is_some_and(|d| d.near_matches.is_some());
+    if wants_near && !has_near {
+        if let Some(live) = entry.live.as_ref() {
+            let near = locator_near_matches(live.page.as_ref(), locator).await;
+            if !near.is_empty() {
+                err.details.get_or_insert_with(Default::default).near_matches = Some(near);
+            }
+        }
+    }
+    Err(err)
+}
+
+/// Console (or network) events currently held for the session, regardless of the caller's
+/// `--errors` filter, plus events evicted from the ring buffer since the last response.
+async fn count_recorded_telemetry(
+    state: &DaemonState,
+    session_id: &str,
+    stream: TelemetryStream,
+) -> Option<usize> {
+    let fast = state.get_fast_session(session_id).await?;
+    let tel = fast.telemetry.lock().await;
+    let (in_buffer, dropped) = match stream {
+        TelemetryStream::Console => (
+            tel.events.iter().filter(|ev| crate::session::is_console_event(&ev.kind)).count(),
+            tel.dropped_console,
+        ),
+        TelemetryStream::Network => (
+            tel.events.iter().filter(|ev| crate::session::is_network_event(&ev.kind)).count(),
+            tel.dropped_network,
+        ),
+    };
+    Some(in_buffer + dropped as usize)
 }
 
 async fn drain_session_telemetry(state: &DaemonState, session_id: &str) -> Option<TelemetryDelta> {
@@ -445,15 +518,53 @@ async fn dispatch_command(
                         .navigate(&opts.url, timeout)
                         .await
                         .map_err(CodedAppError::from_engine)?;
-                    let settle = wait_for_smart_settle(
-                        live.page.as_ref(),
-                        &state.config.settle.ignore_url_patterns,
-                        state.config.settle.quiet_window_ms,
-                        timeout,
-                        opts.strict_settle,
-                    )
-                    .await
-                    .map_err(CodedAppError::from_engine)?;
+                    let load_only = matches!(
+                        opts.wait_until.as_deref(),
+                        Some("load" | "domcontentloaded" | "commit")
+                    );
+                    let settle = if load_only && !opts.strict_settle {
+                        // `navigate` returns once the document is interactive; `load` also
+                        // waits for subresources.
+                        if opts.wait_until.as_deref() == Some("load") {
+                            let deadline = Instant::now() + std::time::Duration::from_millis(timeout);
+                            let mut poll_ms = 5u64;
+                            loop {
+                                let ready = live
+                                    .page
+                                    .eval_internal_json("document.readyState", false)
+                                    .await
+                                    .ok();
+                                if ready.as_ref().and_then(|v| v.as_str()) == Some("complete") {
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(CodedAppError::simple(
+                                        ErrorCode::NavigationTimeout,
+                                        format!(
+                                            "navigation to {} did not reach the load event within {timeout}ms",
+                                            opts.url
+                                        ),
+                                        true,
+                                    ));
+                                }
+                                // Fast pages answer on the first probes; slow ones are not
+                                // hammered with an evaluation every 5ms.
+                                tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+                                poll_ms = (poll_ms * 2).min(50);
+                            }
+                        }
+                        crate::settle::SettleOutcome { settled: true, warning: None }
+                    } else {
+                        wait_for_smart_settle(
+                            live.page.as_ref(),
+                            &state.config.settle.ignore_url_patterns,
+                            state.config.settle.quiet_window_ms,
+                            timeout,
+                            opts.strict_settle,
+                        )
+                        .await
+                        .map_err(CodedAppError::from_engine)?
+                    };
                     (outcome, settle)
                 };
                 entry.url = outcome.final_url.clone();
@@ -466,6 +577,7 @@ async fn dispatch_command(
                     outcome.final_url,
                 );
 
+                entry.next_ref_reason = Some(format!("open {}", entry.url));
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -480,6 +592,8 @@ async fn dispatch_command(
                         None,
                     )
                     .await?;
+                let mut capsule = capsule;
+                attach_http_status(&mut capsule, &entry).await;
                 Ok(ResponsePayload::Capsule(capsule))
             }
             .await;
@@ -487,17 +601,152 @@ async fn dispatch_command(
             let delta = drain_session_telemetry(state, &session_id).await;
             (res, delta)
         }
+        Command::ResponseBody { request_id } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let entry = arc.lock().await;
+            let res = match entry.live.as_ref() {
+                Some(live) => live
+                    .page
+                    .response_body(&request_id)
+                    .await
+                    .map(|(body, base64)| {
+                        ResponsePayload::QueryResult(serde_json::json!({ "body": body, "base64": base64 }))
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session has no live page to read a response body from",
+                    false,
+                )),
+            };
+            drop(entry);
+            (res, None)
+        }
+        Command::WaitForLoadState { state: load_state, timeout_ms } => {
+            if !matches!(load_state.as_str(), "load" | "domcontentloaded" | "networkidle") {
+                return (
+                    Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "unknown load state '{load_state}' (expected load, domcontentloaded or networkidle)"
+                        ),
+                        false,
+                    )),
+                    None,
+                );
+            }
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let deadline = Instant::now() + std::time::Duration::from_millis(timeout);
+                // Playwright's definition: no network connections for at least 500ms.
+                let idle_window = std::time::Duration::from_millis(500);
+                let mut idle_since: Option<Instant> = None;
+                let mut last_seen = String::new();
+                loop {
+                    let ready = live
+                        .page
+                        .eval_internal_json("document.readyState", false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_str().map(ToString::to_string))
+                        .unwrap_or_default();
+                    let dom_ok = match load_state.as_str() {
+                        "domcontentloaded" => ready == "interactive" || ready == "complete",
+                        _ => ready == "complete",
+                    };
+                    let done = if load_state == "networkidle" {
+                        let probe = live
+                            .page
+                            .settle_probe(&state.config.settle.ignore_url_patterns)
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        if dom_ok && probe.tracked_in_flight == 0 {
+                            let since = *idle_since.get_or_insert_with(Instant::now);
+                            since.elapsed() >= idle_window
+                        } else {
+                            idle_since = None;
+                            last_seen = format!(
+                                "readyState={ready}, {} request(s) in flight{}",
+                                probe.tracked_in_flight,
+                                probe
+                                    .pending_descriptions
+                                    .first()
+                                    .map(|d| format!(" (e.g. {d})"))
+                                    .unwrap_or_default()
+                            );
+                            false
+                        }
+                    } else {
+                        last_seen = format!("readyState={ready}");
+                        dom_ok
+                    };
+                    if done {
+                        return Ok(ResponsePayload::Ack {
+                            message: format!("load state '{load_state}' reached"),
+                        });
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::NavigationTimeout,
+                            format!(
+                                "waitForLoadState('{load_state}') timed out after {timeout}ms: {last_seen}"
+                            ),
+                            true,
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                }
+            }
+            .await;
+            drop(entry);
+            (res, None)
+        }
+        Command::EmulateMedia {
+            media,
+            color_scheme,
+            reduced_motion,
+            forced_colors,
+        } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .emulate_media(
+                        media.as_deref(),
+                        color_scheme.as_deref(),
+                        reduced_motion.as_deref(),
+                        forced_colors.as_deref(),
+                    )
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "media emulation applied".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            (res, None)
+        }
         Command::Snap(opts) => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
 
             if opts.cached {
+                // The cached capsule hands the current ref table to the caller.
+                entry.refs_unseen = false;
                 let cached_res = Ok(build_cached_capsule(&entry, started.elapsed().as_millis() as u64));
                 return (cached_res.map(ResponsePayload::Capsule), None);
             }
 
             let res = async {
                 let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                entry.next_ref_reason = Some(if opts.full_page { "snap --full" } else { "snap" }.to_string());
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -566,6 +815,7 @@ async fn dispatch_command(
                     RecordedActionKind::Click { locator_ts: loc_ts }
                 };
                 entry.record_action(kind, url_before, url_after);
+                entry.next_ref_reason = Some(format!("click {}", opts.target));
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -606,14 +856,18 @@ async fn dispatch_command(
                     .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
                     .await;
                 let live = entry.live.as_ref().unwrap();
+                let secret_before =
+                    typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                 live.page
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
-                        value: opts.value.clone(),
+                        value: if secret { String::new() } else { opts.value.clone() },
+                        secret,
                     },
                     url_before.clone(),
                     url_before,
@@ -661,6 +915,8 @@ async fn dispatch_command(
                     .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
                     .await;
                 let live = entry.live.as_ref().unwrap();
+                let secret_before =
+                    typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                 live.page
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
@@ -669,10 +925,12 @@ async fn dispatch_command(
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
-                        text: opts.text.clone(),
+                        text: if secret { String::new() } else { opts.text.clone() },
+                        secret,
                     },
                     url_before.clone(),
                     url_before,
@@ -730,6 +988,8 @@ async fn dispatch_command(
                         .map_err(CodedAppError::from_engine)?;
                 }
                 let live = entry.live.as_ref().unwrap();
+                let secret_key = is_character_key(&opts.key)
+                    && typed_field_is_secret(live.page.as_ref(), None).await;
                 live.page
                     .key_press(&opts.key)
                     .await
@@ -749,9 +1009,15 @@ async fn dispatch_command(
                     .await
                     .unwrap_or_else(|_| url_before.clone());
                 entry.record_action(
-                    RecordedActionKind::Press {
-                        locator_ts: loc_ts,
-                        key: opts.key.clone(),
+                    if secret_key {
+                        // A character typed into a credential field: never keep the key.
+                        RecordedActionKind::Type {
+                            locator_ts: loc_ts.unwrap_or_else(|| crate::recorder::FOCUS_LOCATOR_TS.to_string()),
+                            text: String::new(),
+                            secret: true,
+                        }
+                    } else {
+                        RecordedActionKind::Press { locator_ts: loc_ts, key: opts.key.clone() }
                     },
                     url_before,
                     url_after,
@@ -799,6 +1065,8 @@ async fn dispatch_command(
                     .compute_ts_locator(&entry, bnid, css.as_deref(), &opts.target)
                     .await;
                 let live = entry.live.as_ref().unwrap();
+                let secret =
+                    typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                 live.page
                     .select_options(bnid, css.as_deref(), &[], std::slice::from_ref(&opts.value))
                     .await
@@ -806,7 +1074,8 @@ async fn dispatch_command(
                 entry.record_action(
                     RecordedActionKind::Select {
                         locator_ts: loc_ts,
-                        value: opts.value.clone(),
+                        value: if secret { String::new() } else { opts.value.clone() },
+                        secret,
                     },
                     url_before.clone(),
                     url_before,
@@ -1091,11 +1360,22 @@ async fn dispatch_command(
             let res = async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
-                let val = live
-                    .page
-                    .eval_json(&opts.expression, true)
-                    .await
-                    .map_err(CodedAppError::from_engine)?;
+                let eval = live.page.eval_json(&opts.expression, true);
+                let val = match opts.timeout_ms {
+                    // Dropping the call frees the session: a promise that never settles in
+                    // the page must not keep it locked.
+                    Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), eval)
+                        .await
+                        .map_err(|_| {
+                            CodedAppError::simple(
+                                ErrorCode::ScriptEvaluationError,
+                                format!("evaluation did not finish within {ms}ms"),
+                                true,
+                            )
+                        })?,
+                    None => eval.await,
+                }
+                .map_err(CodedAppError::from_engine)?;
                 Ok(ResponsePayload::EvalResult(val))
             }
             .await;
@@ -1152,6 +1432,8 @@ async fn dispatch_command(
                         None,
                     )
                     .await?;
+                let mut capsule = capsule;
+                attach_http_status(&mut capsule, &entry).await;
                 Ok(ResponsePayload::Capsule(capsule))
             }
             .await;
@@ -1183,12 +1465,20 @@ async fn dispatch_command(
                 let mut settled = true;
                 let mut settle_warning = None;
                 let mut last_url = entry.url.clone();
+                entry.batch_explicit_nav = false;
 
                 for (idx, step) in steps.iter().enumerate() {
+                    let generation_before = entry.last_ref_generation;
                     if let Some(ref live) = entry.live {
                         if let Ok(cur) = live.page.current_url().await {
                             if cur != last_url {
-                                let _ = state.refresh_refs_for_entry(&mut entry, false).await;
+                                let reason = format!("batch step #{idx}: page changed to {cur}");
+                                let _ = state
+                                    .refresh_refs_for_entry_with_reason(&mut entry, false, &reason)
+                                    .await;
+                                // This page change was not asked for by an `open` step: refs
+                                // of the page the caller navigated to are guarded again.
+                                entry.batch_explicit_nav = false;
                                 last_url = cur;
                             }
                         }
@@ -1201,9 +1491,18 @@ async fn dispatch_command(
                         Ok((s, w)) => {
                             settled = s;
                             settle_warning = w;
+                            // An `open` step is a page change the caller asked for: the next
+                            // step addresses the refs of the page it opened.
+                            if matches!(step, playright_protocol::batch::BatchStep::Open(_)) {
+                                last_url = match entry.live {
+                                    Some(ref live) => live.page.current_url().await.unwrap_or_else(|_| entry.url.clone()),
+                                    None => entry.url.clone(),
+                                };
+                            }
                         }
                         Err(mut err) => {
                             // Capture failure screenshot if live
+                            entry.next_ref_reason = Some(format!("batch step #{idx} failure snap"));
                             let cap = state
                                 .build_capsule(
                                     &mut entry,
@@ -1218,9 +1517,23 @@ async fn dispatch_command(
                                     Some(idx),
                                 )
                                 .await;
-                            if let Ok(c) = cap {
-                                err.details_mut().snapshot_path = c.frame_path;
+                            match cap {
+                                Ok(c) => err.details_mut().snapshot_path = c.frame_path,
+                                // The full capsule (ref extraction, overlays) can itself fail on
+                                // a wedged page; still hand back raw pixels of the failure.
+                                Err(_) => {
+                                    if let Some(p) = state.capture_plain_failure_frame(&mut entry).await {
+                                        err.details_mut().snapshot_path = Some(p);
+                                    }
+                                }
                             }
+                            // This error carries no ref table, so the rebuild above stays
+                            // invisible to the caller until its next successful command. When
+                            // nothing was rebuilt the caller's table is still the current one.
+                            if entry.last_ref_generation != generation_before {
+                                entry.refs_unseen = true;
+                            }
+                            entry.batch_explicit_nav = false;
                             err.code = ErrorCode::BatchStepFailed;
                             err.details_mut().failed_step_index = Some(idx);
                             err.message = format!("batch step #{idx} failed: {}", err.message);
@@ -1229,6 +1542,8 @@ async fn dispatch_command(
                     }
                 }
 
+                entry.batch_explicit_nav = false;
+                entry.next_ref_reason = Some("do (batch)".to_string());
                 let capsule = state
                     .build_capsule(
                         &mut entry,
@@ -1312,14 +1627,15 @@ async fn dispatch_command(
                 if !opts.extra_headers.is_empty() {
                     let _ = live.context.set_extra_headers(opts.extra_headers).await;
                 }
-                let _ = live
-                    .page
+                live.page
                     .apply_emulation(
                         opts.color_scheme.as_deref(),
                         opts.locale.as_deref(),
                         opts.timezone_id.as_deref(),
                     )
-                    .await;
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                entry.test_emulation = Some((opts.color_scheme, opts.locale, opts.timezone_id));
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: test_sid.clone(),
                 })
@@ -1422,8 +1738,15 @@ async fn dispatch_command(
                     ActionPointResult::NotFound => {
                         return Err(CodedAppError::simple(
                             ErrorCode::ElementNotFound,
-                            "locator matched 0 elements",
+                            format!("locator matched 0 elements: {}", locator.describe()),
                             true,
+                        ));
+                    }
+                    ActionPointResult::Ambiguous { count } => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::StrictModeViolation,
+                            format!("locator matched {count} elements: {}", locator.describe()),
+                            false,
                         ));
                     }
                     ActionPointResult::NotVisible => {
@@ -1609,8 +1932,15 @@ async fn dispatch_command(
                                 ActionPointResult::NotFound => {
                                     return Err(CodedAppError::simple(
                                         ErrorCode::ElementNotFound,
-                                        "drag target matched 0 elements",
+                                        format!("drag target matched 0 elements: {}", target.describe()),
                                         true,
+                                    ));
+                                }
+                                ActionPointResult::Ambiguous { count } => {
+                                    return Err(CodedAppError::simple(
+                                        ErrorCode::StrictModeViolation,
+                                        format!("drag target matched {count} elements: {}", target.describe()),
+                                        false,
                                     ));
                                 }
                                 ActionPointResult::NotVisible => {
@@ -1831,6 +2161,7 @@ async fn dispatch_command(
                 })
             }
             .await;
+            let res = enrich_locator_error(res, &entry, &locator).await;
             drop(entry);
             let delta = drain_session_telemetry(state, &session_id).await;
             (res, delta)
@@ -1843,8 +2174,24 @@ async fn dispatch_command(
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
-            let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            // Hard stop slightly after the query's own timeout: a user function evaluated in
+            // the page can return a promise that never settles.
+            // `evaluateAll` does not wait for elements (timeout 0) but its function still gets
+            // the default budget to run.
+            let run_budget = match query {
+                playright_protocol::LocatorQueryKind::EvaluateAll { .. } if timeout == 0 => {
+                    state.config.settle.default_timeout_ms
+                }
+                _ => timeout,
+            };
+            let hard_stop = std::time::Duration::from_millis(run_budget.saturating_add(1_000));
+            // Waking the session is outside the hard stop: cutting a browser launch or a
+            // rehydration midway would leave the session half-built.
+            if let Err(err) = state.ensure_session_hot(&mut entry, None, None, None, false).await {
+                drop(entry);
+                return (Err(err), None);
+            }
+            let res = tokio::time::timeout(hard_stop, async {
                 let live = entry.live.as_ref().unwrap();
                 if let playright_protocol::LocatorQueryKind::Screenshot { full_page } = query {
                     let crop = if let Some(ref loc) = locator {
@@ -1894,8 +2241,19 @@ async fn dispatch_command(
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 Ok(ResponsePayload::QueryResult(val))
-            }
-            .await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(CodedAppError::simple(
+                    ErrorCode::ScriptEvaluationError,
+                    format!("locator query did not finish within {}ms", hard_stop.as_millis()),
+                    true,
+                ))
+            });
+            let res = match locator.as_ref() {
+                Some(chain) => enrich_locator_error(res, &entry, chain).await,
+                None => res,
+            };
             drop(entry);
             (res, None)
         }
@@ -1925,36 +2283,11 @@ async fn dispatch_command(
                     } else {
                         ErrorCode::AssertionFailed
                     };
-                    let near = {
-                        let raw = live
-                            .page
-                            .extract_interactive(false, 60)
-                            .await
-                            .unwrap_or_default();
-                        raw.into_iter()
-                            .take(3)
-                            .enumerate()
-                            .map(|(i, el)| playright_protocol::ElementRefSummary {
-                                ref_id: (i + 1) as u32,
-                                role: el.role,
-                                name: el.name,
-                                value: el.value,
-                                placeholder: el.placeholder,
-                                disabled: el.disabled,
-                                checked: el.checked,
-                                x: el.x,
-                                y: el.y,
-                                width: el.width,
-                                height: el.height,
-                            })
-                            .collect::<Vec<_>>()
-                    };
                     Err(CodedAppError::with_details(
                         code,
                         outcome.message,
                         false,
                         CodedAppErrorDetails {
-                            near_matches: if near.is_empty() { None } else { Some(near) },
                             expected: outcome.expected,
                             actual: outcome.actual,
                             ..Default::default()
@@ -1963,6 +2296,7 @@ async fn dispatch_command(
                 }
             }
             .await;
+            let res = enrich_locator_error(res, &entry, &locator).await;
             drop(entry);
             let delta = drain_session_telemetry(state, &session_id).await;
             (res, delta)
@@ -2097,7 +2431,18 @@ async fn dispatch_command(
                 })?;
 
                 let baseline = Path::new(&baseline_path);
-                if !negate && (update_snapshots || !baseline.exists()) {
+                let missing = !baseline.exists();
+                if negate && missing {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::VisualDiffFailed,
+                        format!(
+                            "no snapshot exists at {baseline_path}: a negated screenshot assertion \
+                             needs a baseline to differ from (create it with --update-snapshots)"
+                        ),
+                        false,
+                    ));
+                }
+                if !negate && (update_snapshots || missing) {
                     if let Some(p) = baseline.parent() {
                         let _ = std::fs::create_dir_all(p);
                     }
@@ -2108,9 +2453,25 @@ async fn dispatch_command(
                             false,
                         )
                     })?;
-                    return Ok(ResponsePayload::Ack {
-                        message: format!("saved snapshot baseline {baseline_path}"),
-                    });
+                    if update_snapshots {
+                        return Ok(ResponsePayload::Ack {
+                            message: format!("saved snapshot baseline {baseline_path}"),
+                        });
+                    }
+                    // A first run proves nothing: the baseline is written for review, and the
+                    // test fails until a later run compares against it.
+                    return Err(CodedAppError::with_details(
+                        ErrorCode::VisualDiffFailed,
+                        format!(
+                            "A snapshot doesn't exist at {baseline_path}, writing actual. \
+                             Review it, then re-run (or pass --update-snapshots to accept new baselines)."
+                        ),
+                        false,
+                        CodedAppErrorDetails {
+                            snapshot_path: Some(baseline_path.clone()),
+                            ..Default::default()
+                        },
+                    ));
                 }
 
                 let expected_bytes = std::fs::read(baseline).map_err(|e| {
@@ -2879,7 +3240,12 @@ fn build_cached_capsule(
         settle_warning: None,
         url,
         title,
+        http_status: None,
         frame_path,
+        raw_frame_path: entry
+            .last_raw_frame_path
+            .clone()
+            .filter(|p| std::path::Path::new(p).exists()),
         frame_width: entry.last_frame_w,
         frame_height: entry.last_frame_h,
         frame_bytes: entry.last_frame_bytes,
@@ -3037,4 +3403,15 @@ fn parse_cookie_inputs(
         });
     }
     Ok(out)
+}
+
+/// Sets the main document's HTTP status on a capsule. Only HTTP documents have one (`data:`,
+/// `about:` and `file:` do not).
+async fn attach_http_status(capsule: &mut playright_protocol::ContextCapsule, entry: &SessionEntry) {
+    if !(capsule.url.starts_with("http://") || capsule.url.starts_with("https://")) {
+        return;
+    }
+    if let Some(live) = entry.live.as_ref() {
+        capsule.http_status = live.page.document_http_status().await;
+    }
 }

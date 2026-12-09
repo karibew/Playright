@@ -338,6 +338,7 @@ async fn measure_warm_retina_snaps(
         session_id: session_id.to_string(),
         client_pid: None,
         command: Command::Open(OpenOpts {
+            wait_until: None,
             url: format!("{base_url}/card"),
             engine: Some(playright_protocol::EngineKind::WebKit),
             as_profile: None,

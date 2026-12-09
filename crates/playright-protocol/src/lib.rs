@@ -130,6 +130,10 @@ pub struct RpcResponse {
     pub telemetry_delta: Option<TelemetryDelta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+    /// Total console/network events recorded for the session (set by `console` / `network`),
+    /// so an empty filtered list can be told apart from an empty stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_total_recorded: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +358,27 @@ pub enum Command {
     ContextSeedStorageOrigins {
         origins: Vec<OriginStorageSeedSpec>,
     },
+    /// Full body of a response observed in this session (`request_id` from a network event).
+    ResponseBody {
+        request_id: String,
+    },
+    /// Waits for a document load state: `load`, `domcontentloaded` or `networkidle`.
+    WaitForLoadState {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// CSS media emulation. `None` leaves a dimension unchanged; the string `"null"` resets it.
+    EmulateMedia {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color_scheme: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reduced_motion: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forced_colors: Option<String>,
+    },
     ContextStorageState,
     ExportTest {
         #[serde(default)]
@@ -408,6 +433,10 @@ pub struct OpenOpts {
     pub strict_settle: bool,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// `"load"` / `"domcontentloaded"` / `"commit"`: return once the document has loaded,
+    /// without the smart settle (network quiet + DOM quiet). Absent: smart settle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -569,6 +598,9 @@ pub struct WaitOpts {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EvalOpts {
     pub expression: String,
+    /// Upper bound for the evaluation, including a promise it returns. Absent: engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -641,8 +673,15 @@ pub struct ContextCapsule {
     pub settle_warning: Option<String>,
     pub url: String,
     pub title: String,
+    /// HTTP status of the main document, when the engine reports one (absent for non-HTTP
+    /// documents such as `data:` or `about:blank`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_path: Option<String>,
+    /// Unannotated companion of `frame_path` (same capture, no Set-of-Mark overlays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_frame_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -710,11 +749,16 @@ pub enum TelemetryEventKind {
         url: String,
         status: u16,
         body_preview: Option<String>,
+        /// Engine handle for fetching the full body with `Command::ResponseBody`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     HttpRequest {
         method: String,
         url: String,
         status: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     RequestFailed {
         method: String,
@@ -794,6 +838,61 @@ pub fn validate_session_id(id: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token", "access_token", "id_token", "refresh_token", "magic", "code", "key", "api_key",
+    "apikey", "secret", "sig", "signature", "auth", "password", "passwd", "jwt", "otp",
+    "session_token", "state",
+];
+
+/// True for URL query / fragment parameter names whose value is a credential (`token`,
+/// `code`, `*_key`, `accessToken`, `user[token]`…). Shared by output redaction and by the test
+/// exporter.
+pub fn is_sensitive_query_key(key: &str) -> bool {
+    // `%74oken` is `token`.
+    let mut decoded = String::with_capacity(key.len());
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push(char::from((h * 16 + l) as u8));
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(char::from(bytes[i]));
+        i += 1;
+    }
+    let k = decoded.to_ascii_lowercase();
+    if SENSITIVE_QUERY_KEYS.contains(&k.as_str())
+        || ["_token", "_secret", "_key", "-token", "-signature", "-credential"]
+            .iter()
+            .any(|suffix| k.ends_with(suffix))
+    {
+        return true;
+    }
+    // camelCase, bracketed and dotted spellings: compare on letters and digits only.
+    let squashed: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    // `token` only as the last word (`accessToken`, `user[token]`), so that a counter such as
+    // `tokens=3` or `tokenizer=…` stays readable.
+    squashed.ends_with("token")
+        || [
+            "secret", "password", "passwd", "jwt", "sessid", "sessionid", "oobcode", "signature", "apikey",
+            "credential", "hmac", "codeverifier", "samlresponse", "samlrequest",
+        ]
+        .iter()
+        .any(|needle| squashed.contains(needle))
+        || matches!(squashed.as_str(), "sid" | "ticket" | "pwd" | "session" | "otp" | "pin" | "passcode" | "pincode")
+        // One-time codes under a compound name (`code` alone is often a plain parameter).
+        || [
+            "verification", "otp", "confirmation", "auth", "security", "access", "login", "reset", "invite",
+            "activation", "onetime", "mfa", "twofactor", "2fa", "sms", "email", "recovery", "backup",
+        ]
+        .iter()
+        .any(|prefix| squashed.strip_suffix("code").is_some_and(|head| head.ends_with(prefix)))
 }
 
 #[cfg(test)]

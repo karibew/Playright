@@ -468,7 +468,14 @@ pub fn build_resolve_strict_locator_js(
   const CHAIN = {chain_json};
   const FORCE = {force};
   const TIMEOUT_MS = {timeout_ms};
-  const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const nextFrame = () => new Promise(resolve => {{
+    let done = false;
+    const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};
+    const id = setTimeout(finish, 34);
+    if (typeof requestAnimationFrame === 'function') {{
+      requestAnimationFrame(() => {{ clearTimeout(id); finish(); }});
+    }}
+  }});
 
   async function probeOnce() {{
     const matched = __prEvalChain([document.documentElement], CHAIN);
@@ -492,10 +499,10 @@ pub fn build_resolve_strict_locator_js(
       if (!el.isConnected) return {{ status: 'not_found' }};
       if (r2.width <= 0 || r2.height <= 0 || !__prIsVisible(el)) return {{ status: 'not_visible' }};
       if (
-        Math.abs(r1.left - r2.left) > 0.5 ||
-        Math.abs(r1.top - r2.top) > 0.5 ||
-        Math.abs(r1.width - r2.width) > 0.5 ||
-        Math.abs(r1.height - r2.height) > 0.5
+        Math.abs(r1.left - r2.left) > 1.0 ||
+        Math.abs(r1.top - r2.top) > 1.0 ||
+        Math.abs(r1.width - r2.width) > 1.0 ||
+        Math.abs(r1.height - r2.height) > 1.0
       ) {{
         return {{ status: 'not_stable' }};
       }}
@@ -580,13 +587,49 @@ pub fn build_query_locator_js(
     timeout_ms: u64,
 ) -> String {
     let chain_json = json!(chain);
-    let query_json = json!(query);
+    // The user function is spliced in as source (not `eval`-ed in the page) so pages with a
+    // strict Content-Security-Policy can still be queried.
+    let (query_json, user_fn, user_arg) = match query {
+        LocatorQueryKind::Evaluate { expression, arg } => (
+            json!({ "query": "evaluate" }),
+            format!("({expression})"),
+            json!(arg),
+        ),
+        LocatorQueryKind::EvaluateAll { expression, arg } => (
+            json!({ "query": "evaluate_all" }),
+            format!("({expression})"),
+            json!(arg),
+        ),
+        other => (json!(other), "null".to_string(), json!(null)),
+    };
     format!(
         r#"(async () => {{
   {LOCATOR_RUNTIME_CORE}
   const CHAIN = {chain_json};
   const QUERY = {query_json};
   const TIMEOUT_MS = {timeout_ms};
+  const USER_ARG = {user_arg};
+  // Resolves a user-function result (possibly a promise) into the reply envelope.
+  const __prSettle = async (res) => {{
+    if (!res || !res.ok || !res.pending) return res;
+    try {{
+      const v = await res.pending;
+      return {{ ok: true, value: v === undefined ? {{ __pr_undef: 1 }} : {{ __pr_val: v }} }};
+    }} catch (e) {{
+      return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
+    }}
+  }};
+  const __prCallUser = (target) => {{
+    try {{
+      const USER_FN = {user_fn};
+      return {{ ok: true, pending: Promise.resolve(USER_FN(target, USER_ARG === null ? undefined : USER_ARG)) }};
+    }} catch (e) {{
+      return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
+    }}
+  }};
+  if (QUERY.query === 'evaluate_all') {{
+    return await __prSettle(__prCallUser(__prEvalChain([document.documentElement], CHAIN)));
+  }}
 
   if (QUERY.query === 'page_url') return window.location.href;
   if (QUERY.query === 'page_title') return document.title;
@@ -612,6 +655,7 @@ pub fn build_query_locator_js(
       case 'get_attribute': return {{ ok: true, value: el.getAttribute(QUERY.name) }};
       case 'is_enabled': return {{ ok: true, value: __prIsEnabled(el) }};
       case 'is_checked': return {{ ok: true, value: __prIsChecked(el) }};
+      case 'evaluate': return __prCallUser(el);
       case 'bounding_box': {{
         if (!__prIsVisible(el)) return {{ ok: true, value: null }};
         const r = __prTopViewportRect(el);
@@ -622,9 +666,9 @@ pub fn build_query_locator_js(
   }};
 
   const immediate = evalImmediate();
-  if (immediate.ok || TIMEOUT_MS <= 0) return immediate;
+  if (immediate.ok || TIMEOUT_MS <= 0) return await __prSettle(immediate);
 
-  return await new Promise((resolve) => {{
+  return await __prSettle(await new Promise((resolve) => {{
     let done = false;
     let last = immediate;
     const finish = (v) => {{
@@ -648,7 +692,7 @@ pub fn build_query_locator_js(
     }}
     const iv = setInterval(check, 60);
     const tm = setTimeout(() => finish(last.strict_violation ? last : {{ not_found: true }}), TIMEOUT_MS);
-  }});
+  }}));
 }})()"#
     )
 }

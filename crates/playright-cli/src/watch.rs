@@ -1237,6 +1237,7 @@ async fn dispatch_watch_action(
                 None => None,
             };
             Command::Open(OpenOpts {
+                wait_until: None,
                 url: act.url.unwrap_or_else(|| "https://example.com".to_string()),
                 engine,
                 as_profile,

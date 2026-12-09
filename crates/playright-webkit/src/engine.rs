@@ -536,6 +536,22 @@ impl EnginePage for WebKitPage {
         })
     }
 
+    async fn document_http_status(&self) -> Option<u16> {
+        let res = self
+            .transport
+            .call_with_timeout(
+                "document_status",
+                json!({ "page_id": self.page_id }),
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()?;
+        res["status"]
+            .as_u64()
+            .filter(|s| *s > 0)
+            .and_then(|s| u16::try_from(s).ok())
+    }
+
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
@@ -681,18 +697,48 @@ impl EnginePage for WebKitPage {
         let combined_js = format!(
             r#"(async () => {{
   const el = ({resolve_js});
-  if (!el) return {{ status: 'not_found' }};
+  if (!el) {{
+    const n = window.__prAmbiguousTarget | 0;
+    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
+  }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force});
+  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__);
 }})()"#
         );
+        let strict_js = combined_js.replace("__PR_LENIENT__", "false");
+        let lenient_js = combined_js.replace("__PR_LENIENT__", "true");
+        // See ChromiumPage::check_actionability: ambient motion gets one hit-test-only probe
+        // once it has stayed unstable for the grace period.
+        let unstable_grace = Duration::from_millis((timeout_ms / 2).min(750));
+        let mut unstable_since: Option<tokio::time::Instant> = None;
 
         let mut last = ActionPointResult::NotFound;
         loop {
-            if let Ok(val) = self.eval_in_world("playright", &combined_js, true).await {
+            let remaining_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let lenient =
+                !force && unstable_since.is_some_and(|since| since.elapsed() >= unstable_grace);
+            let js = if lenient { &lenient_js } else { &strict_js };
+            let probe = self
+                .eval_in_world_with_timeout("playright", js, true, remaining_ms.clamp(250, 5000))
+                .await;
+            // A probe that never answered means the element is there but its page-side check
+            // hung (frozen frames): report "not stable", as Chromium does, not "not found".
+            if let Err(err) = &probe {
+                if err.to_string().contains("timed out") {
+                    last = ActionPointResult::NotStable;
+                }
+            }
+            if let Ok(val) = probe {
                 if let Ok(res) = serde_json::from_value::<ActionPointResult>(val) {
-                    if matches!(res, ActionPointResult::Ready { .. }) {
+                    if matches!(res, ActionPointResult::Ready { .. } | ActionPointResult::Ambiguous { .. }) {
                         return Ok(res);
+                    }
+                    if matches!(res, ActionPointResult::NotStable) {
+                        unstable_since.get_or_insert_with(tokio::time::Instant::now);
+                    } else {
+                        unstable_since = None;
                     }
                     last = res;
                 }
@@ -1083,7 +1129,9 @@ impl EnginePage for WebKitPage {
         &self,
     ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
     {
-        let val = self.eval_in_world("page", CAPTURE_PAGE_STATE_JS, false).await?;
+        // Same world as every other secret-field check, so fields remembered as credentials
+        // there are skipped here too.
+        let val = self.eval_in_world("playright", CAPTURE_PAGE_STATE_JS, false).await?;
         let origin = val["origin"].as_str().unwrap_or_default().to_string();
         let local_storage: BTreeMap<String, String> =
             serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
@@ -1129,9 +1177,7 @@ impl EnginePage for WebKitPage {
     }
 
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
-        let js = format!(
-            "new Promise(resolve => {{ let n = {count}; const tick = () => {{ if (--n <= 0) resolve(true); else requestAnimationFrame(tick); }}; requestAnimationFrame(tick); }})"
-        );
+        let js = playright_engine::dom_js::build_wait_for_raf_js(count);
         let _ = self.eval_in_world("playright", &js, true).await?;
         Ok(())
     }
@@ -1173,11 +1219,25 @@ impl EnginePage for WebKitPage {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
 
+        // The host's `settle_probe` RPC predates animation tracking; ask the page directly.
+        let finite_animations_running = self
+            .eval_in_world_with_timeout(
+                "playright",
+                playright_engine::dom_js::FINITE_ANIMATIONS_JS,
+                false,
+                300,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
             last_dom_mutation_ms: timing["last"].as_f64().unwrap_or(0.0),
             now_ms: timing["now"].as_f64().unwrap_or(1000.0),
             pending_descriptions,
+            finite_animations_running,
         })
     }
 
@@ -1204,6 +1264,41 @@ impl EnginePage for WebKitPage {
             )
             .await;
         Ok(())
+    }
+
+    async fn emulate_media(
+        &self,
+        media: Option<&str>,
+        color_scheme: Option<&str>,
+        reduced_motion: Option<&str>,
+        forced_colors: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let unsupported = [("media", media), ("reducedMotion", reduced_motion), ("forcedColors", forced_colors)]
+            .into_iter()
+            .filter(|(_, v)| v.is_some_and(|v| v != "null"))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(EngineError::coded(
+                ErrorCode::UnsupportedByEngine,
+                format!(
+                    "emulateMedia({{ {} }}) is not supported by the WebKit engine (only colorScheme is)",
+                    unsupported.join(", ")
+                ),
+                false,
+            ));
+        }
+        match color_scheme {
+            Some("light") | Some("dark") => self.apply_emulation(color_scheme, None, None).await,
+            // `null` / `no-preference` goes back to the system appearance.
+            Some("null") | Some("no-preference") => self.apply_emulation(Some("system"), None, None).await,
+            Some(other) if other != "null" && other != "no-preference" => Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("unknown colorScheme '{other}'"),
+                false,
+            )),
+            _ => Ok(()),
+        }
     }
 
     async fn resolve_strict_locator_for_action(
@@ -1269,12 +1364,24 @@ impl EnginePage for WebKitPage {
         if matches!(query, LocatorQueryKind::PageTitle) {
             return Ok(Value::String(self.current_title().await?));
         }
-        let val = match self
-            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+        // A user function runs in the page's own world (it must see the page's globals, as on
+        // Chromium) and exactly once: re-running it after a navigation would repeat its side
+        // effects.
+        let user_fn = matches!(
+            query,
+            LocatorQueryKind::Evaluate { .. } | LocatorQueryKind::EvaluateAll { .. }
+        );
+        let evaluated = if user_fn {
+            let script = build_query_locator_js(chain, query, timeout_ms);
+            self.eval_in_world_with_timeout("page", &script, true, timeout_ms.saturating_add(5_000))
+                .await
+        } else {
+            self.eval_with_nav_retry("playright", timeout_ms, true, |rem| {
                 build_query_locator_js(chain, query, rem)
             })
             .await
-        {
+        };
+        let val = match evaluated {
             Ok(v) => v,
             Err(err) if Self::is_eval_interrupted_by_nav(&err) => match query {
                 LocatorQueryKind::Count => return Ok(json!(0)),
@@ -1478,6 +1585,34 @@ impl EnginePage for WebKitPage {
         let boxes: Vec<Option<ElementBoundingBox>> =
             serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
         Ok(boxes)
+    }
+
+    async fn target_is_secret(
+        &self,
+        _backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let js = format!(
+            r#"(() => {{
+  const css = {css_json};
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
+    ? locEl
+    : ((css ? document.querySelector(css) : null) || locEl);
+  if (!el) return null;
+  return {pred}(el);
+}})()"#,
+            pred = playright_engine::dom_js::SECRET_FIELD_FN_JS
+        );
+        let val = self.eval_in_world("playright", &js, false).await?;
+        val.as_bool().ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "action target is gone".to_string(),
+                false,
+            )
+        })
     }
 
     async fn extract_resilient_ts_locator(

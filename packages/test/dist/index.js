@@ -23,6 +23,66 @@ class PlayRightRpcError extends Error {
   }
 }
 
+class TestAbortedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "TestAbortedError";
+  }
+}
+function testAbortState() {
+  const g = globalThis;
+  if (!g.__playrightTestAbort) {
+    g.__playrightTestAbort = {
+      aborted: null,
+      abortedSessions: new Set,
+      currentAborted: new Set,
+      deadlineAt: null,
+      timers: new Set,
+      clients: new Set
+    };
+  }
+  return g.__playrightTestAbort;
+}
+function isTestAbortedError(err) {
+  return err instanceof TestAbortedError || err?.name === "TestAbortedError";
+}
+function rejectOnNextTick(err) {
+  return new Promise((_resolve, reject) => setTimeout(() => reject(err), 5));
+}
+function abortableDelay(ms) {
+  const st = testAbortState();
+  if (st.aborted)
+    return rejectOnNextTick(st.aborted);
+  return new Promise((resolve, reject) => {
+    const onAbort = (err) => {
+      clearTimeout(timer);
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      st.timers.delete(onAbort);
+      resolve();
+    }, ms);
+    st.timers.add(onAbort);
+  });
+}
+function raceTestAbort(promise) {
+  const st = testAbortState();
+  if (st.aborted)
+    return rejectOnNextTick(st.aborted);
+  return new Promise((resolve, reject) => {
+    const onAbort = (err) => reject(err);
+    st.timers.add(onAbort);
+    promise.then((value) => {
+      st.timers.delete(onAbort);
+      resolve(value);
+    }, (err) => {
+      st.timers.delete(onAbort);
+      reject(err);
+    });
+  });
+}
+var DEADLINE_SLACK_MS = 250;
+
 class DaemonSocketClient {
   socketPath;
   socket = null;
@@ -33,6 +93,17 @@ class DaemonSocketClient {
   closed = false;
   constructor(socketPath) {
     this.socketPath = socketPath;
+    testAbortState().clients.add(this);
+  }
+  abandoned = new Set;
+  rejectSessions(sessionIds, err) {
+    for (const [reqId, item] of [...this.pending]) {
+      if (!item.privileged && sessionIds.has(item.sessionId)) {
+        this.pending.delete(reqId);
+        this.abandoned.add(reqId);
+        item.reject(err);
+      }
+    }
   }
   rejectAllPending(err) {
     for (const item of this.pending.values()) {
@@ -74,6 +145,7 @@ class DaemonSocketClient {
           settled = true;
           reject(new Error("playrightd socket closed before handshake"));
         }
+        this.abandoned.clear();
         this.rejectAllPending(new Error("playrightd socket closed unexpectedly"));
       });
     }).finally(() => {
@@ -102,6 +174,8 @@ class DaemonSocketClient {
         }
         continue;
       }
+      if (this.abandoned.delete(resp.request_id))
+        continue;
       const item = this.pending.get(resp.request_id);
       if (item) {
         this.pending.delete(resp.request_id);
@@ -116,9 +190,48 @@ class DaemonSocketClient {
       }
     }
   }
-  async send(sessionId, cmdType, args) {
+  sessionHooks = new Map;
+  setSessionHook(sessionId, hook) {
+    if (hook)
+      this.sessionHooks.set(sessionId, hook);
+    else
+      this.sessionHooks.delete(sessionId);
+  }
+  async send(sessionId, cmdType, args, opts) {
+    const hook = this.sessionHooks.get(sessionId);
+    if (!hook)
+      return this.sendRaw(sessionId, cmdType, args, opts);
+    try {
+      await hook.before();
+    } catch {}
+    try {
+      return await this.sendRaw(sessionId, cmdType, args, opts);
+    } finally {
+      try {
+        await hook.after();
+      } catch {}
+    }
+  }
+  async sendRaw(sessionId, cmdType, args, opts) {
     if (this.closed) {
       throw new Error("DaemonSocketClient is closed");
+    }
+    const callSite = new Error;
+    const privileged = !!opts?.privileged;
+    const abortState = testAbortState();
+    if (!privileged && abortState.abortedSessions.has(sessionId)) {
+      return rejectOnNextTick(abortState.aborted ?? new TestAbortedError("Test was aborted after its timeout."));
+    }
+    if (!privileged && abortState.deadlineAt !== null && args !== null && typeof args === "object") {
+      const left = Math.max(1, abortState.deadlineAt - Date.now() + DEADLINE_SLACK_MS);
+      const asked = args.timeout_ms;
+      if (asked === undefined && cmdType === "eval") {
+        args = { ...args, timeout_ms: Math.ceil(left) };
+      } else if (asked === undefined && cmdType === "locator_query") {
+        args = { ...args, timeout_ms: Math.ceil(Math.min(left, 5000)) };
+      } else if (typeof asked === "number" && asked > left) {
+        args = { ...args, timeout_ms: Math.ceil(left) };
+      }
     }
     await this.connect();
     if (!this.socket || this.socket.destroyed) {
@@ -140,7 +253,7 @@ class DaemonSocketClient {
         reject(new Error("playrightd socket is closed"));
         return;
       }
-      this.pending.set(reqId, { resolve, reject });
+      this.pending.set(reqId, { resolve, reject, sessionId, privileged });
       this.socket.write(Buffer.concat([lenBuf, jsonBytes]), (writeErr) => {
         if (writeErr) {
           const entry = this.pending.get(reqId);
@@ -152,12 +265,20 @@ class DaemonSocketClient {
       });
     });
     if (resp.status === "error" && resp.error) {
-      throw new PlayRightRpcError(resp.error);
+      const err = new PlayRightRpcError(resp.error);
+      const frames = (callSite.stack ?? "").split(`
+`).slice(1).join(`
+`);
+      if (frames)
+        err.stack = `${err.name}: ${err.message}
+${frames}`;
+      throw err;
     }
     return resp;
   }
   close() {
     this.closed = true;
+    testAbortState().clients.delete(this);
     this.buffer = Buffer.alloc(0);
     this.rejectAllPending(new Error("DaemonSocketClient closed"));
     if (this.socket && !this.socket.destroyed) {
@@ -320,6 +441,15 @@ class LocatorImpl {
   nth(index) {
     return this.append({ kind: "nth", index });
   }
+  noteFailure(err) {
+    const ctx = globalThis.__playrightExpectContext;
+    if (ctx && err instanceof PlayRightRpcError) {
+      ctx.lastFailedLocator = this.describe();
+      if (err.nearMatches)
+        ctx.lastNearMatches = err.nearMatches;
+    }
+    throw err;
+  }
   async runAction(action, timeout) {
     if (this.beforeAction) {
       await this.beforeAction();
@@ -329,7 +459,7 @@ class LocatorImpl {
       action,
       timeout_ms: timeout ?? this.defaultTimeout,
       settle_mode: this.settleMode
-    });
+    }).catch((err) => this.noteFailure(err));
     const payload = resp.data?.payload;
     if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
       this.onUrlUpdate?.(payload.message);
@@ -341,8 +471,29 @@ class LocatorImpl {
       locator: this.chain,
       query,
       timeout_ms: timeout ?? this.defaultTimeout
-    });
+    }).catch((err) => this.noteFailure(err));
     return resp.data?.payload;
+  }
+  async runEvaluate(kind, fn, arg, timeout) {
+    const boxed = await this.runQuery({
+      query: kind,
+      expression: typeof fn === "function" ? fn.toString() : fn,
+      arg: arg === undefined ? null : arg
+    }, timeout);
+    if (boxed && typeof boxed === "object") {
+      if (typeof boxed.__pr_eval_error === "string") {
+        throw new Error(`${this.describe()}.${kind === "evaluate" ? "evaluate" : "evaluateAll"}: ${boxed.__pr_eval_error}`);
+      }
+      if ("__pr_val" in boxed)
+        return boxed.__pr_val;
+    }
+    return;
+  }
+  async evaluate(fn, arg, options) {
+    return this.runEvaluate("evaluate", fn, arg, options?.timeout);
+  }
+  async evaluateAll(fn, arg) {
+    return this.runEvaluate("evaluate_all", fn, arg, 0);
   }
   async click(options) {
     await this.runAction({
@@ -736,6 +887,17 @@ class DialogImpl {
     await p;
   }
 }
+function pageErrorFrom(description) {
+  const body = description.replace(/^Uncaught (?:\(in promise\) )?/, "");
+  const firstLine = body.split(`
+`, 1)[0];
+  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?(.*)$/.exec(firstLine);
+  const err = new Error(m ? m[2] : firstLine);
+  if (m)
+    err.name = m[1];
+  err.stack = body;
+  return err;
+}
 
 class PageImpl {
   [PAGE_BRAND] = true;
@@ -977,10 +1139,99 @@ class PageImpl {
     }
     pollClient.close();
   }
+  consoleClient = null;
+  consoleSeq = 0;
+  consoleReady = Promise.resolve();
+  consolePump = Promise.resolve();
+  consoleTimer = null;
+  consoleFlushing = false;
+  async readConsole(feed) {
+    const resp = await feed.send(this.sessionId, "get_console", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
+    const list = resp.data?.payload ?? [];
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+  ensureConsoleFeed() {
+    if (this.consoleClient || this.closed)
+      return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.consoleClient = feed;
+    this.consoleReady = this.readConsole(feed).then((list) => {
+      for (const ev of list)
+        this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
+    }).catch(() => {
+      return;
+    });
+    this.client.setSessionHook(this.sessionId, {
+      before: () => this.consoleReady,
+      after: () => this.flushConsole()
+    });
+    this.consoleTimer = setInterval(() => {
+      if (!this.consoleFlushing)
+        this.flushConsole();
+    }, 100);
+    this.consoleTimer.unref?.();
+  }
+  flushConsole() {
+    const run = async () => {
+      const feed = this.consoleClient;
+      if (!feed || this.closed)
+        return;
+      this.consoleFlushing = true;
+      try {
+        await this.consoleReady;
+        await this.deliverConsole(feed);
+      } finally {
+        this.consoleFlushing = false;
+      }
+    };
+    this.consolePump = this.consolePump.then(run, run).catch(() => {
+      return;
+    });
+    return this.consolePump;
+  }
+  async deliverConsole(feed) {
+    {
+      const list = await this.readConsole(feed);
+      for (const ev of list) {
+        if (ev.seq <= this.consoleSeq)
+          continue;
+        this.consoleSeq = ev.seq;
+        const text = ev.kind.message ?? "";
+        const type = ev.kind.type === "console_error" ? "error" : ev.kind.type === "console_warn" ? "warning" : ev.kind.type === "console_info" ? ev.kind.level || "log" : null;
+        if (type) {
+          const message = {
+            type: () => type,
+            text: () => text,
+            args: () => [],
+            location: () => ({ url: "", lineNumber: 0, columnNumber: 0 }),
+            page: () => this
+          };
+          this.emit("console", message);
+        } else if (ev.kind.type === "uncaught_error") {
+          this.emit("pageerror", pageErrorFrom(text));
+        }
+      }
+    }
+  }
+  hasConsoleListeners() {
+    return ["console", "pageerror"].some((e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0);
+  }
+  stopConsoleFeed() {
+    if (this.consoleTimer)
+      clearInterval(this.consoleTimer);
+    this.consoleTimer = null;
+    this.client.setSessionHook(this.sessionId, null);
+    const feed = this.consoleClient;
+    this.consoleClient = null;
+    feed?.close();
+  }
   emit(event, ...args) {
     const onceFns = [...this.onceListeners.get(event) ?? []];
     if (onceFns.length > 0) {
       this.onceListeners.delete(event);
+      if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
+        this.stopConsoleFeed();
+      }
     }
     const persistentFns = [...this.listeners.get(event) ?? []];
     for (const fn of [...onceFns, ...persistentFns]) {
@@ -1020,15 +1271,20 @@ class PageImpl {
       return target;
     return new URL(target, this.baseURL).toString();
   }
+  async fill(selector, value, options) {
+    await this.locator(selector).fill(value, options);
+  }
   async goto(url, options) {
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
+    const waitUntil = options?.waitUntil;
     const resp = await this.client.send(this.sessionId, "open", {
       url: resolved,
       snap: false,
       strict_settle: false,
-      timeout_ms: this.resolveNavTimeout(options?.timeout)
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...waitUntil === "load" || waitUntil === "domcontentloaded" || waitUntil === "commit" ? { wait_until: waitUntil } : {}
     });
     const cap = resp.data?.payload;
     if (cap?.url) {
@@ -1036,14 +1292,7 @@ class PageImpl {
     } else {
       this.currentUrl = resolved;
     }
-    return {
-      url: () => this.currentUrl,
-      status: () => 200,
-      ok: () => true,
-      headers: () => ({}),
-      text: async () => this.content(),
-      json: async () => JSON.parse(await this.content())
-    };
+    return this.makeDocumentResponse(cap?.http_status);
   }
   async reload(options) {
     const resp = await this.client.send(this.sessionId, "navigate_history", {
@@ -1055,7 +1304,7 @@ class PageImpl {
     const cap = resp.data?.payload;
     if (cap?.url)
       this.currentUrl = cap.url;
-    return null;
+    return this.makeDocumentResponse(cap?.http_status);
   }
   async goBack(options) {
     const resp = await this.client.send(this.sessionId, "navigate_history", {
@@ -1166,7 +1415,76 @@ class PageImpl {
     this.currentUrl = String(resp.data?.payload ?? this.currentUrl);
   }
   async waitForTimeout(timeout) {
-    await new Promise((r) => setTimeout(r, timeout));
+    await abortableDelay(timeout);
+  }
+  async waitForLoadState(state = "load", options) {
+    await this.waitDialogReady();
+    await this.client.send(this.sessionId, "wait_for_load_state", {
+      state,
+      timeout_ms: this.resolveNavTimeout(options?.timeout)
+    });
+  }
+  async emulateMedia(options = {}) {
+    const wire = (v) => v === null ? "null" : v;
+    await this.client.send(this.sessionId, "emulate_media", {
+      media: wire(options.media),
+      color_scheme: wire(options.colorScheme),
+      reduced_motion: wire(options.reducedMotion),
+      forced_colors: wire(options.forcedColors)
+    });
+  }
+  makeNetworkResponse(reqUrl, status, kind) {
+    const requestId = typeof kind.request_id === "string" ? kind.request_id : undefined;
+    const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
+    let cached = null;
+    const body = () => {
+      cached ??= (async () => {
+        if (requestId) {
+          const resp = await this.client.send(this.sessionId, "response_body", {
+            request_id: requestId
+          });
+          const payload = resp.data?.payload;
+          return Buffer.from(payload?.body ?? "", payload?.base64 ? "base64" : "utf8");
+        }
+        if (preview !== undefined)
+          return Buffer.from(preview, "utf8");
+        throw new Error(`Response body for ${reqUrl} is not available on this engine.`);
+      })();
+      return cached;
+    };
+    const text = async () => Buffer.from(await body()).toString("utf8");
+    return {
+      url: () => reqUrl,
+      status: () => status,
+      ok: () => status === 0 || status >= 200 && status < 300,
+      headers: () => ({}),
+      body,
+      text,
+      json: async () => JSON.parse(await text())
+    };
+  }
+  makeDocumentResponse(reported) {
+    const url = this.currentUrl;
+    if (typeof reported !== "number" && !/^https?:/i.test(url))
+      return null;
+    const status = typeof reported === "number" ? reported : 200;
+    const text = () => this.content();
+    return {
+      url: () => url,
+      status: () => status,
+      ok: () => status >= 200 && status < 300,
+      headers: () => ({}),
+      body: async () => Buffer.from(await text(), "utf8"),
+      text,
+      json: async () => {
+        const html = await text();
+        try {
+          return JSON.parse(html);
+        } catch {
+          return JSON.parse(await this.evaluate(() => document.documentElement.innerText));
+        }
+      }
+    };
   }
   async waitForResponse(predicate, options) {
     const timeout = options?.timeout ?? 15000;
@@ -1191,15 +1509,7 @@ class PageImpl {
         if (!reqUrl)
           continue;
         const status = Number(k.status);
-        const bodyPreview = k.body_preview != null ? String(k.body_preview) : "";
-        const resObj = {
-          url: () => reqUrl,
-          status: () => status,
-          ok: () => status >= 200 && status < 300,
-          headers: () => ({}),
-          text: async () => bodyPreview,
-          json: async () => JSON.parse(bodyPreview || "null")
-        };
+        const resObj = this.makeNetworkResponse(reqUrl, status, k);
         const matched = typeof predicate === "function" ? await predicate(resObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedResponseSeqs.has(seq)) {
           this.claimedResponseSeqs.add(seq);
@@ -1418,6 +1728,7 @@ class PageImpl {
     const dp = this.dialogPollClient;
     this.dialogPollClient = null;
     dp?.close();
+    this.stopConsoleFeed();
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
@@ -1429,6 +1740,7 @@ class PageImpl {
     if (this.closed)
       return;
     this.closed = true;
+    this.stopConsoleFeed();
     this.browserContext?.unregisterPage(this);
     this.emit("close");
   }
@@ -1474,6 +1786,8 @@ class PageImpl {
       this.ensureDialogLoop();
     } else if (event === "popup") {
       this.ensurePopupLoop();
+    } else if (event === "console" || event === "pageerror") {
+      this.ensureConsoleFeed();
     }
   }
   once(event, listener) {
@@ -1484,6 +1798,8 @@ class PageImpl {
       this.ensureDialogLoop();
     } else if (event === "popup") {
       this.ensurePopupLoop();
+    } else if (event === "console" || event === "pageerror") {
+      this.ensureConsoleFeed();
     }
   }
   off(event, listener) {
@@ -1494,6 +1810,9 @@ class PageImpl {
     const onceList = this.onceListeners.get(event);
     if (onceList) {
       this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
+    }
+    if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
+      this.stopConsoleFeed();
     }
     if (event === "dialog" && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
@@ -1517,7 +1836,7 @@ class PageImpl {
     const timeout = options?.timeout ?? this.defaultTimeout;
     if (event === "dialog") {
       await this.ensureDialogLoop();
-      return await new Promise((resolve, reject) => {
+      return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
           if (settled)
@@ -1534,11 +1853,11 @@ class PageImpl {
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
-      });
+      }));
     }
     if (event === "popup") {
       this.ensurePopupLoop();
-      return await new Promise((resolve, reject) => {
+      return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
           if (settled)
@@ -1555,9 +1874,9 @@ class PageImpl {
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
-      });
+      }));
     }
-    return await new Promise((resolve, reject) => {
+    return await raceTestAbort(new Promise((resolve, reject) => {
       let settled = false;
       const handler = (...args) => {
         if (settled)
@@ -1574,7 +1893,7 @@ class PageImpl {
         reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
       }, timeout);
       this.once(event, handler);
-    });
+    }));
   }
   rootLocator() {
     return new LocatorImpl(this.client, this.sessionId, [], this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
@@ -1653,6 +1972,8 @@ function recordErrorMeta(err, locatorDesc) {
 }
 function handleSoftOrThrow(err, soft) {
   const ctx = getActiveExpectContext();
+  if (isTestAbortedError(err))
+    throw err;
   if (soft && ctx) {
     if (!ctx.softErrors)
       ctx.softErrors = [];
@@ -1660,6 +1981,106 @@ function handleSoftOrThrow(err, soft) {
     return;
   }
   throw err;
+}
+var VIEWPORT_RATIO_FN = `(el) => new Promise((resolve) => {
+  const byRect = () => {
+    const r = el.getBoundingClientRect();
+    const area = r.width * r.height;
+    if (!(area > 0)) return 0;
+    const w = Math.min(r.right, window.innerWidth) - Math.max(r.left, 0);
+    const h = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
+    return w > 0 && h > 0 ? (w * h) / area : 0;
+  };
+  // IntersectionObserver also accounts for clipping ancestors, but needs a rendered frame;
+  // fall back to plain geometry when none is produced.
+  let done = false;
+  const finish = (v) => { if (!done) { done = true; resolve(v); } };
+  try {
+    const io = new IntersectionObserver((entries) => {
+      io.disconnect();
+      finish(entries[entries.length - 1].intersectionRatio);
+    });
+    io.observe(el);
+  } catch (_) {
+    finish(byRect());
+  }
+  setTimeout(() => finish(byRect()), 150);
+})`;
+function recursiveEquals(a, b, seen = new Map) {
+  if (typeof a === "number" && typeof b === "number")
+    return Object.is(a, b);
+  if (a === b)
+    return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object")
+    return false;
+  if (seen.get(a) === b)
+    return true;
+  seen.set(a, b);
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  }
+  if (a instanceof Error || b instanceof Error) {
+    return a instanceof Error && b instanceof Error && a.message === b.message && a.name === b.name;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+      return false;
+    return a.every((item, i) => recursiveEquals(item, b[i], seen));
+  }
+  if (a instanceof Map || b instanceof Map || a instanceof Set || b instanceof Set) {
+    try {
+      assert.deepStrictEqual(a, b);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b))
+      return false;
+    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    return x.length === y.length && x.every((v, i) => v === y[i]);
+  }
+  const defined = (o) => Object.keys(o).filter((k) => o[k] !== undefined);
+  const ka = defined(a);
+  const kb = new Set(defined(b));
+  if (ka.length !== kb.size)
+    return false;
+  return ka.every((k) => kb.has(k) && recursiveEquals(a[k], b[k], seen));
+}
+function matchesObjectSubset(actual, expected) {
+  if (expected instanceof RegExp) {
+    return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
+  }
+  if (expected === null || typeof expected !== "object") {
+    return Object.is(actual, expected);
+  }
+  if (actual === null || typeof actual !== "object")
+    return false;
+  if (expected instanceof Date) {
+    return actual instanceof Date && actual.getTime() === expected.getTime();
+  }
+  if (Array.isArray(expected)) {
+    return Array.isArray(actual) && actual.length === expected.length && expected.every((item, i) => matchesObjectSubset(actual[i], item));
+  }
+  return Object.keys(expected).every((key) => (key in actual) && matchesObjectSubset(actual[key], expected[key]));
+}
+function fmtValue(v) {
+  if (typeof v === "string")
+    return JSON.stringify(v);
+  if (v instanceof RegExp)
+    return String(v);
+  if (v === undefined)
+    return "undefined";
+  try {
+    return JSON.stringify(v) ?? String(v);
+  } catch {
+    return String(v);
+  }
 }
 function makeLocatorAssertions(loc, negate, soft = false) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -1675,6 +2096,8 @@ function makeLocatorAssertions(loc, negate, soft = false) {
         timeout_ms: timeout ?? defaultTimeout
       });
     } catch (err) {
+      if (isTestAbortedError(err))
+        throw err;
       try {
         recordErrorMeta(err, loc.describe());
       } catch (recorded) {
@@ -1682,10 +2105,55 @@ function makeLocatorAssertions(loc, negate, soft = false) {
       }
     }
   };
+  const runPolled = async (label, expectedDesc, read, accept, timeout) => {
+    const ctx = getActiveExpectContext();
+    if (!soft)
+      clearTransientErrorMeta(ctx);
+    const budget = timeout ?? defaultTimeout;
+    const deadline = Date.now() + budget;
+    let received = "element not found";
+    for (;; ) {
+      try {
+        const value = await read();
+        received = fmtValue(value);
+        if (accept(value) !== negate)
+          return;
+      } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
+        const code = err.code;
+        if (code !== "ELEMENT_NOT_FOUND") {
+          try {
+            recordErrorMeta(err, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+            return;
+          }
+        }
+        if (code === "ELEMENT_NOT_FOUND" && negate && label.startsWith("toBeInViewport"))
+          return;
+        received = "element not found";
+      }
+      if (Date.now() >= deadline)
+        break;
+      await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
+    }
+    if (ctx) {
+      ctx.lastFailedLocator = loc.describe();
+      ctx.lastExpected = negate ? `not ${expectedDesc}` : expectedDesc;
+      ctx.lastActual = received;
+    }
+    handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms`), soft);
+  };
   return {
     get not() {
       return makeLocatorAssertions(loc, !negate, soft);
     },
+    toBeInViewport: (opts) => {
+      const ratio = opts?.ratio;
+      return runPolled("toBeInViewport()", ratio === undefined ? "viewport ratio > 0" : `viewport ratio >= ${ratio}`, () => loc.evaluate(VIEWPORT_RATIO_FN, undefined, { timeout: 0 }), (seen) => ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 0.000000001, opts?.timeout);
+    },
+    toHaveCSS: (name, value, opts) => runPolled(`toHaveCSS(${JSON.stringify(name)})`, fmtValue(value), () => loc.evaluate("(el, prop) => getComputedStyle(el).getPropertyValue(prop)", name, { timeout: 0 }), (seen) => value instanceof RegExp ? new RegExp(value.source, value.flags.replace(/g/g, "")).test(seen) : seen === value, opts?.timeout),
     toBeVisible: (opts) => runAssert({ assert: "to_be_visible" }, opts?.timeout),
     toBeHidden: (opts) => runAssert({ assert: "to_be_hidden" }, opts?.timeout),
     toBeEnabled: (opts) => runAssert({ assert: "to_be_enabled" }, opts?.timeout),
@@ -1745,6 +2213,8 @@ function makePageAssertions(page, negate, soft = false) {
         timeout_ms: timeout ?? defaultTimeout
       });
     } catch (err) {
+      if (isTestAbortedError(err))
+        throw err;
       try {
         recordErrorMeta(err, "page");
       } catch (recorded) {
@@ -1757,6 +2227,42 @@ function makePageAssertions(page, negate, soft = false) {
       return makePageAssertions(page, !negate, soft);
     },
     toHaveURL: (urlOrRegExp, opts) => {
+      if (typeof urlOrRegExp === "function") {
+        const predicate = urlOrRegExp;
+        return (async () => {
+          if (!soft)
+            clearTransientErrorMeta(getActiveExpectContext());
+          const deadline = Date.now() + (opts?.timeout ?? defaultTimeout);
+          let last = "";
+          for (;; ) {
+            let ok = false;
+            try {
+              const resp = await page.client.send(page.sessionId, "locator_query", {
+                query: { query: "page_url" }
+              });
+              last = String(resp.data?.payload ?? "");
+              ok = !!predicate(new URL(last));
+            } catch (err) {
+              if (isTestAbortedError(err))
+                throw err;
+              ok = false;
+            }
+            if (ok !== negate)
+              return;
+            if (Date.now() >= deadline)
+              break;
+            await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
+          }
+          const ctx = getActiveExpectContext();
+          if (ctx) {
+            ctx.lastFailedLocator = "page";
+            ctx.lastExpected = `${negate ? "not " : ""}URL accepted by the predicate`;
+            ctx.lastActual = last;
+          }
+          handleSoftOrThrow(new Error(`expect(page).${negate ? "not." : ""}toHaveURL(predicate) failed
+Received: ${last}`), soft);
+        })();
+      }
       const resolved = typeof urlOrRegExp === "string" && page.baseURL && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlOrRegExp) ? new URL(urlOrRegExp, page.baseURL).toString() : urlOrRegExp;
       return runAssert({ assert: "to_have_url", expected: toStringMatcher(resolved, true) }, opts?.timeout);
     },
@@ -1834,48 +2340,46 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
       handleSoftOrThrow(err, soft);
     }
   };
+  const isDeepEqual = (a, b, strict) => {
+    if (!strict)
+      return recursiveEquals(a, b);
+    try {
+      assert.deepStrictEqual(a, b);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const equality = (matcher, expected, equal) => {
+    const ctx = getActiveExpectContext();
+    if (!soft && !inPoll)
+      clearTransientErrorMeta(ctx);
+    if (equal !== negate)
+      return;
+    if (ctx && !inPoll) {
+      ctx.lastExpected = `${negate ? "not " : ""}${fmtValue(expected)}`;
+      ctx.lastActual = fmtValue(actual);
+    }
+    const err = new Error(`expect(received).${negate ? "not." : ""}${matcher}(expected)
+` + `Expected: ${negate ? "not " : ""}${fmtValue(expected)}
+` + `Received: ${fmtValue(actual)}`);
+    handleSoftOrThrow(err, soft);
+  };
   return {
     get not() {
       return makeValueAssertions(actual, !negate, soft, inPoll);
     },
     toBe(expected) {
-      if (!soft && !inPoll)
-        clearTransientErrorMeta(getActiveExpectContext());
-      try {
-        if (!negate) {
-          assert.strictEqual(actual, expected);
-        } else {
-          assert.notStrictEqual(actual, expected);
-        }
-      } catch (err) {
-        handleSoftOrThrow(err, soft);
-      }
+      equality("toBe", expected, Object.is(actual, expected));
     },
     toEqual(expected) {
-      if (!soft && !inPoll)
-        clearTransientErrorMeta(getActiveExpectContext());
-      try {
-        if (!negate) {
-          assert.deepEqual(actual, expected);
-        } else {
-          assert.notDeepEqual(actual, expected);
-        }
-      } catch (err) {
-        handleSoftOrThrow(err, soft);
-      }
+      equality("toEqual", expected, isDeepEqual(actual, expected, false));
     },
     toStrictEqual(expected) {
-      if (!soft && !inPoll)
-        clearTransientErrorMeta(getActiveExpectContext());
-      try {
-        if (!negate) {
-          assert.deepStrictEqual(actual, expected);
-        } else {
-          assert.notDeepStrictEqual(actual, expected);
-        }
-      } catch (err) {
-        handleSoftOrThrow(err, soft);
-      }
+      equality("toStrictEqual", expected, isDeepEqual(actual, expected, true));
+    },
+    toMatchObject(expected) {
+      equality("toMatchObject", expected, matchesObjectSubset(actual, expected));
     },
     toContain(expected) {
       const has = typeof actual === "string" ? actual.includes(String(expected)) : Array.isArray(actual) ? actual.includes(expected) : actual instanceof Set ? actual.has(expected) : false;
@@ -1989,6 +2493,8 @@ function makePollAssertions(fn, negate, options, soft = false) {
         op(assertions);
         return;
       } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
         lastErr = err;
       }
       if (Date.now() >= deadline) {
@@ -2007,7 +2513,7 @@ function makePollAssertions(fn, negate, options, soft = false) {
         throw terminalErr;
       }
       const waitMs = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
-      await new Promise((r) => setTimeout(r, Math.min(waitMs, Math.max(1, deadline - Date.now()))));
+      await abortableDelay(Math.min(waitMs, Math.max(1, deadline - Date.now())));
     }
   };
   return {
@@ -2028,26 +2534,138 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
-    toHaveLength: (len) => pollRun((v) => v.toHaveLength(len))
+    toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
+    toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected))
   };
 }
-function expectImpl(actual, soft = false) {
+function withMessage(target, message) {
+  const text = typeof message === "string" ? message : message?.message;
+  if (!text)
+    return target;
+  const decorate = (err) => {
+    if (err instanceof Error && !isTestAbortedError(err) && !err.message.startsWith(text)) {
+      err.message = `${text}
+
+${err.message}`;
+    }
+    return err;
+  };
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof value === "function") {
+        return (...args) => {
+          const softBefore = getActiveExpectContext()?.softErrors?.length ?? 0;
+          const tagSoft = () => {
+            const list = getActiveExpectContext()?.softErrors ?? [];
+            for (let i = softBefore;i < list.length; i++)
+              decorate(list[i]);
+          };
+          try {
+            const out = value.apply(t, args);
+            if (out && typeof out.then === "function") {
+              return out.then((v) => {
+                tagSoft();
+                return v;
+              }, (e) => {
+                throw decorate(e);
+              });
+            }
+            tagSoft();
+            return out;
+          } catch (e) {
+            throw decorate(e);
+          }
+        };
+      }
+      if (value && typeof value === "object")
+        return withMessage(value, text);
+      return value;
+    }
+  });
+}
+function expectImpl(actual, soft = false, message) {
   if (isLocatorLike(actual)) {
-    return makeLocatorAssertions(actual, false, soft);
+    return withMessage(makeLocatorAssertions(actual, false, soft), message);
   }
   if (isPageLike(actual)) {
-    return makePageAssertions(actual, false, soft);
+    return withMessage(makePageAssertions(actual, false, soft), message);
   }
-  return makeValueAssertions(actual, false, soft);
+  return withMessage(makeValueAssertions(actual, false, soft), message);
 }
-var softExpect = Object.assign((actual) => expectImpl(actual, true), {
+var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
   poll: (fn, options) => makePollAssertions(fn, false, options, true)
 });
-var expect = Object.assign((actual) => expectImpl(actual, false), {
+var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
   soft: softExpect,
   poll: (fn, options) => makePollAssertions(fn, false, options)
 });
 // src/runner.ts
+function fixtureParamNames(fn) {
+  if (typeof fn !== "function")
+    return [];
+  const src = Function.prototype.toString.call(fn);
+  const head = src.match(/^\s*(?:async\s*)?(?:function\s*\*?\s*[\w$]*|[\w$]+)?\s*\(/);
+  if (!head) {
+    return /^\s*(?:async\s+)?[\w$]+\s*=>/.test(src) ? null : [];
+  }
+  let i = head[0].length;
+  while (i < src.length && /\s/.test(src[i]))
+    i++;
+  if (src[i] === ")")
+    return [];
+  if (src[i] !== "{")
+    return null;
+  const names = [];
+  let depth = 0;
+  let token = "";
+  const flush = () => {
+    const part = token.trim();
+    token = "";
+    if (!part)
+      return true;
+    if (part.startsWith("..."))
+      return false;
+    const key = part.split(/[:=]/)[0].trim().replace(/^['"]|['"]$/g, "");
+    if (!/^[A-Za-z_$][\w$]*$/.test(key))
+      return false;
+    names.push(key);
+    return true;
+  };
+  for (;i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "/" && src[i + 1] === "/") {
+      const eol = src.indexOf(`
+`, i);
+      i = eol < 0 ? src.length : eol;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0)
+        return null;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[" || ch === "(") {
+      depth++;
+      if (depth === 1)
+        continue;
+    } else if (ch === "}" || ch === "]" || ch === ")") {
+      depth--;
+      if (depth === 0) {
+        return flush() ? names : null;
+      }
+    } else if (ch === "," && depth === 1) {
+      if (!flush())
+        return null;
+      continue;
+    }
+    if (depth >= 1)
+      token += ch;
+  }
+  return null;
+}
 function resetRegistry(file) {
   const reg = {
     currentFile: file,
@@ -2088,6 +2706,9 @@ function mergedUseOptions() {
     merged = { ...merged, ...s.useOptions };
   }
   return merged;
+}
+function mergedSlow() {
+  return getRegistry().scopeStack.some((s) => s.slow === true);
 }
 function mergedTimeoutMs() {
   const reg = getRegistry();
@@ -2168,6 +2789,7 @@ function buildTestFn(customFixtures, mode = {}) {
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
       timeoutMs: mergedTimeoutMs(),
+      slow: mergedSlow(),
       useOptions: mergedUseOptions(),
       customFixtures,
       beforeEachHooks: allBeforeEach,
@@ -2232,14 +2854,48 @@ function buildTestFn(customFixtures, mode = {}) {
       topScope().timeoutMs = ms;
     }
   };
+  fnObj.slow = (condition) => {
+    if (condition === false)
+      return;
+    const g = globalThis;
+    const info = g.__playrightActiveTestInfo;
+    const setter = g.__playrightSetActiveTestTimeout;
+    if (!info || !setter) {
+      topScope().slow = true;
+      return;
+    }
+    const marked = info;
+    if (marked.__slowApplied)
+      return;
+    marked.__slowApplied = true;
+    setter(info.timeout * 3);
+  };
+  fnObj.info = () => {
+    const info = globalThis.__playrightActiveTestInfo;
+    if (!info)
+      throw new Error("test.info() can only be called while a test is running");
+    return info;
+  };
   fnObj.step = async (_title, body) => {
     return await body();
   };
   fnObj.extend = (fixtures) => {
-    return buildTestFn({
-      ...customFixtures,
-      ...fixtures
-    }, mode);
+    const added = {};
+    for (const [name, raw] of Object.entries(fixtures)) {
+      const [value, opts] = Array.isArray(raw) ? raw : [raw, undefined];
+      if (opts?.option || typeof value !== "function") {
+        added[name] = { optionDefault: value, isOption: true, auto: false, deps: [] };
+      } else {
+        added[name] = {
+          fn: value,
+          isOption: false,
+          auto: !!opts?.auto,
+          deps: fixtureParamNames(value),
+          parent: customFixtures[name] && !customFixtures[name].isOption ? customFixtures[name] : undefined
+        };
+      }
+    }
+    return buildTestFn({ ...customFixtures, ...added }, mode);
   };
   if (!mode.skip) {
     fnObj.skip = buildTestFn(customFixtures, { ...mode, skip: true });

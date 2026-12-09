@@ -103,6 +103,8 @@ struct PageTelemetryState {
     dialog_queue: VecDeque<InterceptedDialogPayload>,
     dialog_notify: Arc<Notify>,
     origin_seeds: Option<OriginSeedMap>,
+    /// Emulated (media type, color scheme, reduced motion, forced colors) currently in force.
+    media_emulation: MediaEmulation,
 }
 
 impl PageTelemetryState {
@@ -120,6 +122,7 @@ impl PageTelemetryState {
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
             origin_seeds: None,
+            media_emulation: (None, None, None, None),
         }
     }
 }
@@ -325,6 +328,7 @@ impl BrowserEngine for ChromiumEngine {
             context_sessions: Arc::new(Mutex::new(sessions)),
             origin_seeds,
             target_create_lock: Arc::new(Mutex::new(())),
+            headless: self.launch_cfg.headless,
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
@@ -406,6 +410,7 @@ async fn create_slot_standalone(
         Some(json!({ "source": INIT_BOOTSTRAP_JS })),
     )
     .await?;
+    prime_target_activity(conn, &cdp_session_id).await;
 
     Ok(PrewarmedSlot {
         browser_context_id,
@@ -432,6 +437,7 @@ pub struct ChromiumContext {
     context_sessions: Arc<Mutex<HashSet<String>>>,
     origin_seeds: OriginSeedMap,
     target_create_lock: Arc<Mutex<()>>,
+    headless: bool,
 }
 
 impl ChromiumContext {
@@ -491,6 +497,7 @@ impl ChromiumContext {
                 Some(json!({ "source": INIT_BOOTSTRAP_JS })),
             )
             .await?;
+        prime_target_activity(&self.conn, &cdp_session_id).await;
 
         let scripts = self.init_scripts.lock().await.clone();
         for sc in scripts {
@@ -570,6 +577,7 @@ impl ChromiumContext {
             context_sessions: Arc::clone(&self.context_sessions),
             origin_seeds: Arc::clone(&self.origin_seeds),
             target_create_lock: Arc::clone(&self.target_create_lock),
+            headless: self.headless,
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))
@@ -590,6 +598,7 @@ impl EngineContext for ChromiumContext {
             telemetry: self.telemetry.clone(),
             events_tx: self.events_tx.clone(),
             viewport: self.viewport.clone(),
+            headless: self.headless,
         }))
     }
 
@@ -928,9 +937,65 @@ pub struct ChromiumPage {
     telemetry: Arc<Mutex<PageTelemetryState>>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     viewport: Arc<Mutex<ViewportConfig>>,
+    headless: bool,
+}
+
+type MediaEmulation = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+/// Best-effort focus emulation + active lifecycle for a freshly attached page session, so
+/// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
+async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) {
+    let short = Duration::from_millis(1500);
+    let _ = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "Emulation.setFocusEmulationEnabled",
+            Some(json!({ "enabled": true })),
+            short,
+        )
+        .await;
+    let _ = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "Page.setWebLifecycleState",
+            Some(json!({ "state": "active" })),
+            short,
+        )
+        .await;
+}
+
+fn is_cdp_call_timeout(err: &EngineError) -> bool {
+    matches!(err, EngineError::Internal(msg) if msg.starts_with("CDP call timed out"))
 }
 
 impl ChromiumPage {
+    /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
+    /// must be able to complete at all), never above 5s.
+    fn call_budget(deadline: tokio::time::Instant) -> Duration {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .clamp(Duration::from_millis(250), Duration::from_millis(5000))
+    }
+
+    /// Makes this target the foreground page of the headless browser (best-effort, bounded).
+    /// Skipped in headed mode, where it would raise a real window over the user's desktop.
+    async fn ensure_active_target(&self) {
+        if !self.headless {
+            return;
+        }
+        // Sent every time: a popup opened by the page (or any other target activation) moves
+        // the foreground without telling us, so "already in front" cannot be cached safely.
+        let _ = self
+            .conn
+            .call_with_timeout(
+                Some(&self.cdp_session_id),
+                "Page.bringToFront",
+                None,
+                Duration::from_millis(500),
+            )
+            .await;
+    }
+
     async fn eval_json_with_timeout(
         &self,
         script: &str,
@@ -1026,7 +1091,7 @@ impl ChromiumPage {
                     true,
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(4)).await;
         }
     }
 
@@ -1090,14 +1155,36 @@ impl ChromiumPage {
         role_name: Option<(&str, &str)>,
         text_query: Option<&str>,
     ) -> Result<Option<(String, Option<i64>)>, EngineError> {
+        self.resolve_node_object_id_within(
+            backend_node_id,
+            fallback_css,
+            role_name,
+            text_query,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        )
+        .await
+    }
+
+    async fn resolve_node_object_id_within(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        role_name: Option<(&str, &str)>,
+        text_query: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<(String, Option<i64>)>, EngineError> {
+        // Budget is recomputed before every round-trip so the calls share one deadline
+        // instead of each getting the full remaining time.
+        let budget = || Self::call_budget(deadline);
         // Tier 1: exact backendNodeId resolution
         if let Some(bnid) = backend_node_id {
             if let Ok(res) = self
                 .conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "DOM.resolveNode",
                     Some(json!({ "backendNodeId": bnid })),
+                    budget(),
                 )
                 .await
             {
@@ -1105,7 +1192,7 @@ impl ChromiumPage {
                     // Verify node is still attached in document
                     let connected = self
                         .conn
-                        .call(
+                        .call_with_timeout(
                             Some(&self.cdp_session_id),
                             "Runtime.callFunctionOn",
                             Some(json!({
@@ -1113,6 +1200,7 @@ impl ChromiumPage {
                                 "functionDeclaration": "function() { return !!this.isConnected; }",
                                 "returnByValue": true,
                             })),
+                            budget(),
                         )
                         .await;
                     if connected
@@ -1129,19 +1217,37 @@ impl ChromiumPage {
 
         // Tier 2 & 3: role+name -> fallback_css -> text query (or resolved iframe locator handle)
         let expr = if fallback_css.is_none() && role_name.is_none() && text_query.is_none() {
-            "window.__pr_loc_target || null".to_string()
+            "(window.__prAmbiguousTarget = 0, window.__pr_loc_target || null)".to_string()
         } else {
+            // The ref's own DOM node is gone (the document was rebuilt): its CSS path is only
+            // a position now. A control without a name cannot be found again by position.
+            if let (Some(_), None, None, Some(css)) = (backend_node_id, role_name, text_query, fallback_css) {
+                let own_path = (css.starts_with('#') && !css.contains(' ')) || css.starts_with("[data-testid");
+                if !own_path {
+                    return Ok(None);
+                }
+            }
+            // With a name, it must designate a single live control (`[bound]`).
+            let bound_role = match (backend_node_id, role_name) {
+                (Some(_), Some((role, _))) if !role.ends_with("[bound]") => Some(format!("{role}[bound]")),
+                _ => None,
+            };
+            let role_name = match (&bound_role, role_name) {
+                (Some(role), Some((_, name))) => Some((role.as_str(), name)),
+                (_, other) => other,
+            };
             build_resolve_selector_js(fallback_css, role_name, text_query)
         };
         let eval_res = self
             .conn
-            .call(
+            .call_with_timeout(
                 Some(&self.cdp_session_id),
                 "Runtime.evaluate",
                 Some(json!({
                     "expression": expr,
                     "returnByValue": false,
                 })),
+                budget(),
             )
             .await?;
 
@@ -1157,10 +1263,11 @@ impl ChromiumPage {
 
         let described_bnid = self
             .conn
-            .call(
+            .call_with_timeout(
                 Some(&self.cdp_session_id),
                 "DOM.describeNode",
                 Some(json!({ "objectId": obj_id })),
+                budget(),
             )
             .await
             .ok()
@@ -1314,6 +1421,9 @@ impl EnginePage for ChromiumPage {
                 Some(json!({ "state": s })),
             )
             .await;
+        if state == LifecycleState::Active {
+            self.ensure_active_target().await;
+        }
         Ok(())
     }
 
@@ -1412,45 +1522,102 @@ impl EnginePage for ChromiumPage {
         force: bool,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(timeout_ms);
+        // Ambient motion (bobbing CTAs, pulsing pills) never satisfies the 2-frame stability
+        // check; after this grace period one hit-test-only probe is allowed instead.
+        let unstable_grace = Duration::from_millis((timeout_ms / 2).min(750));
+        let mut unstable_since: Option<tokio::time::Instant> = None;
         let mut last_result = ActionPointResult::NotFound;
+        self.ensure_active_target().await;
 
         loop {
-            let resolved = self
-                .resolve_node_object_id(backend_node_id, fallback_css, role_name, text_query)
-                .await?;
+            // Every CDP round-trip is bounded by what is left of the caller's budget, so a hung
+            // page function can never outlive `--timeout` (previously a fixed 30s transport cap).
+            let lenient = !force
+                && unstable_since.is_some_and(|since| since.elapsed() >= unstable_grace);
+
+            let resolved = match self
+                .resolve_node_object_id_within(
+                    backend_node_id,
+                    fallback_css,
+                    role_name,
+                    text_query,
+                    deadline,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) if is_cdp_call_timeout(&err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Ok(last_result);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if let Some((obj_id, resolved_bnid)) = resolved {
                 let res = self
                     .conn
-                    .call(
+                    .call_with_timeout(
                         Some(&self.cdp_session_id),
                         "Runtime.callFunctionOn",
                         Some(json!({
                             "objectId": obj_id,
                             "functionDeclaration": CHECK_ACTIONABILITY_FN_JS,
-                            "arguments": [{ "value": force }],
+                            "arguments": [{ "value": force }, { "value": lenient }],
                             "awaitPromise": true,
                             "returnByValue": true,
                         })),
+                        Self::call_budget(deadline),
                     )
                     .await;
                 self.release_object(&obj_id).await;
-                let res = res?;
-
-                if let Ok(mut parsed) =
-                    serde_json::from_value::<ActionPointResult>(res["result"]["value"].clone())
-                {
-                    if let ActionPointResult::Ready {
-                        backend_node_id: ref mut bn,
-                        ..
-                    } = parsed
-                    {
-                        *bn = resolved_bnid.or(backend_node_id);
-                        return Ok(parsed);
+                match res {
+                    Ok(res) => {
+                        if let Ok(mut parsed) = serde_json::from_value::<ActionPointResult>(
+                            res["result"]["value"].clone(),
+                        ) {
+                            if let ActionPointResult::Ready {
+                                backend_node_id: ref mut bn,
+                                ..
+                            } = parsed
+                            {
+                                *bn = resolved_bnid.or(backend_node_id);
+                                return Ok(parsed);
+                            }
+                            if matches!(parsed, ActionPointResult::NotStable) {
+                                unstable_since.get_or_insert_with(tokio::time::Instant::now);
+                            } else {
+                                unstable_since = None;
+                            }
+                            last_result = parsed;
+                        }
                     }
-                    last_result = parsed;
+                    // The element exists but its page-side probe never returned in time:
+                    // report it as not stable rather than a raw transport timeout.
+                    Err(err) if is_cdp_call_timeout(&err) => {
+                        last_result = ActionPointResult::NotStable;
+                    }
+                    Err(err) => return Err(err),
                 }
             } else {
+                unstable_since = None;
+                // The resolver leaves a count behind when it refused to guess between several
+                // controls: that is "ambiguous", which retrying will not fix.
+                let ambiguous = self
+                    .eval_json_with_timeout(
+                        "window.__prAmbiguousTarget | 0",
+                        false,
+                        Self::call_budget(deadline).as_millis() as u64,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if ambiguous > 0 {
+                    return Ok(ActionPointResult::Ambiguous { count: ambiguous as u32 });
+                }
                 last_result = ActionPointResult::NotFound;
             }
 
@@ -1488,6 +1655,7 @@ impl EnginePage for ChromiumPage {
             MouseButton::Right => "right",
             MouseButton::Middle => "middle",
         };
+        self.ensure_active_target().await;
         self.mouse_move(x, y).await?;
         for count in 1..=click_count {
             self.conn
@@ -1822,6 +1990,7 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
+        self.ensure_active_target().await;
         let vp = self.viewport.lock().await.clone();
         let (mut css_width, mut css_height) = (vp.width, vp.height);
         if opts.full_page {
@@ -1919,9 +2088,7 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
-        let js = format!(
-            "new Promise(resolve => {{ let n = {count}; const tick = () => {{ if (--n <= 0) resolve(true); else requestAnimationFrame(tick); }}; requestAnimationFrame(tick); }})"
-        );
+        let js = playright_engine::dom_js::build_wait_for_raf_js(count);
         let _ = self.eval_json(&js, true).await?;
         Ok(())
     }
@@ -1955,18 +2122,16 @@ impl EnginePage for ChromiumPage {
         };
 
         let val = self
-            .eval_json(
-                "({ last: window.__pr_last_mutation || 0, now: performance.now() })",
-                false,
-            )
+            .eval_json(playright_engine::dom_js::SETTLE_PROBE_JS, false)
             .await
-            .unwrap_or_else(|_| json!({ "last": 0.0, "now": 1000.0 }));
+            .unwrap_or_else(|_| json!({ "last": 0.0, "now": 1000.0, "anims": 0 }));
 
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
             last_dom_mutation_ms: val["last"].as_f64().unwrap_or(0.0),
             now_ms: val["now"].as_f64().unwrap_or(1000.0),
             pending_descriptions,
+            finite_animations_running: val["anims"].as_u64().unwrap_or(0) as usize,
         })
     }
 
@@ -1981,37 +2146,171 @@ impl EnginePage for ChromiumPage {
         timezone_id: Option<&str>,
     ) -> Result<(), EngineError> {
         if let Some(cs) = color_scheme {
-            let _ = self
-                .conn
-                .call(
-                    Some(&self.cdp_session_id),
-                    "Emulation.setEmulatedMedia",
-                    Some(json!({
-                        "features": [{ "name": "prefers-color-scheme", "value": cs }]
-                    })),
-                )
-                .await;
+            self.emulate_media(None, Some(cs), None, None).await?;
         }
         if let Some(loc) = locale {
-            let _ = self
-                .conn
+            // `setLocaleOverride` only drives Intl/ICU formatting. `navigator.language(s)` and
+            // the Accept-Language header follow the user-agent override's `acceptLanguage`.
+            self.conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Emulation.setLocaleOverride",
                     Some(json!({ "locale": loc })),
                 )
-                .await;
+                .await
+                .map_err(|e| {
+                    EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("locale '{loc}' was rejected by the browser: {e}"),
+                        false,
+                    )
+                })?;
+            let user_agent = self
+                .eval_json("navigator.userAgent", false)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .filter(|ua| !ua.is_empty());
+            // Overriding the user agent drops the client hints (`navigator.userAgentData`,
+            // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
+            let mut ua_metadata = self
+                .eval_json(UA_METADATA_JS, true)
+                .await
+                .ok()
+                .filter(|v| v.is_object());
+            // The page is often still `about:blank` here, where the hints are not exposed
+            // (not a secure context): rebuild them from the browser's own version.
+            if ua_metadata.is_none() {
+                if let (Some(ua), Ok(version)) = (
+                    user_agent.as_deref(),
+                    self.conn.call(None, "Browser.getVersion", None).await,
+                ) {
+                    ua_metadata = derive_ua_metadata(ua, version["product"].as_str().unwrap_or_default());
+                }
+            }
+            let Some(user_agent) = user_agent else {
+                return Err(EngineError::coded(
+                    ErrorCode::EngineUnavailable,
+                    "could not read the current user agent to apply the locale".to_string(),
+                    true,
+                ));
+            };
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setUserAgentOverride",
+                    Some(ua_override_params(&user_agent, loc, ua_metadata)),
+                )
+                .await?;
         }
         if let Some(tz) = timezone_id {
-            let _ = self
-                .conn
+            self.conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Emulation.setTimezoneOverride",
                     Some(json!({ "timezoneId": tz })),
                 )
-                .await;
+                .await
+                .map_err(|e| {
+                    EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("timezone '{tz}' was rejected by the browser: {e}"),
+                        false,
+                    )
+                })?;
         }
+        Ok(())
+    }
+
+    async fn response_body(&self, request_id: &str) -> Result<(String, bool), EngineError> {
+        // The body only exists once loading finished; a response observed at header time may
+        // need a moment.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self
+                .conn
+                .call_with_timeout(
+                    Some(&self.cdp_session_id),
+                    "Network.getResponseBody",
+                    Some(json!({ "requestId": request_id })),
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .clamp(Duration::from_millis(250), Duration::from_secs(2)),
+                )
+                .await
+            {
+                Ok(v) => {
+                    return Ok((
+                        v["body"].as_str().unwrap_or_default().to_string(),
+                        v["base64Encoded"].as_bool().unwrap_or(false),
+                    ));
+                }
+                Err(err) => {
+                    // Only "no body for this request" is worth waiting for (Chrome answers it
+                    // both before loading finished and for an unknown id); a closed target or
+                    // any other error will never succeed.
+                    let msg = err.to_string().to_ascii_lowercase();
+                    let pending = msg.contains("no data found") || msg.contains("no resource with given identifier");
+                    if !pending || tokio::time::Instant::now() >= deadline {
+                        return Err(EngineError::coded(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "response body is no longer available (the page navigated away or the \
+                                 browser evicted it): {err}"
+                            ),
+                            false,
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+        }
+    }
+
+    async fn emulate_media(
+        &self,
+        media: Option<&str>,
+        color_scheme: Option<&str>,
+        reduced_motion: Option<&str>,
+        forced_colors: Option<&str>,
+    ) -> Result<(), EngineError> {
+        // CDP replaces the whole emulated-media state on each call, so the page keeps the merged
+        // state: `Some("null")` clears a dimension, `None` keeps what was set before.
+        let merged = {
+            let mut guard = self.telemetry.lock().await;
+            let state = &mut guard.media_emulation;
+            let slots = [
+                (&mut state.0, media),
+                (&mut state.1, color_scheme),
+                (&mut state.2, reduced_motion),
+                (&mut state.3, forced_colors),
+            ];
+            for (slot, incoming) in slots {
+                match incoming {
+                    Some("null") => *slot = None,
+                    Some(v) => *slot = Some(v.to_string()),
+                    None => {}
+                }
+            }
+            state.clone()
+        };
+        let mut features = Vec::new();
+        for (name, value) in [
+            ("prefers-color-scheme", &merged.1),
+            ("prefers-reduced-motion", &merged.2),
+            ("forced-colors", &merged.3),
+        ] {
+            if let Some(v) = value {
+                features.push(json!({ "name": name, "value": v }));
+            }
+        }
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Emulation.setEmulatedMedia",
+                Some(json!({ "media": merged.0.clone().unwrap_or_default(), "features": features })),
+            )
+            .await?;
         Ok(())
     }
 
@@ -2288,6 +2587,47 @@ impl EnginePage for ChromiumPage {
         let boxes: Vec<Option<ElementBoundingBox>> =
             serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
         Ok(boxes)
+    }
+
+    async fn target_is_secret(
+        &self,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        let Some((obj_id, _)) = self
+            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+            .await?
+        else {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "action target is gone".to_string(),
+                false,
+            ));
+        };
+        let decl = format!(
+            "function() {{ return {}(this); }}",
+            playright_engine::dom_js::SECRET_FIELD_FN_JS
+        );
+        let res = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": obj_id,
+                    "functionDeclaration": decl,
+                    "returnByValue": true,
+                })),
+            )
+            .await;
+        self.release_object(&obj_id).await;
+        res?["result"]["value"].as_bool().ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "secret-field classification returned no verdict".to_string(),
+                false,
+            )
+        })
     }
 
     async fn extract_resilient_ts_locator(
@@ -2669,6 +3009,7 @@ async fn cdp_event_router(
                             method,
                             url,
                             status,
+                            request_id: (!req_id.is_empty()).then_some(req_id),
                         },
                     ));
                 }
@@ -2726,6 +3067,7 @@ async fn cdp_event_router(
                                 url,
                                 status,
                                 body_preview,
+                                request_id: Some(req_id.clone()),
                             },
                         ));
                         guard.in_flight.remove(&req_id);
@@ -2748,6 +3090,7 @@ async fn cdp_event_router(
                             url,
                             status,
                             body_preview: None,
+                            request_id: None,
                         },
                     ));
                 } else if let Some(req) = removed {
@@ -2960,4 +3303,63 @@ fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
     Some((w.max(1), h.max(1)))
+}
+
+/// Reads the page's current client hints in the shape `Emulation.setUserAgentOverride` takes.
+const UA_METADATA_JS: &str = r#"(async () => {
+  const d = navigator.userAgentData;
+  if (!d || !d.getHighEntropyValues) return null;
+  const h = await d.getHighEntropyValues(['architecture', 'bitness', 'model', 'platformVersion', 'fullVersionList', 'wow64']);
+  return {
+    brands: d.brands || [],
+    fullVersionList: h.fullVersionList || [],
+    platform: d.platform || '',
+    platformVersion: h.platformVersion || '',
+    architecture: h.architecture || '',
+    model: h.model || '',
+    mobile: !!d.mobile,
+    bitness: h.bitness || '',
+    wow64: !!h.wow64,
+  };
+})()"#;
+
+/// Client hints rebuilt from the user agent string and the browser product
+/// (`Chrome/158.0.7000.1`), for when the page cannot be asked. The engine brand is exact; the
+/// vendor brand ("Google Chrome") cannot be told from the product string and is left out.
+fn derive_ua_metadata(user_agent: &str, product: &str) -> Option<Value> {
+    let full = product.split('/').nth(1).filter(|v| !v.is_empty())?;
+    let major = full.split('.').next().unwrap_or(full);
+    let platform = if user_agent.contains("Mac OS X") {
+        "macOS"
+    } else if user_agent.contains("Windows") {
+        "Windows"
+    } else {
+        "Linux"
+    };
+    let architecture = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+    Some(json!({
+        "brands": [
+            { "brand": "Chromium", "version": major },
+            { "brand": "Not.A/Brand", "version": "24" },
+        ],
+        "fullVersionList": [
+            { "brand": "Chromium", "version": full },
+            { "brand": "Not.A/Brand", "version": "24.0.0.0" },
+        ],
+        "platform": platform,
+        "platformVersion": "",
+        "architecture": architecture,
+        "model": "",
+        "mobile": false,
+        "bitness": "64",
+        "wow64": false,
+    }))
+}
+
+fn ua_override_params(user_agent: &str, locale: &str, metadata: Option<Value>) -> Value {
+    let mut params = json!({ "userAgent": user_agent, "acceptLanguage": locale });
+    if let Some(meta) = metadata {
+        params["userAgentMetadata"] = meta;
+    }
+    params
 }

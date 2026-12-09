@@ -100,6 +100,18 @@ pub struct HibernatedTabState {
     pub last_som_screenshot_path: Option<String>,
     pub dirty_live_state_warning: bool,
     pub hibernated_at_unix_ms: u64,
+    /// The `@N` table the caller last saw, so a daemon restart can still tell whether a ref
+    /// names the same control after the page is rebuilt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<HibernatedRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HibernatedRef {
+    pub ref_id: u32,
+    pub role: String,
+    pub name: String,
+    pub fallback_css: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +143,11 @@ pub enum ActionPointResult {
         backend_node_id: Option<i64>,
     },
     NotFound,
+    /// The target designates several controls (a bare `role=button` with many buttons).
+    Ambiguous {
+        #[serde(default)]
+        count: u32,
+    },
     NotVisible,
     Disabled,
     NotStable,
@@ -174,6 +191,8 @@ pub struct SettleStateSnapshot {
     pub last_dom_mutation_ms: f64,
     pub now_ms: f64,
     pub pending_descriptions: Vec<String>,
+    /// Running finite (non-infinite, <= 2.5s) CSS/WAAPI animations — short entrance effects.
+    pub finite_animations_running: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +379,54 @@ pub trait EnginePage: Send + Sync {
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
     async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
+
+    /// HTTP status of the current main document; `None` for non-HTTP documents or when the
+    /// engine cannot tell.
+    async fn document_http_status(&self) -> Option<u16> {
+        const JS: &str = "(() => { const n = performance.getEntriesByType('navigation')[0]; \
+                          return n && typeof n.responseStatus === 'number' && n.responseStatus > 0 \
+                          ? n.responseStatus : null; })()";
+        let val = self.eval_internal_json(JS, false).await.ok()?;
+        val.as_u64().and_then(|v| u16::try_from(v).ok())
+    }
+
+    /// Whether the resolved action target is a credential field (see
+    /// [`dom_js::SECRET_FIELD_FN_JS`]). Errors must be treated as "secret" by callers.
+    async fn target_is_secret(
+        &self,
+        _backend_node_id: Option<i64>,
+        _fallback_css: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "secret-field classification is not available on this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Full body of a response seen by this page: `(body, is_base64)`.
+    async fn response_body(&self, _request_id: &str) -> Result<(String, bool), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "response bodies are not available on this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// CSS media emulation; `Some("null")` resets a dimension, `None` leaves it unchanged.
+    async fn emulate_media(
+        &self,
+        _media: Option<&str>,
+        _color_scheme: Option<&str>,
+        _reduced_motion: Option<&str>,
+        _forced_colors: Option<&str>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "media emulation is not available on this engine".to_string(),
+            false,
+        ))
+    }
 
     // Phase 2 engine-side locator, assertion, visual prep, and interception APIs
     async fn apply_emulation(

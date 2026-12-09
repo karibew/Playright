@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { DaemonSocketClient } from './ipc.ts';
+import { PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
 import type {
   AriaRole,
   ByRoleOptions,
@@ -226,16 +226,31 @@ export class LocatorImpl implements Locator {
     return this.append({ kind: 'nth', index });
   }
 
+  /** Tells the active test which locator failed, so reporters can name it. */
+  private noteFailure(err: unknown): never {
+    const ctx = (globalThis as Record<string, unknown>).__playrightExpectContext as
+      | { lastFailedLocator?: string; lastNearMatches?: unknown }
+      | null
+      | undefined;
+    if (ctx && err instanceof PlayRightRpcError) {
+      ctx.lastFailedLocator = this.describe();
+      if (err.nearMatches) ctx.lastNearMatches = err.nearMatches;
+    }
+    throw err;
+  }
+
   private async runAction(action: unknown, timeout?: number): Promise<unknown> {
     if (this.beforeAction) {
       await this.beforeAction();
     }
-    const resp = await this.client.send(this.sessionId, 'locator_action', {
-      locator: this.chain,
-      action,
-      timeout_ms: timeout ?? this.defaultTimeout,
-      settle_mode: this.settleMode,
-    });
+    const resp = await this.client
+      .send(this.sessionId, 'locator_action', {
+        locator: this.chain,
+        action,
+        timeout_ms: timeout ?? this.defaultTimeout,
+        settle_mode: this.settleMode,
+      })
+      .catch((err) => this.noteFailure(err));
     const payload = resp.data?.payload as { message?: string } | undefined;
     if (
       payload &&
@@ -248,12 +263,54 @@ export class LocatorImpl implements Locator {
   }
 
   private async runQuery<T>(query: unknown, timeout?: number): Promise<T> {
-    const resp = await this.client.send(this.sessionId, 'locator_query', {
-      locator: this.chain,
-      query,
-      timeout_ms: timeout ?? this.defaultTimeout,
-    });
+    const resp = await this.client
+      .send(this.sessionId, 'locator_query', {
+        locator: this.chain,
+        query,
+        timeout_ms: timeout ?? this.defaultTimeout,
+      })
+      .catch((err) => this.noteFailure(err));
     return resp.data?.payload as T;
+  }
+
+  private async runEvaluate<R>(
+    kind: 'evaluate' | 'evaluate_all',
+    fn: ((...args: any[]) => unknown) | string,
+    arg: unknown,
+    timeout?: number
+  ): Promise<R> {
+    const boxed = await this.runQuery<
+      { __pr_val?: R; __pr_undef?: 1; __pr_eval_error?: string } | null
+    >(
+      {
+        query: kind,
+        expression: typeof fn === 'function' ? fn.toString() : fn,
+        arg: arg === undefined ? null : arg,
+      },
+      timeout
+    );
+    if (boxed && typeof boxed === 'object') {
+      if (typeof boxed.__pr_eval_error === 'string') {
+        throw new Error(`${this.describe()}.${kind === 'evaluate' ? 'evaluate' : 'evaluateAll'}: ${boxed.__pr_eval_error}`);
+      }
+      if ('__pr_val' in boxed) return boxed.__pr_val as R;
+    }
+    return undefined as R;
+  }
+
+  async evaluate<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: TimeoutOption
+  ): Promise<R> {
+    return this.runEvaluate<R>('evaluate', fn, arg, options?.timeout);
+  }
+
+  async evaluateAll<R, Arg = unknown>(
+    fn: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    return this.runEvaluate<R>('evaluate_all', fn, arg, 0);
   }
 
   async click(options?: ClickOptions): Promise<void> {

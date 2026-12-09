@@ -716,10 +716,39 @@ pub async fn run_doctor(
     let brew_skill = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().and_then(|b| b.parent()).map(|p| p.join("share/playright/skills/playright/SKILL.md")));
-    let skill_ok = home
+    let agents_skill = home
         .as_ref()
-        .is_some_and(|h| h.join(".agents/skills/playright/SKILL.md").is_file())
-        || brew_skill.is_some_and(|p| p.is_file());
+        .map(|h| h.join(".agents/skills/playright/SKILL.md"));
+    let skill_ok = agents_skill.as_ref().is_some_and(|p| p.is_file())
+        || brew_skill.as_ref().is_some_and(|p| p.is_file());
+    // Claude Code reads its own skills directory; report whether its copy exists and is current.
+    // Same target the installer and `upgrade` write to (none with a custom skills directory).
+    let claude_skill_state = home.as_ref().and_then(|h| claude_skills_mirror_dir(h)).map(|dir| {
+        let claude_skill = dir.join("SKILL.md");
+        // Re-running whatever installed PlayRight refreshes the copy; `upgrade --force` is
+        // only for standalone installs (it is refused for Homebrew / npm ones).
+        // Compared with the primary copy actually in use (a custom skills directory included).
+        let primary = std::env::var("PLAYRIGHT_SKILLS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| PathBuf::from(d).join("SKILL.md"))
+            .or_else(|| agents_skill.clone().filter(|p| p.is_file()))
+            .or_else(|| brew_skill.clone().filter(|p| p.is_file()));
+        if claude_skill.is_symlink() || dir.is_symlink() {
+            return "symlinked (left as is)".to_string();
+        }
+        // The fix works whatever installed PlayRight (Homebrew and npm do not write there).
+        let fix = match &primary {
+            Some(src) => format!("copy {} to {}", src.display(), claude_skill.display()),
+            None => "re-run the installer".to_string(),
+        };
+        match (std::fs::read(&claude_skill), primary.and_then(|p| std::fs::read(p).ok())) {
+            (Ok(c), Some(a)) if c == a => "in sync".to_string(),
+            (Ok(_), Some(_)) => format!("outdated ({fix})"),
+            (Ok(_), None) => "installed".to_string(),
+            (Err(_), _) => format!("absent ({fix})"),
+        }
+    });
     let mut mcp_clients = Vec::new();
     if let Some(ref h) = home {
         for (label, rel) in [
@@ -744,8 +773,11 @@ pub async fn run_doctor(
         ok: true,
         required: false,
         detail: format!(
-            "skill={} | mcp={}",
+            "skill={}{} | mcp={}",
             if skill_ok { "installed" } else { "absent" },
+            claude_skill_state
+                .map(|st| format!(" | claude-skill={st}"))
+                .unwrap_or_default(),
             if mcp_clients.is_empty() {
                 "none (run `playright mcp install`)".to_string()
             } else {
@@ -1418,6 +1450,33 @@ fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the skill is mirrored for Claude Code, if anywhere.
+///
+/// `PLAYRIGHT_CLAUDE_SKILLS_DIR` wins. Otherwise the mirror targets
+/// `~/.claude/skills/playright` when `~/.claude` exists — but only for the default layout: an
+/// explicit `PLAYRIGHT_SKILLS_DIR` (tests, custom prefixes) must never write into the real home.
+fn claude_skills_mirror_dir(home: &Path) -> Option<PathBuf> {
+    claude_skills_mirror_dir_for(
+        home,
+        std::env::var("PLAYRIGHT_CLAUDE_SKILLS_DIR").ok().as_deref(),
+        std::env::var("PLAYRIGHT_SKILLS_DIR").ok().as_deref(),
+    )
+}
+
+fn claude_skills_mirror_dir_for(home: &Path, explicit: Option<&str>, skills_dir: Option<&str>) -> Option<PathBuf> {
+    if let Some(explicit) = explicit.filter(|s| !s.trim().is_empty()) {
+        // Without a trailing slash, so that a symlinked directory is seen as a link.
+        let trimmed = explicit.trim_end_matches('/');
+        return Some(PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed }));
+    }
+    if skills_dir.is_some_and(|s| !s.trim().is_empty()) {
+        return None;
+    }
+    home.join(".claude")
+        .is_dir()
+        .then(|| home.join(".claude").join("skills").join("playright"))
+}
+
 fn atomic_install_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
     atomic_install_file_with_mode(src, dst, 0o644)
 }
@@ -1511,6 +1570,7 @@ pub async fn run_upgrade(
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".agents").join("skills").join("playright"));
+    let claude_skills_dir = claude_skills_mirror_dir(&home);
 
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let env_api = std::env::var("PLAYRIGHT_RELEASE_API_URL")
@@ -1778,6 +1838,15 @@ pub async fn run_upgrade(
     if extracted_skill.is_file() {
         std::fs::create_dir_all(&skills_dir)?;
         atomic_install_file(&extracted_skill, &dst_skill)?;
+        // Claude Code only reads its own skills directory; mirror the skill there (best-effort).
+        if let Some(ref claude_dir) = claude_skills_dir {
+            // A symlinked SKILL.md or skill directory (a developer pointing at a checkout) is
+            // left alone.
+            let target = claude_dir.join("SKILL.md");
+            if !target.is_symlink() && !claude_dir.is_symlink() && std::fs::create_dir_all(claude_dir).is_ok() {
+                let _ = atomic_install_file(&extracted_skill, &target);
+            }
+        }
     }
 
     let webkit_backup_path = if let Some(ref wk_tmp) = staged_webkit_tmp {
@@ -1924,5 +1993,34 @@ fn probe_cmd_version(bin: &str, args: &[&str]) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+#[cfg(test)]
+mod skill_mirror_tests {
+    use super::claude_skills_mirror_dir_for;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_claude_mirror_follows_its_three_rules() {
+        let home = std::env::temp_dir().join(format!("pr-mirror-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        // No ~/.claude: no mirror.
+        assert_eq!(claude_skills_mirror_dir_for(&home, None, None), None);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        assert_eq!(
+            claude_skills_mirror_dir_for(&home, None, Some("  ")),
+            Some(home.join(".claude").join("skills").join("playright"))
+        );
+        // A custom skills directory never writes into the real home…
+        assert_eq!(claude_skills_mirror_dir_for(&home, None, Some("/custom/skills")), None);
+        // …unless the mirror is named explicitly, which always wins (trailing slash trimmed).
+        assert_eq!(
+            claude_skills_mirror_dir_for(&home, Some("/elsewhere/claude/"), Some("/custom/skills")),
+            Some(PathBuf::from("/elsewhere/claude"))
+        );
+        assert_eq!(claude_skills_mirror_dir_for(&home, Some("/"), None), Some(PathBuf::from("/")));
+        let _ = std::fs::remove_dir(home.join(".claude"));
+        let _ = std::fs::remove_dir(&home);
     }
 }

@@ -10,14 +10,109 @@ export type FixtureDef<Fixtures, V> = (
   testInfo: TestInfo
 ) => Promise<void> | void;
 
+export interface FixtureOptions {
+  /** Run for every test, whether or not the test asks for it. */
+  auto?: boolean;
+  /** Declares a plain value that `test.use({ name: value })` can override. */
+  option?: boolean;
+  /** Accepted for compatibility; worker-scoped fixtures are set up per test. */
+  scope?: 'test' | 'worker';
+  timeout?: number;
+}
+
 export type FixtureDefinitions<Base, Custom> = {
-  [K in keyof Custom]: FixtureDef<Base & Custom, Custom[K]>;
+  [K in keyof Custom]:
+    | FixtureDef<Base & Custom, Custom[K]>
+    | [FixtureDef<Base & Custom, Custom[K]>, FixtureOptions]
+    | [Custom[K], FixtureOptions & { option: true }];
+} & {
+  // A built-in fixture (`page`, `context`…) can be overridden; the override receives the
+  // original.
+  [K in keyof Base]?:
+    | FixtureDef<Base & Custom, Base[K]>
+    | [FixtureDef<Base & Custom, Base[K]>, FixtureOptions];
 };
 
 export interface TestScopeHooks {
   id: number;
   beforeAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
   afterAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
+}
+
+/** A registered fixture: either a setup function or an overridable option value. */
+export interface RegisteredFixture {
+  fn?: FixtureDef<Record<string, unknown>, unknown>;
+  optionDefault?: unknown;
+  isOption: boolean;
+  auto: boolean;
+  /** Fixture names the setup function destructures; `null` = unknown, give it everything. */
+  deps: string[] | null;
+  /** The definition this one overrides (an earlier `extend` of the same name), if any. */
+  parent?: RegisteredFixture;
+}
+
+/**
+ * Names destructured by the first parameter of a test / hook / fixture function:
+ * `async ({ page, user }) => …` → `['page', 'user']`. Returns `[]` when the function takes
+ * no fixtures and `null` when the parameter is not a plain destructuring pattern (then every
+ * fixture must be provided).
+ */
+export function fixtureParamNames(fn: unknown): string[] | null {
+  if (typeof fn !== 'function') return [];
+  const src = Function.prototype.toString.call(fn);
+  const head = src.match(/^\s*(?:async\s*)?(?:function\s*\*?\s*[\w$]*|[\w$]+)?\s*\(/);
+  if (!head) {
+    // `x => …` / `async x => …`: a single bare parameter that receives the whole fixture bag.
+    return /^\s*(?:async\s+)?[\w$]+\s*=>/.test(src) ? null : [];
+  }
+  let i = head[0].length;
+  while (i < src.length && /\s/.test(src[i])) i++;
+  if (src[i] === ')') return [];
+  if (src[i] !== '{') return null;
+  // Scan the balanced `{ … }` pattern, splitting on top-level commas.
+  const names: string[] = [];
+  let depth = 0;
+  let token = '';
+  const flush = () => {
+    const part = token.trim();
+    token = '';
+    if (!part) return true;
+    if (part.startsWith('...')) return false;
+    const key = part.split(/[:=]/)[0].trim().replace(/^['"]|['"]$/g, '');
+    // Anything that is not a plain property name means the pattern was not understood:
+    // the caller then falls back to setting up every fixture.
+    if (!/^[A-Za-z_$][\w$]*$/.test(key)) return false;
+    names.push(key);
+    return true;
+  };
+  for (; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      const eol = src.indexOf('\n', i);
+      i = eol < 0 ? src.length : eol;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '{' || ch === '[' || ch === '(') {
+      depth++;
+      if (depth === 1) continue;
+    } else if (ch === '}' || ch === ']' || ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return flush() ? names : null;
+      }
+    } else if (ch === ',' && depth === 1) {
+      if (!flush()) return null;
+      continue;
+    }
+    if (depth >= 1) token += ch;
+  }
+  return null;
 }
 
 export interface RegisteredTest {
@@ -31,8 +126,10 @@ export interface RegisteredTest {
   only: boolean;
   fixme: boolean;
   timeoutMs?: number;
+  /** `test.slow()` was declared on an enclosing scope: the timeout is tripled. */
+  slow?: boolean;
   useOptions: PlayRightUseOptions;
-  customFixtures: Record<string, FixtureDef<Record<string, unknown>, unknown>>;
+  customFixtures: Record<string, RegisteredFixture>;
   beforeEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
   afterEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
   beforeAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
@@ -49,6 +146,7 @@ interface DescribeScope {
   afterEachHooks: RegisteredTest['afterEachHooks'];
   beforeAllHooks: RegisteredTest['beforeAllHooks'];
   afterAllHooks: RegisteredTest['afterAllHooks'];
+  slow?: boolean;
   skip?: boolean;
   only?: boolean;
   fixme?: boolean;
@@ -107,6 +205,10 @@ function mergedUseOptions(): PlayRightUseOptions {
     merged = { ...merged, ...s.useOptions };
   }
   return merged;
+}
+
+function mergedSlow(): boolean {
+  return getRegistry().scopeStack.some((s) => s.slow === true);
 }
 
 function mergedTimeoutMs(): number | undefined {
@@ -187,15 +289,26 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   only: TestType<Fixtures>;
   fixme: TestType<Fixtures>;
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
-  use(options: PlayRightUseOptions): void;
+  /** Built-in options plus the option fixtures declared with `extend`; unknown keys are rejected. */
+  use(options: PlayRightUseOptions & Partial<Omit<Fixtures, keyof BuiltinFixtures>>): void;
   setTimeout(timeout: number): void;
+  /** Triples the timeout of the running test (or, with a false condition, does nothing). */
+  slow(condition?: boolean, description?: string): void;
+  /** Information about the running test. */
+  info(): TestInfo;
+  /** Overrides of existing fixtures only: `base.extend({ page: async ({ page }, use) => … })`. */
+  extend(fixtures: {
+    [K in keyof Fixtures]?:
+      | FixtureDef<Fixtures, Fixtures[K]>
+      | [FixtureDef<Fixtures, Fixtures[K]>, FixtureOptions];
+  }): TestType<Fixtures>;
   extend<Custom extends Record<string, unknown>>(
     fixtures: FixtureDefinitions<Fixtures, Custom>
   ): TestType<Fixtures & Custom>;
 }
 
 function buildTestFn<Fixtures>(
-  customFixtures: Record<string, FixtureDef<Record<string, unknown>, unknown>>,
+  customFixtures: Record<string, RegisteredFixture>,
   mode: { skip?: boolean; only?: boolean; fixme?: boolean } = {}
 ): TestType<Fixtures> {
   const register = (
@@ -243,6 +356,7 @@ function buildTestFn<Fixtures>(
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
       timeoutMs: mergedTimeoutMs(),
+      slow: mergedSlow(),
       useOptions: mergedUseOptions(),
       customFixtures,
       beforeEachHooks: allBeforeEach,
@@ -327,6 +441,32 @@ function buildTestFn<Fixtures>(
     }
   };
 
+  fnObj.slow = (condition?: boolean) => {
+    if (condition === false) return;
+    const g = globalThis as Record<string, unknown>;
+    const info = g.__playrightActiveTestInfo as TestInfo | undefined;
+    const setter = g.__playrightSetActiveTestTimeout as ((timeout: number) => void) | undefined;
+    if (!info || !setter) {
+      // Declared in a describe block or at file level: applies to every test of the scope.
+      topScope().slow = true;
+      return;
+    }
+    // Triples once, however many times it is called and whether or not an enclosing
+    // `describe` already declared the test slow.
+    const marked = info as TestInfo & { __slowApplied?: boolean };
+    if (marked.__slowApplied) return;
+    marked.__slowApplied = true;
+    setter(info.timeout * 3);
+  };
+
+  fnObj.info = () => {
+    const info = (globalThis as Record<string, unknown>).__playrightActiveTestInfo as
+      | TestInfo
+      | undefined;
+    if (!info) throw new Error('test.info() can only be called while a test is running');
+    return info;
+  };
+
   fnObj.step = async <T>(_title: string, body: () => Promise<T>): Promise<T> => {
     return await body();
   };
@@ -334,16 +474,25 @@ function buildTestFn<Fixtures>(
   fnObj.extend = <Custom extends Record<string, unknown>>(
     fixtures: FixtureDefinitions<Fixtures, Custom>
   ): TestType<Fixtures & Custom> => {
-    return buildTestFn<Fixtures & Custom>(
-      {
-        ...customFixtures,
-        ...(fixtures as unknown as Record<
-          string,
-          FixtureDef<Record<string, unknown>, unknown>
-        >),
-      },
-      mode
-    );
+    const added: Record<string, RegisteredFixture> = {};
+    for (const [name, raw] of Object.entries(fixtures as Record<string, unknown>)) {
+      const [value, opts] = Array.isArray(raw)
+        ? (raw as [unknown, FixtureOptions | undefined])
+        : [raw, undefined];
+      if (opts?.option || typeof value !== 'function') {
+        added[name] = { optionDefault: value, isOption: true, auto: false, deps: [] };
+      } else {
+        added[name] = {
+          fn: value as FixtureDef<Record<string, unknown>, unknown>,
+          isOption: false,
+          auto: !!opts?.auto,
+          deps: fixtureParamNames(value),
+          // Overriding an earlier override chains to it: `{ page }` is what that one provides.
+          parent: customFixtures[name] && !customFixtures[name].isOption ? customFixtures[name] : undefined,
+        };
+      }
+    }
+    return buildTestFn<Fixtures & Custom>({ ...customFixtures, ...added }, mode);
   };
 
   if (!mode.skip) {
@@ -360,3 +509,4 @@ function buildTestFn<Fixtures>(
 }
 
 export const test: TestType<BuiltinFixtures> = buildTestFn<BuiltinFixtures>({});
+

@@ -3,6 +3,12 @@ use std::time::Duration;
 use playright_engine::{EngineError, EnginePage};
 use playright_protocol::ErrorCode;
 
+/// Non-strict settles wait at most this long for short entrance animations to finish.
+const ENTRANCE_ANIMATION_BUDGET_MS: u64 = 450;
+/// Non-strict settles stop waiting on a DOM that never goes quiet (60fps tickers, WebGL
+/// attribute loops) after this long, instead of consuming the whole command timeout.
+const CONTINUOUS_MUTATION_CAP_MS: u64 = 1_500;
+
 #[derive(Debug, Clone)]
 pub struct SettleOutcome {
     pub settled: bool,
@@ -16,7 +22,18 @@ pub async fn wait_for_smart_settle(
     timeout_ms: u64,
     strict: bool,
 ) -> Result<SettleOutcome, EngineError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let animation_budget = Duration::from_millis(if strict {
+        timeout_ms
+    } else {
+        timeout_ms.min(ENTRANCE_ANIMATION_BUDGET_MS)
+    });
+    let mutation_cap = Duration::from_millis(if strict {
+        timeout_ms
+    } else {
+        timeout_ms.min(CONTINUOUS_MUTATION_CAP_MS)
+    });
 
     // Ensure at least 2 animation frames commit after action/navigation.
     let _ = tokio::time::timeout(Duration::from_millis(timeout_ms.min(500)), page.wait_for_raf(2)).await;
@@ -24,15 +41,23 @@ pub async fn wait_for_smart_settle(
     loop {
         let probe = page.settle_probe(ignore_patterns).await?;
         let dom_quiet_ms = (probe.now_ms - probe.last_dom_mutation_ms).max(0.0);
+        // Compositor-only entrance animations (opacity/transform) never touch the DOM, so they
+        // are tracked separately; infinite animations are not counted by the probe at all.
+        let awaiting_animation =
+            probe.finite_animations_running > 0 && started.elapsed() < animation_budget;
 
-        if probe.tracked_in_flight == 0 && dom_quiet_ms >= quiet_window_ms as f64 {
+        if probe.tracked_in_flight == 0
+            && dom_quiet_ms >= quiet_window_ms as f64
+            && !awaiting_animation
+        {
             return Ok(SettleOutcome {
                 settled: true,
                 warning: None,
             });
         }
 
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             let reason = if !probe.pending_descriptions.is_empty() {
                 format!(
                     "Settle timeout ({timeout_ms}ms): {} pending request(s): {}",
@@ -45,6 +70,8 @@ pub async fn wait_for_smart_settle(
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
+            } else if awaiting_animation {
+                format!("Settle timeout ({timeout_ms}ms): animations still running")
             } else {
                 format!("Settle timeout ({timeout_ms}ms): DOM still mutating")
             };
@@ -58,6 +85,29 @@ pub async fn wait_for_smart_settle(
             });
         }
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Nothing is pending on the network and no entrance animation is left: the only thing
+        // keeping the page "busy" is a DOM that mutates continuously. Stop early.
+        if !strict
+            && probe.tracked_in_flight == 0
+            && !awaiting_animation
+            && started.elapsed() >= mutation_cap
+        {
+            return Ok(SettleOutcome {
+                settled: false,
+                warning: Some(format!(
+                    "Settle capped at {}ms: DOM mutates continuously (animation loop or live ticker)",
+                    mutation_cap.as_millis()
+                )),
+            });
+        }
+
+        // When only the quiet window is left to run out, sleep exactly that long instead of
+        // overshooting by up to a full poll interval.
+        let poll_ms = if probe.tracked_in_flight == 0 && !awaiting_animation {
+            (quiet_window_ms as f64 - dom_quiet_ms).clamp(2.0, 15.0) as u64
+        } else {
+            15
+        };
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
     }
 }

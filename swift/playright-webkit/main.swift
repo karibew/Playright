@@ -160,6 +160,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var popupQueue: [(String, String)] = []
     var interceptDialogs: Bool = false
     var sawNavigationActivity: Bool = false
+    /// HTTP status of the last main-frame document response (0 when it was not HTTP).
+    var lastDocumentStatus: Int = 0
     var isDisposed: Bool = false
 
     private struct PendingEval {
@@ -845,6 +847,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame {
+            lastDocumentStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode ?? 0
+        }
         if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
             let url = http.url?.absoluteString ?? ""
             server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
@@ -2058,6 +2063,10 @@ final class WebKitServer {
                 }
             }
 
+        case "document_status":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            sendOk(id: reqId, result: ["status": page.lastDocumentStatus], to: clientFd)
+
         case "go_back":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let timeout = (params["timeout_ms"] as? NSNumber)?.intValue ?? 5000
@@ -2242,10 +2251,20 @@ final class WebKitServer {
         case "apply_emulation":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             if let cs = params["color_scheme"] as? String {
+                let appearance: NSAppearance?
                 switch cs.lowercased() {
-                case "dark": page.window.appearance = NSAppearance(named: .darkAqua)
-                case "light": page.window.appearance = NSAppearance(named: .aqua)
-                default: break
+                case "dark": appearance = NSAppearance(named: .darkAqua)
+                case "light": appearance = NSAppearance(named: .aqua)
+                default: appearance = nil
+                }
+                // "system" clears a previous override (appearance = nil follows the system).
+                if appearance != nil || cs.lowercased() == "system" {
+                    // Set on the view too: an offscreen window does not always propagate a
+                    // later appearance change to an already-loaded page.
+                    page.window.appearance = appearance
+                    page.webView.appearance = appearance
+                    page.webView.needsDisplay = true
+                    page.webView.displayIfNeeded()
                 }
             }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)

@@ -49,8 +49,16 @@ struct Cli {
     #[arg(long, global = true, help = "Run browser windows visibly (sets PLAYRIGHT_HEADED=1 when starting daemon)")]
     headed: bool,
 
+    #[arg(long, global = true, help = "Do not redact sensitive query parameters in URLs")]
+    show_secrets: bool,
+
     #[command(subcommand)]
     command: Subcommands,
+}
+
+fn parse_wait_duration_arg(raw: &str) -> Result<u64, String> {
+    playright_protocol::batch::parse_wait_duration_ms(raw)
+        .ok_or_else(|| format!("invalid duration '{raw}', expected milliseconds like 600 or 600ms"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -221,6 +229,9 @@ enum Subcommands {
         selector: Option<String>,
         #[arg(long)]
         ms: Option<u64>,
+        /// Shorthand for --ms: `wait 600` or `wait 600ms`
+        #[arg(value_name = "DURATION", conflicts_with = "ms", value_parser = parse_wait_duration_arg)]
+        duration: Option<u64>,
     },
     /// Evaluate JavaScript in the active page
     Eval { expression: String },
@@ -880,6 +891,7 @@ async fn real_main() -> anyhow::Result<()> {
             let vp = viewport.as_deref().map(parse_viewport).transpose()?;
             if selected_engine == Some(EngineArg::Both) {
                 pre_cmds.push(Command::Open(OpenOpts {
+                    wait_until: None,
                     url: url.clone(),
                     engine: Some(EngineKind::Chromium),
                     as_profile: as_profile.clone(),
@@ -898,6 +910,7 @@ async fn real_main() -> anyhow::Result<()> {
                 })
             } else {
                 Command::Open(OpenOpts {
+                    wait_until: None,
                     url,
                     engine: explicit_single_engine,
                     as_profile,
@@ -1028,14 +1041,15 @@ async fn real_main() -> anyhow::Result<()> {
             url,
             selector,
             ms,
+            duration,
         } => Command::Wait(WaitOpts {
             text,
             url,
             selector,
-            ms,
+            ms: ms.or(duration),
             timeout_ms: timeout,
         }),
-        Subcommands::Eval { expression } => Command::Eval(EvalOpts { expression }),
+        Subcommands::Eval { expression } => Command::Eval(EvalOpts { timeout_ms: timeout, expression }),
         Subcommands::Back { snap } => Command::NavigateHistory {
             direction: HistoryDirection::Back,
             snap,
@@ -1192,7 +1206,7 @@ async fn real_main() -> anyhow::Result<()> {
     for pre in pre_cmds {
         let pre_resp = send_command(&paths, &session_id, pre, true).await?;
         if pre_resp.status == ResponseStatus::Error {
-            let rendered = format_response_human(&pre_resp);
+            let rendered = format_response_human(&pre_resp, cli.show_secrets);
             eprintln!("{rendered}");
             std::process::exit(1);
         }
@@ -1203,7 +1217,7 @@ async fn real_main() -> anyhow::Result<()> {
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else if !cli.quiet || resp.status == ResponseStatus::Error {
-        let rendered = format_response_human(&resp);
+        let rendered = format_response_human(&resp, cli.show_secrets);
         if resp.status == ResponseStatus::Error {
             eprintln!("{rendered}");
         } else {
@@ -1239,7 +1253,7 @@ async fn handle_daemon_cmd(
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
-                println!("{}", format_response_human(&resp));
+                println!("{}", format_response_human(&resp, false));
             }
             Ok(())
         }
@@ -1271,7 +1285,7 @@ async fn handle_daemon_cmd(
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
-                println!("{}", format_response_human(&resp));
+                println!("{}", format_response_human(&resp, false));
             }
             Ok(())
         }

@@ -227,7 +227,7 @@ To keep 15+ concurrent agent sessions under **650 MB** while preserving pixel-ac
    ~12 MB idle)                           active DOM/GPU)
                                            |         ^
                idle > freeze_after_secs    |         | any command
-               (default: 10s)              v         | (Page.setWebLifecycleState: active,
+               (default: 30s)              v         | (Page.setWebLifecycleState: active,
                                         [FROZEN]     |  ~5ms wakeup)
                                         (timers/RAF  |
                                          throttled,  |
@@ -248,8 +248,8 @@ To keep 15+ concurrent agent sessions under **650 MB** while preserving pixel-ac
 | :--- | :--- | :--- | :--- | :--- |
 | `PREWARMED` | Empty `BrowserContext` + `about:blank` target | 0% | ~12–18 MB | Created proactively by background pool (`prewarmed_pool_size = 1`). |
 | `HOT` | Active page receiving commands | Active | 80–250 MB | Claimed from `PREWARMED`, navigated, or awakened from `FROZEN`/`COLD`. |
-| `FROZEN` | Live renderer suspended (`Page.setWebLifecycleState("frozen")` in CDP; throttled/suspended in WebKit) | ~0% | 80–250 MB | Session idle `> freeze_after_secs` (default `10s`) and not pinned. |
-| `COLD` | Context disposed; serialized `HibernatedTabState` on disk + cached `last_raw.webp` / `last_som.webp` | 0% | ~50 KB metadata | 1. `(HOT + FROZEN) > max_hot_tabs` triggers LRU eviction of oldest non-pinned `FROZEN` (or `HOT`) tab.<br>2. Session idle `> hibernate_after_secs` (default `60s`).<br>3. macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN` shrinks cap to `max(2, cap/2)`, `CRITICAL` forces cap to `1`). |
+| `FROZEN` | Live renderer suspended (`Page.setWebLifecycleState("frozen")` in CDP; throttled/suspended in WebKit) | ~0% | 80–250 MB | Session idle `> freeze_after_secs` (default `30s`) and not pinned. |
+| `COLD` | Context disposed; serialized `HibernatedTabState` on disk + cached `last_raw.webp` / `last_som.webp` | 0% | ~50 KB metadata | 1. `(HOT + FROZEN) > max_hot_tabs` triggers LRU eviction of oldest non-pinned `FROZEN` (or `HOT`) tab.<br>2. Session idle `> hibernate_after_secs` (default `600s`).<br>3. macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN` shrinks cap to `max(2, cap/2)`, `CRITICAL` forces cap to `1`). |
 
 ### 5.3 Dehydration Snapshot Schema (`HibernatedTabState`)
 
@@ -276,6 +276,7 @@ pub struct HibernatedTabState {
     pub last_som_screenshot_path: Option<String>,
     pub dirty_live_state_warning: bool,                   // True if active WebSocket/WebRTC/unsaved file input existed
     pub hibernated_at_unix_ms: u64,
+    pub refs: Vec<HibernatedRef>,                         // `@N` table (role, name, css) so refs keep their meaning across a daemon restart
 }
 ```
 
@@ -328,8 +329,8 @@ log_level = "info"
 [memory]
 max_hot_tabs = 4                  # Max simultaneous HOT + FROZEN tabs in engine RAM
 prewarmed_contexts = 1            # Spare blank contexts ready for instant `open`
-freeze_after_secs = 10            # Freeze timers/RAF after 10s idle
-hibernate_after_secs = 60         # Evict FROZEN tab to COLD after 60s idle
+freeze_after_secs = 30            # Freeze timers/RAF after 30s idle
+hibernate_after_secs = 600        # Evict FROZEN tab to COLD after 600s idle
 respect_macos_memory_pressure = true
 
 [engines.chromium]

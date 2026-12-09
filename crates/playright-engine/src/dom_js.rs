@@ -22,6 +22,87 @@ pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   }
 })();"#;
 
+/// Settle probe: last DOM mutation timestamp plus the number of running *finite* animations
+/// (entrance fades/slides <= 2.5s). Infinite animations (spinners, WebGL loops) are excluded so
+/// they can never stall settling.
+pub const SETTLE_PROBE_JS: &str = r#"(() => {
+  let anims = 0;
+  try {
+    if (document.getAnimations) {
+      for (const a of document.getAnimations()) {
+        if (a.playState !== 'running') continue;
+        const eff = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;
+        if (!eff) continue;
+        if (eff.iterations === Infinity || !Number.isFinite(eff.endTime)) continue;
+        if (eff.endTime > 0 && eff.endTime <= 2500) anims++;
+      }
+    }
+  } catch (_) {}
+  return { last: window.__pr_last_mutation || 0, now: performance.now(), anims };
+})()"#;
+
+/// Count-only variant of [`SETTLE_PROBE_JS`] for engines whose host reports mutation timing itself.
+pub const FINITE_ANIMATIONS_JS: &str = r#"(() => {
+  let anims = 0;
+  try {
+    if (document.getAnimations) {
+      for (const a of document.getAnimations()) {
+        if (a.playState !== 'running') continue;
+        const eff = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;
+        if (!eff) continue;
+        if (eff.iterations === Infinity || !Number.isFinite(eff.endTime)) continue;
+        if (eff.endTime > 0 && eff.endTime <= 2500) anims++;
+      }
+    }
+  } catch (_) {}
+  return anims;
+})()"#;
+
+/// Promise resolving after `count` animation frames, hard-bounded by a timer (~34ms per frame)
+/// so it settles promptly even when `requestAnimationFrame` is throttled or suspended.
+pub fn build_wait_for_raf_js(count: u8) -> String {
+    let bound_ms = (count as u64 * 34).max(34);
+    format!(
+        "new Promise(resolve => {{ let n = {count}; let done = false; const finish = () => {{ if (!done) {{ done = true; resolve(true); }} }}; setTimeout(finish, {bound_ms}); const tick = () => {{ if (--n <= 0) finish(); else requestAnimationFrame(tick); }}; if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tick); }})"
+    )
+}
+
+/// Bounded pre-scroll for full-page captures: walks the page top to bottom so
+/// `IntersectionObserver` / lazy sections reveal themselves, then restores the scroll position.
+pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {
+  const root = document.documentElement;
+  const se = document.scrollingElement || root;
+  if (!root || !se) return { stops: 0 };
+  const docHeight = Math.max(se.scrollHeight, root.scrollHeight, document.body ? document.body.scrollHeight : 0);
+  if (docHeight <= window.innerHeight + 40) return { stops: 0 };
+  const origX = window.scrollX, origY = window.scrollY;
+  const origBehavior = root.style.scrollBehavior;
+  root.style.scrollBehavior = 'auto';
+  try {
+    document.querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = 'eager'; });
+  } catch (_) {}
+  const pause = (ms) => new Promise(r => setTimeout(r, ms));
+  const step = Math.max(200, Math.floor(window.innerHeight * 0.85));
+  const started = performance.now();
+  let stops = 0;
+  try {
+    for (let y = 0; y < docHeight && stops < 16 && performance.now() - started < 1200; y += step) {
+      window.scrollTo(origX, y);
+      stops++;
+      await pause(60);
+    }
+    if (stops < 16 && performance.now() - started < 1200) {
+      window.scrollTo(origX, docHeight);
+      await pause(60);
+    }
+  } finally {
+    window.scrollTo(origX, origY);
+    root.style.scrollBehavior = origBehavior;
+  }
+  await pause(150);
+  return { stops };
+})()"#;
+
 /// Single-pass interactive DOM/ShadowDOM/iframe extractor storing `window.__pr_last_nodes` for backendNodeId binding.
 pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> String {
     format!(
@@ -32,10 +113,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   const VH = window.innerHeight || 800;
 
   const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
-  const INTERACTIVE_ROLES = new Set([
-    'button', 'link', 'textbox', 'searchbox', 'spinbutton', 'checkbox',
-    'radio', 'combobox', 'menuitem', 'tab', 'switch', 'option'
-  ]);
+{ROLE_INFERENCE_JS}
 
   function isVisible(el, rect, viewWin) {{
     if (!rect || rect.width < 2 || rect.height < 2) return false;
@@ -51,24 +129,8 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     return true;
   }}
 
-  function inferRole(el) {{
-    const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
-    if (explicit) return explicit;
-    const tag = el.tagName;
-    if (tag === 'A' && el.hasAttribute('href')) return 'link';
-    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
-    if (tag === 'SELECT') return 'combobox';
-    if (tag === 'TEXTAREA') return 'textbox';
-    if (tag === 'INPUT') {{
-      const t = (el.getAttribute('type') || 'text').toLowerCase();
-      if (t === 'checkbox') return 'checkbox';
-      if (t === 'radio') return 'radio';
-      if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
-      if (t === 'search') return 'searchbox';
-      return 'textbox';
-    }}
-    return 'button';
-  }}
+  // Extraction lists weak candidates (cursor:pointer div…) as buttons.
+  function inferRole(el) {{ return semanticRole(el) || 'button'; }}
 
   function accessibleName(el, doc) {{
     const labelledBy = el.getAttribute('aria-labelledby');
@@ -133,26 +195,32 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     return parts.join(' > ');
   }}
 
-  function isCandidate(el) {{
-    if (el.nodeType !== 1) return false;
+  const FIELD_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
+  // 'strong' = a real action (link/button), 'field' = a form control that is always its own
+  // target, 'weak' = only looks clickable (tabindex / inherited cursor:pointer).
+  function candidateKind(el) {{
+    if (el.nodeType !== 1) return null;
     const tag = el.tagName;
-    if (tag === 'A' && el.hasAttribute('href')) return true;
-    if (INTERACTIVE_TAGS.has(tag)) {{
-      if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'hidden') return false;
-      return true;
+    if (tag === 'A' && el.hasAttribute('href')) return 'strong';
+    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'strong';
+    if (FIELD_TAGS.has(tag)) {{
+      const t = (el.type || '').toLowerCase();
+      if (tag === 'INPUT' && t === 'hidden') return null;
+      if (tag === 'INPUT' && (t === 'submit' || t === 'button' || t === 'reset')) return 'strong';
+      return 'field';
     }}
     const role = (el.getAttribute('role') || '').trim().toLowerCase();
-    if (INTERACTIVE_ROLES.has(role)) return true;
-    if (el.isContentEditable) return true;
+    if (INTERACTIVE_ROLES.has(role)) return (role === 'button' || role === 'link') ? 'strong' : 'field';
+    if (el.isContentEditable) return 'field';
     const tabIdx = el.getAttribute('tabindex');
-    if (tabIdx !== null && tabIdx !== '-1') return true;
+    if (tabIdx !== null && tabIdx !== '-1') return 'weak';
     if (getComputedStyle(el).cursor === 'pointer') {{
       const hasInteractiveChild = el.querySelector('a,button,input,select,textarea,[role="button"]');
       if (!hasInteractiveChild && (el.innerText || el.getAttribute('aria-label') || '').trim().length > 0) {{
-        return true;
+        return 'weak';
       }}
     }}
-    return false;
+    return null;
   }}
 
   const items = [];
@@ -161,7 +229,8 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let node = walker.currentNode;
     while (node) {{
-      if (isCandidate(node)) {{
+      const kind = candidateKind(node);
+      if (kind) {{
         const rect = node.getBoundingClientRect();
         const absRect = {{
           x: rect.left + offsetX,
@@ -184,13 +253,13 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
           let value = null;
           if (node.tagName === 'INPUT') {{
             const t = (node.type || 'text').toLowerCase();
-            if (t === 'password') {{
+            if (({SECRET_FIELD_FN_JS})(node) || t === 'password') {{
               value = node.value ? '••••' : '';
             }} else if (t !== 'checkbox' && t !== 'radio' && t !== 'submit' && t !== 'button') {{
               value = node.value ?? '';
             }}
           }} else if (node.tagName === 'TEXTAREA' || node.tagName === 'SELECT') {{
-            value = node.value ?? '';
+            value = ({SECRET_FIELD_FN_JS})(node) ? (node.value ? '••••' : '') : (node.value ?? '');
           }}
           let checked = null;
           if (role === 'checkbox' || role === 'radio' || role === 'switch') {{
@@ -200,9 +269,17 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
           }}
           items.push({{
             el: node,
+            kind,
             meta: {{
               role,
-              name: accessibleName(node, doc),
+              name: (() => {{
+                const nm = accessibleName(node, doc);
+                // An editable region is named by its own content: do not echo a secret one.
+                if (!node.isContentEditable || !nm) return nm;
+                const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
+                if (norm(nm) !== norm(node.innerText)) return nm;
+                return ({SECRET_FIELD_FN_JS})(node) ? '' : nm;
+              }})(),
               value: value === '' ? null : value,
               placeholder: node.getAttribute('placeholder') || null,
               disabled: !!(node.disabled || node.getAttribute('aria-disabled') === 'true'),
@@ -257,6 +334,41 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     walkRoot(document.body, document, initOffsetX, initOffsetY, null);
   }}
 
+  // Collapse nested candidates that describe the same control (`<a><span>Label</span></a>`,
+  // icon buttons inside a link, text leaves inheriting cursor:pointer) into one ref, while
+  // keeping genuinely distinct actions and form fields nested in clickable cards.
+  const keptByEl = new Map();
+  const deduped = [];
+  for (const item of items) {{
+    let anc = null;
+    let cur = item.el.parentNode || item.el.host || null;
+    for (let hops = 0; cur && hops < 64; hops++) {{
+      const found = keptByEl.get(cur);
+      if (found) {{ anc = found; break; }}
+      cur = cur.parentNode || cur.host || null;
+    }}
+    let drop = false;
+    if (anc && item.kind !== 'field') {{
+      const aArea = Math.max(1, anc.meta.width * anc.meta.height);
+      const covers = (item.meta.width * item.meta.height) / aArea >= 0.6;
+      const cName = item.meta.name.trim().toLowerCase();
+      const aName = anc.meta.name.trim().toLowerCase();
+      if (anc.kind === 'strong') {{
+        drop = item.kind === 'weak' || covers || cName === '' || cName === aName;
+      }} else if (anc.kind === 'weak') {{
+        // Rows of a focusable list/menu are distinct targets: only fold a child that is
+        // the container itself in disguise.
+        drop = item.kind === 'weak' && (covers || cName === '' || cName === aName);
+      }}
+    }}
+    if (!drop) {{
+      keptByEl.set(item.el, item);
+      deduped.push(item);
+    }}
+  }}
+  items.length = 0;
+  items.push(...deduped);
+
   items.sort((a, b) => {{
     const rowA = Math.floor(a.meta.y / 12);
     const rowB = Math.floor(b.meta.y / 12);
@@ -287,6 +399,7 @@ pub fn build_resolve_selector_js(
   const role = {role_json};
   const accName = {name_json};
   const textQuery = {text_json};
+  window.__prAmbiguousTarget = 0;
 
   function allElements(root = document.body) {{
     const out = [];
@@ -335,60 +448,206 @@ pub fn build_resolve_selector_js(
     return null;
   }}
 
+  const clip = (t) => (t || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  // Mirrors `accessibleName` in the interactive extractor so `snap` names resolve verbatim.
   function getAccName(el) {{
     const doc = el.ownerDocument || document;
+    const rootNode = el.getRootNode ? el.getRootNode() : doc;
+    const byId = (id) => (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) || doc.getElementById(id);
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {{
+      const parts = labelledBy.split(/\s+/).map(id => (byId(id)?.innerText || '').trim()).filter(Boolean);
+      if (parts.length) return parts.join(' ').slice(0, 80);
+    }}
     const al = el.getAttribute('aria-label');
-    if (al) return al.trim();
+    if (al && al.trim()) return al.trim().slice(0, 80);
     if (el.id) {{
-      const rootNode = el.getRootNode();
       const esc = CSS.escape(el.id);
       const localLbl = rootNode?.querySelector ? rootNode.querySelector(`label[for="${{esc}}"]`) : null;
       const lbl = localLbl || doc.querySelector(`label[for="${{esc}}"]`);
-      if (lbl) return lbl.innerText.trim();
+      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim().slice(0, 80);
+    }}
+    const closestLbl = el.closest ? el.closest('label') : null;
+    if (closestLbl && closestLbl !== el) {{
+      const clone = closestLbl.cloneNode(true);
+      clone.querySelectorAll('input,select,textarea').forEach(n => n.remove());
+      const txt = (clone.innerText || clone.textContent || '').trim();
+      if (txt) return txt.slice(0, 80);
     }}
     for (const a of ['placeholder', 'title', 'alt']) {{
       const v = el.getAttribute(a);
-      if (v) return v.trim();
+      if (v && v.trim()) return v.trim().slice(0, 80);
     }}
-    return (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
-  }}
-
-  function inferRole(el) {{
-    const r = (el.getAttribute('role') || '').trim().toLowerCase();
-    if (r) return r;
-    if (el.tagName === 'A' && el.hasAttribute('href')) return 'link';
-    if (el.tagName === 'BUTTON' || el.tagName === 'SUMMARY') return 'button';
-    if (el.tagName === 'SELECT') return 'combobox';
-    if (el.tagName === 'TEXTAREA') return 'textbox';
-    if (el.tagName === 'INPUT') {{
-      const t = (el.type || 'text').toLowerCase();
-      if (t === 'checkbox') return 'checkbox';
-      if (t === 'radio') return 'radio';
-      if (t === 'submit' || t === 'button') return 'button';
-      return 'textbox';
+    if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase()) && el.value) {{
+      return el.value.trim().slice(0, 80);
     }}
-    return '';
+    return clip(el.innerText || el.textContent || '');
   }}
 
-  if (role && accName !== null) {{
-    const all = allElements();
-    const matches = all.filter(el => inferRole(el) === role && getAccName(el) === accName);
-    if (matches.length === 1) return matches[0];
-    if (matches.length > 0 && !css) return matches[0];
+{ROLE_INFERENCE_JS}
+  const inferRole = semanticRole;
+
+  function isVisible(el) {{
+    if (!el || !el.isConnected) return false;
+    const doc = el.ownerDocument || document;
+    if (el === doc.body || el === doc.documentElement) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const st = (doc.defaultView || window).getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity) > 0;
   }}
 
-  if (css) {{
-    const el = deepQuerySelector(css);
-    if (el) return el;
+  function isInteractive(el) {{
+    const tag = el.tagName;
+    if (tag === 'A' && el.hasAttribute('href')) return true;
+    if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY') return true;
+    if (tag === 'INPUT') return (el.type || '').toLowerCase() !== 'hidden';
+    if (INTERACTIVE_ROLES.has((el.getAttribute('role') || '').trim().toLowerCase())) return true;
+    if (el.isContentEditable) return true;
+    const tabIdx = el.getAttribute('tabindex');
+    if (tabIdx !== null && tabIdx !== '-1') return true;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (win.getComputedStyle(el).cursor === 'pointer') {{
+      return !el.querySelector('a,button,input,select,textarea,[role="button"]');
+    }}
+    return false;
   }}
+
+  const isRootEl = (el) => {{
+    const doc = el.ownerDocument || document;
+    return el === doc.body || el === doc.documentElement;
+  }};
+
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  const cssEl = css ? deepQuerySelector(css) : null;
+
+  if (role !== null && accName !== null) {{
+    // `[bound]`: the ref comes from a document that was rebuilt since (hibernation, daemon
+    // restart). Its CSS path is positional there, so the element must still bear its name.
+    const boundOnly = role.endsWith('[bound]');
+    const roleSpec = boundOnly ? role.slice(0, -7) : role;
+    const exactOnly = roleSpec.endsWith('[exact]');
+    const wantRole = exactOnly ? roleSpec.slice(0, -7) : roleSpec;
+    const want = norm(accName);
+    const wantLc = want.toLowerCase();
+
+    // `@N` carries the element's own CSS path: when that element still bears the expected
+    // name it is the target, whatever else on the page shares that name.
+    // Not for a `[bound]` ref: its CSS path is positional in a rebuilt document, so another
+    // control with the same name may sit there now; it must be the only one of that name.
+    // A path that names the element itself (an id, a test id) stays good in any document.
+    const ownPath = typeof css === 'string' && (/^#[^\s>+~]+$/.test(css) || css.startsWith('[data-testid'));
+    // …as long as it still names one element only.
+    const ownOnce = ownPath && document.querySelectorAll(css).length <= 1;
+    if ((!boundOnly || ownOnce) && cssEl && want !== '' && norm(getAccName(cssEl)) === want) return cssEl;
+
+    const tiers = want === ''
+      ? [() => true]
+      : [n => n === want, n => n.toLowerCase() === wantLc];
+    if (want !== '' && !exactOnly && !css) tiers.push(n => n.toLowerCase().includes(wantLc));
+
+    // Returns an element, or `undefined` when nothing matched, or `null` when the match is
+    // ambiguous and must not be guessed.
+    let ambiguousCount = 0;
+    const pickFrom = (pool) => {{
+      for (const tier of tiers) {{
+        const m = pool.filter(c => tier(c.name));
+        if (m.length === 1) return m[0].el;
+        if (m.length > 1) {{
+          // A bare `role=button` must designate a single control; a named match with several
+          // hits defers to the CSS path when there is one, else takes the first in DOM order.
+          if (want === '' || css || boundOnly) {{ ambiguousCount = m.length; return null; }}
+          return m[0].el;
+        }}
+      }}
+      return undefined;
+    }};
+    const describe = (el) => ({{ el, name: norm(getAccName(el)), vis: isVisible(el) }});
+    const candidates = allElements().filter(el => !isRootEl(el));
+    const semantic = candidates.filter(el => inferRole(el) === wantRole).map(describe);
+    // `snap` lists role-less clickable elements (cursor:pointer / tabindex) as [button];
+    // they are searched after real controls of that role.
+    // Built only when the real controls of that role gave nothing: it inspects the computed
+    // style of every role-less element, which is costly on large pages.
+    let implicitPool = null;
+    const implicit = () => {{
+      if (implicitPool === null) {{
+        implicitPool = wantRole === 'button'
+          ? candidates.filter(el => inferRole(el) === '' && isInteractive(el)).map(describe)
+          : [];
+      }}
+      return implicitPool;
+    }};
+
+    let ambiguous = false;
+    let hit;
+    for (const pool of [() => semantic.filter(c => c.vis), () => implicit().filter(c => c.vis)]) {{
+      hit = pickFrom(pool());
+      if (hit === null) {{ ambiguous = true; break; }}
+      if (hit) return hit;
+    }}
+    // The ref's own element (renamed since the snap) beats any hidden namesake.
+    if (cssEl && !boundOnly) return cssEl;
+    if (!ambiguous) {{
+      for (const pool of [() => semantic.filter(c => !c.vis), () => implicit().filter(c => !c.vis)]) {{
+        hit = pickFrom(pool());
+        if (hit === null) break;
+        if (hit) return hit;
+      }}
+    }}
+    // Reported to the caller as "ambiguous", not "not found".
+    if (ambiguous) window.__prAmbiguousTarget = ambiguousCount || 2;
+    return null;
+  }}
+
+  if (cssEl) return cssEl;
 
   if (textQuery) {{
-    const needle = textQuery.toLowerCase();
-    const all = allElements();
-    const exact = all.find(el => getAccName(el).toLowerCase() === needle);
-    if (exact) return exact;
-    const partial = all.find(el => getAccName(el).toLowerCase().includes(needle));
-    if (partial) return partial;
+    const needle = textQuery.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!needle) return null;
+    const attrHit = (el) => {{
+      for (const a of ['aria-label', 'placeholder', 'title', 'alt', 'value']) {{
+        const v = el.getAttribute(a);
+        if (v && v.toLowerCase().includes(needle)) return true;
+      }}
+      return false;
+    }};
+    const cands = [];
+    for (const el of allElements()) {{
+      if (isRootEl(el)) continue;
+      const tag = el.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+      const labelled = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || el.hasAttribute('aria-labelledby');
+      if (!labelled && !attrHit(el) && !(el.textContent || '').replace(/\s+/g, ' ').toLowerCase().includes(needle)) continue;
+      const name = getAccName(el).toLowerCase();
+      const full = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!name.includes(needle) && !full.includes(needle)) continue;
+      let depth = 0;
+      for (let p = el.parentNode; p; p = p.parentNode || p.host) depth++;
+      cands.push({{ el, name, full, depth, vis: isVisible(el), inter: isInteractive(el) }});
+    }}
+    const rank = (pool) => {{
+      // 1. interactive control whose accessible name is exactly the query
+      const t1 = pool.find(c => c.inter && c.name === needle);
+      if (t1) return t1.el;
+      // 2. deepest element whose text is exactly the query
+      const exact = pool.filter(c => c.name === needle || c.full === needle);
+      const leaf = exact.find(c => !exact.some(o => o !== c && c.el.contains(o.el)));
+      if (leaf) return leaf.el;
+      // 3. interactive control containing the query (tightest name wins)
+      const t3 = pool.filter(c => c.inter && c.name.includes(needle))
+        .sort((a, b) => a.name.length - b.name.length || b.depth - a.depth)[0];
+      if (t3) return t3.el;
+      // 4. smallest/deepest text container containing the query
+      const t4 = pool.filter(c => !c.inter && c.full.length <= 200 && c.full.includes(needle))
+        .sort((a, b) => a.full.length - b.full.length || b.depth - a.depth)[0];
+      return t4 ? t4.el : null;
+    }};
+    const visibleHit = rank(cands.filter(c => c.vis));
+    if (visibleHit) return visibleHit;
+    // Hidden matches only when nothing visible matched, so NotVisible is still reported accurately.
+    const hiddenHit = rank(cands.filter(c => !c.vis));
+    if (hiddenHit) return hiddenHit;
   }}
 
   return null;
@@ -396,8 +655,12 @@ pub fn build_resolve_selector_js(
     )
 }
 
-/// Evaluates actionability (connected, scrolled into view, 2-rAF stable, enabled, hit-test verified) on `this` element.
-pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
+/// Evaluates actionability (connected, scrolled into view, 2-frame stable, enabled, hit-test verified) on `this` element.
+///
+/// Frames are bounded by a 34ms timer so a throttled or frozen `requestAnimationFrame` can never
+/// hang the probe. `force` skips the stability wait and the hit-test; `lenient` keeps the hit-test
+/// but accepts an element that is still moving (ambient bobbing/pulsing animations).
+pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient) {
   const el = this;
   if (!el || !el.isConnected) return { status: 'not_found' };
 
@@ -412,7 +675,14 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     try { node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (_) {}
   }
 
-  const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const nextFrame = () => new Promise(resolve => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    const id = setTimeout(finish, 34);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { clearTimeout(id); finish(); });
+    }
+  });
   const topRectOf = (target) => {
     const r = target.getBoundingClientRect();
     let left = r.left;
@@ -446,7 +716,8 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     return { left, top, width, height, visL, visT, visR, visB };
   };
 
-  await nextFrame();
+  // `force` acts on the element as it is right now: no frame is awaited at all.
+  if (!force) await nextFrame();
   const r1 = topRectOf(el);
   if (r1.width <= 0 || r1.height <= 0) return { status: 'not_visible' };
   const elWin = el.ownerDocument?.defaultView || window;
@@ -455,15 +726,19 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force) {
     return { status: 'not_visible' };
   }
 
-  await nextFrame();
-  const r2 = topRectOf(el);
-  if (
-    Math.abs(r1.left - r2.left) > 0.5 ||
-    Math.abs(r1.top - r2.top) > 0.5 ||
-    Math.abs(r1.width - r2.width) > 0.5 ||
-    Math.abs(r1.height - r2.height) > 0.5
-  ) {
-    return { status: 'not_stable' };
+  let r2 = r1;
+  if (!force) {
+    await nextFrame();
+    r2 = topRectOf(el);
+    // 1.0 CSS px tolerance: sub-pixel shimmer from fractional transforms / DPR rounding is not motion.
+    if (!lenient && (
+      Math.abs(r1.left - r2.left) > 1.0 ||
+      Math.abs(r1.top - r2.top) > 1.0 ||
+      Math.abs(r1.width - r2.width) > 1.0 ||
+      Math.abs(r1.height - r2.height) > 1.0
+    )) {
+      return { status: 'not_stable' };
+    }
   }
 
   if (!force && (el.disabled || el.getAttribute('aria-disabled') === 'true')) {
@@ -610,7 +885,122 @@ pub const EXTRACT_OVERLAY_JS: &str = r#"(() => {
   return null;
 })()"#;
 
-pub const CAPTURE_PAGE_STATE_JS: &str = r#"(() => {
+/// Role inference shared by the extractor (which builds `@N` refs) and the resolver (which
+/// finds them again), so the two cannot disagree about what a control is.
+pub const ROLE_INFERENCE_JS: &str = r#"  const INTERACTIVE_ROLES = new Set([
+    'button', 'link', 'textbox', 'searchbox', 'spinbutton', 'checkbox',
+    'radio', 'combobox', 'menuitem', 'tab', 'switch', 'option'
+  ]);
+  // Explicit or native role of an element; '' when it has none.
+  function semanticRole(el) {
+    const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+    if (explicit) return explicit;
+    const tag = el.tagName;
+    if (tag === 'A' && el.hasAttribute('href')) return 'link';
+    if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
+    if (tag === 'SELECT') return 'combobox';
+    if (tag === 'TEXTAREA') return 'textbox';
+    if (tag === 'INPUT') {
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+      if (t === 'search') return 'searchbox';
+      if (t === 'hidden') return '';
+      return 'textbox';
+    }
+    return '';
+  }"#;
+
+/// Page-side predicate `(el) => boolean`: does this field hold a credential (password,
+/// one-time code, payment card data)? Single source of truth for everything that must never
+/// read such a value off the page: capsules, the action recorder, hibernation drafts.
+///
+/// Signals, any of which is enough: `type=password`; a credential `autocomplete` token; CSS
+/// text masking (`-webkit-text-security`); a field that was a password input earlier in the
+/// page's life ("show password" toggles); a credential-looking `name` / `id`.
+#[macro_export]
+macro_rules! secret_field_fn_js {
+    () => {
+        r#"((el) => {
+  // Remember every password input of the page, and any that later stops being one ("show
+  // password" toggles), from the first time this predicate runs in the document.
+  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
+  if (!window.__prSecretWatch) {
+    window.__prSecretWatch = true;
+    const sweep = (root) => {
+      try {
+        if (root.matches && root.matches('input[type=password]')) seen.add(root);
+        if (root.querySelectorAll) root.querySelectorAll('input[type=password]').forEach((n) => seen.add(n));
+      } catch (_) {}
+    };
+    sweep(document);
+    try {
+      new MutationObserver((records) => {
+        for (const r of records) {
+          if (r.type === 'attributes') {
+            if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
+          } else {
+            r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweep(n); });
+          }
+        }
+      }).observe(document, {
+        subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+      });
+    } catch (_) {}
+  }
+  if (!el || el.nodeType !== 1 || !el.getAttribute) return false;
+  // Only controls that take typed or chosen input can hold a secret.
+  const tag = el.tagName;
+  const attr = (n) => (el.getAttribute(n) || '').toLowerCase();
+  const type = attr('type');
+  if (tag === 'INPUT') {
+    if (/^(checkbox|radio|button|submit|reset|file|image|range|color|hidden)$/.test(type)) return false;
+  } else if (tag !== 'TEXTAREA' && tag !== 'SELECT' && !el.isContentEditable) {
+    return false;
+  }
+  const mark = () => { try { seen.add(el); } catch (_) {} return true; };
+  if (seen.has(el)) return true;
+  if (type === 'password') return mark();
+  if (/(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/.test(attr('autocomplete'))) return mark();
+  try {
+    const masked = getComputedStyle(el).webkitTextSecurity;
+    if (masked && masked !== 'none') return mark();
+  } catch (_) {}
+  // name / id, with camelCase split so `newPassword` and `cardCvv` are recognised.
+  const words = (n) => (el.getAttribute(n) || '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+  const named = /(^|[^a-z])(password|passwd|passcode|passphrase|pwd|otp|totp|cvv|cvc|csc|pin(?![-_]?code)|secret)([^a-z]|$)|(^|[^a-z])(card|cc)[-_ ]?(number|num|no)([^a-z]|$)|(security|verification|mfa|auth|sms)[-_ ]?code/;
+  if (named.test(words('name')) || named.test(words('id'))) return mark();
+  return false;
+})"#
+    };
+}
+pub const SECRET_FIELD_FN_JS: &str = secret_field_fn_js!();
+
+/// `SECRET_FIELD_FN_JS` applied to the focused element, through open shadow roots and
+/// same-origin frames. A frame whose document cannot be inspected counts as secret.
+pub fn focused_field_is_secret_js() -> String {
+    format!(
+        r#"(() => {{
+  const isSecret = {SECRET_FIELD_FN_JS};
+  let el = document.activeElement;
+  for (let i = 0; i < 12 && el; i++) {{
+    if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
+      let doc = null;
+      try {{ doc = el.contentDocument; }} catch (_) {{}}
+      if (!doc) return true;
+      if (doc.activeElement) {{ el = doc.activeElement; continue; }}
+    }}
+    break;
+  }}
+  return isSecret(el);
+}})()"#
+    )
+}
+
+pub const CAPTURE_PAGE_STATE_JS: &str = concat!(r#"(() => {
+  const __prIsSecret = "#, secret_field_fn_js!(), r#";
   const ls = {};
   try {
     for (let i = 0; i < localStorage.length; i++) {
@@ -629,6 +1019,7 @@ pub const CAPTURE_PAGE_STATE_JS: &str = r#"(() => {
   const drafts = [];
   document.querySelectorAll('input, textarea, select').forEach(el => {
     const t = (el.type || '').toLowerCase();
+    if (__prIsSecret(el)) return;
     if (t === 'password' || t === 'file' || t === 'hidden' || t === 'submit' || t === 'button') return;
     let sel = '';
     if (el.id) sel = `#${CSS.escape(el.id)}`;
@@ -653,7 +1044,7 @@ pub const CAPTURE_PAGE_STATE_JS: &str = r#"(() => {
     form_drafts: drafts,
     dirty_live_state_warning: hasFile
   };
-})()"#;
+})()"#);
 
 pub fn build_storage_init_script(snapshots: &[OriginStorageSnapshot]) -> String {
     let payload = json!(snapshots);

@@ -17,6 +17,118 @@ pub struct LocatorChain {
     pub steps: Vec<LocatorStep>,
 }
 
+impl StringMatcher {
+    fn describe(&self) -> String {
+        match self {
+            Self::Exact { value } | Self::Substring { value } => {
+                serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+            }
+            Self::Regex { source, flags } => format!("/{source}/{flags}"),
+        }
+    }
+
+    /// Literal text carried by the matcher, if any (regexes carry none worth comparing).
+    fn literal(&self) -> Option<&str> {
+        match self {
+            Self::Exact { value } | Self::Substring { value } => Some(value),
+            Self::Regex { .. } => None,
+        }
+    }
+}
+
+impl LocatorChain {
+    /// Human-readable form of the chain, in the SDK's own vocabulary
+    /// (`getByRole("button", { name: "Save" }).first()`).
+    pub fn describe(&self) -> String {
+        let parts: Vec<String> = self
+            .steps
+            .iter()
+            .map(|step| match step {
+                LocatorStep::Css { selector } => {
+                    format!("locator({})", serde_json::to_string(selector).unwrap_or_default())
+                }
+                LocatorStep::XPath { expression } => format!(
+                    "locator({})",
+                    serde_json::to_string(&format!("xpath={expression}")).unwrap_or_default()
+                ),
+                LocatorStep::Role { role, name, .. } => match name {
+                    Some(n) => format!("getByRole(\"{role}\", {{ name: {} }})", n.describe()),
+                    None => format!("getByRole(\"{role}\")"),
+                },
+                LocatorStep::Text { matcher, .. } => format!("getByText({})", matcher.describe()),
+                LocatorStep::Label { matcher, .. } => format!("getByLabel({})", matcher.describe()),
+                LocatorStep::Placeholder { matcher, .. } => {
+                    format!("getByPlaceholder({})", matcher.describe())
+                }
+                LocatorStep::AltText { matcher, .. } => format!("getByAltText({})", matcher.describe()),
+                LocatorStep::Title { matcher, .. } => format!("getByTitle({})", matcher.describe()),
+                LocatorStep::TestId { matcher } => format!("getByTestId({})", matcher.describe()),
+                LocatorStep::Filter { has_text, has_not_text, has, has_not } => {
+                    let mut opts = Vec::new();
+                    if let Some(m) = has_text {
+                        opts.push(format!("hasText: {}", m.describe()));
+                    }
+                    if let Some(m) = has_not_text {
+                        opts.push(format!("hasNotText: {}", m.describe()));
+                    }
+                    if let Some(c) = has {
+                        opts.push(format!("has: {}", c.describe()));
+                    }
+                    if let Some(c) = has_not {
+                        opts.push(format!("hasNot: {}", c.describe()));
+                    }
+                    format!("filter({{ {} }})", opts.join(", "))
+                }
+                LocatorStep::And { other } => format!("and({})", other.describe()),
+                LocatorStep::Or { other } => format!("or({})", other.describe()),
+                LocatorStep::Nth { index: 0 } => "first()".to_string(),
+                LocatorStep::Nth { index: -1 } => "last()".to_string(),
+                LocatorStep::Nth { index } => format!("nth({index})"),
+                LocatorStep::EnterFrame => "contentFrame()".to_string(),
+            })
+            .collect();
+        if parts.is_empty() {
+            "locator()".to_string()
+        } else {
+            parts.join(".")
+        }
+    }
+
+    /// The words a person would recognise the target by (names, texts, ids), for suggesting
+    /// near matches when the locator finds nothing.
+    pub fn search_phrase(&self) -> String {
+        let mut words: Vec<String> = Vec::new();
+        for step in &self.steps {
+            match step {
+                LocatorStep::Role { role, name, .. } => {
+                    if let Some(text) = name.as_ref().and_then(StringMatcher::literal) {
+                        words.push(text.to_string());
+                    }
+                    words.push(role.clone());
+                }
+                LocatorStep::Text { matcher, .. }
+                | LocatorStep::Label { matcher, .. }
+                | LocatorStep::Placeholder { matcher, .. }
+                | LocatorStep::AltText { matcher, .. }
+                | LocatorStep::Title { matcher, .. }
+                | LocatorStep::TestId { matcher } => {
+                    if let Some(text) = matcher.literal() {
+                        words.push(text.to_string());
+                    }
+                }
+                LocatorStep::Filter { has_text: Some(m), .. } => {
+                    if let Some(text) = m.literal() {
+                        words.push(text.to_string());
+                    }
+                }
+                LocatorStep::Css { selector } => words.push(selector.clone()),
+                _ => {}
+            }
+        }
+        words.join(" ")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocatorStep {
@@ -166,6 +278,18 @@ pub enum LocatorQueryKind {
     Screenshot {
         #[serde(default)]
         full_page: bool,
+    },
+    /// Runs `expression` (a JS function source) as `fn(element, arg)` on the single match.
+    Evaluate {
+        expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<serde_json::Value>,
+    },
+    /// Runs `expression` as `fn(elements[], arg)` on every match, without waiting.
+    EvaluateAll {
+        expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<serde_json::Value>,
     },
 }
 
