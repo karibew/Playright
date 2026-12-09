@@ -168,13 +168,17 @@ jobs:
           fi
           node -e '
             const fs = require("node:fs");
+            const path = require("node:path");
             const { execFileSync } = require("node:child_process");
             const manifest = JSON.parse(fs.readFileSync("npm-dist/manifest.json", "utf8"));
             const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
             const useProvenance = process.env.REPO_IS_PRIVATE !== "true";
             for (let idx = 0; idx < manifest.packages.length; idx++) {
               const file = manifest.packages[idx];
-              const tgzPath = "npm-dist/" + file;
+              const tgzPath = path.resolve("npm-dist", file);
+              if (!fs.existsSync(tgzPath)) {
+                throw new Error(`Missing packed tarball: ${tgzPath}`);
+              }
               const isMain = !file.includes("darwin-") && !file.includes("linux-");
               let pkgName = "";
               if (file.startsWith("crewkit-playright-darwin-arm64")) pkgName = "@crewkit/playright-darwin-arm64";
