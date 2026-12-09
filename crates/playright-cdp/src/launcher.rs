@@ -147,6 +147,7 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         "--disable-sync".to_string(),
         "--disable-extensions".to_string(),
         "--disable-component-extensions-with-background-pages".to_string(),
+        "--disable-component-update".to_string(),
         "--disable-default-apps".to_string(),
         "--disable-background-networking".to_string(),
         "--disable-background-timer-throttling".to_string(),
@@ -214,7 +215,8 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
                     .and_then(|rest| u64::from_str_radix(rest.trim(), 16).ok())
                     .is_some_and(|caps| (caps & (1u64 << 21)) != 0)
             });
-            unsafe { libc::geteuid() == 0 }
+            let is_root = unsafe { libc::geteuid() == 0 };
+            is_root
                 || env_bool("CI") == Some(true)
                 || proc_flag_eq("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1")
                 || proc_flag_eq("/proc/sys/kernel/unprivileged_userns_clone", "0")

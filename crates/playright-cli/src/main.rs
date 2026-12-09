@@ -536,21 +536,16 @@ fn is_playright_pid(pid: libc::pid_t) -> bool {
     if pid <= 1 || pid == std::process::id() as libc::pid_t {
         return false;
     }
-    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-        if exe
-            .file_name()
+    let exe_matches = std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+        exe.file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|name| name.starts_with("playright"))
-        {
-            return true;
-        }
+    });
+    if exe_matches {
+        return true;
     }
-    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-        if comm.trim().starts_with("playright") {
-            return true;
-        }
-    }
-    false
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .is_ok_and(|comm| comm.trim().starts_with("playright"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

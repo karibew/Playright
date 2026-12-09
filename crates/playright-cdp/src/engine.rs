@@ -147,10 +147,37 @@ impl ChromiumEngine {
         launch_cfg: ChromiumLaunchConfig,
         prewarmed_target: usize,
     ) -> Result<Arc<Self>, EngineError> {
-        let conn = CdpConnection::spawn(&launch_cfg)?;
+        let backoffs_ms = [50u64, 100, 200, 400];
+        let mut last_err = None;
+        for attempt in 0..=backoffs_ms.len() {
+            if attempt > 0 {
+                for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+                    let _ = std::fs::remove_file(launch_cfg.user_data_dir.join(lock_name));
+                }
+                tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt - 1])).await;
+            }
+            match Self::launch_once(launch_cfg.clone(), prewarmed_target).await {
+                Ok(eng) => return Ok(eng),
+                Err(err @ EngineError::Disconnected(_)) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            EngineError::Disconnected("Chromium disconnected during launch".to_string())
+        }))
+    }
 
-        // Verify CDP handshake
-        let _ver = conn.call(None, "Browser.getVersion", None).await?;
+    async fn launch_once(
+        launch_cfg: ChromiumLaunchConfig,
+        prewarmed_target: usize,
+    ) -> Result<Arc<Self>, EngineError> {
+        let conn = CdpConnection::spawn(&launch_cfg)?;
+        if let Err(err) = conn.call(None, "Browser.getVersion", None).await {
+            conn.shutdown().await;
+            return Err(err);
+        }
         let page_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
         let shutting_down = Arc::new(AtomicBool::new(false));
 
@@ -164,8 +191,11 @@ impl ChromiumEngine {
             shutting_down: shutting_down.clone(),
         });
 
-        tokio::spawn(cdp_event_router(conn, page_dispatchers, shutting_down));
-        engine.replenish_prewarmed_sync().await?;
+        tokio::spawn(cdp_event_router(conn.clone(), page_dispatchers, shutting_down));
+        if let Err(err) = engine.replenish_prewarmed_sync().await {
+            let _ = engine.shutdown().await;
+            return Err(err);
+        }
         Ok(engine)
     }
 
