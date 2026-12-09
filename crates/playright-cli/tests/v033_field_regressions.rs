@@ -258,7 +258,9 @@ const PAGE_TICKER: &str = r#"<!doctype html><html><head><title>Ticker</title></h
   <script>
     const el = document.getElementById('tick');
     let f = 0;
-    (function loop() { el.setAttribute('data-frame', String(++f)); requestAnimationFrame(loop); })();
+    // A timer rather than requestAnimationFrame: a CI machine without a display may not
+    // produce frames, and the page would then be quiet.
+    setInterval(() => el.setAttribute('data-frame', String(++f)), 16);
   </script>
 </body></html>"#;
 
