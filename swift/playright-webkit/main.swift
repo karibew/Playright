@@ -158,9 +158,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var popupQueue: [(String, String)] = []
     var interceptDialogs: Bool = false
 
+    private struct PendingEval {
+        let workItem: DispatchWorkItem
+        let completion: (Result<String, Error>) -> Void
+    }
+
     private weak var server: WebKitServer?
     private var navCompletion: ((Result<(String, String), Error>) -> Void)?
     private var navTimeoutWorkItem: DispatchWorkItem?
+    private var nextEvalId: UInt64 = 1
+    private var pendingEvals: [UInt64: PendingEval] = [:]
     private var routeCounter: UInt64 = 1
     private var pendingRoutes: [String: PendingRouteReply] = [:]
     private var dialogCounter: UInt64 = 1
@@ -176,8 +183,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         extraHeaders: [String: String],
         server: WebKitServer,
         sharedDataStore: WKWebsiteDataStore? = nil,
-        injectedConfiguration: WKWebViewConfiguration? = nil,
-        parentController: WKUserContentController? = nil
+        injectedConfiguration: WKWebViewConfiguration? = nil
     ) {
         self.contextId = contextId
         self.pageId = pageId
@@ -190,13 +196,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let injected = injectedConfiguration {
             self.config = injected
             self.dataStore = sharedDataStore ?? injected.websiteDataStore
-            if let pCtrl = parentController, injected.userContentController === pCtrl {
-                let freshCtrl = WKUserContentController()
-                injected.userContentController = freshCtrl
-                self.controller = freshCtrl
-            } else {
-                self.controller = injected.userContentController
-            }
+            let freshCtrl = WKUserContentController()
+            injected.userContentController = freshCtrl
+            self.controller = freshCtrl
             self.config.preferences.javaScriptCanOpenWindowsAutomatically = true
             if #available(macOS 12.3, *) {
                 self.config.preferences.isElementFullscreenEnabled = false
@@ -262,6 +264,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func dispose() {
+        failPendingEvals(reason: "page disposed")
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 2, userInfo: [NSLocalizedDescriptionKey: "page disposed"])))
         for (_, pending) in pendingRoutes {
             pending.replyHandler(["resolution": "abort", "error_reason": "page closed"], nil)
@@ -724,6 +727,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     // MARK: - WKNavigationDelegate
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        failPendingEvals(reason: "navigation committed during JS evaluation")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        failPendingEvals(reason: "WebContent process terminated during JS evaluation")
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
         let title = webView.title ?? ""
@@ -771,7 +782,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             webView.load(navigationAction.request)
             return nil
         }
+        let req = navigationAction.request
         if let child = server?.createPopupHost(parent: self, configuration: configuration) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak child] in
+                guard let c = child else { return }
+                let curUrl = c.webView.url?.absoluteString ?? ""
+                if !c.webView.isLoading && (curUrl.isEmpty || curUrl == "about:blank"),
+                   let reqUrl = req.url,
+                   !reqUrl.absoluteString.isEmpty,
+                   reqUrl.absoluteString != "about:blank" {
+                    c.webView.load(req)
+                }
+            }
             return child.webView
         }
         return nil
@@ -975,15 +997,45 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             || msg.contains("Unexpected EOF")
     }
 
-    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, completion: @escaping (Result<String, Error>) -> Void) {
+    private func completePendingEval(id: UInt64, result: Result<String, Error>) {
+        guard let entry = pendingEvals.removeValue(forKey: id) else { return }
+        entry.workItem.cancel()
+        entry.completion(result)
+    }
+
+    private func failPendingEvals(reason: String) {
+        guard !pendingEvals.isEmpty else { return }
+        let snapshot = pendingEvals
+        pendingEvals.removeAll()
+        let err = NSError(domain: "WebKitJS", code: 2, userInfo: [NSLocalizedDescriptionKey: reason])
+        for (_, entry) in snapshot {
+            entry.workItem.cancel()
+            entry.completion(.failure(err))
+        }
+    }
+
+    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, timeoutMs: Int = 20000, completion: @escaping (Result<String, Error>) -> Void) {
+        let evalId = nextEvalId
+        nextEvalId += 1
+        let item = DispatchWorkItem { [weak self] in
+            let err = NSError(domain: "WebKitJS", code: 3, userInfo: [NSLocalizedDescriptionKey: "JavaScript evaluation timed out"])
+            self?.completePendingEval(id: evalId, result: .failure(err))
+        }
+        pendingEvals[evalId] = PendingEval(workItem: item, completion: completion)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(250, timeoutMs)), execute: item)
+
+        let finish: (Result<String, Error>) -> Void = { [weak self] res in
+            self?.completePendingEval(id: evalId, result: res)
+        }
+
         let world: WKContentWorld = (worldName == "playright") ? playrightWorld : .page
         if !awaitPromise {
             webView.evaluateJavaScript(script, in: nil, in: world) { res in
                 switch res {
                 case .success(let val):
-                    completion(.success(serializeAnyToJson(val)))
+                    finish(.success(serializeAnyToJson(val)))
                 case .failure(let err):
-                    completion(.failure(self.formatJsError(err)))
+                    finish(.failure(self.formatJsError(err)))
                 }
             }
             return
@@ -993,19 +1045,20 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         webView.callAsyncJavaScript(wrapped, arguments: [:], in: nil, in: world) { res in
             switch res {
             case .success(let val):
-                completion(.success(serializeAnyToJson(val)))
+                finish(.success(serializeAnyToJson(val)))
             case .failure(let err):
                 if self.isJsSyntaxError(err) {
+                    guard self.pendingEvals[evalId] != nil else { return }
                     self.webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { res2 in
                         switch res2 {
                         case .success(let val2):
-                            completion(.success(serializeAnyToJson(val2)))
+                            finish(.success(serializeAnyToJson(val2)))
                         case .failure(let err2):
-                            completion(.failure(self.formatJsError(err2)))
+                            finish(.failure(self.formatJsError(err2)))
                         }
                     }
                 } else {
-                    completion(.failure(self.formatJsError(err)))
+                    finish(.failure(self.formatJsError(err)))
                 }
             }
         }
@@ -1215,8 +1268,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func flushIPC(_ completion: @escaping @MainActor () -> Void) {
-        webView.evaluateJavaScript("0", in: nil, in: .page) { _ in
+        var done = false
+        let finish: @MainActor () -> Void = {
+            guard !done else { return }
+            done = true
             completion()
+        }
+        let timer = DispatchWorkItem {
+            finish()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: timer)
+        webView.evaluateJavaScript("0", in: nil, in: .page) { _ in
+            timer.cancel()
+            finish()
         }
     }
 
@@ -1594,8 +1658,7 @@ final class WebKitServer {
             extraHeaders: parent.extraHeaders,
             server: self,
             sharedDataStore: parent.dataStore,
-            injectedConfiguration: configuration,
-            parentController: parent.controller
+            injectedConfiguration: configuration
         )
         if !parent.userInitScripts.isEmpty {
             host.userInitScripts = parent.userInitScripts
@@ -1900,7 +1963,7 @@ final class WebKitServer {
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let u = page.webView.url?.absoluteString ?? "about:blank"
             let t = page.webView.title ?? ""
-            sendOk(id: reqId, result: ["url": u, "title": t], to: clientFd)
+            sendOk(id: reqId, result: ["url": u, "title": t, "is_loading": page.webView.isLoading], to: clientFd)
 
         case "eval":
             guard let page = pageFor(params), let script = params["script"] as? String else {
@@ -1909,7 +1972,8 @@ final class WebKitServer {
             }
             let awaitPromise = (params["await_promise"] as? Bool) ?? false
             let world = params["world"] as? String ?? "page"
-            page.evalScript(script, awaitPromise: awaitPromise, worldName: world) { res in
+            let timeoutMs = (params["timeout_ms"] as? NSNumber)?.intValue ?? (awaitPromise ? 20000 : 2500)
+            page.evalScript(script, awaitPromise: awaitPromise, worldName: world, timeoutMs: timeoutMs) { res in
                 switch res {
                 case .success(let jsonStr):
                     self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
@@ -1921,7 +1985,7 @@ final class WebKitServer {
         case "settle_probe":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let pending = Array(page.inFlight.values)
-            page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright") { res in
+            page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
                 switch res {
                 case .success(let jsonStr):
                     self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)

@@ -24,7 +24,7 @@ use tracing::warn;
 
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
 use crate::locator_js::{
-    build_assert_locator_js, build_assert_page_js, build_bounding_boxes_js,
+    build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
     build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
 };
 use crate::scripts::{
@@ -1855,15 +1855,42 @@ impl EnginePage for ChromiumPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_page_js(assertion, negate, timeout_ms);
-        let val = self.eval_json(&script, true).await?;
-        Ok(AssertionOutcome {
-            passed: val["passed"].as_bool().unwrap_or(false),
-            strict_violation: false,
-            message: val["message"].as_str().unwrap_or("assertion failed").to_string(),
-            expected: val["expected"].as_str().map(ToString::to_string),
-            actual: val["actual"].as_str().map(ToString::to_string),
-        })
+        let script = build_assert_page_once_js(assertion, negate);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_outcome: Option<AssertionOutcome> = None;
+
+        loop {
+            match self.eval_json(&script, false).await {
+                Ok(val) => {
+                    let outcome = AssertionOutcome {
+                        passed: val["passed"].as_bool().unwrap_or(false),
+                        strict_violation: false,
+                        message: val["message"].as_str().unwrap_or("assertion failed").to_string(),
+                        expected: val["expected"].as_str().map(ToString::to_string),
+                        actual: val["actual"].as_str().map(ToString::to_string),
+                    };
+                    if outcome.passed || tokio::time::Instant::now() >= deadline {
+                        return Ok(outcome);
+                    }
+                    last_outcome = Some(outcome);
+                }
+                Err(err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        if let Some(outcome) = last_outcome {
+                            return Ok(outcome);
+                        }
+                        return Ok(AssertionOutcome {
+                            passed: false,
+                            strict_violation: false,
+                            message: format!("page assertion failed: {err}"),
+                            expected: None,
+                            actual: self.current_url().await.ok(),
+                        });
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn locator_bounding_boxes(

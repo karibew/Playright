@@ -10,7 +10,7 @@ use playright_engine::dom_js::{
     CHECK_ACTIONABILITY_FN_JS, EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
 };
 use playright_engine::locator_js::{
-    build_assert_locator_js, build_assert_page_js, build_bounding_boxes_js,
+    build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
     build_query_locator_js, build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_FN_JS,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
@@ -320,24 +320,23 @@ impl EngineContext for WebKitContext {
                     events_tx,
                     route_sink,
                 };
-                if let Ok(page) = child.primary_page().await {
-                    let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-                    loop {
-                        let u = page.current_url().await.unwrap_or_default();
-                        let rs = page
-                            .eval_json("document.readyState", false)
-                            .await
-                            .ok()
-                            .and_then(|v| v.as_str().map(ToString::to_string))
-                            .unwrap_or_default();
-                        if !u.is_empty() && u != "about:blank" && rs == "complete" {
+                let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                loop {
+                    if let Ok(val) = self
+                        .transport
+                        .call("current_url_title", json!({ "page_id": &child.page_id }))
+                        .await
+                    {
+                        let u = val["url"].as_str().unwrap_or_default();
+                        let loading = val["is_loading"].as_bool().unwrap_or(false);
+                        if !u.is_empty() && u != "about:blank" && !loading {
                             break;
                         }
-                        if tokio::time::Instant::now() >= nav_deadline {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
+                    if tokio::time::Instant::now() >= nav_deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 return Ok(Some(Box::new(child)));
             }
@@ -371,11 +370,12 @@ pub struct WebKitPage {
 }
 
 impl WebKitPage {
-    async fn eval_in_world(
+    async fn eval_in_world_with_timeout(
         &self,
         world: &str,
         script: &str,
         await_promise: bool,
+        timeout_ms: u64,
     ) -> Result<Value, EngineError> {
         let res = self
             .transport
@@ -386,12 +386,77 @@ impl WebKitPage {
                     "script": script,
                     "await_promise": await_promise,
                     "world": world,
+                    "timeout_ms": timeout_ms,
                 }),
             )
             .await?;
         let raw_json = res["value_json"].as_str().unwrap_or("null");
         let parsed: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
         Ok(parsed)
+    }
+
+    async fn eval_in_world(
+        &self,
+        world: &str,
+        script: &str,
+        await_promise: bool,
+    ) -> Result<Value, EngineError> {
+        let timeout_ms = if await_promise { 20_000 } else { 2_500 };
+        self.eval_in_world_with_timeout(world, script, await_promise, timeout_ms)
+            .await
+    }
+
+    async fn current_url_title_loading(&self) -> Result<(String, String, bool), EngineError> {
+        let res = self
+            .transport
+            .call("current_url_title", json!({ "page_id": self.page_id }))
+            .await?;
+        let url = res["url"].as_str().unwrap_or("about:blank").to_string();
+        let title = res["title"].as_str().unwrap_or("").to_string();
+        let loading = res["is_loading"].as_bool().unwrap_or(false);
+        Ok((url, title, loading))
+    }
+
+    fn is_eval_interrupted_by_nav(err: &EngineError) -> bool {
+        let msg = err.to_string();
+        msg.contains("navigation committed during JS evaluation")
+            || msg.contains("WebContent process terminated")
+            || msg.contains("JavaScript evaluation timed out")
+    }
+
+    async fn eval_with_nav_retry(
+        &self,
+        world: &str,
+        timeout_ms: u64,
+        await_promise: bool,
+        build_js: impl Fn(u64) -> String,
+    ) -> Result<Value, EngineError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let script_budget = remaining_ms.max(100);
+            let rpc_timeout = if await_promise {
+                script_budget.saturating_add(1_500).max(2_500)
+            } else {
+                2_500
+            };
+            let script = build_js(script_budget);
+            match self
+                .eval_in_world_with_timeout(world, &script, await_promise, rpc_timeout)
+                .await
+            {
+                Ok(v) => return Ok(v),
+                Err(err)
+                    if Self::is_eval_interrupted_by_nav(&err)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
@@ -1077,8 +1142,11 @@ impl EnginePage for WebKitPage {
         force: bool,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
-        let script = build_resolve_strict_locator_js(chain, force, timeout_ms);
-        let val = self.eval_in_world("playright", &script, true).await?;
+        let val = self
+            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                build_resolve_strict_locator_js(chain, force, rem)
+            })
+            .await?;
         let status = val["status"].as_str().unwrap_or("not_found");
         match status {
             "ready" => Ok(ActionPointResult::Ready {
@@ -1118,14 +1186,20 @@ impl EnginePage for WebKitPage {
         query: &LocatorQueryKind,
         timeout_ms: u64,
     ) -> Result<Value, EngineError> {
-        let script = build_query_locator_js(chain, query, timeout_ms);
-        let val = self.eval_in_world("playright", &script, true).await?;
+        if matches!(query, LocatorQueryKind::PageUrl) {
+            return Ok(Value::String(self.current_url().await?));
+        }
+        if matches!(query, LocatorQueryKind::PageTitle) {
+            return Ok(Value::String(self.current_title().await?));
+        }
+        let val = self
+            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                build_query_locator_js(chain, query, rem)
+            })
+            .await?;
         if matches!(
             query,
-            LocatorQueryKind::PageUrl
-                | LocatorQueryKind::PageTitle
-                | LocatorQueryKind::PageContent
-                | LocatorQueryKind::Count
+            LocatorQueryKind::PageContent | LocatorQueryKind::Count
         ) {
             return Ok(val);
         }
@@ -1163,8 +1237,11 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_locator_js(chain, assertion, negate, timeout_ms);
-        let val = self.eval_in_world("playright", &script, true).await?;
+        let val = self
+            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                build_assert_locator_js(chain, assertion, negate, rem)
+            })
+            .await?;
         Ok(AssertionOutcome {
             passed: val["passed"].as_bool().unwrap_or(false),
             strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
@@ -1183,18 +1260,64 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_page_js(assertion, negate, timeout_ms);
-        let val = self.eval_in_world("playright", &script, true).await?;
-        Ok(AssertionOutcome {
-            passed: val["passed"].as_bool().unwrap_or(false),
-            strict_violation: false,
-            message: val["message"]
-                .as_str()
-                .unwrap_or("assertion failed")
-                .to_string(),
-            expected: val["expected"].as_str().map(ToString::to_string),
-            actual: val["actual"].as_str().map(ToString::to_string),
-        })
+        let script = build_assert_page_once_js(assertion, negate);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_outcome: Option<AssertionOutcome> = None;
+        let mut last_actual: Option<String> = None;
+
+        loop {
+            if let Ok((url, title, is_loading)) = self.current_url_title_loading().await {
+                let actual_now = match assertion {
+                    PageAssertionKind::ToHaveUrl { .. } => url.clone(),
+                    PageAssertionKind::ToHaveTitle { .. } => title,
+                };
+                last_actual = Some(actual_now);
+                if is_loading
+                    && (url.is_empty() || url == "about:blank")
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+            }
+
+            match self
+                .eval_in_world_with_timeout("playright", &script, false, 1_000)
+                .await
+            {
+                Ok(val) => {
+                    let outcome = AssertionOutcome {
+                        passed: val["passed"].as_bool().unwrap_or(false),
+                        strict_violation: false,
+                        message: val["message"]
+                            .as_str()
+                            .unwrap_or("assertion failed")
+                            .to_string(),
+                        expected: val["expected"].as_str().map(ToString::to_string),
+                        actual: val["actual"].as_str().map(ToString::to_string),
+                    };
+                    if outcome.passed || tokio::time::Instant::now() >= deadline {
+                        return Ok(outcome);
+                    }
+                    last_outcome = Some(outcome);
+                }
+                Err(err) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        if let Some(outcome) = last_outcome {
+                            return Ok(outcome);
+                        }
+                        return Ok(AssertionOutcome {
+                            passed: false,
+                            strict_violation: false,
+                            message: format!("page assertion failed: {err}"),
+                            expected: None,
+                            actual: last_actual,
+                        });
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn locator_bounding_boxes(

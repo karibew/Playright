@@ -866,18 +866,12 @@ pub fn build_assert_locator_js(
     )
 }
 
-pub fn build_assert_page_js(
-    assertion: &PageAssertionKind,
-    negate: bool,
-    timeout_ms: u64,
-) -> String {
+fn build_assert_page_preamble_js(assertion: &PageAssertionKind, negate: bool) -> String {
     let assert_json = json!(assertion);
     format!(
-        r#"(async () => {{
-  {LOCATOR_RUNTIME_CORE}
+        r#"  {LOCATOR_RUNTIME_CORE}
   const ASSERT = {assert_json};
   const NEGATE = {negate};
-  const TIMEOUT_MS = {timeout_ms};
 
   function evaluateOnce() {{
     const actual = ASSERT.assert === 'to_have_url' ? window.location.href : document.title;
@@ -891,7 +885,30 @@ pub fn build_assert_page_js(
       actual,
       message: passed ? '' : `expect(page).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{JSON.stringify(expectedStr)}}) failed`,
     }};
-  }}
+  }}"#
+    )
+}
+
+pub fn build_assert_page_once_js(assertion: &PageAssertionKind, negate: bool) -> String {
+    let preamble = build_assert_page_preamble_js(assertion, negate);
+    format!(
+        r#"(() => {{
+{preamble}
+  return evaluateOnce();
+}})()"#
+    )
+}
+
+pub fn build_assert_page_js(
+    assertion: &PageAssertionKind,
+    negate: bool,
+    timeout_ms: u64,
+) -> String {
+    let preamble = build_assert_page_preamble_js(assertion, negate);
+    format!(
+        r#"(async () => {{
+{preamble}
+  const TIMEOUT_MS = {timeout_ms};
 
   const immediate = evaluateOnce();
   if (immediate.passed) return immediate;
