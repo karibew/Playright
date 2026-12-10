@@ -1269,9 +1269,6 @@ struct CdpHitGuard<'a> {
     rx: broadcast::Receiver<CdpEvent>,
 }
 
-/// Longest wait to learn whether a click reached its element.
-const HIT_GUARD_STOP_BUDGET: Duration = Duration::from_millis(500);
-
 impl CdpHitGuard<'_> {
     /// Resolves once the page started a navigation or opened a dialog. Either way the click's
     /// events reached the page (a blocked click does neither), and a question to the page would
@@ -1302,10 +1299,13 @@ impl HitGuard for CdpHitGuard<'_> {
     async fn finish(mut self: Box<Self>) -> HitTarget {
         let page = self.page;
         let stop = page.eval_internal_json(playright_engine::HIT_GUARD_STOP_JS, false);
+        // The stop is polled first, so that it is sent even when the page already reacted: a
+        // guard left in the page would judge a later click against this element.
         tokio::select! {
+            biased;
             answer = stop => HitTarget::from_stop(answer),
             _ = self.page_reacted() => HitTarget::Reached,
-            _ = tokio::time::sleep(HIT_GUARD_STOP_BUDGET) => HitTarget::Reached,
+            _ = tokio::time::sleep(playright_engine::HIT_GUARD_STOP_BUDGET) => HitTarget::Reached,
         }
     }
 }

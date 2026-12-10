@@ -423,26 +423,48 @@ struct WebKitNavigationSignals<'a> {
 
 struct WebKitHitGuard<'a> {
     page: &'a WebKitPage,
+    /// The page's events since the guard was armed: a dialog the click opened.
+    dialogs: broadcast::Receiver<EngineRawEvent>,
 }
 
 #[async_trait]
 impl HitGuard for WebKitHitGuard<'_> {
-    async fn finish(self: Box<Self>) -> HitTarget {
+    async fn finish(mut self: Box<Self>) -> HitTarget {
+        // WebKit delivers a click's events one at a time, and the click's reply can come before
+        // the last ones: the guard is read only after all of them (`after_input`), or its
+        // removal would let the `mouseup` and `click` of a missed click through.
+        let stop = self.page.transport.call_with_timeout(
+            "eval",
+            json!({
+                "page_id": self.page.page_id,
+                "script": playright_engine::HIT_GUARD_STOP_JS,
+                "await_promise": false,
+                "world": "playright",
+                "timeout_ms": playright_engine::HIT_GUARD_STOP_BUDGET.as_millis() as u64,
+                "after_input": true,
+            }),
+            playright_engine::HIT_GUARD_STOP_BUDGET,
+        );
         // A dialog the click opened holds the page's scripts: the click reached the page.
-        match tokio::time::timeout(
-            HIT_GUARD_STOP_BUDGET,
-            self.page.eval_internal_json(playright_engine::HIT_GUARD_STOP_JS, false),
-        )
-        .await
-        {
-            Ok(answer) => HitTarget::from_stop(answer),
-            Err(_) => HitTarget::Reached,
+        let dialogs = &mut self.dialogs;
+        let dialog_opened = async move {
+            loop {
+                match dialogs.recv().await {
+                    Ok(EngineRawEvent::Telemetry(playright_protocol::TelemetryEventKind::Dialog { .. })) => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            answer = stop => HitTarget::from_stop(answer.map(|res| {
+                serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null)
+            })),
+            _ = dialog_opened => HitTarget::Reached,
         }
     }
 }
-
-/// Longest wait to learn whether a click reached its element.
-const HIT_GUARD_STOP_BUDGET: Duration = Duration::from_millis(500);
 
 #[async_trait]
 impl NavigationSignals for WebKitNavigationSignals<'_> {
@@ -1502,7 +1524,9 @@ impl EnginePage for WebKitPage {
         let installed = self
             .eval_internal_json(playright_engine::HIT_GUARD_INSTALL_JS, false)
             .await?;
-        Ok((installed.as_str() == Some("installed")).then(|| Box::new(WebKitHitGuard { page: self }) as Box<dyn HitGuard + '_>))
+        let dialogs = self.events_tx.subscribe();
+        Ok((installed.as_str() == Some("installed"))
+            .then(|| Box::new(WebKitHitGuard { page: self, dialogs }) as Box<dyn HitGuard + '_>))
     }
 
     fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {

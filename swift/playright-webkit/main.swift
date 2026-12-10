@@ -3277,14 +3277,19 @@ final class WebKitServer {
             let awaitPromise = (params["await_promise"] as? Bool) ?? false
             let world = params["world"] as? String ?? "page"
             let timeoutMs = (params["timeout_ms"] as? NSNumber)?.intValue ?? (awaitPromise ? 20000 : 2500)
-            page.evalScript(script, awaitPromise: awaitPromise, worldName: world, timeoutMs: timeoutMs) { res in
-                switch res {
-                case .success(let jsonStr):
-                    self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
-                case .failure(let err):
-                    self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
+            let run = {
+                page.evalScript(script, awaitPromise: awaitPromise, worldName: world, timeoutMs: timeoutMs) { res in
+                    switch res {
+                    case .success(let jsonStr):
+                        self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+                    case .failure(let err):
+                        self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
+                    }
                 }
             }
+            // `after_input`: once the page received every input event sent so far (an evaluation
+            // can otherwise overtake the end of a click).
+            if (params["after_input"] as? Bool) ?? false { page.afterPendingInputEvents(run) } else { run() }
 
         case "response_body":
             guard let page = pageFor(params), let bodyId = params["request_id"] as? String,

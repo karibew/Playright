@@ -1688,11 +1688,13 @@ pub fn build_resolve_strict_locator_js(
       ];
       let lastBlocker = 'outside viewport';
       let readyPt = null;
+      let readyHit = null;
       for (const [px, py] of points) {{
         if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
         const hit = __prDeepElementFromPoint(px, py);
         if (hit && (hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
           readyPt = {{ x: px, y: py }};
+          readyHit = hit;
           break;
         }}
         if (hit) lastBlocker = __prDescribeEl(hit);
@@ -1701,10 +1703,14 @@ pub fn build_resolve_strict_locator_js(
         return {{ status: 'obscured', blocker: lastBlocker }};
       }}
       window.__pr_loc_target = el;
+      // An ancestor that takes the click for the element (a label over a hidden checkbox, a
+      // row under a `pointer-events: none` text): the hit target guard accepts that one too.
+      window.__pr_loc_hit = (readyHit !== el && !__prComposedContains(el, readyHit)) ? readyHit : null;
       return {{ status: 'ready', x: readyPt.x, y: readyPt.y }};
     }}
     const r = __prTopViewportRect(el);
     window.__pr_loc_target = el;
+    window.__pr_loc_hit = null;
     return {{ status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 }};
   }}
 

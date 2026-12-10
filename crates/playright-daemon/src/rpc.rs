@@ -317,6 +317,9 @@ where
     F: FnMut(f64, f64, Option<i64>) -> Fut,
     Fut: std::future::Future<Output = Result<(), EngineError>>,
 {
+    // Playwright's pauses between retries (`retryWithProgressAndTimeouts`).
+    const BACKOFF_MS: [u64; 5] = [0, 20, 100, 100, 500];
+    let mut retries = 0usize;
     loop {
         let guard = if force {
             None
@@ -331,8 +334,10 @@ where
         let HitTarget::Missed(other) = hit else {
             return outcome.map_err(CodedAppError::from_engine);
         };
+        let pause = std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
+        retries += 1;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
+        if left <= pause {
             return Err(CodedAppError::simple(
                 ErrorCode::ElementObscured,
                 format!(
@@ -342,6 +347,8 @@ where
                 false,
             ));
         }
+        tokio::time::sleep(pause).await;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let ap = page
             .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
             .await

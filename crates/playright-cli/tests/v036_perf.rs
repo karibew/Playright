@@ -110,6 +110,45 @@ const SHIFT_PAGE: &str = r#"<!doctype html><html><head><title>shift</title></hea
   </script>
 </body></html>"#;
 
+/// The banner goes away on the pointer's first move into the page (as a hint closing on
+/// activity), which moves Basic to where Enterprise was: a click on Enterprise computed before
+/// lands on Basic unless it is checked and tried again.
+const SHIFT_ONTO_PAGE: &str = r#"<!doctype html><html><head><title>shift onto</title>
+<style>body{margin:0;padding:0;font-family:sans-serif} #banner,.plan{height:40px;margin:0;display:block;width:240px;box-sizing:border-box}</style></head>
+<body>
+  <div id="banner">Pick a plan</div>
+  <button type="button" class="plan" id="enterprise">Enterprise</button>
+  <button type="button" class="plan" id="basic">Basic</button>
+  <div id="chosen">none</div>
+  <div id="basic-clicks">0</div>
+  <script>
+    window.addEventListener('mousemove', (e) => {
+      if (e.clientX < 5 && e.clientY < 5) return;
+      document.getElementById('banner').style.display = 'none';
+    }, { capture: true });
+    document.getElementById('enterprise').addEventListener('click', () => { document.getElementById('chosen').textContent = 'enterprise'; });
+    document.getElementById('basic').addEventListener('click', () => {
+      const n = document.getElementById('basic-clicks');
+      n.textContent = String(Number(n.textContent) + 1);
+      document.getElementById('chosen').textContent = 'basic';
+    });
+  </script>
+</body></html>"#;
+
+/// Elements whose clicks an ancestor takes: a label over its hidden checkbox, a row under a
+/// text that lets the pointer through.
+const ANCESTOR_PAGE: &str = r#"<!doctype html><html><head><title>ancestor</title></head>
+<body style="font-family:sans-serif">
+  <label id="lbl" style="display:inline-block;position:relative;padding:10px;background:#eee">
+    <input type="checkbox" id="custom" style="position:absolute;left:10px;top:10px;z-index:-1"> Accept the terms
+  </label>
+  <div id="row" style="padding:12px;margin-top:12px;background:#def;cursor:pointer"
+       onclick="document.getElementById('opened').textContent = 'opened'">
+    <span id="row-text" style="pointer-events:none">Open the row</span>
+  </div>
+  <div id="opened"></div>
+</body></html>"#;
+
 /// Answers 2.2 s late, past the 2 s Chromium's history waits used to give a new document.
 const SLOW_RELOAD_PAGE: &str = r#"<!doctype html><html><head><title>slow reload</title></head><body><h1>Slow</h1></body></html>"#;
 
@@ -153,6 +192,8 @@ fn start_server() -> String {
                     }
                     "/edges" => respond(&mut socket, "200 OK", html, EDGES_PAGE),
                     "/shift" => respond(&mut socket, "200 OK", html, SHIFT_PAGE),
+                    "/shift-onto" => respond(&mut socket, "200 OK", html, SHIFT_ONTO_PAGE),
+                    "/ancestor" => respond(&mut socket, "200 OK", html, ANCESTOR_PAGE),
                     "/no-content" => {
                         let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                     }
@@ -599,6 +640,24 @@ test('a click right after goto lands on its element while the page moves it', as
   }
 });
 
+test('a click the page moves onto another button is not delivered to it', async ({ page }) => {
+  await page.goto(B + '/shift-onto');
+  await page.mouse.move(1, 1);
+  await page.locator('#enterprise').click({ timeout: 5000 });
+  await expect(page.locator('#chosen')).toHaveText('enterprise', { timeout: 1000 });
+  await expect(page.locator('#basic-clicks')).toHaveText('0');
+});
+
+test('an ancestor that takes the click for its element still gets it', async ({ page }) => {
+  await page.goto(B + '/ancestor');
+  await page.locator('#custom').check({ timeout: 3000 });
+  await expect(page.locator('#custom')).toBeChecked();
+  await page.locator('#custom').uncheck({ timeout: 3000 });
+  await expect(page.locator('#custom')).not.toBeChecked();
+  await page.locator('#row-text').click({ timeout: 3000 });
+  await expect(page.locator('#opened')).toHaveText('opened');
+});
+
 // The smart settle holds the click until the fetch ends, and the fetch waits for its route
 // handler, which changes the routes: those must not queue behind the click.
 test.describe('with settleMode smart', () => {
@@ -644,6 +703,8 @@ fn test_v036_navigation_wait_edges() {
             "a click that opens a confirm dialog returns, and the dialog is answered",
             "reload against a slow server returns on the new document",
             "a click right after goto lands on its element while the page moves it",
+            "a click the page moves onto another button is not delivered to it",
+            "an ancestor that takes the click for its element still gets it",
             "a route handler can change routes while the click waits for its request",
         ],
     );

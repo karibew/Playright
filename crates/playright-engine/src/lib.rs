@@ -251,9 +251,10 @@ pub trait NavigationSignals: Send {
 /// Arms Playwright's hit target check (`setupHitTargetInterceptor`) on the element the last
 /// `resolve_strict_locator_for_action` found (`window.__pr_loc_target`, in the world of
 /// `eval_internal_json`): the first event of the coming click must land on that element (or
-/// in it). Otherwise the page moved something under the point between the check and the click,
-/// and every event of the click is blocked, so that it can be retried. Answers `installed`, or
-/// `notconnected` when the element is gone.
+/// in it), or on the ancestor the actionability check found taking the click for it
+/// (`window.__pr_loc_hit`). Otherwise the page moved something under the point between the
+/// check and the click, and every event of the click is blocked, so that it can be retried.
+/// Answers `installed`, or `notconnected` when the element is gone.
 pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
   const previous = window.__pr_hit_guard;
   if (previous) previous.stop();
@@ -262,6 +263,8 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
   if (!el.matches('input, textarea, select') && !el.isContentEditable) {
     el = el.closest('button, [role=button], a, [role=link]') || el;
   }
+  const taker = window.__pr_loc_hit;
+  const alt = taker && taker.isConnected ? taker : null;
   const win = el.ownerDocument.defaultView || window;
   const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
   const describe = (n) => {
@@ -277,7 +280,7 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
     if (!e.isTrusted) return;
     if (result === undefined) {
       const path = e.composedPath();
-      result = path.includes(el) ? 'done' : describe(path[0]);
+      result = path.includes(el) || (alt && path.includes(alt)) ? 'done' : describe(path[0]);
     }
     if (result !== 'done') {
       e.preventDefault();
@@ -319,6 +322,10 @@ impl HitTarget {
         }
     }
 }
+
+/// Longest wait to learn whether a click reached its element. A page still busy then (its own
+/// scripts after the click) is taken as reached: the click is not retried.
+pub const HIT_GUARD_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// An armed hit target guard (see [`EnginePage::guard_hit_target`]).
 #[async_trait]
