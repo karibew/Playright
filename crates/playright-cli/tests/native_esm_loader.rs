@@ -2,7 +2,9 @@
 //! under `@playwright/test`, whose loader transpiles TypeScript, must still load here
 //! (issue #7):
 //!
-//! 1. `__dirname` / `__filename` in a spec or a helper it imports;
+//! 1. `__dirname` / `__filename` in a spec, a helper it imports or the config, each naming
+//!    the module that reads it, while modules declaring their own keep loading and packages
+//!    still see them undefined;
 //! 2. `import data from './data.json'` without `with { type: 'json' }`.
 //!
 //! None of these specs opens a page; they only exercise module loading.
@@ -114,15 +116,46 @@ fn test_dirname_and_filename_work_in_specs_and_helpers() {
         "e2e/paths.ts",
         "import path from \"node:path\";\n\nexport const results = path.join(__dirname, \"../results\");\nexport const self = __filename;\n",
     );
+    // No semicolons, and a `from` after the use.
+    env.write(
+        "e2e/nosemi.ts",
+        "import path from \"node:path\"\nexport const nosemi = path.join(__dirname, \"x\")\nexport const xs = Array.from([1])\n",
+    );
+    // In another folder, read inside a function the spec calls: the helper's own folder.
+    env.write(
+        "e2e/support/where.ts",
+        "export function where() {\n  return { dir: __dirname, file: __filename }\n}\n",
+    );
+    // A package keeps seeing ESM as Node defines it (dual-mode code tests for `__dirname`).
+    env.write(
+        "node_modules/esm-probe/package.json",
+        "{ \"name\": \"esm-probe\", \"type\": \"module\", \"main\": \"index.js\" }\n",
+    );
+    env.write(
+        "node_modules/esm-probe/index.js",
+        "export const kind = typeof __dirname;\n",
+    );
     env.write(
         "e2e/dirname.spec.ts",
         r#"import { expect, test } from "@crewkit/playright";
 import path from "node:path";
 import { results, self } from "./paths";
+import { nosemi } from "./nosemi";
+import { where } from "./support/where";
+import { kind } from "esm-probe";
 
 test("a spec importing a helper that uses __dirname", async () => {
   expect(results).toBe(path.join(path.dirname(self), "../results"));
   expect(path.basename(self)).toBe("paths.ts");
+  expect(nosemi).toBe(path.join(__dirname, "x"));
+  expect(where()).toEqual({
+    dir: path.join(__dirname, "support"),
+    file: path.join(__dirname, "support", "where.ts"),
+  });
+});
+
+test("packages do not get __dirname", async () => {
+  expect(kind).toBe("undefined");
 });
 
 test("a spec using __dirname itself", async () => {
@@ -135,7 +168,11 @@ test("a spec using __dirname itself", async () => {
     assert_all_passed(
         &report,
         &text,
-        &["a spec importing a helper that uses __dirname", "a spec using __dirname itself"],
+        &[
+            "a spec importing a helper that uses __dirname",
+            "a spec using __dirname itself",
+            "packages do not get __dirname",
+        ],
     );
 }
 
@@ -152,15 +189,30 @@ fn test_modules_declaring_their_own_dirname_still_load() {
         "e2e/half.ts",
         "import path from 'node:path';\nimport { fileURLToPath } from 'node:url';\n\nlet __filename = fileURLToPath(import.meta.url);\nexport const half = path.join(__dirname, path.basename(__filename));\n",
     );
+    // Declared after another name in the same statement.
+    env.write(
+        "e2e/comma.ts",
+        "import path from 'node:path';\nimport { fileURLToPath } from 'node:url';\n\nconst a = 1, __dirname = path.dirname(fileURLToPath(import.meta.url));\nexport const comma = path.join(__dirname, 'comma.ts');\n",
+    );
+    // Declared in an inner scope only: the module-level use still gets the module's folder.
+    env.write(
+        "e2e/inner.ts",
+        "import path from 'node:path';\n\nexport function shadowed() {\n  const __dirname = 'mine';\n  return __dirname;\n}\nexport const inner = path.join(__dirname, 'inner.ts');\n",
+    );
     env.write(
         "e2e/own.spec.ts",
         r#"import { expect, test } from "@crewkit/playright";
 import { own } from "./own";
 import { half } from "./half";
+import { comma } from "./comma";
+import { inner, shadowed } from "./inner";
 
 test("a helper declaring __dirname itself", async () => {
   expect(own).toMatch(/[\\/]e2e[\\/]own\.ts$/);
   expect(half).toMatch(/[\\/]e2e[\\/]half\.ts$/);
+  expect(comma).toMatch(/[\\/]e2e[\\/]comma\.ts$/);
+  expect(inner).toMatch(/[\\/]e2e[\\/]inner\.ts$/);
+  expect(shadowed()).toBe("mine");
 });
 "#,
     );

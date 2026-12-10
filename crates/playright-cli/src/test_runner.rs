@@ -852,8 +852,9 @@ fn build_node_path_env(node_modules_root: &Path) -> std::ffi::OsString {
 ///
 /// Specs load as native ESM with type stripping, not through a transpiler as under
 /// `@playwright/test`, so besides mapping the SDK's import names and resolving extensionless
-/// TypeScript imports, the hooks give user modules what that transpiled CommonJS had:
-/// `__dirname` / `__filename`.
+/// TypeScript imports, this gives user modules what that transpiled CommonJS had:
+/// `__dirname` / `__filename` (global getters answering for the calling module) and JSON
+/// imports without `with { type: 'json' }`.
 const NODE_REGISTER_HOOKS: &str = r#"import { registerHooks } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -861,13 +862,37 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
 const isUserFile = (url) => url.startsWith('file:') && !url.includes('/node_modules/');
-// Used, and not declared by the module itself (`const __dirname = path.dirname(...)`, an
-// import, a destructuring): declaring it again would be a SyntaxError.
-const needsCjsName = (source, name) =>
-  new RegExp(`\\b${name}\\b`).test(source) &&
-  !new RegExp(`\\b(?:const|let|var|function|class)\\s+${name}\\b`).test(source) &&
-  !new RegExp(`\\b(?:const|let|var)\\s*[{[][^=;]*\\b${name}\\b`).test(source) &&
-  !new RegExp(`\\bimport\\b[^;]*\\b${name}\\b[^;]*\\bfrom\\b`).test(source);
+// The file of whoever is reading the global (`getter`'s caller) when it is the user's own
+// ES module; `undefined` for packages, so `typeof __dirname` stays as Node defines it there.
+const callerFile = (getter) => {
+  const savedPrepare = Error.prepareStackTrace;
+  const savedLimit = Error.stackTraceLimit;
+  try {
+    Error.prepareStackTrace = (_, callSites) => callSites;
+    Error.stackTraceLimit = 1;
+    const holder = {};
+    Error.captureStackTrace(holder, getter);
+    const url = holder.stack?.[0]?.getFileName();
+    return url && isUserFile(url) ? fileURLToPath(url) : undefined;
+  } finally {
+    Error.prepareStackTrace = savedPrepare;
+    Error.stackTraceLimit = savedLimit;
+  }
+};
+function filenameGetter() {
+  return callerFile(filenameGetter);
+}
+function dirnameGetter() {
+  const file = callerFile(dirnameGetter);
+  return file === undefined ? undefined : path.dirname(file);
+}
+// Globals rather than declarations injected into each module: a module's own
+// `const __dirname = …` (or any inner-scope one) simply shadows them.
+for (const [name, get] of [['__filename', filenameGetter], ['__dirname', dirnameGetter]]) {
+  if (!(name in globalThis)) {
+    Object.defineProperty(globalThis, name, { get, configurable: true, enumerable: false });
+  }
+}
 registerHooks({
   resolve(specifier, ctx, next) {
     if (PR_SPECS.has(specifier)) {
@@ -909,21 +934,6 @@ registerHooks({
       }
       throw err;
     }
-  },
-  load(url, ctx, next) {
-    const result = next(url, ctx);
-    if ((result.format !== 'module' && result.format !== 'module-typescript') || !isUserFile(url)) {
-      return result;
-    }
-    const source = typeof result.source === 'string'
-      ? result.source
-      : Buffer.from(result.source).toString('utf8');
-    const prelude = [];
-    if (needsCjsName(source, '__filename')) prelude.push('__filename = import.meta.filename');
-    if (needsCjsName(source, '__dirname')) prelude.push('__dirname = import.meta.dirname');
-    if (prelude.length === 0) return result;
-    // On the first line, so every line number (stack traces, `--line` filters) stays put.
-    return { ...result, source: `const ${prelude.join(', ')};${source}` };
   }
 });"#;
 
