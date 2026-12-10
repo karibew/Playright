@@ -2764,6 +2764,8 @@ function globToRegex(glob) {
   return new RegExp(`^${out}$`);
 }
 function matchesUrlPattern(url, pattern) {
+  if (typeof pattern === "function")
+    return safeUrlPredicate(url, pattern);
   if (pattern instanceof RegExp) {
     pattern.lastIndex = 0;
     return pattern.test(url);
@@ -2785,7 +2787,7 @@ function matchesUrlPattern(url, pattern) {
   return false;
 }
 function toCdpFetchPattern(pattern) {
-  if (pattern instanceof RegExp)
+  if (typeof pattern !== "string")
     return "*";
   const normalized = pattern.replace(/\*\*\//g, "*");
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
@@ -2795,6 +2797,11 @@ function toCdpFetchPattern(pattern) {
     return `*://*${normalized}*`;
   }
   return `*${normalized}*`;
+}
+function sameUrlMatcher(a, b) {
+  if (a instanceof RegExp && b instanceof RegExp)
+    return a.source === b.source && a.flags === b.flags;
+  return a === b;
 }
 function normalizeFnSource(raw) {
   const trimmed = raw.trim();
@@ -3049,7 +3056,7 @@ class PageImpl {
     this.frameTree ??= new FrameTree({
       page: () => this,
       evaluate: (script) => this.evaluate(script),
-      matchesUrl: (url, matcher) => typeof matcher === "function" ? safeUrlPredicate(url, matcher) : matchesUrlPattern(url, matcher)
+      matchesUrl: matchesUrlPattern
     });
     return this.frameTree;
   }
@@ -3694,7 +3701,7 @@ class PageImpl {
     await this.syncFetchPatterns();
   }
   async unroute(url, handler) {
-    this.routes = this.routes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
+    this.routes = this.routes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
     await this.syncFetchPatterns();
   }
   async unrouteAll() {
@@ -4148,7 +4155,7 @@ class BrowserContextImpl {
     await this.syncPageRoutes();
   }
   async unroute(url, handler) {
-    this.contextRoutes = this.contextRoutes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
+    this.contextRoutes = this.contextRoutes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
     await this.syncPageRoutes();
   }
   async unrouteAll() {
