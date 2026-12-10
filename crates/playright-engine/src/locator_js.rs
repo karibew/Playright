@@ -1113,21 +1113,26 @@ function __prIsChecked(el) {
 // rejects. Splits the selector list at top-level commas and each complex selector into
 // compounds at top-level combinators, and takes `:visible` out of each compound (at the top
 // level only: `:visible` nested in `:is()` / `:not()` / `:has()` stays unsupported). Returns
-// null when the selector has no top-level `:visible`, so the native path is untouched.
-function __prParseVisibleCss(selector) {
-  const isIdent = (c) => /[\w\-\u0080-￿]/.test(c);
+// null when the selector has no top-level `:visible`, or is malformed (a leading or trailing
+// combinator, an empty list entry), so the native path runs and rejects it as before.
+// Known gap: a compound with `:scope` is checked with `el.matches`, where `:scope` is the
+// element itself, so `:scope` combined with `:visible` is not anchored to the locator's root.
+function __prCompileVisibleCss(selector) {
+  const isIdent = (c) => c === '\\' || /[\w\-\u0080-\uffff]/.test(c);
   const complexes = [];
   let compounds = [];
   let combinators = [];
   let current = '';
   let visible = false;
-  let any = false;
+  let sawVisible = false;
+  let malformed = false;
   let pendingCombinator = null;
   let depth = 0;
   let quote = null;
   const endCompound = () => {
     const sel = current.trim();
     if (sel || visible) {
+      if (pendingCombinator !== null && !compounds.length && pendingCombinator !== ' ') malformed = true;
       if (pendingCombinator !== null && compounds.length) combinators.push(pendingCombinator);
       compounds.push({ selector: sel || '*', visible });
     }
@@ -1136,7 +1141,9 @@ function __prParseVisibleCss(selector) {
     pendingCombinator = null;
   };
   const endComplex = () => {
+    if (!current.trim() && !visible && pendingCombinator !== null && pendingCombinator !== ' ') malformed = true;
     endCompound();
+    if (!compounds.length) malformed = true;
     complexes.push({ compounds, combinators });
     compounds = [];
     combinators = [];
@@ -1170,7 +1177,7 @@ function __prParseVisibleCss(selector) {
     }
     if (c === '>' || c === '+' || c === '~' || /\s/.test(c)) {
       if (current.trim() || visible) endCompound();
-      if (c !== ' ' && !/\s/.test(c)) pendingCombinator = c;
+      if (!/\s/.test(c)) pendingCombinator = c;
       else if (pendingCombinator === null && compounds.length) pendingCombinator = ' ';
       continue;
     }
@@ -1178,14 +1185,14 @@ function __prParseVisibleCss(selector) {
         && selector.slice(i + 1, i + 8).toLowerCase() === 'visible'
         && !isIdent(selector[i + 8] ?? '') && selector[i + 8] !== '(') {
       visible = true;
-      any = true;
+      sawVisible = true;
       i += 7;
       continue;
     }
     current += c;
   }
   endComplex();
-  if (!any) return null;
+  if (!sawVisible || malformed) return null;
   const stripped = complexes.map(cx => cx.compounds.map((cp, k) =>
     (k > 0 ? ` ${cx.combinators[k - 1]} ` : '') + cp.selector).join('')).join(', ');
   const matchFrom = (el, cx, k) => {
@@ -1234,7 +1241,7 @@ function __prEvalStep(roots, step, scopeRoots) {
 
   switch (step.kind) {
     case 'css': {
-      const visibleCss = __prParseVisibleCss(step.selector);
+      const visibleCss = __prCompileVisibleCss(step.selector);
       const selector = visibleCss ? visibleCss.selector : step.selector;
       const out = [];
       for (const r of roots) {
