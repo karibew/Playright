@@ -1103,6 +1103,8 @@ impl DaemonState {
                     self.route_pages.write().await.remove(&entry.session_id);
                     self.route_contexts.write().await.remove(&entry.session_id);
                     entry.state = TabLifecycleState::Cold;
+                    // Capacity checks read the shared metadata: this session is not hot anymore.
+                    entry.sync_meta();
                 }
                 entry.engine_kind = req_engine;
             }
@@ -1374,7 +1376,8 @@ impl DaemonState {
             .unwrap_or_else(|| "a later command".to_string());
         // A test's navigations need no refs: the runner reads the URL and status only. A frame
         // (a failure capture) still gets them, for its marks.
-        let refs = if capture_frame || !entry.session_id.starts_with("test-") {
+        let leased_for_a_test = entry.pinned && entry.session_id.starts_with("test-");
+        let refs = if capture_frame || !leased_for_a_test {
             self.refresh_refs_for_entry_with_reason(entry, full_page, &ref_reason)
                 .await?
         } else {

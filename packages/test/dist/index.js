@@ -355,7 +355,7 @@ function trackApiCall(name, describeLocator, fn) {
     try {
       return await out;
     } catch (err) {
-      if (err instanceof Error && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
+      if (err instanceof Error && !isTestAbortedError(err) && Object.isExtensible(err) && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
         Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
       }
       throw err;

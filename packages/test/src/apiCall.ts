@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isTestAbortedError } from './ipc.ts';
 
 /**
  * Public API calls a test is waiting on (`locator.click`, `page.goto`, `expect.toBeVisible`…),
@@ -99,7 +100,14 @@ export function trackApiCall<T>(
     } catch (err) {
       // Some runtimes (Bun 1.3) drop the async frames across this wrapper: the error then
       // carries no spec line. Keep the stack captured above, where the spec made the call.
-      if (err instanceof Error && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
+      // Not on a test timeout: that one error is shared by every call made after it, and the
+      // first of them would claim it. Never on an error that cannot take the property.
+      if (
+        err instanceof Error &&
+        !isTestAbortedError(err) &&
+        Object.isExtensible(err) &&
+        !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)
+      ) {
         Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
       }
       throw err;

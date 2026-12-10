@@ -173,16 +173,26 @@ impl PageTelemetryState {
     /// `loadingFinished` / `loadingFailed` for them (a `fetch` whose page navigated away before
     /// its body was read), and a request left in flight would hold every settle until its
     /// timeout. A 4xx/5xx response still waiting for its body is reported without it.
-    fn forget_requests_of_gone_documents(&mut self, frame_id: &str, current_loader: Option<&str>) {
+    ///
+    /// When the main frame commits a new document (`main_frame`), the iframes of the old one go
+    /// with it: their requests are forgotten too. Requests tied to no frame (workers) are kept.
+    fn forget_requests_of_gone_documents(
+        &mut self,
+        frame_id: &str,
+        current_loader: Option<&str>,
+        main_frame: bool,
+    ) {
         let gone: Vec<String> = self
             .in_flight
             .iter()
             .filter(|(_, r)| {
-                r.frame_id == frame_id
-                    && match current_loader {
-                        Some(loader) => !r.loader_id.is_empty() && r.loader_id != loader,
-                        None => true,
-                    }
+                if r.frame_id != frame_id {
+                    return main_frame && current_loader.is_some() && !r.frame_id.is_empty();
+                }
+                match current_loader {
+                    Some(loader) => !r.loader_id.is_empty() && r.loader_id != loader,
+                    None => true,
+                }
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -3951,12 +3961,16 @@ async fn cdp_event_router(
                 if let (Some(frame), Some(loader)) =
                     (ev.params["frame"]["id"].as_str(), ev.params["frame"]["loaderId"].as_str())
                 {
-                    state_arc.lock().await.forget_requests_of_gone_documents(frame, Some(loader));
+                    let main_frame = ev.params["frame"]["parentId"].is_null();
+                    state_arc
+                        .lock()
+                        .await
+                        .forget_requests_of_gone_documents(frame, Some(loader), main_frame);
                 }
             }
             "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
                 if let Some(frame) = ev.params["frameId"].as_str() {
-                    state_arc.lock().await.forget_requests_of_gone_documents(frame, None);
+                    state_arc.lock().await.forget_requests_of_gone_documents(frame, None, false);
                 }
             }
             _ => {}
@@ -4281,35 +4295,8 @@ async fn cdp_event_router(
                 }
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
-                // A new document committed in the main frame: the requests of the documents it
-                // replaced (a `fetch` that resolved just before `location.replace`, say) will
-                // never finish, and would keep every settle waiting out its whole timeout.
-                if let Some(loader_id) = ev.params["frame"]["loaderId"].as_str() {
-                    let mut guard = state_arc.lock().await;
-                    let stale: Vec<String> = guard
-                        .in_flight
-                        .iter()
-                        .filter(|(_, req)| req.loader_id != loader_id)
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    for req_id in stale {
-                        guard.in_flight.remove(&req_id);
-                        guard.early_request_headers.remove(&req_id);
-                        // A failed response still waiting for its body is reported without one.
-                        if let Some((method, url, status, detail)) = guard.pending_error_bodies.remove(&req_id) {
-                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
-                                TelemetryEventKind::HttpFailure {
-                                    method,
-                                    url,
-                                    status,
-                                    body_preview: None,
-                                    request_id: Some(req_id),
-                                    detail,
-                                },
-                            ));
-                        }
-                    }
-                }
+                // The requests of the documents this one replaced were forgotten above
+                // (`forget_requests_of_gone_documents`).
                 if let Some(url) = ev.params["frame"]["url"].as_str() {
                     let origin_opt = extract_url_origin(url);
                     let (seeds_arc_opt, _sent) = {
@@ -4488,6 +4475,70 @@ mod router_tests {
 
     fn hdr(v: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("x".to_string(), v.to_string())])
+    }
+
+    fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
+        st.in_flight.insert(
+            id.to_string(),
+            TrackedRequest {
+                method: "GET".into(),
+                url: format!("http://x/{id}"),
+                resource_type: "Fetch".into(),
+                failed_status: None,
+                request_headers: BTreeMap::new(),
+                post_data: None,
+                has_post_data: false,
+                frame_id: frame.into(),
+                loader_id: loader.into(),
+            },
+        );
+    }
+
+    fn in_flight_ids(st: &PageTelemetryState) -> Vec<String> {
+        let mut ids: Vec<String> = st.in_flight.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
+        let mut st = PageTelemetryState::new();
+        track(&mut st, "old-main", "MAIN", "L1");
+        track(&mut st, "old-iframe", "CHILD", "C1");
+        track(&mut st, "new-main", "MAIN", "L2");
+        track(&mut st, "no-loader", "MAIN", "");
+        track(&mut st, "worker", "", "");
+        st.pending_error_bodies
+            .insert("old-main".into(), ("GET".into(), "http://x/old-main".into(), 500, NetworkDetail::default()));
+        let mut rx = st.events_tx.subscribe();
+
+        st.forget_requests_of_gone_documents("MAIN", Some("L2"), true);
+
+        assert_eq!(in_flight_ids(&st), ["new-main", "no-loader", "worker"]);
+        // The 5xx still waiting for its body is reported once, without it.
+        match rx.try_recv() {
+            Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure { url, body_preview, .. })) => {
+                assert_eq!(url, "http://x/old-main");
+                assert!(body_preview.is_none());
+            }
+            other => panic!("expected one HttpFailure, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn iframe_navigation_and_removal_touch_that_frame_only() {
+        let mut st = PageTelemetryState::new();
+        track(&mut st, "main", "MAIN", "L1");
+        track(&mut st, "child-old", "CHILD", "C1");
+        track(&mut st, "child-new", "CHILD", "C2");
+        track(&mut st, "other", "OTHER", "O1");
+
+        st.forget_requests_of_gone_documents("CHILD", Some("C2"), false);
+        assert_eq!(in_flight_ids(&st), ["child-new", "main", "other"]);
+
+        st.forget_requests_of_gone_documents("OTHER", None, false);
+        assert_eq!(in_flight_ids(&st), ["child-new", "main"]);
     }
 
     #[tokio::test]

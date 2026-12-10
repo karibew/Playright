@@ -6,83 +6,6 @@ import { pathToFileURL } from "node:url";
 
 // src/apiCall.ts
 import { AsyncLocalStorage } from "node:async_hooks";
-var API_CALL_SITE = Symbol.for("playright.apiCallSite");
-function state() {
-  const g = globalThis;
-  if (!g.__playrightApiCalls) {
-    g.__playrightApiCalls = {
-      calls: new AsyncLocalStorage,
-      scopes: new AsyncLocalStorage,
-      current: null
-    };
-  }
-  return g.__playrightApiCalls;
-}
-function runInApiCallScope(fn) {
-  const st = state();
-  const scope = { pending: new Set };
-  st.current = scope;
-  return st.scopes.run(scope, fn);
-}
-function isThenable(v) {
-  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
-}
-function trackApiCall(name, describeLocator, fn) {
-  const st = state();
-  const scope = st.scopes.getStore();
-  if (!scope || st.calls.getStore())
-    return fn();
-  const call = { name, stack: "" };
-  const out = st.calls.run(call, fn);
-  if (!isThenable(out))
-    return out;
-  call.stack = new Error().stack ?? "";
-  try {
-    call.locator = describeLocator?.();
-  } catch {}
-  scope.pending.add(call);
-  const tracked = (async () => {
-    try {
-      return await out;
-    } catch (err) {
-      if (err instanceof Error && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
-        Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
-      }
-      throw err;
-    } finally {
-      scope.pending.delete(call);
-    }
-  })();
-  return tracked;
-}
-function instrumentApi(proto, prefix, describe, skip = []) {
-  for (const key of Object.getOwnPropertyNames(proto)) {
-    if (key === "constructor" || skip.includes(key))
-      continue;
-    const desc = Object.getOwnPropertyDescriptor(proto, key);
-    if (!desc || typeof desc.value !== "function")
-      continue;
-    const original = desc.value;
-    const name = `${prefix}.${key}`;
-    Object.defineProperty(proto, key, {
-      ...desc,
-      value: function(...args) {
-        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
-      }
-    });
-  }
-}
-function pendingApiCall() {
-  let last;
-  for (const call of state().current?.pending ?? [])
-    last = call;
-  return last;
-}
-
-// src/expect.ts
-import assert from "node:assert/strict";
-import { STATUS_CODES } from "node:http";
-import path4 from "node:path";
 
 // src/ipc.ts
 import net from "node:net";
@@ -435,6 +358,85 @@ ${frames}`;
     this.socket = null;
   }
 }
+
+// src/apiCall.ts
+var API_CALL_SITE = Symbol.for("playright.apiCallSite");
+function state() {
+  const g = globalThis;
+  if (!g.__playrightApiCalls) {
+    g.__playrightApiCalls = {
+      calls: new AsyncLocalStorage,
+      scopes: new AsyncLocalStorage,
+      current: null
+    };
+  }
+  return g.__playrightApiCalls;
+}
+function runInApiCallScope(fn) {
+  const st = state();
+  const scope = { pending: new Set };
+  st.current = scope;
+  return st.scopes.run(scope, fn);
+}
+function isThenable(v) {
+  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+}
+function trackApiCall(name, describeLocator, fn) {
+  const st = state();
+  const scope = st.scopes.getStore();
+  if (!scope || st.calls.getStore())
+    return fn();
+  const call = { name, stack: "" };
+  const out = st.calls.run(call, fn);
+  if (!isThenable(out))
+    return out;
+  call.stack = new Error().stack ?? "";
+  try {
+    call.locator = describeLocator?.();
+  } catch {}
+  scope.pending.add(call);
+  const tracked = (async () => {
+    try {
+      return await out;
+    } catch (err) {
+      if (err instanceof Error && !isTestAbortedError(err) && Object.isExtensible(err) && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
+        Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
+      }
+      throw err;
+    } finally {
+      scope.pending.delete(call);
+    }
+  })();
+  return tracked;
+}
+function instrumentApi(proto, prefix, describe, skip = []) {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor" || skip.includes(key))
+      continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || typeof desc.value !== "function")
+      continue;
+    const original = desc.value;
+    const name = `${prefix}.${key}`;
+    Object.defineProperty(proto, key, {
+      ...desc,
+      value: function(...args) {
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+      }
+    });
+  }
+}
+function pendingApiCall() {
+  let last;
+  for (const call of state().current?.pending ?? [])
+    last = call;
+  return last;
+}
+
+// src/expect.ts
+import assert from "node:assert/strict";
+import { STATUS_CODES } from "node:http";
+import path4 from "node:path";
 
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
