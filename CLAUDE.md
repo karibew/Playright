@@ -18,7 +18,7 @@ Rust workspace (`crates/`), TypeScript SDK `@crewkit/playright` (`packages/test`
 ## Review, merge, release
 - An independent reviewer reads each change before it goes to a PR on `main`.
 - The agent pushes, opens the PR, merges it (merge commit) once CI is green and the review favourable, tags and runs the release. Never a force push.
-- Release: bump `version` in `Cargo.toml` (workspace) and `packages/test/package.json` to the same value; pushing tag `vX.Y.Z` runs `.github/workflows/release.yml`, which refuses a mismatch and stamps `Formula/playright.rb` itself.
+- Release: bump `version` in `Cargo.toml` (workspace) and `packages/test/package.json` to the same value; tag the merge commit on `origin/main` (annotated, `vX.Y.Z`) and push the tag: `.github/workflows/release.yml` refuses a mismatch, builds, publishes the GitHub release and npm. Then commit the release's `playright.rb` asset (checksums match its `SHA256SUMS`) to `Formula/playright.rb` on `main` with `[skip ci]`, and put upgrade notes above the generated release notes.
 
 ## README numbers
 - The benchmark figures in `README.md` are a promise to users: change one only with the user's agreement, and only from a release-build measurement (`cargo test --release`).
