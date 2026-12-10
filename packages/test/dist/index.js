@@ -1130,7 +1130,7 @@ class LocatorImpl {
       click_count: 2,
       force: !!options?.force,
       modifiers: options?.modifiers ?? []
-    }, options?.timeout);
+    }, options?.timeout, this.settleMode === "navigation");
   }
   async fill(value, options) {
     await this.runAction({ action: "fill", value }, options?.timeout);
@@ -2107,6 +2107,7 @@ class PageImpl {
   browserContext;
   routes = [];
   routeClient = null;
+  routeControlClient = null;
   routeLoopActive = false;
   dialogPollClient = null;
   dialogControlClient = null;
@@ -2896,7 +2897,8 @@ class PageImpl {
       this.routeClient = new DaemonSocketClient(this.socketPath);
     }
     const patterns = Array.from(new Set(all.map((r) => r.cdpPattern)));
-    await this.client.send(this.sessionId, "set_network_routes", { patterns });
+    this.routeControlClient ??= new DaemonSocketClient(this.socketPath);
+    await this.routeControlClient.send(this.sessionId, "set_network_routes", { patterns });
     if (patterns.length > 0 && !this.routeLoopActive) {
       this.routeLoopActive = true;
       this.runRouteLoop();
@@ -3064,15 +3066,19 @@ class PageImpl {
     this.popupWaiters = [];
     const rc = this.routeClient;
     this.routeClient = null;
-    if (rc) {
-      rc.close();
+    const rcc = this.routeControlClient;
+    this.routeControlClient = null;
+    if (rcc) {
       try {
         await Promise.race([
-          this.client.send(this.sessionId, "set_network_routes", { patterns: [] }, { privileged: true }),
+          rcc.send(this.sessionId, "set_network_routes", { patterns: [] }, { privileged: true }),
           new Promise((resolve) => setTimeout(resolve, 500))
         ]);
-      } catch {}
+      } catch {} finally {
+        rcc.close();
+      }
     }
+    rc?.close();
     const dc = this.dialogControlClient;
     this.dialogControlClient = null;
     if (dc) {

@@ -18,7 +18,7 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
+    HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
     SettleStateSnapshot,
 };
 use playright_protocol::{
@@ -417,24 +417,58 @@ impl EngineContext for WebKitContext {
 struct WebKitNavigationSignals<'a> {
     page: &'a WebKitPage,
     rx: broadcast::Receiver<EngineRawEvent>,
+    /// The same events, read while the epilogue runs: a dialog ends that wait.
+    dialogs: broadcast::Receiver<EngineRawEvent>,
 }
 
-/// Longest wait for the epilogue's reply. It comes back in a few milliseconds unless the page is
-/// blocked, as by an `alert()` or `confirm()` the action opened: then the action returns
-/// without waiting (as `flushIPC` does), and the test can answer the dialog.
-const EPILOGUE_BUDGET: Duration = Duration::from_millis(250);
+struct WebKitHitGuard<'a> {
+    page: &'a WebKitPage,
+}
+
+#[async_trait]
+impl HitGuard for WebKitHitGuard<'_> {
+    async fn finish(self: Box<Self>) -> HitTarget {
+        // A dialog the click opened holds the page's scripts: the click reached the page.
+        match tokio::time::timeout(
+            HIT_GUARD_STOP_BUDGET,
+            self.page.eval_internal_json(playright_engine::HIT_GUARD_STOP_JS, false),
+        )
+        .await
+        {
+            Ok(answer) => HitTarget::from_stop(answer),
+            Err(_) => HitTarget::Reached,
+        }
+    }
+}
+
+/// Longest wait to learn whether a click reached its element.
+const HIT_GUARD_STOP_BUDGET: Duration = Duration::from_millis(500);
 
 #[async_trait]
 impl NavigationSignals for WebKitNavigationSignals<'_> {
     async fn wait(mut self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError> {
-        let budget = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(EPILOGUE_BUDGET);
-        let _ = self
+        // The epilogue answers once the page ran what the action triggered, however long that
+        // takes; but a dialog the action opened blocks the page's scripts: then the action
+        // returns at once, and the test can answer the dialog.
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let epilogue = self
             .page
             .transport
-            .call_with_timeout("input_epilogue", json!({ "page_id": self.page.page_id }), budget)
-            .await;
+            .call_with_timeout("input_epilogue", json!({ "page_id": self.page.page_id }), budget);
+        let dialogs = &mut self.dialogs;
+        let dialog_opened = async move {
+            loop {
+                match dialogs.recv().await {
+                    Ok(EngineRawEvent::Telemetry(playright_protocol::TelemetryEventKind::Dialog { .. })) => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            _ = epilogue => {}
+            _ = dialog_opened => {}
+        }
         playright_engine::await_requested_navigation(&mut self.rx, deadline, |ev| match ev {
             EngineRawEvent::MainFrameNavigationRequested => Some(NavigationSignal::Requested),
             EngineRawEvent::MainFrameNavigationCommitted { url } => Some(NavigationSignal::Committed(url.clone())),
@@ -1464,10 +1498,18 @@ impl EnginePage for WebKitPage {
         self.route_sink.lock().await.committed_url.clone()
     }
 
+    async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError> {
+        let installed = self
+            .eval_internal_json(playright_engine::HIT_GUARD_INSTALL_JS, false)
+            .await?;
+        Ok((installed.as_str() == Some("installed")).then(|| Box::new(WebKitHitGuard { page: self }) as Box<dyn HitGuard + '_>))
+    }
+
     fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {
         Box::new(WebKitNavigationSignals {
             page: self,
             rx: self.events_tx.subscribe(),
+            dialogs: self.events_tx.subscribe(),
         })
     }
 

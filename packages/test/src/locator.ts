@@ -392,7 +392,9 @@ export class LocatorImpl implements Locator {
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
       },
-      options?.timeout
+      options?.timeout,
+      // Playwright's dblclick waits for no navigation; the smart settle still runs after it.
+      this.settleMode === 'navigation'
     );
   }
 

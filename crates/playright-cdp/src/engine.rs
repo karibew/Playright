@@ -11,7 +11,7 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
@@ -1180,8 +1180,9 @@ struct MainFrameNavigation<'a> {
     /// The frame started loading after the latest request: its `frameStoppedLoading` now ends
     /// that navigation (and not a load that was already running before it).
     started: bool,
-    /// Ids of main-frame document requests, whose failure aborts the navigation.
-    documents: HashSet<String>,
+    /// Id of the latest main-frame document request: its failure aborts the navigation (as
+    /// Playwright's, for the frame's pending document; an earlier one was replaced).
+    document: Option<String>,
 }
 
 impl MainFrameNavigation<'_> {
@@ -1215,12 +1216,12 @@ impl MainFrameNavigation<'_> {
             }
             "Network.requestWillBeSent" if p["type"].as_str() == Some("Document") && on_main(&p["frameId"]) => {
                 if let Some(id) = p["requestId"].as_str() {
-                    self.documents.insert(id.to_string());
+                    self.document = Some(id.to_string());
                 }
                 None
             }
             // A 204, a refused or cancelled navigation: no new document.
-            "Network.loadingFailed" if p["requestId"].as_str().is_some_and(|id| self.documents.contains(id)) => {
+            "Network.loadingFailed" if p["requestId"].as_str().is_some() && p["requestId"].as_str() == self.document.as_deref() => {
                 Some(NavigationSignal::Ended)
             }
             "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
@@ -1257,9 +1258,55 @@ impl NavigationSignals for CdpNavigationSignals<'_> {
             session: &page.cdp_session_id,
             main: &page.target_id,
             started: false,
-            documents: HashSet::new(),
+            document: None,
         };
         playright_engine::await_requested_navigation(&mut self.rx, deadline, |ev| nav.signal(ev)).await
+    }
+}
+
+struct CdpHitGuard<'a> {
+    page: &'a ChromiumPage,
+    rx: broadcast::Receiver<CdpEvent>,
+}
+
+/// Longest wait to learn whether a click reached its element.
+const HIT_GUARD_STOP_BUDGET: Duration = Duration::from_millis(500);
+
+impl CdpHitGuard<'_> {
+    /// Resolves once the page started a navigation or opened a dialog. Either way the click's
+    /// events reached the page (a blocked click does neither), and a question to the page would
+    /// wait: Chromium holds page commands while a navigation is pending, and a dialog blocks
+    /// its scripts.
+    async fn page_reacted(&mut self) {
+        let session = self.page.cdp_session_id.as_str();
+        let main = self.page.target_id.as_str();
+        loop {
+            match self.rx.recv().await {
+                Ok(ev) if ev.session_id.as_deref() == Some(session) => {
+                    let on_main = ev.params["frameId"].as_str() == Some(main);
+                    match ev.method.as_str() {
+                        "Page.frameRequestedNavigation" | "Page.frameStartedLoading" if on_main => return,
+                        "Page.javascriptDialogOpening" => return,
+                        _ => {}
+                    }
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl HitGuard for CdpHitGuard<'_> {
+    async fn finish(mut self: Box<Self>) -> HitTarget {
+        let page = self.page;
+        let stop = page.eval_internal_json(playright_engine::HIT_GUARD_STOP_JS, false);
+        tokio::select! {
+            answer = stop => HitTarget::from_stop(answer),
+            _ = self.page_reacted() => HitTarget::Reached,
+            _ = tokio::time::sleep(HIT_GUARD_STOP_BUDGET) => HitTarget::Reached,
+        }
     }
 }
 
@@ -1512,7 +1559,7 @@ impl ChromiumPage {
             session: &self.cdp_session_id,
             main: &self.target_id,
             started: false,
-            documents: HashSet::new(),
+            document: None,
         };
         loop {
             loop {
@@ -1556,7 +1603,7 @@ impl ChromiumPage {
                 }
             }
             let now = tokio::time::Instant::now();
-            let loading = nav.started || !nav.documents.is_empty();
+            let loading = nav.started || nav.document.is_some();
             if now >= commit_deadline && !loading {
                 break;
             }
@@ -2704,6 +2751,16 @@ impl EnginePage for ChromiumPage {
 
     async fn committed_url(&self) -> Option<(String, u64)> {
         self.conn.main_frame_url(&self.cdp_session_id)
+    }
+
+    async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError> {
+        // Subscribed before the click: its navigation request must not be missed.
+        let rx = self.conn.subscribe_events();
+        let installed = self
+            .eval_internal_json(playright_engine::HIT_GUARD_INSTALL_JS, false)
+            .await?;
+        Ok((installed.as_str() == Some("installed"))
+            .then(|| Box::new(CdpHitGuard { page: self, rx }) as Box<dyn HitGuard + '_>))
     }
 
     fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {

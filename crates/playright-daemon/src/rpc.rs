@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use playright_engine::{
-    ActionPointResult, CaptureOptions, CookieRecord, EngineError, HibernatedTabState,
+    ActionPointResult, CaptureOptions, CookieRecord, EngineError, HibernatedTabState, HitTarget,
 };
 use playright_protocol::framing::{
     decode_frame_slice, read_handshake, read_raw_frame_bytes, write_frame, WireFormat,
@@ -299,6 +299,99 @@ async fn count_recorded_telemetry(
         ),
     };
     Some(in_buffer + dropped as usize)
+}
+
+/// Runs a click-like `act` under Playwright's hit target check: when the page moved the element
+/// away between the actionability check and the click, the click is blocked, and `act` runs
+/// again at the element's new place, until `deadline`.
+async fn act_on_hit_target<F, Fut>(
+    page: &dyn playright_engine::EnginePage,
+    locator: &playright_protocol::LocatorChain,
+    force: bool,
+    timeout: u64,
+    deadline: tokio::time::Instant,
+    mut at: (f64, f64, Option<i64>),
+    mut act: F,
+) -> Result<(), CodedAppError>
+where
+    F: FnMut(f64, f64, Option<i64>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), EngineError>>,
+{
+    loop {
+        let guard = if force {
+            None
+        } else {
+            page.guard_hit_target().await.ok().flatten()
+        };
+        let outcome = act(at.0, at.1, at.2).await;
+        let hit = match guard {
+            Some(guard) => guard.finish().await,
+            None => HitTarget::Reached,
+        };
+        let HitTarget::Missed(other) = hit else {
+            return outcome.map_err(CodedAppError::from_engine);
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(CodedAppError::simple(
+                ErrorCode::ElementObscured,
+                format!(
+                    "Timeout {timeout}ms exceeded: {other} kept receiving the clicks aimed at {}",
+                    locator.describe()
+                ),
+                false,
+            ));
+        }
+        let ap = page
+            .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        at = action_point(ap, locator)?;
+    }
+}
+
+/// The point to act on, or the error that says why there is none.
+fn action_point(
+    ap: ActionPointResult,
+    locator: &playright_protocol::LocatorChain,
+) -> Result<(f64, f64, Option<i64>), CodedAppError> {
+    match ap {
+        ActionPointResult::Ready {
+            x,
+            y,
+            backend_node_id,
+        } => Ok((x, y, backend_node_id)),
+        ActionPointResult::NotFound => Err(CodedAppError::simple(
+            ErrorCode::ElementNotFound,
+            format!("locator matched 0 elements: {}", locator.describe()),
+            true,
+        )),
+        ActionPointResult::Ambiguous { count } => Err(CodedAppError::simple(
+            ErrorCode::StrictModeViolation,
+            format!("locator matched {count} elements: {}", locator.describe()),
+            false,
+        )),
+        ActionPointResult::NotVisible => Err(CodedAppError::simple(
+            ErrorCode::ElementNotVisible,
+            "locator element is not visible",
+            true,
+        )),
+        ActionPointResult::Disabled => Err(CodedAppError::simple(
+            ErrorCode::ElementDisabled,
+            "locator element is disabled",
+            false,
+        )),
+        ActionPointResult::NotStable => Err(CodedAppError::simple(
+            ErrorCode::ElementNotStable,
+            "locator element is not stable",
+            true,
+        )),
+        ActionPointResult::Obscured { blocker } => Err(CodedAppError::simple(
+            ErrorCode::ElementObscured,
+            format!("locator element obscured by {blocker}"),
+            false,
+        )),
+    }
 }
 
 /// URL of the page after an action. After the smart settle (`settled`), the page's own answer,
@@ -1806,64 +1899,14 @@ async fn dispatch_command(
                     .resolve_strict_locator_for_action(&locator, force, timeout)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let (x, y, bnid) = match ap {
-                    ActionPointResult::Ready {
-                        x,
-                        y,
-                        backend_node_id,
-                    } => (x, y, backend_node_id),
-                    ActionPointResult::NotFound => {
-                        return Err(CodedAppError::simple(
-                            ErrorCode::ElementNotFound,
-                            format!("locator matched 0 elements: {}", locator.describe()),
-                            true,
-                        ));
-                    }
-                    ActionPointResult::Ambiguous { count } => {
-                        return Err(CodedAppError::simple(
-                            ErrorCode::StrictModeViolation,
-                            format!("locator matched {count} elements: {}", locator.describe()),
-                            false,
-                        ));
-                    }
-                    ActionPointResult::NotVisible => {
-                        return Err(CodedAppError::simple(
-                            ErrorCode::ElementNotVisible,
-                            "locator element is not visible",
-                            true,
-                        ));
-                    }
-                    ActionPointResult::Disabled => {
-                        return Err(CodedAppError::simple(
-                            ErrorCode::ElementDisabled,
-                            "locator element is disabled",
-                            false,
-                        ));
-                    }
-                    ActionPointResult::NotStable => {
-                        return Err(CodedAppError::simple(
-                            ErrorCode::ElementNotStable,
-                            "locator element is not stable",
-                            true,
-                        ));
-                    }
-                    ActionPointResult::Obscured { blocker } => {
-                        return Err(CodedAppError::simple(
-                            ErrorCode::ElementObscured,
-                            format!("locator element obscured by {blocker}"),
-                            false,
-                        ));
-                    }
-                };
+                let (x, y, bnid) = action_point(ap, &locator)?;
 
                 let navigation_mode = crate::settle::is_navigation_mode(settle_mode.as_deref());
                 // Playwright waits after a click and a press only (`waitForSignalsCreatedBy`); not
-                // after a dblclick (`click_count: 2`), a tap, a hover or a check.
+                // after a dblclick (the SDK sends it with settle mode `none`), a tap, a hover or a
+                // check.
                 let signals = (navigation_mode
-                    && matches!(
-                        action,
-                        LocatorActionKind::Click { click_count: 1, .. } | LocatorActionKind::Press { .. }
-                    ))
+                    && matches!(action, LocatorActionKind::Click { .. } | LocatorActionKind::Press { .. }))
                 .then(|| live.page.navigation_signals());
                 let mut should_settle = false;
                 match action {
@@ -1873,11 +1916,24 @@ async fn dispatch_command(
                         modifiers,
                         ..
                     } => {
-                        let held = with_modifiers(&live.page, &modifiers, async {
-                            live.page.mouse_click(x, y, button, click_count).await
-                        })
-                        .await;
-                        held.map_err(CodedAppError::from_engine)?;
+                        act_on_hit_target(
+                            live.page.as_ref(),
+                            &locator,
+                            force,
+                            timeout,
+                            action_deadline,
+                            (x, y, bnid),
+                            |x, y, _| {
+                                let (page, modifiers) = (&live.page, &modifiers);
+                                async move {
+                                    with_modifiers(page, modifiers, async {
+                                        page.mouse_click(x, y, button, click_count).await
+                                    })
+                                    .await
+                                }
+                            },
+                        )
+                        .await?;
                         should_settle = true;
                     }
                     LocatorActionKind::Fill { value } => {
@@ -1921,17 +1977,18 @@ async fn dispatch_command(
                             .map_err(CodedAppError::from_engine)?;
                         return Ok(ResponsePayload::QueryResult(serde_json::json!(selected)));
                     }
-                    LocatorActionKind::Check { .. } => {
-                        live.page
-                            .set_checked(x, y, bnid, None, true)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                    }
-                    LocatorActionKind::Uncheck { .. } => {
-                        live.page
-                            .set_checked(x, y, bnid, None, false)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
+                    LocatorActionKind::Check { .. } | LocatorActionKind::Uncheck { .. } => {
+                        let checked = matches!(action, LocatorActionKind::Check { .. });
+                        act_on_hit_target(
+                            live.page.as_ref(),
+                            &locator,
+                            force,
+                            timeout,
+                            action_deadline,
+                            (x, y, bnid),
+                            |x, y, bnid| live.page.set_checked(x, y, bnid, None, checked),
+                        )
+                        .await?;
                     }
                     LocatorActionKind::Hover { modifiers, .. } => {
                         with_modifiers(&live.page, &modifiers, async {

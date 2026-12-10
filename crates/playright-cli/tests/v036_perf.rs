@@ -88,8 +88,27 @@ const EDGES_PAGE: &str = r##"<!doctype html><html><head><title>edges</title></he
 <form action="/very-slow-home" method="get"><input name="q" aria-label="Query"></form>
 <button id="del" onclick="if (confirm('Sure?')) document.getElementById('r').textContent = 'deleted'">Delete</button>
 <div id="r"></div>
+<button id="load" onclick="fetch('/api/data').then((r) => r.json()).then((d) => { document.getElementById('data').textContent = d.v; })">Load data</button>
+<div id="data"></div>
 <h2 id="section">Section</h2>
 </body></html>"##;
+
+/// A spinner hides 50 ms after the script runs and moves the buttons up: a click computed just
+/// before lands beside its button unless it is checked and tried again.
+const SHIFT_PAGE: &str = r#"<!doctype html><html><head><title>shift</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif;">
+  <h1>Plans</h1>
+  <div id="spinner">Loading...</div>
+  <div class="plan-card">Basic <button type="button" class="choose">Choose</button></div>
+  <div class="plan-card">Enterprise <button type="button" class="choose">Choose</button></div>
+  <div id="chosen"></div>
+  <script>
+    setTimeout(() => { document.getElementById('spinner').style.display = 'none'; }, 50);
+    document.querySelectorAll('.choose').forEach((b, i) => {
+      b.addEventListener('click', () => { document.getElementById('chosen').innerText = 'plan-' + i; });
+    });
+  </script>
+</body></html>"#;
 
 /// Answers 2.2 s late, past the 2 s Chromium's history waits used to give a new document.
 const SLOW_RELOAD_PAGE: &str = r#"<!doctype html><html><head><title>slow reload</title></head><body><h1>Slow</h1></body></html>"#;
@@ -133,6 +152,7 @@ fn start_server() -> String {
                         respond(&mut socket, "200 OK", html, HOME_PAGE)
                     }
                     "/edges" => respond(&mut socket, "200 OK", html, EDGES_PAGE),
+                    "/shift" => respond(&mut socket, "200 OK", html, SHIFT_PAGE),
                     "/no-content" => {
                         let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                     }
@@ -160,6 +180,7 @@ fn start_server() -> String {
                         std::thread::sleep(std::time::Duration::from_millis(1500));
                         respond(&mut socket, "200 OK", "application/json", r#"{"ok":true}"#)
                     }
+                    "/api/data" => respond(&mut socket, "200 OK", "application/json", r#"{"v":"server"}"#),
                     "/api/login" => respond(&mut socket, "200 OK", "application/json", r#"{"ok":true}"#),
                     "/api/refused" => respond(&mut socket, "400 Bad Request", "application/json", r#"{"error":"no"}"#),
                     _ => respond(&mut socket, "404 Not Found", "text/plain", "not found"),
@@ -570,6 +591,32 @@ test('a click that opens a confirm dialog returns, and the dialog is answered', 
   await expect(page.locator('#r')).toHaveText('deleted');
 });
 
+test('a click right after goto lands on its element while the page moves it', async ({ page }) => {
+  for (let i = 0; i < 5; i++) {
+    await page.goto(B + '/shift');
+    await page.locator('.plan-card').filter({ hasText: 'Enterprise' }).locator('button').click();
+    await expect(page.locator('#chosen')).toHaveText('plan-1', { timeout: 1000 });
+  }
+});
+
+// The smart settle holds the click until the fetch ends, and the fetch waits for its route
+// handler, which changes the routes: those must not queue behind the click.
+test.describe('with settleMode smart', () => {
+  test.use({ settleMode: 'smart' });
+
+  test('a route handler can change routes while the click waits for its request', async ({ page }) => {
+    await page.goto(B + '/edges');
+    await page.route('**/api/data', async (route) => {
+      await page.route('**/api/other', (r) => r.abort());
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"v":"routed"}' });
+    });
+    const t0 = Date.now();
+    await page.getByRole('button', { name: 'Load data' }).click({ timeout: 5000 });
+    expect(Date.now() - t0).toBeLessThan(3000);
+    await expect(page.locator('#data')).toHaveText('routed');
+  });
+});
+
 test('reload against a slow server returns on the new document', async ({ page }) => {
   await page.goto(B + '/slow-reload', { timeout: 15000 });
   await page.evaluate(() => { (window as any).__old = true; });
@@ -596,6 +643,8 @@ fn test_v036_navigation_wait_edges() {
             "noWaitAfter returns right after the click",
             "a click that opens a confirm dialog returns, and the dialog is answered",
             "reload against a slow server returns on the new document",
+            "a click right after goto lands on its element while the page moves it",
+            "a route handler can change routes while the click waits for its request",
         ],
     );
 }

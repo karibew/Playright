@@ -248,6 +248,85 @@ pub trait NavigationSignals: Send {
     async fn wait(self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError>;
 }
 
+/// Arms Playwright's hit target check (`setupHitTargetInterceptor`) on the element the last
+/// `resolve_strict_locator_for_action` found (`window.__pr_loc_target`, in the world of
+/// `eval_internal_json`): the first event of the coming click must land on that element (or
+/// in it). Otherwise the page moved something under the point between the check and the click,
+/// and every event of the click is blocked, so that it can be retried. Answers `installed`, or
+/// `notconnected` when the element is gone.
+pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
+  const previous = window.__pr_hit_guard;
+  if (previous) previous.stop();
+  let el = window.__pr_loc_target;
+  if (!el || !el.isConnected) return 'notconnected';
+  if (!el.matches('input, textarea, select') && !el.isContentEditable) {
+    el = el.closest('button, [role=button], a, [role=link]') || el;
+  }
+  const win = el.ownerDocument.defaultView || window;
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
+  const describe = (n) => {
+    if (!n || n.nodeType !== 1) return 'another element';
+    let s = '<' + n.localName;
+    if (n.id) s += ' id="' + n.id + '"';
+    const cls = typeof n.className === 'string' ? n.className.trim() : '';
+    if (cls) s += ' class="' + cls.slice(0, 60) + '"';
+    return s + '>';
+  };
+  let result;
+  const onEvent = (e) => {
+    if (!e.isTrusted) return;
+    if (result === undefined) {
+      const path = e.composedPath();
+      result = path.includes(el) ? 'done' : describe(path[0]);
+    }
+    if (result !== 'done') {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    }
+  };
+  for (const t of types) win.addEventListener(t, onEvent, { capture: true, passive: false });
+  const guard = {
+    stop() {
+      for (const t of types) win.removeEventListener(t, onEvent, { capture: true });
+      if (window.__pr_hit_guard === guard) window.__pr_hit_guard = null;
+      return result === undefined ? 'done' : result;
+    },
+  };
+  window.__pr_hit_guard = guard;
+  return 'installed';
+})()"#;
+
+/// Removes the hit target guard: `done`, or a description of the element the click landed on.
+pub const HIT_GUARD_STOP_JS: &str =
+    "(() => { const g = window.__pr_hit_guard; return g ? g.stop() : 'done'; })()";
+
+/// Whether a click's events reached the element it was aimed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitTarget {
+    Reached,
+    /// They landed on this other element, and were blocked.
+    Missed(String),
+}
+
+impl HitTarget {
+    /// From the answer of [`HIT_GUARD_STOP_JS`]. A failed evaluation means the click did something
+    /// (a navigation replaced the document, a dialog holds the page): reached.
+    pub fn from_stop(answer: Result<serde_json::Value, EngineError>) -> Self {
+        match answer {
+            Ok(serde_json::Value::String(s)) if s != "done" => HitTarget::Missed(s),
+            _ => HitTarget::Reached,
+        }
+    }
+}
+
+/// An armed hit target guard (see [`EnginePage::guard_hit_target`]).
+#[async_trait]
+pub trait HitGuard: Send {
+    /// Removes the guard once the click was sent, and tells whether it reached its element.
+    async fn finish(self: Box<Self>) -> HitTarget;
+}
+
 /// What one engine event means for the main-frame navigation an input action requested.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigationSignal {
@@ -512,6 +591,8 @@ pub trait EnginePage: Send + Sync {
     }
     /// Start watching for main-frame navigations requested by the input action about to run.
     fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_>;
+    /// Arms [`HIT_GUARD_INSTALL_JS`] before a click; `None` when the element is gone.
+    async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError>;
 
     /// HTTP status of the current main document; `None` for non-HTTP documents or when the
     /// engine cannot tell.

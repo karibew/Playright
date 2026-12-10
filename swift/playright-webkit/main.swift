@@ -3413,11 +3413,11 @@ final class WebKitServer {
             // An input action's barrier (see `NavigationSignals`): every event delivered, then a
             // zero-delay timer of the page's own, armed after the one WebKit uses to start the
             // navigation of a form submission or `location.assign()`. Navigation signals the
-            // action caused are written before this reply. A page blocked by a dialog never
-            // answers: the 250 ms bound matches the daemon's, which stops waiting then.
+            // action caused are written before this reply. A page blocked by a dialog does not
+            // answer: the daemon stops waiting when the dialog is reported.
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             page.afterPendingInputEvents {
-                page.evalScript("new Promise((r) => setTimeout(r, 0))", awaitPromise: true, worldName: "playright", timeoutMs: 250) { _ in
+                page.evalScript("new Promise((r) => setTimeout(r, 0))", awaitPromise: true, worldName: "playright", timeoutMs: 30000) { _ in
                     // A navigation committing meanwhile fails the evaluation: that is an answer too.
                     self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
                 }

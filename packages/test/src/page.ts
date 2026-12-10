@@ -376,6 +376,12 @@ export class PageImpl implements Page {
   private browserContext!: BrowserContextImpl;
   private routes: RouteEntry[] = [];
   private routeClient: DaemonSocketClient | null = null;
+  /**
+   * Sends route patterns only. The daemon answers one request at a time per connection: the
+   * route loop's connection is held by a poll, and the page's by an action or a navigation that
+   * may be waiting for the very request a route handler is handling (and changing routes).
+   */
+  private routeControlClient: DaemonSocketClient | null = null;
   private routeLoopActive = false;
   private dialogPollClient: DaemonSocketClient | null = null;
   private dialogControlClient: DaemonSocketClient | null = null;
@@ -1361,9 +1367,8 @@ export class PageImpl implements Page {
       this.routeClient = new DaemonSocketClient(this.socketPath);
     }
     const patterns = Array.from(new Set(all.map((r) => r.cdpPattern)));
-    // On the page's own connection: the daemon answers one request at a time per connection,
-    // and the route loop's connection is held by a poll for up to its 200 ms.
-    await this.client.send(this.sessionId, 'set_network_routes', { patterns });
+    this.routeControlClient ??= new DaemonSocketClient(this.socketPath);
+    await this.routeControlClient.send(this.sessionId, 'set_network_routes', { patterns });
 
     if (patterns.length > 0 && !this.routeLoopActive) {
       this.routeLoopActive = true;
@@ -1562,19 +1567,21 @@ export class PageImpl implements Page {
     this.popupWaiters = [];
     const rc = this.routeClient;
     this.routeClient = null;
-    if (rc) {
-      // The route loop's connection may be held by a poll: stop it now, clear the patterns on
-      // the page's own connection.
-      rc.close();
+    const rcc = this.routeControlClient;
+    this.routeControlClient = null;
+    if (rcc) {
       try {
         await Promise.race([
-          this.client.send(this.sessionId, 'set_network_routes', { patterns: [] }, { privileged: true }),
+          rcc.send(this.sessionId, 'set_network_routes', { patterns: [] }, { privileged: true }),
           new Promise<void>((resolve) => setTimeout(resolve, 500)),
         ]);
       } catch {
         // Ignore cleanup failure when session is ending
+      } finally {
+        rcc.close();
       }
     }
+    rc?.close();
     const dc = this.dialogControlClient;
     this.dialogControlClient = null;
     if (dc) {
