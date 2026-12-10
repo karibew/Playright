@@ -11,7 +11,8 @@
 //! 4. `page.clock` (Playwright's injected fake timers), with actions still working while the
 //!    clock is paused;
 //! 5. routing: `route.fetch()` + `fulfill({ response, json })`, `route.fallback()`,
-//!    `unroute(url, handler)`, `context.route()` on pages opened later, abort codes;
+//!    `unroute(url, handler)`, `context.route()` on pages opened later, abort codes, URL
+//!    predicates (`(url: URL) => boolean`) in `route` / `unroute`;
 //! 6. the frame tree: `page.frames()`, `frame()`, `mainFrame()`, `parentFrame()`, `title()`.
 //!
 //! Expected values follow Playwright 1.65.2 semantics (fixtures in its `index.ts`, clock in
@@ -604,6 +605,29 @@ test('context.route covers pages opened later; abort codes', async ({ context, p
   await page.evaluate(() => fetch('/api/other').catch(() => {}));
   await expect.poll(() => error).toContain('Invalid error code');
 });
+
+test('route and unroute accept a URL predicate', async ({ context, page }) => {
+  const seen: string[] = [];
+  const isItems = (url: URL) => { seen.push(url.pathname); return url.pathname === '/api/items'; };
+  await page.route(isItems, (route) => route.fulfill({ json: [4] }));
+  await page.goto('/items-page');
+  await expect(page.locator('#items')).toHaveText('4');
+  expect(seen).toContain('/api/items');
+  // Same predicate source, other closure: unroute matches functions by identity.
+  await page.unroute((url: URL) => { seen.push(url.pathname); return url.pathname === '/api/items'; });
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('4');
+  await page.unroute(isItems);
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('1,2');
+  const endsWithItems = (url: URL) => url.pathname.endsWith('/items');
+  await context.route(endsWithItems, (route) => route.fulfill({ json: [6] }));
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('6');
+  await context.unroute(endsWithItems);
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('1,2');
+});
 "#;
 
 const FRAMES_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
@@ -772,6 +796,7 @@ fn test_v035_routes() {
             "a handler may fulfill after it returns",
             "route.fallback and unroute by handler",
             "context.route covers pages opened later; abort codes",
+            "route and unroute accept a URL predicate",
         ]),
     );
 }

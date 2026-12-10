@@ -47,7 +47,8 @@ const FRAME_TREE_JS = `(() => {
 
 const FRAME_OWNERS = 'iframe, frame';
 
-type UrlMatcher = string | RegExp | ((url: URL) => boolean);
+/** What `route`, `unroute` and `frame({ url })` match a URL against, as in Playwright. */
+export type UrlMatcher = string | RegExp | ((url: URL) => boolean);
 
 export class FrameImpl implements Frame {
   private snapshot: { url: string; name: string; title: string };
