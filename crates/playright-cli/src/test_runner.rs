@@ -936,25 +936,71 @@ fn build_node_path_env(node_modules_root: &Path) -> std::ffi::OsString {
     std::env::join_paths(entries).unwrap_or_else(|_| node_modules_root.as_os_str().to_os_string())
 }
 
-fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
-    let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "\"\"".to_string());
-    let hook_code = format!(
-        r#"import {{ registerHooks }} from 'node:module';
+/// Node module hooks for every JS process the runner starts (workers, global hooks, config
+/// loading). `__PR_INDEX_JSON__` is replaced with the SDK entry point as a JSON string.
+///
+/// Specs load as native ESM with type stripping, not through a transpiler as under
+/// `@playwright/test`, so besides mapping the SDK's import names and resolving extensionless
+/// TypeScript imports, this gives user modules what that transpiled CommonJS had:
+/// `__dirname` / `__filename` (global getters answering for the calling module) and JSON
+/// imports without `with { type: 'json' }`.
+const NODE_REGISTER_HOOKS: &str = r#"import { registerHooks } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import {{ fileURLToPath, pathToFileURL }} from 'node:url';
-const TARGET_URL = pathToFileURL({index_json}).href;
+import { fileURLToPath, pathToFileURL } from 'node:url';
+const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
-registerHooks({{
-  resolve(specifier, ctx, next) {{
-    if (PR_SPECS.has(specifier)) {{
-      return {{ url: TARGET_URL, shortCircuit: true }};
-    }}
-    try {{
-      return next(specifier, ctx);
-    }} catch (err) {{
-      if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {{
+const isUserFile = (url) => url.startsWith('file:') && !url.includes('/node_modules/');
+// The file of whoever is reading the global (`getter`'s caller) when it is the user's own
+// ES module; `undefined` for packages, so `typeof __dirname` stays as Node defines it there.
+const callerFile = (getter) => {
+  const savedPrepare = Error.prepareStackTrace;
+  const savedLimit = Error.stackTraceLimit;
+  try {
+    Error.prepareStackTrace = (_, callSites) => callSites;
+    Error.stackTraceLimit = 1;
+    const holder = {};
+    Error.captureStackTrace(holder, getter);
+    const url = holder.stack?.[0]?.getFileName();
+    return url && isUserFile(url) ? fileURLToPath(url) : undefined;
+  } finally {
+    Error.prepareStackTrace = savedPrepare;
+    Error.stackTraceLimit = savedLimit;
+  }
+};
+function filenameGetter() {
+  return callerFile(filenameGetter);
+}
+function dirnameGetter() {
+  const file = callerFile(dirnameGetter);
+  return file === undefined ? undefined : path.dirname(file);
+}
+// Globals rather than declarations injected into each module: a module's own
+// `const __dirname = …` (or any inner-scope one) simply shadows them.
+for (const [name, get] of [['__filename', filenameGetter], ['__dirname', dirnameGetter]]) {
+  if (!(name in globalThis)) {
+    Object.defineProperty(globalThis, name, { get, configurable: true, enumerable: false });
+  }
+}
+registerHooks({
+  resolve(specifier, ctx, next) {
+    if (PR_SPECS.has(specifier)) {
+      return { url: TARGET_URL, shortCircuit: true };
+    }
+    try {
+      const result = next(specifier, ctx);
+      // `import data from './data.json'` with no `with { type: 'json' }`, as transpiled
+      // Playwright specs allow.
+      if (
+        ctx.importAttributes?.type === undefined &&
+        result.url.startsWith('file:') &&
+        new URL(result.url).pathname.endsWith('.json')
+      ) {
+        return { ...result, importAttributes: { ...ctx.importAttributes, type: 'json' } };
+      }
+      return result;
+    } catch (err) {
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {
         const parentDir = path.dirname(fileURLToPath(ctx.parentURL));
         const raw = path.resolve(parentDir, specifier);
         const candidates = [
@@ -969,17 +1015,21 @@ registerHooks({{
         if (raw.endsWith('.js')) candidates.push(raw.slice(0, -3) + '.ts');
         if (raw.endsWith('.mjs')) candidates.push(raw.slice(0, -4) + '.mts');
         if (raw.endsWith('.jsx')) candidates.push(raw.slice(0, -4) + '.tsx');
-        for (const c of candidates) {{
-          if (fs.existsSync(c)) {{
-            return {{ url: pathToFileURL(c).href, shortCircuit: true }};
-          }}
-        }}
-      }}
+        for (const c of candidates) {
+          if (fs.existsSync(c)) {
+            return { url: pathToFileURL(c).href, shortCircuit: true };
+          }
+        }
+      }
       throw err;
-    }}
-  }}
-}});"#
-    );
+    }
+  }
+});"#;
+
+fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
+    let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let hook_code = NODE_REGISTER_HOOKS.replace("__PR_INDEX_JSON__", &index_json);
     format!(
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
