@@ -509,7 +509,17 @@ export interface Mouse {
   /** Press at the pointer's last position and keep the button held until `up()`. */
   down(options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
   up(options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  /**
+   * A wheel event at the pointer's last position, deltas in CSS pixels. It scrolls what is under
+   * the pointer unless the page cancels it; the scroll may land after this resolves, so poll for it.
+   */
+  wheel(deltaX: number, deltaY: number): Promise<void>;
   click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+}
+
+export interface ViewportSize {
+  width: number;
+  height: number;
 }
 
 export interface Page {
@@ -537,6 +547,8 @@ export interface Page {
   title(): Promise<string>;
   content(): Promise<string>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
+  /** The page's viewport size, or `null` when it has none. */
+  viewportSize(): ViewportSize | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
@@ -558,10 +570,10 @@ export interface Page {
     options?: TimeoutOption
   ): Promise<Request>;
   route(
-    url: string | RegExp,
+    url: string | RegExp | ((url: URL) => boolean),
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
-  unroute(url: string | RegExp, handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
@@ -629,8 +641,8 @@ export interface BrowserContext {
   /** Fake time for this context's pages. */
   readonly clock: Clock;
   /** Routes the requests of every page of the context, pages opened later included. */
-  route(url: string | RegExp, handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
-  unroute(url: string | RegExp, handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
   pages(): Page[];
@@ -649,7 +661,35 @@ export interface BrowserContext {
     arg?: Arg
   ): Promise<void>;
   storageState(options?: { path?: string }): Promise<StorageState>;
+  /**
+   * A raw Chrome DevTools Protocol session attached to `page`'s target. Chromium only: on WebKit
+   * this rejects with `UnsupportedByEngine`.
+   */
+  newCDPSession(page: Page): Promise<CDPSession>;
   close(): Promise<void>;
+}
+
+/**
+ * A raw Chrome DevTools Protocol session (`browserContext.newCDPSession(page)`). Events are the
+ * protocol's (`'Network.requestWillBeSent'`, …); a listener receives the event's params. Events a
+ * command produces reach the listeners before that command resolves.
+ */
+export interface CDPSession {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  send(method: string, params?: Record<string, unknown>): Promise<any>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  on(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  once(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  off(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  addListener(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  removeListener(event: string, listener: (params: any) => void): this;
+  removeAllListeners(event?: string): this;
+  /** Detaches the session; later `send` calls reject. */
+  detach(): Promise<void>;
 }
 
 export interface APIResponse {
@@ -919,6 +959,11 @@ export interface ValueAssertions {
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
+  /**
+   * Compares floats: passes when `|expected - received| < 10^-numDigits / 2`. `numDigits`
+   * defaults to 2. `Infinity` is close to `Infinity`, `-Infinity` to `-Infinity`.
+   */
+  toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
@@ -954,6 +999,7 @@ export interface PollValueAssertions {
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
+  toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;

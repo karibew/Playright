@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use playright_daemon::config::RuntimePaths;
@@ -19,6 +21,8 @@ pub struct TestCmdOpts {
     pub grep: Option<String>,
     pub project: Option<String>,
     pub reporter: Option<String>,
+    /// `--json`: the JSON report goes to stdout, replacing every other reporter.
+    pub json: bool,
     pub update_snapshots: bool,
     pub retries: Option<usize>,
     pub forbid_only: bool,
@@ -152,6 +156,24 @@ struct WorkerJobPayload {
     /// Playwright's `workerInfo.parallelIndex`: the worker's slot, `0..workers`.
     #[serde(default)]
     parallel_index: usize,
+    /// Tests a crashed worker already reported: its replacement does not run them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_tests: Vec<TestKey>,
+}
+
+/// Identifies a test of a spec file across worker processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestKey {
+    file: String,
+    line: u32,
+    title_path: Vec<String>,
+}
+
+impl TestKey {
+    fn of(r: &TestResultEvent) -> Self {
+        Self { file: r.file.clone(), line: r.line, title_path: r.title_path.clone() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +449,74 @@ struct TestResultEvent {
     telemetry_events: Vec<serde_json::Value>,
 }
 
+impl TestResultEvent {
+    /// A result for a whole spec file that did not run its tests: titled `<file>: <what>`.
+    fn file_entry(cwd: &Path, file: &str, what: &str, project_name: String, status: &str, message: String) -> Self {
+        let rel = Path::new(file)
+            .strip_prefix(cwd)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| file.to_string());
+        Self {
+            event_type: "test_result".to_string(),
+            file: file.to_string(),
+            line: 0,
+            title: format!("{rel}: {what}"),
+            title_path: Vec::new(),
+            project_name,
+            engine: String::new(),
+            status: status.to_string(),
+            duration_ms: 0,
+            error_message: Some(message),
+            error_location: None,
+            locator: None,
+            expected: None,
+            actual: None,
+            near_matches: None,
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+        }
+    }
+}
+
+/// A worker's `test_begin` event: the test it is running.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestBegin {
+    file: String,
+    line: u32,
+    title: String,
+    title_path: Vec<String>,
+    project_name: String,
+    engine: String,
+}
+
+impl TestBegin {
+    /// The result of a test whose worker died while running it.
+    fn crashed(self, crash: &str) -> TestResultEvent {
+        TestResultEvent {
+            event_type: "test_result".to_string(),
+            file: self.file,
+            line: self.line,
+            title: self.title,
+            title_path: self.title_path,
+            project_name: self.project_name,
+            engine: self.engine,
+            status: "failed".to_string(),
+            duration_ms: 0,
+            error_message: Some(crash.to_string()),
+            error_location: None,
+            locator: None,
+            expected: None,
+            actual: None,
+            near_matches: None,
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NearMatchMeta {
     ref_id: u32,
@@ -509,8 +599,18 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         cfg_meta.has_matchers,
     )?;
 
-    let reporters = choose_reporters(opts.reporter.as_deref(), cfg_meta.reporter.as_ref());
-    let machine_stdout = reporters.iter().any(|r| r == "json" || r == "junit");
+    let reporters = if opts.json {
+        vec![Reporter { name: "json".to_string(), output_file: None }]
+    } else {
+        choose_reporters(
+            opts.reporter.as_deref(),
+            cfg_meta.reporter.as_ref(),
+            &config_dir,
+            &cwd,
+            |var| std::env::var(var).ok(),
+        )
+    };
+    let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
     let results_dir = match cfg_meta.output_dir.as_deref() {
         Some(dir) => config_dir.join(dir),
@@ -671,8 +771,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         global_hooks: None,
         worker_index: 0,
         parallel_index: 0,
+        exclude_tests: Vec::new(),
     };
-    let mut next_worker_index = 0usize;
+    // Shared with the worker slots: a crashed worker's replacement takes the next index.
+    let next_worker_index = Arc::new(AtomicUsize::new(0));
 
     // globalSetup runs once, after the web servers are up and before any worker starts.
     let resolve_hook = |raw: &Option<String>| {
@@ -716,34 +818,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             eprintln!("Project '{name}' skipped: its dependency '{dep}' failed.");
             // Reports must show that these files did not run: one skipped entry per file.
             for file in &run.files {
-                all_results.push(TestResultEvent {
-                    event_type: "test_result".to_string(),
-                    file: file.clone(),
-                    line: 0,
-                    title: format!(
-                        "{}: project skipped: dependency '{dep}' failed",
-                        Path::new(file)
-                            .strip_prefix(&cwd)
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|_| file.clone())
-                    ),
-                    title_path: Vec::new(),
-                    project_name: name.clone(),
-                    engine: String::new(),
-                    status: "skipped".to_string(),
-                    duration_ms: 0,
-                    error_message: Some(format!(
-                        "Project '{name}' did not run because its dependency '{dep}' failed."
-                    )),
-                    error_location: None,
-                    locator: None,
-                    expected: None,
-                    actual: None,
-                    near_matches: None,
-                    failure_som_path: None,
-                    diff_paths: None,
-                    telemetry_events: Vec::new(),
-                });
+                all_results.push(TestResultEvent::file_entry(
+                    &cwd,
+                    file,
+                    &format!("project skipped: dependency '{dep}' failed"),
+                    name.clone(),
+                    "skipped",
+                    format!("Project '{name}' did not run because its dependency '{dep}' failed."),
+                ));
             }
             failed_projects.insert(name);
             continue;
@@ -759,8 +841,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if chunk.is_empty() {
                 continue;
             }
-            let worker_index = next_worker_index;
-            next_worker_index += 1;
+            let worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
             let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
                 line_filters.get(&chunk[0]).copied()
             } else {
@@ -782,23 +863,24 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             }
             let launcher = launcher.clone();
             let ws_path = worker_script.clone();
+            let next_worker_index = next_worker_index.clone();
+            let cwd = cwd.clone();
 
             join_handles.push(tokio::spawn(async move {
-                run_single_worker(&launcher, &ws_path, &job, machine_stdout).await
+                run_worker_slot(&launcher, &ws_path, &cwd, job, machine_stdout, &next_worker_index).await
             }));
         }
 
         let mut project_failed = false;
         for h in join_handles {
             // Never bail out here: globalTeardown still has to run.
-            let (chunk_res, crashed_msg) = match h.await {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => (Vec::new(), Some(format!("worker failed: {err}"))),
-                Err(err) => (Vec::new(), Some(format!("worker task failed: {err}"))),
+            let (chunk_res, crash_msgs) = match h.await {
+                Ok(v) => v,
+                Err(err) => (Vec::new(), vec![format!("worker task failed: {err}")]),
             };
             project_failed |= chunk_res.iter().any(|r| r.status == "failed");
             all_results.extend(chunk_res);
-            if let Some(msg) = crashed_msg {
+            for msg in crash_msgs {
                 worker_crashed = true;
                 project_failed = true;
                 eprintln!("{msg}");
@@ -829,7 +911,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
 
     for reporter_kind in &reporters {
-        render_report(reporter_kind, &all_results, elapsed_ms, total_rss_mb, &results_dir)?;
+        render_report(
+            reporter_kind,
+            &all_results,
+            elapsed_ms,
+            total_rss_mb,
+            &results_dir,
+            machine_stdout,
+        )?;
     }
 
     let any_failed = worker_crashed
@@ -847,25 +936,75 @@ fn build_node_path_env(node_modules_root: &Path) -> std::ffi::OsString {
     std::env::join_paths(entries).unwrap_or_else(|_| node_modules_root.as_os_str().to_os_string())
 }
 
-fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
-    let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "\"\"".to_string());
-    let hook_code = format!(
-        r#"import {{ registerHooks }} from 'node:module';
+/// Node module hooks for every JS process the runner starts (workers, global hooks, config
+/// loading). `__PR_INDEX_JSON__` is replaced with the SDK entry point as a JSON string.
+///
+/// Specs load as native ESM with type stripping, not through a transpiler as under
+/// `@playwright/test`, so besides mapping the SDK's import names and resolving extensionless
+/// TypeScript imports, this gives user modules what that transpiled CommonJS had:
+/// `__dirname` / `__filename` (global getters answering for the calling module) and JSON
+/// imports without `with { type: 'json' }`.
+const NODE_REGISTER_HOOKS: &str = r#"import { registerHooks } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import {{ fileURLToPath, pathToFileURL }} from 'node:url';
-const TARGET_URL = pathToFileURL({index_json}).href;
+import { fileURLToPath, pathToFileURL } from 'node:url';
+const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
-registerHooks({{
-  resolve(specifier, ctx, next) {{
-    if (PR_SPECS.has(specifier)) {{
-      return {{ url: TARGET_URL, shortCircuit: true }};
-    }}
-    try {{
-      return next(specifier, ctx);
-    }} catch (err) {{
-      if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {{
+const isUserFile = (url) => url.startsWith('file:') && !url.includes('/node_modules/');
+// The file of whoever is reading the global (`getter`'s caller) when it is the user's own
+// ES module; `undefined` for packages, so `typeof __dirname` stays as Node defines it there.
+const callerFile = (getter) => {
+  const savedPrepare = Error.prepareStackTrace;
+  const savedLimit = Error.stackTraceLimit;
+  try {
+    Error.prepareStackTrace = (_, callSites) => callSites;
+    Error.stackTraceLimit = 1;
+    const holder = {};
+    Error.captureStackTrace(holder, getter);
+    const url = holder.stack?.[0]?.getFileName();
+    return url && isUserFile(url) ? fileURLToPath(url) : undefined;
+  } finally {
+    Error.prepareStackTrace = savedPrepare;
+    Error.stackTraceLimit = savedLimit;
+  }
+};
+function filenameGetter() {
+  return callerFile(filenameGetter);
+}
+function dirnameGetter() {
+  const file = callerFile(dirnameGetter);
+  return file === undefined ? undefined : path.dirname(file);
+}
+// Globals rather than declarations injected into each module: a module's own
+// `const __dirname = …` (or any inner-scope one) simply shadows them.
+for (const [name, get] of [['__filename', filenameGetter], ['__dirname', dirnameGetter]]) {
+  if (!(name in globalThis)) {
+    // Assigning it (a suite's own shim for this) replaces the getter with that value.
+    const set = (value) => {
+      Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: true });
+    };
+    Object.defineProperty(globalThis, name, { get, set, configurable: true, enumerable: false });
+  }
+}
+registerHooks({
+  resolve(specifier, ctx, next) {
+    if (PR_SPECS.has(specifier)) {
+      return { url: TARGET_URL, shortCircuit: true };
+    }
+    try {
+      const result = next(specifier, ctx);
+      // `import data from './data.json'` with no `with { type: 'json' }`, as transpiled
+      // Playwright specs allow.
+      if (
+        ctx.importAttributes?.type === undefined &&
+        result.url.startsWith('file:') &&
+        new URL(result.url).pathname.endsWith('.json')
+      ) {
+        return { ...result, importAttributes: { ...ctx.importAttributes, type: 'json' } };
+      }
+      return result;
+    } catch (err) {
+      if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {
         const parentDir = path.dirname(fileURLToPath(ctx.parentURL));
         const raw = path.resolve(parentDir, specifier);
         const candidates = [
@@ -880,21 +1019,92 @@ registerHooks({{
         if (raw.endsWith('.js')) candidates.push(raw.slice(0, -3) + '.ts');
         if (raw.endsWith('.mjs')) candidates.push(raw.slice(0, -4) + '.mts');
         if (raw.endsWith('.jsx')) candidates.push(raw.slice(0, -4) + '.tsx');
-        for (const c of candidates) {{
-          if (fs.existsSync(c)) {{
-            return {{ url: pathToFileURL(c).href, shortCircuit: true }};
-          }}
-        }}
-      }}
+        for (const c of candidates) {
+          if (fs.existsSync(c)) {
+            return { url: pathToFileURL(c).href, shortCircuit: true };
+          }
+        }
+      }
       throw err;
-    }}
-  }}
-}});"#
-    );
+    }
+  }
+});"#;
+
+fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
+    let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let hook_code = NODE_REGISTER_HOOKS.replace("__PR_INDEX_JSON__", &index_json);
     format!(
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
     )
+}
+
+/// Runs one worker slot's files. When the worker dies, the test it was running fails with the
+/// worker's error and the files it had not finished go to a new worker, as in Playwright. A
+/// worker that dies before its first test is blamed on the first file it had not loaded: that
+/// file is reported as not run (it would kill the next worker too) and the others go on.
+/// Returns every result and the message of each crash.
+async fn run_worker_slot(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    cwd: &Path,
+    mut job: WorkerJobPayload,
+    machine_stdout: bool,
+    next_worker_index: &AtomicUsize,
+) -> (Vec<TestResultEvent>, Vec<String>) {
+    let mut results: Vec<TestResultEvent> = Vec::new();
+    let mut crash_msgs: Vec<String> = Vec::new();
+    loop {
+        let run = match run_single_worker(launcher, worker_script, &job, machine_stdout).await {
+            Ok(run) => run,
+            Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
+        };
+        let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
+        job.exclude_tests.extend(run.results.iter().map(TestKey::of));
+        results.extend(run.results);
+        let Some(crash) = run.crash else { break };
+        if let Some(begun) = run.in_flight {
+            let crashed = begun.crashed(&crash);
+            job.exclude_tests.push(TestKey::of(&crashed));
+            results.push(crashed);
+        }
+        job.spec_files.retain(|f| !run.done_files.contains(f));
+        if !made_progress {
+            let culprit = job.spec_files.iter().position(|f| !run.loaded_files.contains(f)).unwrap_or(0);
+            if culprit < job.spec_files.len() {
+                let file = job.spec_files.remove(culprit);
+                results.push(TestResultEvent::file_entry(
+                    cwd,
+                    &file,
+                    "not run: the test worker exited",
+                    job.project_name.clone().unwrap_or_default(),
+                    "failed",
+                    crash.clone(),
+                ));
+            }
+        }
+        crash_msgs.push(crash);
+        if job.spec_files.is_empty() {
+            break;
+        }
+        job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+    }
+    (results, crash_msgs)
+}
+
+/// What one worker process reported before it exited.
+#[derive(Default)]
+struct WorkerRun {
+    results: Vec<TestResultEvent>,
+    /// The test that had begun and not finished.
+    in_flight: Option<TestBegin>,
+    /// Spec files (as given in the job) the worker had imported.
+    loaded_files: Vec<String>,
+    /// Spec files (as given in the job) the worker finished.
+    done_files: Vec<String>,
+    /// Why the worker exited abnormally.
+    crash: Option<String>,
 }
 
 async fn run_single_worker(
@@ -902,7 +1112,7 @@ async fn run_single_worker(
     worker_script: &Path,
     job: &WorkerJobPayload,
     machine_stdout: bool,
-) -> anyhow::Result<(Vec<TestResultEvent>, Option<String>)> {
+) -> anyhow::Result<WorkerRun> {
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
     cmd.arg(worker_script);
@@ -922,15 +1132,32 @@ async fn run_single_worker(
         buf
     });
 
-    let mut events = Vec::new();
+    let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
-            if let Ok(ev) = serde_json::from_str::<TestResultEvent>(json_str) {
-                events.push(ev);
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
+            match value["type"].as_str() {
+                Some("test_begin") => run.in_flight = serde_json::from_value::<TestBegin>(value).ok(),
+                Some("file_loaded") => {
+                    if let Some(file) = value["file"].as_str() {
+                        run.loaded_files.push(file.to_string());
+                    }
+                }
+                Some("file_done") => {
+                    if let Some(file) = value["file"].as_str() {
+                        run.done_files.push(file.to_string());
+                    }
+                }
+                _ => {
+                    if let Ok(ev) = serde_json::from_value::<TestResultEvent>(value) {
+                        run.in_flight = None;
+                        run.results.push(ev);
+                    }
+                }
             }
         } else {
             forward_line(machine_stdout, &line);
@@ -940,14 +1167,13 @@ async fn run_single_worker(
     let status = child.wait().await?;
     let err_out = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        let crash_msg = if err_out.trim().is_empty() {
+        run.crash = Some(if err_out.trim().is_empty() {
             format!("test worker exited abnormally ({status})")
         } else {
             format!("test worker failed ({status}):\n{err_out}")
-        };
-        return Ok((events, Some(crash_msg)));
+        });
     }
-    Ok((events, None))
+    Ok(run)
 }
 
 fn is_inside_node_modules(pkg_dir: &Path) -> bool {
@@ -1564,7 +1790,7 @@ fn is_spec_file(name: &str) -> bool {
 fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         // Playwright reporters without an equivalent here fall back to the terminal reporter.
-        "html" | "list" | "line" | "dot" | "github" => "terminal".to_string(),
+        "html" | "list" | "line" | "dot" => "terminal".to_string(),
         "blob" => {
             eprintln!("Warning: the 'blob' reporter is not supported; using the terminal reporter (no blob report is written).");
             "terminal".to_string()
@@ -1573,52 +1799,213 @@ fn normalize_reporter_name(raw: &str) -> String {
     }
 }
 
-fn choose_reporters(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) -> Vec<String> {
-    if let Some(r) = cli_arg {
-        return vec![normalize_reporter_name(r)];
-    }
-    if let Some(v) = cfg_val {
-        if let Some(s) = v.as_str() {
-            return vec![normalize_reporter_name(s)];
+/// A reporter to run once the suite ends.
+#[derive(Debug, Clone, PartialEq)]
+struct Reporter {
+    name: String,
+    /// Where a machine report (`json`, `junit`) is written; `None` prints it to stdout.
+    output_file: Option<PathBuf>,
+}
+
+impl Reporter {
+    /// The variable naming a machine reporter's output file; `None` for the other reporters.
+    fn output_env_var(name: &str) -> Option<&'static str> {
+        match name {
+            "json" => Some("PLAYWRIGHT_JSON_OUTPUT_NAME"),
+            "junit" => Some("PLAYWRIGHT_JUNIT_OUTPUT_NAME"),
+            _ => None,
         }
-        if let Some(arr) = v.as_array() {
-            let mut list: Vec<String> = Vec::new();
+    }
+
+    fn writes_to_stdout(&self) -> bool {
+        Self::output_env_var(&self.name).is_some() && self.output_file.is_none()
+    }
+}
+
+/// Picks the reporters for a run, with each machine report's destination resolved the way
+/// Playwright does: the reporter's `outputFile` option (relative to the config directory), else
+/// `PLAYWRIGHT_JSON_OUTPUT_NAME` / `PLAYWRIGHT_JUNIT_OUTPUT_NAME` (relative to `cwd`), else stdout.
+fn choose_reporters(
+    cli_arg: Option<&str>,
+    cfg_val: Option<&serde_json::Value>,
+    config_dir: &Path,
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<Reporter> {
+    // (name, `outputFile` option) as written by the user.
+    let mut raw: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(r) = cli_arg {
+        raw.push((r.to_string(), None));
+    } else if let Some(v) = cfg_val {
+        if let Some(s) = v.as_str() {
+            raw.push((s.to_string(), None));
+        } else if let Some(arr) = v.as_array() {
             for x in arr {
-                let raw = x.as_str().map(str::to_string).or_else(|| {
-                    x.as_array()
-                        .and_then(|pair| pair.first())
-                        .and_then(|n| n.as_str())
-                        .map(str::to_string)
-                });
-                if let Some(name) = raw {
-                    let norm = normalize_reporter_name(&name);
-                    if !list.contains(&norm) {
-                        list.push(norm);
-                    }
+                if let Some(s) = x.as_str() {
+                    raw.push((s.to_string(), None));
+                } else if let Some(name) = x.as_array().and_then(|t| t.first()).and_then(|n| n.as_str()) {
+                    let output_file = x
+                        .get(1)
+                        .and_then(|opts| opts.get("outputFile"))
+                        .and_then(|f| f.as_str())
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string);
+                    raw.push((name.to_string(), output_file));
                 }
             }
-            if !list.is_empty() {
-                return list;
+        }
+    }
+
+    let mut list: Vec<Reporter> = Vec::new();
+    for (name, option_file) in raw {
+        let name = normalize_reporter_name(&name);
+        if list.iter().any(|r| r.name == name) {
+            continue;
+        }
+        let output_file = Reporter::output_env_var(&name).and_then(|var| {
+            option_file
+                .map(|f| config_dir.join(f))
+                .or_else(|| env(var).filter(|f| !f.is_empty()).map(|f| cwd.join(f)))
+        });
+        list.push(Reporter { name, output_file });
+    }
+    // `github` only adds the workflow-command annotations; the terminal list is kept next to
+    // it so choosing `github` loses none of the output `list` gave.
+    if let Some(pos) = list.iter().position(|r| r.name == "github") {
+        if !list.iter().any(|r| r.name == "terminal") {
+            list.insert(pos, Reporter { name: "terminal".to_string(), output_file: None });
+        }
+    }
+    if list.is_empty() {
+        list.push(Reporter { name: "terminal".to_string(), output_file: None });
+    }
+    list
+}
+
+/// Prints a machine report, or writes it to the reporter's `outputFile`.
+fn emit_machine_report(reporter: &Reporter, body: &str) -> anyhow::Result<()> {
+    match &reporter.output_file {
+        // Unlike the copies kept in the results directory, a file the user asked for must exist.
+        Some(path) => path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, body))
+            .map_err(|e| {
+                anyhow::anyhow!("failed to write the {} report to {}: {e}", reporter.name, path.display())
+            }),
+        None => {
+            println!("{body}");
+            Ok(())
+        }
+    }
+}
+
+/// Escapes the message of a GitHub Actions workflow command.
+fn github_escape_data(s: &str) -> String {
+    strip_ansi(s)
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// Escapes a property value (`file=`, `title=`…) of a GitHub Actions workflow command.
+fn github_escape_property(s: &str) -> String {
+    github_escape_data(s).replace(':', "%3A").replace(',', "%2C")
+}
+
+/// Splits `file:line[:col]`. Paths may themselves contain `:` (`C:\…`), so parse from the right.
+fn parse_error_location(at: &str) -> Option<(String, u32, Option<u32>)> {
+    let (rest, last) = at.rsplit_once(':')?;
+    let last: u32 = last.parse().ok()?;
+    if let Some((file, line)) = rest.rsplit_once(':') {
+        if let (false, Ok(line)) = (file.is_empty(), line.parse::<u32>()) {
+            return Some((file.to_string(), line, Some(last)));
+        }
+    }
+    Some((rest.to_string(), last, None))
+}
+
+/// The `::error` workflow command GitHub turns into an annotation for a failed test, as
+/// Playwright's `github` reporter prints it. Paths are made relative to `base` (the workspace).
+fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
+    if r.status != "failed" {
+        return None;
+    }
+    let rel = |file: &str| -> String {
+        let p = Path::new(file);
+        p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    };
+    let (file, line, col) = r
+        .error_location
+        .as_deref()
+        .and_then(parse_error_location)
+        .unwrap_or_else(|| (r.file.clone(), r.line, None));
+
+    let test_file = rel(&r.file);
+    let mut title_parts: Vec<String> = Vec::new();
+    if !r.project_name.is_empty() {
+        title_parts.push(format!("[{}]", r.project_name));
+    }
+    title_parts.push(if r.line > 0 { format!("{test_file}:{}", r.line) } else { test_file });
+    if r.title_path.is_empty() {
+        title_parts.push(r.title.clone());
+    } else {
+        title_parts.extend(r.title_path.iter().cloned());
+    }
+    let title = title_parts.join(" › ");
+
+    let mut message = r.error_message.clone().unwrap_or_else(|| "failed".to_string());
+    for (label, value) in [("Locator", &r.locator), ("Expected", &r.expected), ("Received", &r.actual)] {
+        if let Some(v) = value {
+            let detail = format!("{label}: {v}");
+            if !strip_ansi(&message).contains(&detail) {
+                message.push('\n');
+                message.push_str(&detail);
             }
         }
     }
-    vec!["terminal".to_string()]
+
+    let mut props = vec![format!("file={}", github_escape_property(&rel(&file)))];
+    if line > 0 {
+        props.push(format!("line={line}"));
+    }
+    if let Some(col) = col {
+        props.push(format!("col={col}"));
+    }
+    props.push(format!("title={}", github_escape_property(&title)));
+    Some(format!("::error {}::{}", props.join(","), github_escape_data(&message)))
 }
 
 fn render_report(
-    reporter: &str,
+    reporter: &Reporter,
     results: &[TestResultEvent],
     elapsed_ms: u64,
     total_rss_mb: Option<f64>,
     results_dir: &Path,
+    machine_stdout: bool,
 ) -> anyhow::Result<()> {
     let passed = results.iter().filter(|r| r.status == "passed").count();
     let failed = results.iter().filter(|r| r.status == "failed").count();
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
 
-    match reporter {
+    match reporter.name.as_str() {
         // Playwright's `null` reporter prints nothing.
         "null" => {}
+        "github" => {
+            // GitHub resolves annotation paths against the repository checkout. Spec paths are
+            // canonical, so the base must be too (a checkout reached through a symlink).
+            let base = std::env::var_os("GITHUB_WORKSPACE")
+                .filter(|w| !w.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .map(|b| b.canonicalize().unwrap_or(b))
+                .unwrap_or_default();
+            for line in results.iter().filter_map(|r| github_annotation(r, &base)) {
+                // The runner reads workflow commands from stderr too, so a JSON / JUnit
+                // report sharing stdout stays parseable.
+                forward_line(machine_stdout, &line);
+            }
+        }
         "json" => {
             let payload = serde_json::json!({
                 "stats": {
@@ -1631,11 +2018,9 @@ fn render_report(
                 "tests": results,
             });
             let _ = std::fs::create_dir_all(results_dir);
-            let _ = std::fs::write(
-                results_dir.join("results.json"),
-                serde_json::to_string_pretty(&payload)?,
-            );
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            let body = serde_json::to_string_pretty(&payload)?;
+            let _ = std::fs::write(results_dir.join("results.json"), &body);
+            emit_machine_report(reporter, &body)?;
         }
         "junit" => {
             let mut xml = format!(
@@ -1664,7 +2049,7 @@ fn render_report(
             xml.push_str("</testsuite>\n");
             let _ = std::fs::create_dir_all(results_dir);
             let _ = std::fs::write(results_dir.join("junit.xml"), &xml);
-            println!("{xml}");
+            emit_machine_report(reporter, &xml)?;
         }
         "agent" => {
             for r in results {
@@ -1985,6 +2370,126 @@ mod tests {
         // Selecting one project keeps what it needs, transitively, and nothing else.
         assert_eq!(names(&order_projects(&all, Some("app")).unwrap()), ["seed", "setup", "app"]);
         assert_eq!(names(&order_projects(&all, Some("other")).unwrap()), ["other"]);
+    }
+
+    fn failed_result(file: &str, line: u32, at: Option<&str>, msg: &str) -> TestResultEvent {
+        TestResultEvent {
+            event_type: "test_result".to_string(),
+            file: file.to_string(),
+            line,
+            title: "b2 fails".to_string(),
+            title_path: vec!["b2 fails".to_string()],
+            project_name: "chromium".to_string(),
+            engine: "chromium".to_string(),
+            status: "failed".to_string(),
+            duration_ms: 5,
+            error_message: Some(msg.to_string()),
+            error_location: at.map(str::to_string),
+            locator: None,
+            expected: None,
+            actual: None,
+            near_matches: None,
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn github_annotation_points_at_the_failing_statement() {
+        let r = failed_result(
+            "/repo/crash-specs/b.spec.ts",
+            7,
+            Some("/repo/crash-specs/b.spec.ts:8:13"),
+            "\x1b[31mexpect(received).toBe(expected)\x1b[39m\n\nExpected: 3\nReceived: 2",
+        );
+        assert_eq!(
+            github_annotation(&r, Path::new("/repo")).unwrap(),
+            "::error file=crash-specs/b.spec.ts,line=8,col=13,title=[chromium] › crash-specs/b.spec.ts%3A7 › b2 fails\
+             ::expect(received).toBe(expected)%0A%0AExpected: 3%0AReceived: 2"
+        );
+    }
+
+    #[test]
+    fn github_annotation_falls_back_to_the_test_line_and_escapes_properties() {
+        let mut r = failed_result("/repo/a, b.spec.ts", 4, None, "100% broken\r\n");
+        r.title_path = vec!["suite: x".to_string(), "t, y".to_string()];
+        assert_eq!(
+            github_annotation(&r, Path::new("/repo")).unwrap(),
+            "::error file=a%2C b.spec.ts,line=4,title=[chromium] › a%2C b.spec.ts%3A4 › suite%3A x › t%2C y\
+             ::100%25 broken%0D%0A"
+        );
+    }
+
+    #[test]
+    fn github_annotation_only_for_failures() {
+        let mut r = failed_result("/repo/a.spec.ts", 1, None, "x");
+        r.status = "passed".to_string();
+        assert!(github_annotation(&r, Path::new("/repo")).is_none());
+        r.status = "skipped".to_string();
+        assert!(github_annotation(&r, Path::new("/repo")).is_none());
+    }
+
+    #[test]
+    fn github_reporter_keeps_the_terminal_output() {
+        let names = |cli: Option<&str>, cfg: Option<&serde_json::Value>| -> Vec<String> {
+            choose_reporters(cli, cfg, Path::new("/p"), Path::new("/p"), |_: &str| None)
+                .into_iter()
+                .map(|r| r.name)
+                .collect()
+        };
+        let cfg = serde_json::json!([["github"]]);
+        assert_eq!(names(None, Some(&cfg)), ["terminal", "github"]);
+        assert_eq!(names(Some("github"), None), ["terminal", "github"]);
+        let both = serde_json::json!([["list"], ["github"]]);
+        assert_eq!(names(None, Some(&both)), ["terminal", "github"]);
+        let with_json = serde_json::json!([["github"], ["json"]]);
+        assert_eq!(names(None, Some(&with_json)), ["terminal", "github", "json"]);
+    }
+
+    #[test]
+    fn machine_reporters_resolve_their_output_file_like_playwright() {
+        let cfg_dir = Path::new("/proj/conf");
+        let cwd = Path::new("/proj");
+        let no_env = |_: &str| None;
+        let cfg = serde_json::json!([
+            ["list"],
+            ["json", { "outputFile": "out/results.json" }],
+            ["junit", { "outputFile": "/abs/junit.xml" }]
+        ]);
+        let chosen = choose_reporters(None, Some(&cfg), cfg_dir, cwd, no_env);
+        let files: Vec<(&str, Option<&Path>)> =
+            chosen.iter().map(|r| (r.name.as_str(), r.output_file.as_deref())).collect();
+        assert_eq!(
+            files,
+            [
+                ("terminal", None),
+                ("json", Some(Path::new("/proj/conf/out/results.json"))),
+                ("junit", Some(Path::new("/abs/junit.xml"))),
+            ]
+        );
+        assert!(chosen.iter().all(|r| !r.writes_to_stdout()));
+
+        // Without `outputFile`, the environment variable names the file, relative to the cwd;
+        // `outputFile` wins over it.
+        let env = |k: &str| match k {
+            "PLAYWRIGHT_JSON_OUTPUT_NAME" => Some("env.json".to_string()),
+            "PLAYWRIGHT_JUNIT_OUTPUT_NAME" => Some(String::new()),
+            _ => None,
+        };
+        let chosen = choose_reporters(Some("json"), None, cfg_dir, cwd, env);
+        assert_eq!(chosen[0].output_file.as_deref(), Some(Path::new("/proj/env.json")));
+        let chosen = choose_reporters(None, Some(&cfg), cfg_dir, cwd, env);
+        assert_eq!(chosen[1].output_file.as_deref(), Some(Path::new("/proj/conf/out/results.json")));
+
+        // With neither (an empty variable counts as unset), the report goes to stdout.
+        let chosen = choose_reporters(Some("junit"), None, cfg_dir, cwd, env);
+        assert_eq!(chosen[0].output_file, None);
+        assert!(chosen[0].writes_to_stdout());
+        let chosen = choose_reporters(None, Some(&serde_json::json!("json")), cfg_dir, cwd, no_env);
+        assert!(chosen[0].writes_to_stdout());
+        // Only machine reports occupy stdout.
+        assert!(!choose_reporters(Some("list"), None, cfg_dir, cwd, no_env)[0].writes_to_stdout());
     }
 
     #[test]

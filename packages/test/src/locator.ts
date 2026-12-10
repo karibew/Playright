@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
+import { instrumentApi } from './apiCall.ts';
 import type {
   AriaRole,
   ByRoleOptions,
@@ -134,7 +135,8 @@ export class LocatorImpl implements Locator {
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
-    let next: LocatorImpl = selector.startsWith('xpath=') || selector.startsWith('//')
+    // As in Playwright, a selector starting with `//` or `..` is XPath (`..` is the parent).
+    let next: LocatorImpl = selector.startsWith('xpath=') || selector.startsWith('//') || selector.startsWith('..')
       ? this.append({
           kind: 'x_path',
           expression: selector.startsWith('xpath=') ? selector.slice(6) : selector,
@@ -731,3 +733,10 @@ function fmtMatcher(m: StringMatcherPayload): string {
   if (m.match_kind === 'regex') return `/${m.source}/${m.flags}`;
   return JSON.stringify(m.value);
 }
+
+// A test timeout names the action or query it interrupted (`locator.click`) and its locator.
+instrumentApi(LocatorImpl.prototype, 'locator', (l: LocatorImpl) => l.describe(), [
+  'runAction',
+  'runQuery',
+  'runEvaluate',
+]);

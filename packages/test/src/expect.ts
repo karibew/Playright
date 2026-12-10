@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
 import { abortableDelay, isTestAbortedError, PlayRightRpcError } from './ipc.ts';
+import { trackApiCall } from './apiCall.ts';
 import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
@@ -359,6 +360,19 @@ class StringMatchingMatcher extends AsymmetricMatcher<RegExp> {
   }
 }
 
+/**
+ * Jest's closeness rule, shared by `toBeCloseTo` and `expect.closeTo`: ±Infinity is close to
+ * itself, otherwise `|expected - received| < 10^-precision / 2`.
+ */
+function closeTo(expected: number, received: number, precision: number) {
+  if (received === expected && Math.abs(received) === Infinity) {
+    return { pass: true, receivedDiff: 0, expectedDiff: 0 };
+  }
+  const expectedDiff = Math.pow(10, -precision) / 2;
+  const receivedDiff = Math.abs(expected - received);
+  return { pass: receivedDiff < expectedDiff, receivedDiff, expectedDiff };
+}
+
 class CloseToMatcher extends AsymmetricMatcher<number> {
   readonly precision: number;
   constructor(sample: number, precision = 2, inverse = false) {
@@ -369,10 +383,7 @@ class CloseToMatcher extends AsymmetricMatcher<number> {
   }
   asymmetricMatch(other: unknown): boolean {
     if (typeof other !== 'number') return false;
-    let result: boolean;
-    if (other === Infinity && this.sample === Infinity) result = true;
-    else if (other === -Infinity && this.sample === -Infinity) result = true;
-    else result = Math.abs(this.sample - other) < Math.pow(10, -this.precision) / 2;
+    const result = closeTo(this.sample, other, this.precision).pass;
     return this.inverse ? !result : result;
   }
   toString(): string {
@@ -586,6 +597,11 @@ export interface ValueAssertions {
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
+  /**
+   * Compares floats: passes when `|expected - received| < 10^-numDigits / 2`. `numDigits`
+   * defaults to 2. `Infinity` is close to `Infinity`, `-Infinity` to `-Infinity`.
+   */
+  toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
@@ -621,6 +637,7 @@ export interface PollValueAssertions {
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
+  toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
@@ -1193,6 +1210,54 @@ function makeValueAssertions(
     toBeLessThanOrEqual(n) {
       check(Number(actual) <= n, `Expected ${actual} <= ${n}`);
     },
+    toBeCloseTo(expected, numDigits) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      // `numDigits` in the API, "precision" in Jest's messages.
+      const precision = numDigits ?? 2;
+      const head =
+        `expect(received).${negate ? 'not.' : ''}toBeCloseTo(expected` +
+        `${numDigits === undefined ? '' : ', precision'})`;
+      // Jest prints -0 as `-0`, other numbers as JavaScript does.
+      const fmtNumber = (n: number) => (Object.is(n, -0) ? '-0' : String(n));
+      for (const [name, value] of [['received', actual], ['expected', expected]] as const) {
+        if (typeof value === 'number') continue;
+        const label = name === 'received' ? 'Received' : 'Expected';
+        const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+        handleSoftOrThrow(
+          new Error(
+            `${head}\n\nMatcher error: ${name} value must be a number\n\n` +
+              (value === null || value === undefined ? '' : `${label} has type:  ${type}\n`) +
+              `${label} has value: ${fmtValue(value)}`
+          ),
+          soft
+        );
+        return;
+      }
+      const received = actual as number;
+      const { pass, receivedDiff, expectedDiff } = closeTo(expected, received, precision);
+      if (pass !== negate) return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? 'not ' : ''}${fmtNumber(expected)}`;
+        ctx.lastActual = fmtNumber(received);
+      }
+      const receivedDiffStr = fmtNumber(receivedDiff);
+      const expectedDiffStr = receivedDiffStr.includes('e')
+        ? expectedDiff.toExponential(0)
+        : precision >= 0 && precision < 20
+          ? expectedDiff.toFixed(precision + 1)
+          : fmtNumber(expectedDiff);
+      const pad = negate ? '    ' : '';
+      const diffs =
+        `Expected precision:  ${pad}  ${precision}\n` +
+        `Expected difference: ${negate ? 'not ' : ''}< ${expectedDiffStr}\n` +
+        `Received difference: ${pad}  ${receivedDiffStr}`;
+      const body = negate
+        ? `Expected: not ${fmtNumber(expected)}\n` +
+          (receivedDiff === 0 ? '' : `Received:     ${fmtNumber(received)}\n\n${diffs}`)
+        : `Expected: ${fmtNumber(expected)}\nReceived: ${fmtNumber(received)}\n\n${diffs}`;
+      handleSoftOrThrow(new Error(`${head}\n\n${body}`), soft);
+    },
     toHaveLength(len) {
       const actualLen = (actual as { length?: number })?.length;
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
@@ -1510,10 +1575,32 @@ function makePollAssertions<T>(
     toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
+    toBeCloseTo: (expected, numDigits) => pollRun((v) => v.toBeCloseTo(expected, numDigits)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected)),
   };
+}
+
+/**
+ * Tracks every async matcher reachable from `target` as `${name}.${matcher}`, so a test
+ * timeout names the assertion it interrupted (`expect.toBeVisible`, `expect.not.toHaveText`).
+ */
+function trackAssertions<T extends object>(target: T, name: string, locator?: LocatorImpl): T {
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof prop !== 'string') return value;
+      if (typeof value === 'function') {
+        return (...args: unknown[]) =>
+          trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () =>
+            (value as (...a: unknown[]) => unknown).apply(t, args)
+          );
+      }
+      if (value && typeof value === 'object') return trackAssertions(value as object, `${name}.${prop}`, locator);
+      return value;
+    },
+  });
 }
 
 /** Prefixes failures of every assertion reachable from `target` with the caller's message. */
@@ -1571,12 +1658,12 @@ function expectImpl(
   message?: unknown
 ): LocatorAssertions | PageAssertions | ValueAssertions {
   if (isLocatorLike(actual)) {
-    return withMessage(makeLocatorAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), 'expect', actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(makePageAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), 'expect'), message);
   }
-  return withMessage(makeValueAssertions(actual, false, soft), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), 'expect'), message);
 }
 
 const softExpect = Object.assign(
@@ -1585,7 +1672,7 @@ const softExpect = Object.assign(
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => makePollAssertions(fn, false, options, true),
+    ) => trackAssertions(makePollAssertions(fn, false, options, true), 'expect.poll'),
   }
 ) as ExpectFn['soft'];
 
@@ -1596,7 +1683,7 @@ export const expect: ExpectFn = Object.assign(
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => makePollAssertions(fn, false, options),
+    ) => trackAssertions(makePollAssertions(fn, false, options), 'expect.poll'),
     ...asymmetricFactories,
   }
 );

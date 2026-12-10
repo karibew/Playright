@@ -783,18 +783,22 @@ test.describe('second', () => {{
     let report = env.test_json(&["tests/timeout.spec.ts", "--workers", "1"]);
     let wall = started.elapsed();
 
-    for title in [
-        "local wait is cut short",
-        "daemon-side wait is cut short",
-        "polling wait is cut short",
-        "a swallowed timeout cannot keep driving the page",
-        "page.evaluate that never settles is cut short",
-        "locator.evaluate that never settles is cut short",
-        "waiting for an event that never comes is cut short",
+    // Each timeout names the call it interrupted. The swallowed one may be in either of its
+    // two calls when the time runs out.
+    for (title, call) in [
+        ("local wait is cut short", "page.waitForTimeout: "),
+        ("daemon-side wait is cut short", "expect.toBeVisible: "),
+        ("polling wait is cut short", "expect.poll.toBe: "),
+        ("a swallowed timeout cannot keep driving the page", "page."),
+        ("page.evaluate that never settles is cut short", "page.evaluate: "),
+        ("locator.evaluate that never settles is cut short", "locator.evaluate: "),
+        ("waiting for an event that never comes is cut short", "page.waitForEvent: "),
     ] {
         let r = result(&report, title);
         assert_eq!(r["status"], "failed", "{r:#}");
-        assert_eq!(r["errorMessage"], "Test timeout of 1200ms exceeded.", "{r:#}");
+        let msg = r["errorMessage"].as_str().unwrap();
+        assert!(msg.starts_with(call), "{title}: {r:#}");
+        assert!(msg.contains("Test timeout of 1200ms exceeded."), "{title}: {r:#}");
         let ms = r["durationMs"].as_u64().unwrap();
         assert!((1200..3500).contains(&ms), "{title} took {ms}ms");
     }
@@ -812,6 +816,98 @@ test.describe('second', () => {{
     // Six 20s waits used to cost 120s of wall time; they now cost their timeouts (each at
     // most 3.5s, checked above) plus start-up.
     assert!(wall < Duration::from_secs(40), "run took {wall:?}");
+}
+
+/// Issue #16: a test timeout names the call it was waiting on, its locator and its line.
+#[test]
+fn test_timeout_names_the_pending_call_its_locator_and_line() {
+    let base = start_server();
+    let env = RunnerEnv::new("timeout-step");
+    env.write(
+        "tests/step.spec.ts",
+        &format!(
+            r#"import {{ test, expect }} from '@crewkit/playright';
+const B = '{base}';
+// Starts the browser before the 1.5 s budgets below, so a cold launch on a slow runner isn't
+// charged to `page.goto` in the first of them.
+test('warm up', async ({{ page }}) => {{
+  await page.goto(B + '/page');
+}});
+test('a pending click', async ({{ page }}) => {{
+  test.setTimeout(1500);
+  await page.goto(B + '/page');
+  await expect(page.locator('#h')).toHaveText('Fixture');
+  await page.getByRole('button', {{ name: 'Never rendered' }}).click({{ timeout: 20000 }});
+}});
+test('a pending assertion', async ({{ page }}) => {{
+  test.setTimeout(1500);
+  await page.goto(B + '/page');
+  await expect(page.locator('#never')).not.toBeHidden({{ timeout: 20000 }});
+}});
+test('the latest of two pending calls', async ({{ page }}) => {{
+  test.setTimeout(1500);
+  await page.goto(B + '/page');
+  const popup = page.waitForEvent('popup', {{ timeout: 20000 }});
+  await page.locator('#never').fill('x', {{ timeout: 20000 }});
+  await popup;
+}});
+test('a page call that uses a locator inside', async ({{ page }}) => {{
+  test.setTimeout(1500);
+  await page.goto(B + '/page');
+  await page.fill('#never', 'x', {{ timeout: 20000 }});
+}});
+test('nothing pending', async () => {{
+  test.setTimeout(1000);
+  const end = Date.now() + 20000;
+  while (Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+}});
+"#
+        ),
+    );
+    let spec = "tests/step.spec.ts";
+    let report = env.test_json(&[spec, "--workers", "1"]);
+
+    let click = result(&report, "a pending click");
+    assert_eq!(
+        click["errorMessage"],
+        "locator.click: Test timeout of 1500ms exceeded.\nCall log:\n  - waiting for getByRole(\"button\", { name: \"Never rendered\" })",
+        "{click:#}"
+    );
+    assert!(click["errorLocation"].as_str().unwrap().contains("step.spec.ts:12:"), "{click:#}");
+    assert_eq!(click["locator"], r#"getByRole("button", { name: "Never rendered" })"#, "{click:#}");
+
+    let assertion = result(&report, "a pending assertion");
+    let msg = assertion["errorMessage"].as_str().unwrap();
+    assert!(msg.starts_with("expect.not.toBeHidden: Test timeout of 1500ms exceeded."), "{assertion:#}");
+    assert!(msg.contains(r##"waiting for locator("#never")"##), "{assertion:#}");
+    assert!(assertion["errorLocation"].as_str().unwrap().contains("step.spec.ts:17:"), "{assertion:#}");
+
+    let latest = result(&report, "the latest of two pending calls");
+    assert!(
+        latest["errorMessage"].as_str().unwrap().starts_with("locator.fill: Test timeout"),
+        "{latest:#}"
+    );
+    assert!(latest["errorLocation"].as_str().unwrap().contains("step.spec.ts:23:"), "{latest:#}");
+
+    let nested = result(&report, "a page call that uses a locator inside");
+    assert!(
+        nested["errorMessage"].as_str().unwrap().starts_with("page.fill: Test timeout"),
+        "{nested:#}"
+    );
+    assert!(nested["errorLocation"].as_str().unwrap().contains("step.spec.ts:29:"), "{nested:#}");
+
+    let idle = result(&report, "nothing pending");
+    assert_eq!(idle["errorMessage"], "Test timeout of 1000ms exceeded.", "{idle:#}");
+    assert!(idle["locator"].is_null(), "{idle:#}");
+
+    // The default reporter shows the call, its locator and the line of the call.
+    let text = RunnerEnv::text(&env.run(&["test", spec, "--workers", "1", "--grep", "warm up|a pending click"]));
+    assert!(text.contains(&format!("{spec}:12:")), "{text}");
+    assert!(text.contains("locator.click: Test timeout of 1500ms exceeded."), "{text}");
+    assert!(
+        text.contains(r#"waiting for getByRole("button", { name: "Never rendered" })"#),
+        "{text}"
+    );
 }
 
 /// Review bug 6: a missing baseline was written and the test went green.
@@ -1429,6 +1525,60 @@ fn test_runner_survives_odd_setups_and_refuses_broken_configs() {
     let out = env.run(&["test", "--reporter", "null"]);
     assert!(out.status.success(), "{}", RunnerEnv::text(&out));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("PASS"), "{}", RunnerEnv::text(&out));
+}
+
+/// Issue #17: a `json` / `junit` reporter with `outputFile` writes its report to that file
+/// (relative to the config) and keeps stdout for the terminal reporter, as Playwright does.
+/// Without `outputFile`, `PLAYWRIGHT_JSON_OUTPUT_NAME` / `PLAYWRIGHT_JUNIT_OUTPUT_NAME` name
+/// the file (relative to the working directory).
+#[test]
+fn test_machine_reporters_write_to_their_output_file() {
+    let env = RunnerEnv::new("outfile");
+    env.write(
+        "e2e/one.spec.ts",
+        "import { test, expect } from '@crewkit/playright';\ntest('first case', async () => {\n  expect(1).toBe(1);\n});\n",
+    );
+    env.write(
+        "playright.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({\n  testDir: './e2e',\n  reporter: [['list'], ['json', { outputFile: 'reports/crash-results.json' }], ['junit', { outputFile: 'junit.xml' }]],\n});\n",
+    );
+    let out = env.run(&["test"]);
+    let text = RunnerEnv::text(&out);
+    assert!(out.status.success(), "{text}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("\"stats\"") && !stdout.contains("<testsuite"), "reports leaked to stdout:\n{stdout}");
+    assert!(stdout.contains("first case"), "stdout must carry the terminal report:\n{text}");
+    let raw = std::fs::read_to_string(env.project_dir.join("reports/crash-results.json"))
+        .unwrap_or_else(|e| panic!("no JSON report file ({e}):\n{text}"));
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    assert_passed(&report, "first case");
+    let xml = std::fs::read_to_string(env.project_dir.join("junit.xml"))
+        .unwrap_or_else(|e| panic!("no JUnit report file ({e}):\n{text}"));
+    assert!(xml.contains("<testsuite tests=\"1\""), "{xml}");
+
+    // The environment variable names the file when the reporter has no `outputFile`.
+    env.write(
+        "playright.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({ testDir: './e2e', reporter: 'json' });\n",
+    );
+    let out = env.command(&["test"]).env("PLAYWRIGHT_JSON_OUTPUT_NAME", "from-env.json").output().unwrap();
+    let text = RunnerEnv::text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("\"stats\""), "{text}");
+    let raw = std::fs::read_to_string(env.project_dir.join("from-env.json"))
+        .unwrap_or_else(|e| panic!("no JSON report file from the env var ({e}):\n{text}"));
+    assert_passed(&serde_json::from_str(&raw).unwrap(), "first case");
+
+    // With neither, the report still goes to stdout.
+    let report = env.test_json(&[]);
+    assert_passed(&report, "first case");
+
+    // `--json` asks for the report on stdout, whatever the environment says.
+    std::fs::remove_file(env.project_dir.join("from-env.json")).unwrap();
+    let out = env.command(&["test", "--json"]).env("PLAYWRIGHT_JSON_OUTPUT_NAME", "from-env.json").output().unwrap();
+    let text = RunnerEnv::text(&out);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"stats\""), "{text}");
+    assert!(!env.project_dir.join("from-env.json").exists(), "{text}");
 }
 
 /// The engine-agnostic parts of the above must hold on WebKit too.

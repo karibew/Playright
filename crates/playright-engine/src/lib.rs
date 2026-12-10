@@ -368,6 +368,9 @@ pub trait EnginePage: Send + Sync {
     async fn mouse_down(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
     /// `page.mouse.up()`: release a button at the pointer's last position.
     async fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
+    /// `page.mouse.wheel(deltaX, deltaY)`: a wheel event at the pointer's last position, deltas
+    /// in CSS pixels. The scroll it causes may land after this returns, as in Playwright.
+    async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError>;
     async fn mouse_click(
         &self,
         x: f64,
@@ -468,6 +471,38 @@ pub trait EnginePage: Send + Sync {
         ))
     }
 
+    /// `browserContext.newCDPSession(page)`: attaches a raw protocol session of its own to this
+    /// page's target and returns its id. Chromium only.
+    async fn cdp_session_attach(&self) -> Result<String, EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Sends `method` on a session this page attached; the reply's `result` object.
+    async fn cdp_session_send(
+        &self,
+        _cdp_session_id: &str,
+        _method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Events of a session this page attached with a sequence number above `after_seq` (those
+    /// at or below are dropped as delivered), waiting up to `timeout_ms` for one. Returns
+    /// `(events, detached)`, each event `{ "seq", "method", "params" }`.
+    async fn cdp_session_poll(
+        &self,
+        _cdp_session_id: &str,
+        _after_seq: u64,
+        _timeout_ms: u64,
+    ) -> Result<(Vec<serde_json::Value>, bool), EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    async fn cdp_session_detach(&self, _cdp_session_id: &str) -> Result<(), EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
     // Phase 2 engine-side locator, assertion, visual prep, and interception APIs
     async fn apply_emulation(
         &self,
@@ -551,6 +586,14 @@ pub trait EnginePage: Send + Sync {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> Result<(), EngineError>;
+}
+
+fn cdp_sessions_unsupported() -> EngineError {
+    EngineError::coded(
+        ErrorCode::UnsupportedByEngine,
+        "CDP sessions are only available on Chromium".to_string(),
+        false,
+    )
 }
 
 /// Modifier names Playwright accepts, resolved the way its `ensureModifiers` does: exact names

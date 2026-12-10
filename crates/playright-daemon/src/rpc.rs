@@ -182,6 +182,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         if is_lease {
             if let Ok(ResponsePayload::LeaseCreated {
                 session_id: ref leased_sid,
+                ..
             }) = result
             {
                 leased_test_sessions.insert(leased_sid.clone());
@@ -307,6 +308,21 @@ async fn drain_session_telemetry(state: &DaemonState, session_id: &str) -> Optio
     } else {
         None
     }
+}
+
+/// The live page of a session for a CDP session command; a closed or frozen page has lost its
+/// CDP sessions, which is an error for the caller rather than a silent no-op.
+async fn cdp_session_page(
+    state: &DaemonState,
+    session_id: &str,
+) -> Result<Arc<dyn playright_engine::EnginePage>, CodedAppError> {
+    state.route_pages.read().await.get(session_id).cloned().ok_or_else(|| {
+        CodedAppError::simple(
+            ErrorCode::InvalidRequest,
+            "CDP session is detached (its page was closed)",
+            false,
+        )
+    })
 }
 
 async fn dispatch_command(
@@ -1690,6 +1706,7 @@ async fn dispatch_command(
                 entry.test_emulation = Some((opts.color_scheme, opts.locale, opts.timezone_id));
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: test_sid.clone(),
+                    viewport: Some(entry.viewport.clone()),
                 })
             }
             .await;
@@ -2730,6 +2747,72 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::CdpSessionAttach => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let res = async {
+                let page = {
+                    let mut entry = arc.lock().await;
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    Arc::clone(&entry.live.as_ref().unwrap().page)
+                };
+                let id = page.cdp_session_attach().await.map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::QueryResult(serde_json::json!({ "cdp_session_id": id })))
+            }
+            .await;
+            (res, None)
+        }
+        // CDP sessions go through `route_pages`, like dialogs: a long poll never holds the session.
+        Command::CdpSessionSend {
+            cdp_session_id,
+            method,
+            params,
+        } => {
+            let res = async {
+                let page = cdp_session_page(state, &session_id).await?;
+                page.cdp_session_send(&cdp_session_id, &method, params)
+                    .await
+                    .map(ResponsePayload::QueryResult)
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
+            (res, None)
+        }
+        Command::CdpSessionPoll {
+            cdp_session_id,
+            after_seq,
+            timeout_ms,
+        } => {
+            let res = async {
+                let page = cdp_session_page(state, &session_id).await?;
+                let (events, detached) = page
+                    .cdp_session_poll(&cdp_session_id, after_seq, timeout_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "events": events,
+                    "detached": detached,
+                })))
+            }
+            .await;
+            (res, None)
+        }
+        Command::CdpSessionDetach { cdp_session_id } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .cdp_session_detach(&cdp_session_id)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "CDP session detached".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                // The page is gone, and its sessions with it.
+                None => Ok(ResponsePayload::Ack {
+                    message: "CDP session detached".to_string(),
+                }),
+            };
+            (res, None)
+        }
         Command::ResolveDialog {
             dialog_id,
             accept,
@@ -2769,10 +2852,11 @@ async fn dispatch_command(
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 let child_sid = state
-                    .install_child_context(&session_id, engine, vp, prof, child_ctx)
+                    .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                     .await?;
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: child_sid,
+                    viewport: Some(vp),
                 })
             }
             .await;
@@ -2803,9 +2887,12 @@ async fn dispatch_command(
                     match ctx.claim_popup_context(timeout_ms).await {
                         Ok(Some(child_ctx)) => {
                             let child_sid = state
-                                .install_child_context(&session_id, engine, vp, prof, child_ctx)
+                                .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                                 .await;
-                            child_sid.map(|sid| ResponsePayload::LeaseCreated { session_id: sid })
+                            child_sid.map(|sid| ResponsePayload::LeaseCreated {
+                                session_id: sid,
+                                viewport: Some(vp),
+                            })
                         }
                         Ok(None) => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
                         Err(e) => Err(CodedAppError::from_engine(e)),
@@ -3274,6 +3361,28 @@ async fn dispatch_command(
                     .map_err(CodedAppError::from_engine)?;
                 Ok(ResponsePayload::Ack {
                     message: "mouse up".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::MouseWheel { delta_x, delta_y } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_wheel(delta_x, delta_y)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "mouse wheel".to_string(),
                 })
             }
             .await;

@@ -185,7 +185,7 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 `@crewkit/playright` ([`packages/test`](packages/test)) ships a full drop-in TypeScript testing framework backed by `playrightd` over Unix domain sockets—with **Bun** primary execution and zero-config **Node.js (>=22.18.0)** native TypeScript fallback:
 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
-- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 4 reporters (`terminal`, `agent`, `json`, `junit`).
+- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `mouse.wheel` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 4 reporters (`terminal`, `agent`, `json`, `junit`).
 
 ### Agent Failure Capsules (`--reporter=agent`)
 Under AI agent environments, failures automatically emit everything needed to diagnose and patch the bug in **one turn**:
@@ -294,7 +294,7 @@ brew install --HEAD --formula ./Formula/playright.rb
 make install
 
 # Zero-friction browser runtime setup, self-update, diagnostics & MCP client registration
-playright install chromium   # downloads chrome-headless-shell over HTTPS (verifies ZIP/manifest SHA-256 when provided)
+playright install chromium   # downloads the chrome-headless-shell build pinned by this release (add --latest for CfT Stable)
 playright upgrade            # upgrades playright CLI, WebKit helper, SDK & SKILL.md with SHA-256 verification
 playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), Auth Vault, SDK & JS runtime
 playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
@@ -342,7 +342,7 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
-| `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run]` | Download & verify managed `chrome-headless-shell` into `~/.playright/browsers` (and check macOS WebKit) |
+| `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run] [--latest]` | Download & verify the managed `chrome-headless-shell` build pinned by this release into `~/.playright/browsers` (`--latest`: Chrome for Testing's current Stable instead); also checks macOS WebKit |
 | `upgrade` | `[--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for CLI binary, WebKit helper, `@crewkit/playright` SDK & skill |
 | `doctor` | `[--headed] [--json]` | Run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
 | `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
@@ -388,10 +388,11 @@ The benchmark figures above were measured on Apple Silicon. What differs elsewhe
 | Area | Status |
 | :--- | :--- |
 | **Linux binary** | ~11 MB, dynamically linked against glibc (not a static binary). |
-| **Chromium on Linux** | Uses an installed Chrome/Chromium; otherwise `playright install` downloads `chrome-headless-shell` (~282 MB). |
+| **Chromium on Linux** | Uses an installed Chrome/Chromium; otherwise `playright install` downloads `chrome-headless-shell` (~282 MB). Each PlayRight release pins the exact build it installs and is tested against (`PINNED_CHROME_HEADLESS_SHELL_VERSION` in `crates/playright-cdp/src/launcher.rs`), so a lockfile fully determines the browser; bump it deliberately as part of a release. |
 | **WebKit** | macOS only (system `WebKit.framework`). On Linux `--engine webkit` and WebKit projects are unavailable. |
 | **Locale / timezone** | Emulated on Chromium (`navigator.language`, `Intl`, `Accept-Language`). On WebKit, emulated for page JavaScript in documents (`navigator.language`, `Intl`, `Date`); not in workers, and the `Accept-Language` header keeps the system value. |
 | **`emulateMedia`** | Chromium: `media`, `colorScheme`, `reducedMotion`, `forcedColors`. WebKit: `colorScheme` only. |
+| **`context.newCDPSession(page)`** | Chromium only (WebKit rejects with `UnsupportedByEngine`). Each session is attached to the page's target on its own, so domains it enables and `detach()` leave PlayRight's own session alone. Events produced by a command of the page reach the listeners before that command resolves; events the page produces on its own arrive within ~25 ms. The session ends with the page (at the latest when the test's context is released). |
 | **Response bodies** | For the response returned by `page.goto()` / `reload()`, `text()` and `body()` are the document as the browser shows it (`json()` parses a JSON document). For other responses, `response.text()` / `json()` / `body()` read the full body on Chromium while the page that made the request is still on the same document; WebKit exposes only the first 512 bytes of failed (>= 400) response bodies. |
 | **Navigation waits** | `page.goto()` defaults to the smart settle (network + DOM quiet), which costs ~30 ms per navigation more than Playwright's `load`. Pass `{ waitUntil: 'load' }` for Playwright's behaviour. |
 | **Screenshots** | A missing baseline is written and the test **fails** on that first run, as in Playwright; `-u` accepts new baselines. |
@@ -404,7 +405,8 @@ The benchmark figures above were measured on Apple Silicon. What differs elsewhe
 | **Frames** | `page.frames()` / `page.frame()` cover same-origin iframes; a frame is identified by its position in the DOM, and the list is refreshed after each navigation (a snapshot, not live events). `page.clock` applies to the open top documents and to every document loaded after `install()`; iframes already loaded at that moment keep the real clock. |
 | **Output redaction** | Human output hides secret-looking URL query values (`--show-secrets` prints them; MCP: `PLAYRIGHT_MCP_SHOW_SECRETS=1`). `--json` output, `eval` results, locator query values and exported code are never rewritten. Failure windows, capsules and test reports list failing requests by method, URL and status only — never their headers or post data, which are only returned on explicit request (`request.headers()`, `postData()`, `playright network`). |
 | **Skill install** | The skill is installed in `~/.agents/skills/playright` and mirrored to `~/.claude/skills/playright` when `~/.claude` exists. With a custom `PLAYRIGHT_SKILLS_DIR` the mirror is skipped unless `PLAYRIGHT_CLAUDE_SKILLS_DIR` is set; a symlinked `SKILL.md` there is left alone. |
-| **Config accepted but ignored** | `use.trace`, `use.video`, and the `html` / `github` / `list` reporters (mapped to the terminal reporter). |
+| **`github` reporter** | Prints the terminal report plus an `::error` annotation per failed test (on stderr when a `json` / `junit` report holds stdout). No `::warning` / `::notice` for flaky or slow tests. |
+| **Config accepted but ignored** | `use.trace`, `use.video`, and the `html` / `list` reporters (mapped to the terminal reporter). |
 | **Not implemented** | Tracing, video, `page.pdf()`, HAR recording, component testing, Firefox (the `Desktop Firefox` preset runs on Chromium), `use.javaScriptEnabled: false` (the test fails with an explicit message), and `page.on()` events other than `dialog`, `popup`, `download`, `close`, `console` and `pageerror` (`request` / `response` listeners are never called — use `page.waitForResponse()` or `playright network`). `ConsoleMessage.args()` and `.location()` carry no data. A test body stuck in a synchronous loop cannot be interrupted by the test timeout. |
 
 ---
