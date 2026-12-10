@@ -199,9 +199,15 @@ fn test_modules_declaring_their_own_dirname_still_load() {
         "e2e/inner.ts",
         "import path from 'node:path';\n\nexport function shadowed() {\n  const __dirname = 'mine';\n  return __dirname;\n}\nexport const inner = path.join(__dirname, 'inner.ts');\n",
     );
+    // A suite's own workaround for this very bug: a global shim, assigned before use.
+    env.write(
+        "e2e/shim.ts",
+        "globalThis.__filename = '/shimmed/file.ts';\nexport const shimmed = __filename;\n",
+    );
     env.write(
         "e2e/own.spec.ts",
         r#"import { expect, test } from "@crewkit/playright";
+import { shimmed } from "./shim";
 import { own } from "./own";
 import { half } from "./half";
 import { comma } from "./comma";
@@ -213,6 +219,7 @@ test("a helper declaring __dirname itself", async () => {
   expect(comma).toMatch(/[\\/]e2e[\\/]comma\.ts$/);
   expect(inner).toMatch(/[\\/]e2e[\\/]inner\.ts$/);
   expect(shadowed()).toBe("mine");
+  expect(shimmed).toBe("/shimmed/file.ts");
 });
 "#,
     );

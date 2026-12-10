@@ -890,7 +890,11 @@ function dirnameGetter() {
 // `const __dirname = …` (or any inner-scope one) simply shadows them.
 for (const [name, get] of [['__filename', filenameGetter], ['__dirname', dirnameGetter]]) {
   if (!(name in globalThis)) {
-    Object.defineProperty(globalThis, name, { get, configurable: true, enumerable: false });
+    // Assigning it (a suite's own shim for this) replaces the getter with that value.
+    const set = (value) => {
+      Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: true });
+    };
+    Object.defineProperty(globalThis, name, { get, set, configurable: true, enumerable: false });
   }
 }
 registerHooks({
