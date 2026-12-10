@@ -10,6 +10,10 @@
 //! 5. the codemod leaves no `@playright/test` alias in a project's `node_modules`, the alias
 //!    that made the next `npm install` prune `node_modules/.bin/playright`.
 //!
+//! Later Playwright-parity field reports:
+//!
+//! - issue #11: a selector starting with `..` is XPath, so `locator("..")` selects the parent.
+//!
 //! The page is a local copy of the TodoMVC markup the suite drives (`fixtures/v034_todomvc.html`);
 //! nothing here depends on the public demo site, animation frames or the host's motion setting.
 //!
