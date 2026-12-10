@@ -483,6 +483,25 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
     assert_eq!(latest_json["alreadyInstalled"], false);
     let latest_bin = PathBuf::from(latest_json["binaryPath"].as_str().unwrap());
     assert_eq!(discovered(), std::fs::canonicalize(&latest_bin).unwrap());
+    // ...and `doctor` points out that the build that will run is not this release's pin.
+    let doctor: Value = serde_json::from_str(&env.run_ok_in(
+        &env.project_dir,
+        &["--json", "doctor"],
+        &[],
+    ))
+    .unwrap();
+    let chromium_detail = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "chromium")
+        .and_then(|c| c["detail"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        chromium_detail.contains(&format!("not the build pinned by this release, {PINNED_CHROME_HEADLESS_SHELL_VERSION}")),
+        "doctor should flag the non-pinned managed build: {chromium_detail}"
+    );
 
     // 4c. Re-running the default install switches back to the pinned build without re-downloading.
     let again_json = install(&["--json", "install", "chromium"]);
