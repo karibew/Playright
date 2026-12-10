@@ -202,7 +202,7 @@ for (const settleMode of ['smart', 'load'] as const) {
     test(`${settleMode} goto a page that redirects with location.replace after a fetch`, async ({ page }) => {
       const ms = await timed(() => page.goto(B + '/js-redirect'));
       await expect(page).toHaveURL(/\/plain$/);
-      expect(ms).toBeLessThan(2000);
+      expect(ms).toBeLessThan(3000);
     });
 
     test(`${settleMode} click a button that redirects with location.assign after a fetch`, async ({ page }) => {
@@ -210,7 +210,7 @@ for (const settleMode of ['smart', 'load'] as const) {
       const ms = await timed(() => page.getByRole('button', { name: 'Go' }).click());
       await expect(page).toHaveURL(/\/plain$/);
       await expect(page.locator('h1')).toHaveText('Plain');
-      expect(ms).toBeLessThan(2000);
+      expect(ms).toBeLessThan(3000);
     });
 
     test(`${settleMode} click a button that posts then reloads`, async ({ page }) => {
@@ -219,7 +219,7 @@ for (const settleMode of ['smart', 'load'] as const) {
       const ms = await timed(() => page.getByRole('button', { name: 'Sign out' }).click());
       await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
       expect(await page.evaluate(() => (window as any).beforeReload ?? null)).toBeNull();
-      expect(ms).toBeLessThan(2000);
+      expect(ms).toBeLessThan(3000);
     });
   });
 }

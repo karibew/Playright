@@ -828,6 +828,11 @@ fn test_timeout_names_the_pending_call_its_locator_and_line() {
         &format!(
             r#"import {{ test, expect }} from '@crewkit/playright';
 const B = '{base}';
+// Starts the browser before the 1.5 s budgets below, so a cold launch on a slow runner isn't
+// charged to `page.goto` in the first of them.
+test('warm up', async ({{ page }}) => {{
+  await page.goto(B + '/page');
+}});
 test('a pending click', async ({{ page }}) => {{
   test.setTimeout(1500);
   await page.goto(B + '/page');
@@ -868,36 +873,36 @@ test('nothing pending', async () => {{
         "locator.click: Test timeout of 1500ms exceeded.\nCall log:\n  - waiting for getByRole(\"button\", { name: \"Never rendered\" })",
         "{click:#}"
     );
-    assert!(click["errorLocation"].as_str().unwrap().contains("step.spec.ts:7:"), "{click:#}");
+    assert!(click["errorLocation"].as_str().unwrap().contains("step.spec.ts:12:"), "{click:#}");
     assert_eq!(click["locator"], r#"getByRole("button", { name: "Never rendered" })"#, "{click:#}");
 
     let assertion = result(&report, "a pending assertion");
     let msg = assertion["errorMessage"].as_str().unwrap();
     assert!(msg.starts_with("expect.not.toBeHidden: Test timeout of 1500ms exceeded."), "{assertion:#}");
     assert!(msg.contains(r##"waiting for locator("#never")"##), "{assertion:#}");
-    assert!(assertion["errorLocation"].as_str().unwrap().contains("step.spec.ts:12:"), "{assertion:#}");
+    assert!(assertion["errorLocation"].as_str().unwrap().contains("step.spec.ts:17:"), "{assertion:#}");
 
     let latest = result(&report, "the latest of two pending calls");
     assert!(
         latest["errorMessage"].as_str().unwrap().starts_with("locator.fill: Test timeout"),
         "{latest:#}"
     );
-    assert!(latest["errorLocation"].as_str().unwrap().contains("step.spec.ts:18:"), "{latest:#}");
+    assert!(latest["errorLocation"].as_str().unwrap().contains("step.spec.ts:23:"), "{latest:#}");
 
     let nested = result(&report, "a page call that uses a locator inside");
     assert!(
         nested["errorMessage"].as_str().unwrap().starts_with("page.fill: Test timeout"),
         "{nested:#}"
     );
-    assert!(nested["errorLocation"].as_str().unwrap().contains("step.spec.ts:24:"), "{nested:#}");
+    assert!(nested["errorLocation"].as_str().unwrap().contains("step.spec.ts:29:"), "{nested:#}");
 
     let idle = result(&report, "nothing pending");
     assert_eq!(idle["errorMessage"], "Test timeout of 1000ms exceeded.", "{idle:#}");
     assert!(idle["locator"].is_null(), "{idle:#}");
 
     // The default reporter shows the call, its locator and the line of the call.
-    let text = RunnerEnv::text(&env.run(&["test", spec, "--workers", "1", "--grep", "a pending click"]));
-    assert!(text.contains(&format!("{spec}:7:")), "{text}");
+    let text = RunnerEnv::text(&env.run(&["test", spec, "--workers", "1", "--grep", "warm up|a pending click"]));
+    assert!(text.contains(&format!("{spec}:12:")), "{text}");
     assert!(text.contains("locator.click: Test timeout of 1500ms exceeded."), "{text}");
     assert!(
         text.contains(r#"waiting for getByRole("button", { name: "Never rendered" })"#),
