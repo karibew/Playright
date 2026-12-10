@@ -63,6 +63,7 @@ pub async fn run_auth_login(
             renderer_process_limit: 2,
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 128,
+            gpu: !headless_test,
         },
         1,
     )
@@ -265,6 +266,7 @@ pub async fn run_record(
             renderer_process_limit: 2,
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 128,
+            gpu: !headless_test,
         },
         1,
     )

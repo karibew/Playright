@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -378,6 +378,9 @@ pub struct DaemonState {
     pub route_contexts: Arc<RwLock<HashMap<String, Arc<dyn EngineContext>>>>,
     pub next_lease_id: AtomicU64,
     pub capacity_lock: Mutex<()>,
+    /// Sessions that passed the capacity check and are getting their context, outside
+    /// `capacity_lock`: counted as hot by the next checks.
+    pub hot_reservations: Arc<AtomicUsize>,
     pub start_time: Instant,
     pub last_activity: Arc<Mutex<Instant>>,
     pub shutdown_notify: Arc<Notify>,
@@ -453,6 +456,22 @@ impl CodedAppError {
     }
 }
 
+/// One session between its capacity check and its context (see `hot_reservations`).
+struct HotReservation(Arc<AtomicUsize>);
+
+impl HotReservation {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for HotReservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl DaemonState {
     pub fn new(paths: RuntimePaths, config: PlayRightConfig) -> Self {
         let mut initial_sessions = HashMap::new();
@@ -505,6 +524,7 @@ impl DaemonState {
             route_contexts: Arc::new(RwLock::new(HashMap::new())),
             next_lease_id: AtomicU64::new(1),
             capacity_lock: Mutex::new(()),
+            hot_reservations: Arc::new(AtomicUsize::new(0)),
             start_time: Instant::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             shutdown_notify: Arc::new(Notify::new()),
@@ -582,6 +602,8 @@ impl DaemonState {
             renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
             js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
             gpu_mem_available_mb: self.config.engines.chromium.gpu_mem_available_mb,
+            // A visible browser keeps the GPU: someone is watching it.
+            gpu: self.config.engines.chromium.gpu || !self.config.engines.chromium.headless,
         };
 
         let eng = ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts)
@@ -784,7 +806,8 @@ impl DaemonState {
                 }
             }
 
-            if (busy_active_count + live_meta.len()) < cap {
+            let reserved = self.hot_reservations.load(Ordering::Acquire);
+            if (busy_active_count + live_meta.len() + reserved) < cap {
                 return Ok(());
             }
 
@@ -933,6 +956,12 @@ impl DaemonState {
                             frame_origin: None,
                         });
                     }
+                    // Navigation signals serve input actions' barriers only.
+                    Ok(
+                        EngineRawEvent::MainFrameNavigationRequested
+                        | EngineRawEvent::MainFrameNavigationCommitted { .. }
+                        | EngineRawEvent::MainFrameNavigationEnded,
+                    ) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -1076,6 +1105,8 @@ impl DaemonState {
                     self.route_pages.write().await.remove(&entry.session_id);
                     self.route_contexts.write().await.remove(&entry.session_id);
                     entry.state = TabLifecycleState::Cold;
+                    // Capacity checks read the shared metadata: this session is not hot anymore.
+                    entry.sync_meta();
                 }
                 entry.engine_kind = req_engine;
             }
@@ -1121,6 +1152,11 @@ impl DaemonState {
         self.ensure_hot_capacity(&entry.session_id).await?;
         let engine = self.ensure_engine_for(entry.engine_kind).await?;
         let engine_epoch = self.engine_epoch_for(entry.engine_kind);
+        // The context is made outside the lock: making one keeps the browser busy for tens of
+        // milliseconds, and parallel test workers would wait for each other's. The session
+        // counts as hot meanwhile.
+        let _reservation = HotReservation::new(&self.hot_reservations);
+        drop(cap_guard);
 
         let ctx = engine
             .claim_context(ContextOptions {
@@ -1183,7 +1219,7 @@ impl DaemonState {
         entry.live = Some(live);
         entry.sync_meta();
         let _ = std::fs::remove_file(&entry.hibernated_file);
-        drop(cap_guard);
+        drop(_reservation);
 
         if !skip_saved_url_navigation {
             if let Some(ref state) = saved_state {
@@ -1340,9 +1376,15 @@ impl DaemonState {
             .next_ref_reason
             .take()
             .unwrap_or_else(|| "a later command".to_string());
-        let refs = self
-            .refresh_refs_for_entry_with_reason(entry, full_page, &ref_reason)
-            .await?;
+        // A test's navigations need no refs: the runner reads the URL and status only. A frame
+        // (a failure capture) still gets them, for its marks.
+        let leased_for_a_test = entry.pinned && entry.session_id.starts_with("test-");
+        let refs = if capture_frame || !leased_for_a_test {
+            self.refresh_refs_for_entry_with_reason(entry, full_page, &ref_reason)
+                .await?
+        } else {
+            Vec::new()
+        };
 
         if capture_frame {
             let live = entry.live.as_ref().unwrap();
@@ -1358,7 +1400,7 @@ impl DaemonState {
                 |e: playright_vision::VisionError| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false);
             let (annotated, companion) = if want_companion {
                 let (raw, som) = playright_vision::annotate_and_encode_dual_webp_frame(
-                    &raw_frame,
+                    raw_frame,
                     &entry.last_elements,
                 )
                 .map_err(vision_err)?;
@@ -2249,6 +2291,7 @@ impl DaemonState {
         direction: HistoryDirection,
         timeout_ms: u64,
         strict_settle: bool,
+        wait_until: Option<&str>,
     ) -> Result<(bool, Option<String>), CodedAppError> {
         let live = entry.live.as_ref().unwrap();
         match direction {
@@ -2267,6 +2310,20 @@ impl DaemonState {
                 .reload(timeout_ms)
                 .await
                 .map_err(CodedAppError::from_engine)?,
+        }
+        if !strict_settle && matches!(wait_until, Some("load" | "domcontentloaded" | "commit")) {
+            // The engine returns once the document is interactive; `load` also waits for
+            // subresources, as after `open`.
+            if wait_until == Some("load")
+                && !crate::settle::wait_for_load_event(live.page.as_ref(), timeout_ms).await
+            {
+                return Err(CodedAppError::simple(
+                    ErrorCode::NavigationTimeout,
+                    format!("history navigation did not reach the load event within {timeout_ms}ms"),
+                    true,
+                ));
+            }
+            return Ok((true, None));
         }
         let settle = wait_for_smart_settle(
             live.page.as_ref(),

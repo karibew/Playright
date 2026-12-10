@@ -13,7 +13,7 @@ function parseArgs(argv) {
   const opts = {
     artifactsDir: null,
     outDir: path.resolve(pkgRoot, '..', '..', 'npm-dist'),
-    version: String(pkgJson.version || '0.3.5').replace(/^v/, ''),
+    version: String(pkgJson.version || '0.3.6').replace(/^v/, ''),
     requireAll: false,
   };
   for (let i = 0; i < argv.length; i++) {

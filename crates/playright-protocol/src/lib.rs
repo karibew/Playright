@@ -134,6 +134,18 @@ pub struct RpcResponse {
     /// so an empty filtered list can be told apart from an empty stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_total_recorded: Option<usize>,
+    /// URL of the session's main frame after its latest navigation (a new document, or a
+    /// history / fragment change), with that navigation's sequence number: a client keeps
+    /// `page.url()` current without asking, as Playwright does from its navigation events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<PageUrlStamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageUrlStamp {
+    pub url: String,
+    /// Grows with every navigation of the main frame; a client ignores a stamp it has seen.
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +217,10 @@ pub enum Command {
         snap: bool,
         strict_settle: bool,
         timeout_ms: Option<u64>,
+        /// As in [`OpenOpts::wait_until`]: `"load"` / `"domcontentloaded"` / `"commit"` skip the
+        /// smart settle. Absent: smart settle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_until: Option<String>,
     },
     BatchDo {
         steps: Vec<BatchStep>,
@@ -260,6 +276,10 @@ pub enum Command {
         action: LocatorActionKind,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        /// What a click, a press or a drag waits for afterwards. Absent or `"smart"` (also
+        /// `"load"`): the smart settle. `"none"`: nothing. `"navigation"`: Playwright's wait, a
+        /// round-trip to the page and the commit of a main-frame navigation the action started
+        /// (clicks and presses only).
         #[serde(default)]
         settle_mode: Option<String>,
     },
@@ -587,6 +607,10 @@ pub struct PressOpts {
     pub strict_settle: bool,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// `"navigation"`: Playwright's wait instead of the smart settle (see
+    /// [`Command::LocatorAction`]). Absent: smart settle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

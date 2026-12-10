@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="hero-title hero-desc">
   <title id="hero-title">PlayRight — Because we do things Right. Agent-Native Browser Runtime &amp; E2E Test Engine</title>
-  <desc id="hero-desc">PlayRight hero banner highlighting 550.1 MB measured RAM across 15 parallel sessions, 1.65s full 20-test E2E runs, 12 ms Retina 2560x1600 Metal-to-WebP SoM captures, and a 241 KB Swift 6 WKWebView helper alongside the ~10 MB Rust CLI.</desc>
+  <desc id="hero-desc">PlayRight hero banner highlighting 348.3 MB measured RAM across 15 parallel sessions, 1.56s full 20-test E2E runs, 12 ms Retina 2560x1600 WebKit-to-WebP SoM captures, and a 336 KB Swift 6 WKWebView helper alongside the ~11 MB Rust CLI.</desc>
   <defs>
     <clipPath id="hero-clip">
       <rect x="0" y="0" width="1200" height="440" rx="16"/>
@@ -80,8 +80,8 @@
     <g transform="translate(172, 84)">
       <text x="0" y="42" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.6" fill="#F8FAFC">Play<tspan fill="#10B981">Right</tspan></text>
       <text x="2" y="78" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="19.5" font-weight="700" fill="#34D399" letter-spacing="-0.2">The Browser Runtime &amp; E2E Engine for the Agent Era.</text>
-      <text x="2" y="108" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="400" fill="#94A3B8">Single Rust control plane · Set-of-Mark capsules · Drop-in @playright/test</text>
-      <text x="2" y="130" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="400" fill="#94A3B8">Replaces N heavy Node + Chrome trees with one ~10 MB single binary.</text>
+      <text x="2" y="108" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="400" fill="#94A3B8">Single Rust control plane · Set-of-Mark capsules · Drop-in @crewkit/playright</text>
+      <text x="2" y="130" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="400" fill="#94A3B8">Replaces N heavy Node + Chrome trees with one ~11 MB single binary.</text>
     </g>
 
     <!-- Right-Side Live Daemon Conduit Blueprint Panel (x=760, w=392, h=222) -->
@@ -109,15 +109,15 @@
 
         <rect x="188" y="0" width="176" height="62" rx="8" fill="#130D24" stroke="#8B5CF6" stroke-width="1" stroke-opacity="0.55"/>
         <circle cx="202" cy="18" r="3.5" fill="#8B5CF6"/>
-        <text x="212" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#C4B5FD">WKWebView Metal</text>
-        <text x="202" y="40" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">241 KB Swift 6 helper</text>
+        <text x="212" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#C4B5FD">WKWebView</text>
+        <text x="202" y="40" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">336 KB Swift 6 helper</text>
         <text x="202" y="54" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">POSIX shm 4-slot ring</text>
       </g>
 
       <!-- Live Memory Telemetry Strip -->
       <g transform="translate(14, 162)">
         <rect x="0" y="0" width="364" height="46" rx="8" fill="#071914" stroke="#10B981" stroke-width="1" stroke-opacity="0.45"/>
-        <text x="14" y="19" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34D399">LRU POOL · 4 HOT + 11 COLD = 550.1 MB RSS</text>
+        <text x="14" y="19" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34D399">LRU POOL · 4 HOT + 11 COLD = 348.3 MB RSS</text>
         <rect x="14" y="28" width="336" height="7" rx="3.5" fill="#0F172A"/>
         <rect x="14" y="28" width="90" height="7" rx="3.5" fill="#10B981"/>
         <rect x="108" y="28" width="16" height="7" rx="3.5" fill="#3B82F6"/>
@@ -132,18 +132,18 @@
     <g transform="translate(48, 298)">
       <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
       <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#10B981"/>
-      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">550 MB</text>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">348 MB</text>
       <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">15 Parallel Agent Sessions</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#34D399">−93% RAM vs ~7,800 MB Node MCP</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#34D399">−95% RAM vs ~7,800 MB Node MCP</text>
     </g>
 
     <!-- Card 2: Cobalt -->
     <g transform="translate(328, 298)">
       <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
       <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#3B82F6"/>
-      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">1.65 s</text>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">1.56 s</text>
       <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">20-Test Parallel E2E Suite</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#93C5FD">442 MB RAM · warm UDS contexts</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#93C5FD">240 MB RAM · warm UDS contexts</text>
     </g>
 
     <!-- Card 3: Amber -->
@@ -152,15 +152,15 @@
       <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#F59E0B"/>
       <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">12 ms</text>
       <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Retina 2560×1600 SoM + WebP</text>
-      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#FBBF24">Metal takeSnapshot -> POSIX SHM</text>
+      <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#FBBF24">takeSnapshot -> POSIX SHM</text>
     </g>
 
     <!-- Card 4: Violet -->
     <g transform="translate(888, 298)">
       <rect x="0" y="0" width="264" height="112" rx="12" fill="url(#card-surface)" stroke="#1E293B" stroke-width="1.25"/>
       <rect x="18" y="0" width="60" height="3" rx="1.5" fill="#8B5CF6"/>
-      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">241 KB</text>
-      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Native WebKit + ~10 MB CLI</text>
+      <text x="18" y="42" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="28" font-weight="800" fill="#F8FAFC">336 KB</text>
+      <text x="18" y="69" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="13.5" font-weight="600" fill="#E2E8F0">Native WebKit + ~11 MB CLI</text>
       <text x="18" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#C4B5FD">0 MB external WebKit downloads</text>
     </g>
   </g>

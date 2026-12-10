@@ -16,6 +16,7 @@ import type {
   LocatorStepPayload,
   ScreenshotOptions,
   StringMatcherPayload,
+  PressOptions,
   TimeoutOption,
 } from './types.ts';
 
@@ -109,7 +110,7 @@ export class LocatorImpl implements Locator {
     sessionId: string,
     steps: LocatorStepPayload[],
     defaultTimeout = 5000,
-    settleMode = 'smart',
+    settleMode = 'navigation',
     beforeAction?: () => Promise<void>,
     onUrlUpdate?: (url: string) => void
   ) {
@@ -295,7 +296,8 @@ export class LocatorImpl implements Locator {
     throw err;
   }
 
-  private async runAction(action: unknown, timeout?: number): Promise<unknown> {
+  /** `noWaitAfter`: the action returns without waiting for anything after it. */
+  private async runAction(action: unknown, timeout?: number, noWaitAfter?: boolean): Promise<unknown> {
     if (this.beforeAction) {
       await this.beforeAction();
     }
@@ -304,7 +306,7 @@ export class LocatorImpl implements Locator {
         locator: this.chain,
         action,
         timeout_ms: timeout ?? this.defaultTimeout,
-        settle_mode: this.settleMode,
+        settle_mode: noWaitAfter ? 'none' : this.settleMode,
       })
       .catch((err) => this.noteFailure(err));
     const payload = resp.data?.payload as { message?: string } | undefined;
@@ -378,7 +380,8 @@ export class LocatorImpl implements Locator {
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
       },
-      options?.timeout
+      options?.timeout,
+      options?.noWaitAfter
     );
   }
 
@@ -391,7 +394,9 @@ export class LocatorImpl implements Locator {
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
       },
-      options?.timeout
+      options?.timeout,
+      // Playwright's dblclick waits for no navigation; the smart settle still runs after it.
+      this.settleMode === 'navigation'
     );
   }
 
@@ -403,8 +408,8 @@ export class LocatorImpl implements Locator {
     await this.runAction({ action: 'clear' }, options?.timeout);
   }
 
-  async press(key: string, options?: TimeoutOption): Promise<void> {
-    await this.runAction({ action: 'press', key }, options?.timeout);
+  async press(key: string, options?: PressOptions): Promise<void> {
+    await this.runAction({ action: 'press', key }, options?.timeout, options?.noWaitAfter);
   }
 
   async pressSequentially(

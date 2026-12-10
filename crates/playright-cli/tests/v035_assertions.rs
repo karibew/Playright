@@ -360,6 +360,16 @@ test('setChecked', async ({ page }) => {
   await expect(rcb).toHaveAttribute('aria-checked', 'false');
 });
 
+test('check() on a list that replaces the checkbox after saving', async ({ page }) => {
+  await page.goto(B + '/page');
+  await page.getByRole('checkbox', { name: 'one' }).check();
+  await expect(page.getByRole('checkbox', { name: 'one' })).toBeChecked();
+  await page.getByRole('checkbox', { name: 'two' }).uncheck();
+  await expect(page.getByRole('checkbox', { name: 'two' })).not.toBeChecked();
+  await page.getByRole('checkbox', { name: 'one' }).setChecked(false);
+  await expect(page.getByRole('checkbox', { name: 'one' })).not.toBeChecked();
+});
+
 const files = (sel: string, page: any) => page.locator(sel).evaluate((el: HTMLInputElement) =>
   JSON.stringify([...el.files!].map((f) => [f.name, f.type, f.size])));
 const takeLog = async (page: any) => {
@@ -589,6 +599,7 @@ fn test_v035_locator_actions() {
         &report,
         &[
             "setChecked",
+            "check() on a list that replaces the checkbox after saving",
             "setInputFiles with paths and an empty list",
             "setInputFiles with in-memory files",
         ],

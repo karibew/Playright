@@ -244,6 +244,7 @@ fn parse_press(args: &[String]) -> Result<BatchStep, String> {
         snap: false,
         strict_settle: false,
         timeout_ms: None,
+        settle_mode: None,
     }))
 }
 

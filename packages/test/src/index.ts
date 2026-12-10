@@ -16,6 +16,7 @@ export type {
   CDPSession,
   ClickOptions,
   HoverOptions,
+  PressOptions,
   KeyModifier,
   Clock,
   Cookie,

@@ -5,11 +5,17 @@ REPO="karibew/Playright"
 PREFIX_BIN="${PLAYRIGHT_BIN_DIR:-$HOME/.local/bin}"
 RUNTIME_DIR="${PLAYRIGHT_RUNTIME_DIR:-$HOME/.playright}"
 SKILLS_DIR="${PLAYRIGHT_SKILLS_DIR:-$HOME/.agents/skills/playright}"
-# Claude Code reads ~/.claude/skills. Mirror the skill there when ~/.claude exists, unless a
-# custom PLAYRIGHT_SKILLS_DIR was given (then only an explicit PLAYRIGHT_CLAUDE_SKILLS_DIR is used).
+# Claude Code reads skills from its config directory (CLAUDE_CONFIG_DIR, else ~/.claude). Mirror
+# the skill there when that directory exists, unless a custom PLAYRIGHT_SKILLS_DIR was given
+# (then only an explicit PLAYRIGHT_CLAUDE_SKILLS_DIR is used).
+CLAUDE_CONFIG_HOME="${CLAUDE_CONFIG_DIR:-}"
+case "$CLAUDE_CONFIG_HOME" in
+  *[![:space:]]*) ;;
+  *) CLAUDE_CONFIG_HOME="$HOME/.claude" ;;
+esac
 CLAUDE_SKILLS_DIR="${PLAYRIGHT_CLAUDE_SKILLS_DIR:-}"
-if [ -z "$CLAUDE_SKILLS_DIR" ] && [ -z "${PLAYRIGHT_SKILLS_DIR:-}" ] && [ -d "$HOME/.claude" ]; then
-  CLAUDE_SKILLS_DIR="$HOME/.claude/skills/playright"
+if [ -z "$CLAUDE_SKILLS_DIR" ] && [ -z "${PLAYRIGHT_SKILLS_DIR:-}" ] && [ -d "$CLAUDE_CONFIG_HOME" ]; then
+  CLAUDE_SKILLS_DIR="$CLAUDE_CONFIG_HOME/skills/playright"
 fi
 
 # Without a trailing slash, so that a symlinked directory is seen as a link.

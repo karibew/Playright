@@ -18,7 +18,8 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
+    SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
@@ -408,6 +409,97 @@ impl EngineContext for WebKitContext {
             )
             .await;
         Ok(())
+    }
+}
+
+/// The helper writes its events and replies on one ordered stream, and the transport dispatches
+/// events inline: after the epilogue's reply, every signal the action caused is in `rx`.
+struct WebKitNavigationSignals<'a> {
+    page: &'a WebKitPage,
+    rx: broadcast::Receiver<EngineRawEvent>,
+    /// The same events, read while the epilogue runs: a dialog ends that wait.
+    dialogs: broadcast::Receiver<EngineRawEvent>,
+}
+
+struct WebKitHitGuard<'a> {
+    page: &'a WebKitPage,
+    /// The page's events since the guard was armed: a dialog the click opened.
+    dialogs: broadcast::Receiver<EngineRawEvent>,
+}
+
+#[async_trait]
+impl HitGuard for WebKitHitGuard<'_> {
+    async fn finish(mut self: Box<Self>) -> HitTarget {
+        // WebKit delivers a click's events one at a time, and the click's reply can come before
+        // the last ones: the guard is read only after all of them (`after_input`), or its
+        // removal would let the `mouseup` and `click` of a missed click through.
+        let stop = self.page.transport.call_with_timeout(
+            "eval",
+            json!({
+                "page_id": self.page.page_id,
+                "script": playright_engine::HIT_GUARD_STOP_JS,
+                "await_promise": false,
+                "world": "playright",
+                "timeout_ms": playright_engine::HIT_GUARD_STOP_BUDGET.as_millis() as u64,
+                "after_input": true,
+            }),
+            playright_engine::HIT_GUARD_STOP_BUDGET,
+        );
+        // A dialog the click opened holds the page's scripts: the click reached the page.
+        let dialogs = &mut self.dialogs;
+        let dialog_opened = async move {
+            loop {
+                match dialogs.recv().await {
+                    Ok(EngineRawEvent::Telemetry(playright_protocol::TelemetryEventKind::Dialog { .. })) => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            answer = stop => HitTarget::from_stop(answer.map(|res| {
+                serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null)
+            })),
+            _ = dialog_opened => HitTarget::Reached,
+        }
+    }
+}
+
+#[async_trait]
+impl NavigationSignals for WebKitNavigationSignals<'_> {
+    async fn wait(mut self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError> {
+        // The epilogue answers once the page ran what the action triggered, however long that
+        // takes; but a dialog the action opened blocks the page's scripts: then the action
+        // returns at once, and the test can answer the dialog.
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let epilogue = self
+            .page
+            .transport
+            .call_with_timeout("input_epilogue", json!({ "page_id": self.page.page_id }), budget);
+        let dialogs = &mut self.dialogs;
+        let dialog_opened = async move {
+            loop {
+                match dialogs.recv().await {
+                    Ok(EngineRawEvent::Telemetry(playright_protocol::TelemetryEventKind::Dialog { .. })) => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            _ = epilogue => {}
+            _ = dialog_opened => {}
+        }
+        playright_engine::await_requested_navigation(&mut self.rx, deadline, |ev| match ev {
+            EngineRawEvent::MainFrameNavigationRequested => Some(NavigationSignal::Requested),
+            EngineRawEvent::MainFrameNavigationCommitted { url } => Some(NavigationSignal::Committed(url.clone())),
+            EngineRawEvent::MainFrameNavigationEnded | EngineRawEvent::TargetCrashed { .. } => {
+                Some(NavigationSignal::Ended)
+            }
+            _ => None,
+        })
+        .await
     }
 }
 
@@ -1104,6 +1196,9 @@ impl EnginePage for WebKitPage {
         checked: bool,
     ) -> Result<(), EngineError> {
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        // The element is resolved once and kept: the state is then read from that same element,
+        // as Playwright reads it from the handle it clicked, even if the page replaced it since
+        // (a list re-rendered by the change handler).
         let js = format!(
             r#"(() => {{
   const css = {css_json};
@@ -1111,11 +1206,18 @@ impl EnginePage for WebKitPage {
   const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
     ? locEl
     : ((css ? document.querySelector(css) : null) || locEl);
+  window.__pr_check_target = el || null;
   if (!el) return null;
   if (typeof el.checked === 'boolean') return el.checked;
   return el.getAttribute('aria-checked') === 'true';
 }})()"#
         );
+        const READ_KEPT: &str = r#"(() => {
+  const el = window.__pr_check_target;
+  if (!el) return null;
+  const v = (typeof el.checked === 'boolean') ? el.checked : el.getAttribute('aria-checked') === 'true';
+  return { checked: v, connected: !!el.isConnected };
+})()"#;
         let cur = self.eval_in_world("playright", &js, false).await?;
         if cur.is_null() {
             return Err(EngineError::coded(
@@ -1128,16 +1230,22 @@ impl EnginePage for WebKitPage {
             return Ok(());
         }
         // As Playwright: the click must change the state. The synthesized click is delivered
-        // asynchronously, so the state is polled for a while; one more click is tried if it never
-        // changed (a first event can be swallowed by window activation).
-        for _attempt in 0..2 {
+        // asynchronously, so the state is polled for a while. One more click is tried only if
+        // the element is still in the page with its state unchanged (a first event can be
+        // swallowed by window activation); a replaced element is never clicked again.
+        for attempt in 0..2 {
             self.mouse_click(x, y, MouseButton::Left, 1).await?;
+            let mut still_there = true;
             for _ in 0..20 {
-                let now = self.eval_in_world("playright", &js, false).await?;
-                if now.as_bool() == Some(checked) {
+                let now = self.eval_in_world("playright", READ_KEPT, false).await?;
+                if now.get("checked").and_then(|v| v.as_bool()) == Some(checked) {
                     return Ok(());
                 }
+                still_there = now.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if attempt == 0 && !still_there {
+                break;
             }
         }
         Err(EngineError::coded(
@@ -1423,6 +1531,27 @@ impl EnginePage for WebKitPage {
 
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent> {
         self.events_tx.subscribe()
+    }
+
+    async fn committed_url(&self) -> Option<(String, u64)> {
+        self.route_sink.lock().await.committed_url.clone()
+    }
+
+    async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError> {
+        let installed = self
+            .eval_internal_json(playright_engine::HIT_GUARD_INSTALL_JS, false)
+            .await?;
+        let dialogs = self.events_tx.subscribe();
+        Ok((installed.as_str() == Some("installed"))
+            .then(|| Box::new(WebKitHitGuard { page: self, dialogs }) as Box<dyn HitGuard + '_>))
+    }
+
+    fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {
+        Box::new(WebKitNavigationSignals {
+            page: self,
+            rx: self.events_tx.subscribe(),
+            dialogs: self.events_tx.subscribe(),
+        })
     }
 
     async fn apply_emulation(

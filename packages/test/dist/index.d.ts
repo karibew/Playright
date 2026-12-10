@@ -104,7 +104,17 @@ export interface PlayRightUseOptions {
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
-  settleMode?: 'smart' | 'load' | 'none';
+  /**
+   * What navigations and actions wait for.
+   * - Unset or `'navigation'`: as Playwright. `goto` / `reload` / `goBack` / `goForward` wait for
+   *   the load event; `locator.click()` (a single click) and `locator.press()` wait for the
+   *   navigation they started to commit, and nothing else (a navigation the page starts later
+   *   is left to the next auto-waiting step). Other actions do not wait.
+   * - `'smart'`: after navigations, clicks, presses and drags, also wait for the network and
+   *   the DOM to go quiet (PlayRight 0.3.5 and earlier). `'load'` behaves the same.
+   * - `'none'`: actions do not wait at all; navigations use the smart settle.
+   */
+  settleMode?: 'navigation' | 'smart' | 'load' | 'none';
   screenshot?: 'off' | 'on' | 'only-on-failure';
   snapshotDir?: string;
   /** Accepted for Playwright config compatibility; traces are not recorded. */
@@ -210,6 +220,13 @@ export interface ClickOptions extends ForceTimeoutOptions {
   button?: 'left' | 'right' | 'middle';
   clickCount?: number;
   modifiers?: KeyModifier[];
+  /** Return right after the click, without waiting for a navigation it starts. */
+  noWaitAfter?: boolean;
+}
+
+export interface PressOptions extends TimeoutOption {
+  /** Return right after the key, without waiting for a navigation it starts. */
+  noWaitAfter?: boolean;
 }
 
 export interface HoverOptions extends ForceTimeoutOptions {
@@ -270,7 +287,7 @@ export interface Locator {
   dblclick(options?: ClickOptions): Promise<void>;
   fill(value: string, options?: TimeoutOption): Promise<void>;
   clear(options?: TimeoutOption): Promise<void>;
-  press(key: string, options?: TimeoutOption): Promise<void>;
+  press(key: string, options?: PressOptions): Promise<void>;
   pressSequentially(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
   selectOption(
     values: string | string[] | SelectOptionInput | SelectOptionInput[],
@@ -527,21 +544,25 @@ export interface Page {
     url: string,
     options?: {
       /**
-       * `'smart'` (default, also used for `'networkidle'`) waits for the network and the DOM
-       * to go quiet. `'load'` waits for the load event; `'domcontentloaded'` / `'commit'` return once the document is interactive.
+       * `'load'` (default) waits for the load event; `'domcontentloaded'` / `'commit'` return
+       * once the document is interactive. `'smart'` (also used for `'networkidle'`) waits for
+       * the network and the DOM to go quiet. With `use.settleMode` set to `'smart'`, `'load'` or
+       * `'none'`, the default is `'smart'`.
        */
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
     }
   ): Promise<Response | null>;
-  /** `waitUntil` is accepted for compatibility; a reload always waits for the page to settle. */
+  /** `waitUntil` as in `goto`. */
   reload(options?: {
     waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
     timeout?: number;
   }): Promise<Response | null>;
   /** Shorthand for `page.locator(selector).fill(value)`. */
   fill(selector: string, value: string, options?: TimeoutOption): Promise<void>;
+  /** Waits as `goto` does without `waitUntil`. */
   goBack(options?: TimeoutOption): Promise<Response | null>;
+  /** Waits as `goto` does without `waitUntil`. */
   goForward(options?: TimeoutOption): Promise<Response | null>;
   url(): string;
   title(): Promise<string>;

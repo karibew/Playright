@@ -29,7 +29,11 @@ fn main() {
 
     let status = Command::new("swiftc")
         .args([
-            "-O",
+            // Optimized for size: the helper mostly waits on WebKit, and its hot path (copying
+            // a captured frame into shared memory) is a memcpy either way.
+            "-Osize",
+            "-Xlinker",
+            "-dead_strip",
             "-target",
             &swift_target,
             "-import-objc-header",

@@ -130,6 +130,9 @@ pub struct ChromiumEngineConfig {
     pub renderer_process_limit: u32,
     pub js_max_old_space_mb: u32,
     pub gpu_mem_available_mb: u32,
+    /// Headless Chrome renders with the GPU (`PLAYRIGHT_CHROME_GPU=1`). Off by default: software
+    /// rendering saves the ~250 MB the GPU process holds. A headed browser always uses it.
+    pub gpu: bool,
     pub default_viewport: ViewportConfig,
 }
 
@@ -141,6 +144,7 @@ impl Default for ChromiumEngineConfig {
             renderer_process_limit: 6,
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 256,
+            gpu: false,
             default_viewport: ViewportConfig::default(),
         }
     }
@@ -226,6 +230,12 @@ impl PlayRightConfig {
             Ok("1") | Ok("true") | Ok("TRUE")
         ) {
             cfg.engines.chromium.headless = false;
+        }
+        if matches!(
+            std::env::var("PLAYRIGHT_CHROME_GPU").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        ) {
+            cfg.engines.chromium.gpu = true;
         }
         cfg
     }

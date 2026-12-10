@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
-import { abortableDelay, isTestAbortedError, PlayRightRpcError } from './ipc.ts';
+import { abortableDelay, isTestAbortedError, PlayRightRpcError, refreshPageUrls } from './ipc.ts';
 import { trackApiCall } from './apiCall.ts';
 import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
@@ -903,7 +903,8 @@ function makePageAssertions(
 ): PageAssertions {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
-  const runAssert = async (assertion: unknown, timeout?: number) => {
+  /** True when the assertion passed. */
+  const runAssert = async (assertion: unknown, timeout?: number): Promise<boolean> => {
     if (!soft) {
       clearTransientErrorMeta(getActiveExpectContext());
     }
@@ -913,6 +914,7 @@ function makePageAssertions(
         negate,
         timeout_ms: timeout ?? defaultTimeout,
       });
+      return true;
     } catch (err) {
       if (isTestAbortedError(err)) throw err;
       try {
@@ -920,6 +922,22 @@ function makePageAssertions(
       } catch (recorded) {
         handleSoftOrThrow(recorded, soft);
       }
+      return false;
+    }
+  };
+
+  /**
+   * Actions no longer wait for navigations the page starts later: once the URL assertion saw
+   * one, `page.url()` reports it too, as in Playwright.
+   */
+  const syncPageUrl = async () => {
+    try {
+      const resp = await page.client.send(page.sessionId, 'locator_query', {
+        query: { query: 'page_url' },
+      });
+      if (resp.data?.payload) page.setKnownUrl(String(resp.data.payload));
+    } catch (err) {
+      if (isTestAbortedError(err)) throw err;
     }
   };
 
@@ -949,7 +967,10 @@ function makePageAssertions(
               // Mid-navigation read or a URL the predicate rejects: try again.
               ok = false;
             }
-            if (ok !== negate) return;
+            if (ok !== negate) {
+              if (ok) page.setKnownUrl(last);
+              return;
+            }
             if (Date.now() >= deadline) break;
             await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
           }
@@ -973,19 +994,23 @@ function makePageAssertions(
         !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlOrRegExp)
           ? new URL(urlOrRegExp, page.baseURL).toString()
           : urlOrRegExp;
-      return runAssert(
-        { assert: 'to_have_url', expected: toStringMatcher(resolved, true) },
-        opts?.timeout
-      );
+      return (async () => {
+        const passed = await runAssert(
+          { assert: 'to_have_url', expected: toStringMatcher(resolved, true) },
+          opts?.timeout
+        );
+        if (passed && !negate) await syncPageUrl();
+      })();
     },
-    toHaveTitle: (titleOrRegExp, opts) =>
-      runAssert(
+    toHaveTitle: async (titleOrRegExp, opts) => {
+      await runAssert(
         {
           assert: 'to_have_title',
           expected: toStringMatcher(titleOrRegExp, true),
         },
         opts?.timeout
-      ),
+      );
+    },
     toMatchScreenshot: (nameOrOpts, opts) =>
       runMatchScreenshot(
         page.client,
@@ -1526,6 +1551,9 @@ function makePollAssertions<T>(
     let lastVal: unknown;
     while (true) {
       try {
+        // The polled function may only read `page.url()`, which follows navigations through
+        // daemon replies: ask for them first.
+        await refreshPageUrls();
         const val = await fn();
         lastVal = val;
         const assertions = makeValueAssertions(val, negate, false, true);

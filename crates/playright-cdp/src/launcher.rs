@@ -50,6 +50,9 @@ pub struct ChromiumLaunchConfig {
     pub renderer_process_limit: u32,
     pub js_max_old_space_mb: u32,
     pub gpu_mem_available_mb: u32,
+    /// Render with the GPU. Off, Chrome rasterizes in software (WebGL through SwiftShader, as
+    /// Playwright allows): its GPU process alone held ~250 MB of a 15-session daemon on macOS.
+    pub gpu: bool,
 }
 
 pub fn discover_chrome_binary(
@@ -217,6 +220,10 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
     if cfg.headless && !is_headless_shell {
         args.push("--headless=new".to_string());
     }
+    if !cfg.gpu {
+        args.push("--disable-gpu".to_string());
+        args.push("--enable-unsafe-swiftshader".to_string());
+    }
     #[cfg(target_os = "linux")]
     {
         args.push("--disable-dev-shm-usage".to_string());
@@ -278,6 +285,25 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_flags_follow_the_config() {
+        let mut cfg = ChromiumLaunchConfig {
+            binary_path: PathBuf::from("/x/Google Chrome"),
+            user_data_dir: PathBuf::from("/tmp/p"),
+            headless: true,
+            renderer_process_limit: 6,
+            js_max_old_space_mb: 256,
+            gpu_mem_available_mb: 256,
+            gpu: false,
+        };
+        let args = build_chromium_args(&cfg);
+        assert!(args.iter().any(|a| a == "--disable-gpu"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"), "{args:?}");
+        cfg.gpu = true;
+        let args = build_chromium_args(&cfg);
+        assert!(!args.iter().any(|a| a == "--disable-gpu" || a == "--enable-unsafe-swiftshader"), "{args:?}");
+    }
 
     #[test]
     fn managed_browser_version_sort_prefers_numeric_latest_and_skips_staging() {

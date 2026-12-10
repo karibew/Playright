@@ -11,7 +11,7 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
@@ -92,8 +92,9 @@ struct TrackedRequest {
     post_data: Option<String>,
     /// CDP `request.hasPostData`: the request carries a body (possibly not inlined).
     has_post_data: bool,
-    /// CDP `loaderId`: the document the request belongs to. A request of a document the main
-    /// frame navigated away from may never report `loadingFinished` / `loadingFailed`.
+    /// Frame and document (loader) that issued the request: once that document is replaced
+    /// or its frame removed, Chrome may never report the end of the request.
+    frame_id: String,
     loader_id: String,
 }
 
@@ -166,6 +167,51 @@ fn download_root() -> PathBuf {
 }
 
 impl PageTelemetryState {
+    /// Forgets the requests of documents that are gone: those of `frame_id` issued by another
+    /// document than `current_loader` (the frame navigated), or every request of `frame_id`
+    /// when `current_loader` is `None` (the frame was removed). Chrome does not always send
+    /// `loadingFinished` / `loadingFailed` for them (a `fetch` whose page navigated away before
+    /// its body was read), and a request left in flight would hold every settle until its
+    /// timeout. A 4xx/5xx response still waiting for its body is reported without it.
+    ///
+    /// When the main frame commits a new document (`main_frame`), the iframes of the old one go
+    /// with it: their requests are forgotten too. Requests tied to no frame (workers) are kept.
+    fn forget_requests_of_gone_documents(
+        &mut self,
+        frame_id: &str,
+        current_loader: Option<&str>,
+        main_frame: bool,
+    ) {
+        let gone: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, r)| {
+                if r.frame_id != frame_id {
+                    return main_frame && current_loader.is_some() && !r.frame_id.is_empty();
+                }
+                match current_loader {
+                    Some(loader) => !r.loader_id.is_empty() && r.loader_id != loader,
+                    None => true,
+                }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.in_flight.remove(&id);
+            self.early_request_headers.remove(&id);
+            if let Some((method, url, status, detail)) = self.pending_error_bodies.remove(&id) {
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
+                    method,
+                    url,
+                    status,
+                    body_preview: None,
+                    request_id: Some(id),
+                    detail,
+                }));
+            }
+        }
+    }
+
     /// Keeps the headers of a request not seen yet. Bounded: when full, the oldest arrival goes
     /// (its request never showed up).
     fn stash_early_headers(&mut self, req_id: String, headers: BTreeMap<String, String>) {
@@ -448,16 +494,33 @@ async fn create_slot_standalone(
         .ok_or_else(|| EngineError::Internal("missing browserContextId".into()))?
         .to_string();
 
-    let target_res = conn
-        .call(
+    // Downloads are stored (named by guid) in a directory private to this context. The
+    // browser handles its commands one at a time, and under parallel test workers each waits
+    // its turn: commands that do not depend on each other are sent together, as Playwright does.
+    let dir = download_dir(&browser_context_id);
+    let _ = std::fs::create_dir_all(&dir);
+    let (target_res, download_res) = tokio::join!(
+        conn.call(
             None,
             "Target.createTarget",
             Some(json!({
                 "url": "about:blank",
                 "browserContextId": browser_context_id,
             })),
-        )
-        .await?;
+        ),
+        conn.call(
+            None,
+            "Browser.setDownloadBehavior",
+            Some(json!({
+                "behavior": "allowAndName",
+                "browserContextId": browser_context_id,
+                "downloadPath": dir.to_string_lossy(),
+                "eventsEnabled": true,
+            })),
+        ),
+    );
+    let target_res = target_res?;
+    download_res?;
     let target_id = target_res["targetId"]
         .as_str()
         .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
@@ -488,30 +551,24 @@ async fn create_slot_standalone(
         .await
         .insert(cdp_session_id.clone(), telemetry.clone());
 
-    // Downloads are stored (named by guid) in a directory private to this context.
-    let dir = download_dir(&browser_context_id);
-    let _ = std::fs::create_dir_all(&dir);
-    conn.call(
-        None,
-        "Browser.setDownloadBehavior",
-        Some(json!({
-            "behavior": "allowAndName",
-            "browserContextId": browser_context_id,
-            "downloadPath": dir.to_string_lossy(),
-            "eventsEnabled": true,
-        })),
-    )
-    .await?;
-    for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
-        conn.call(Some(&cdp_session_id), domain, None).await?;
-    }
-    conn.call(
-        Some(&cdp_session_id),
-        "Page.addScriptToEvaluateOnNewDocument",
-        Some(json!({ "source": INIT_BOOTSTRAP_JS })),
-    )
-    .await?;
-    prime_target_activity(conn, &cdp_session_id).await;
+    let sid = Some(cdp_session_id.as_str());
+    let (page, runtime, network, dom, bootstrap, ()) = tokio::join!(
+        conn.call(sid, "Page.enable", None),
+        conn.call(sid, "Runtime.enable", None),
+        conn.call(sid, "Network.enable", None),
+        conn.call(sid, "DOM.enable", None),
+        conn.call(
+            sid,
+            "Page.addScriptToEvaluateOnNewDocument",
+            Some(json!({ "source": INIT_BOOTSTRAP_JS })),
+        ),
+        prime_target_activity(conn, &cdp_session_id),
+    );
+    page?;
+    runtime?;
+    network?;
+    dom?;
+    bootstrap?;
 
     Ok(PrewarmedSlot {
         browser_context_id,
@@ -1129,6 +1186,152 @@ impl EngineContext for ChromiumContext {
     }
 }
 
+/// Reads the raw CDP stream: the transport queues an event before it resolves any later reply,
+/// so after the epilogue round-trip every navigation the action requested is already here.
+/// (`subscribe_events` goes through the router task and could still be behind.)
+struct CdpNavigationSignals<'a> {
+    page: &'a ChromiumPage,
+    rx: broadcast::Receiver<CdpEvent>,
+}
+
+/// Follows one input action's navigation through the raw CDP events of its page (`session`,
+/// whose main frame has the target's id, `main`).
+struct MainFrameNavigation<'a> {
+    session: &'a str,
+    main: &'a str,
+    /// The frame started loading after the latest request: its `frameStoppedLoading` now ends
+    /// that navigation (and not a load that was already running before it).
+    started: bool,
+    /// Id of the latest main-frame document request: its failure aborts the navigation (as
+    /// Playwright's, for the frame's pending document; an earlier one was replaced).
+    document: Option<String>,
+}
+
+impl MainFrameNavigation<'_> {
+    fn signal(&mut self, ev: &CdpEvent) -> Option<NavigationSignal> {
+        let p = &ev.params;
+        let on_main = |id: &Value| id.as_str() == Some(self.main);
+        let Some(session) = ev.session_id.as_deref() else {
+            // Browser-level events.
+            return match ev.method.as_str() {
+                "Browser.downloadWillBegin" if on_main(&p["frameId"]) => Some(NavigationSignal::Ended),
+                "Target.detachedFromTarget" if p["sessionId"].as_str() == Some(self.session) => {
+                    Some(NavigationSignal::Ended)
+                }
+                _ => None,
+            };
+        };
+        if session != self.session {
+            return None;
+        }
+        match ev.method.as_str() {
+            // Playwright counts only navigations of the frame itself (not new tabs or windows).
+            "Page.frameRequestedNavigation"
+                if on_main(&p["frameId"]) && p["disposition"].as_str().unwrap_or("currentTab") == "currentTab" =>
+            {
+                self.started = false;
+                Some(NavigationSignal::Requested)
+            }
+            "Page.frameStartedLoading" if on_main(&p["frameId"]) => {
+                self.started = true;
+                None
+            }
+            "Network.requestWillBeSent" if p["type"].as_str() == Some("Document") && on_main(&p["frameId"]) => {
+                if let Some(id) = p["requestId"].as_str() {
+                    self.document = Some(id.to_string());
+                }
+                None
+            }
+            // A 204, a refused or cancelled navigation: no new document.
+            "Network.loadingFailed" if p["requestId"].as_str().is_some() && p["requestId"].as_str() == self.document.as_deref() => {
+                Some(NavigationSignal::Ended)
+            }
+            "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                let url = p["frame"]["url"].as_str().unwrap_or_default();
+                let fragment = p["frame"]["urlFragment"].as_str().unwrap_or_default();
+                Some(NavigationSignal::Committed(format!("{url}{fragment}")))
+            }
+            "Page.navigatedWithinDocument" if on_main(&p["frameId"]) => Some(NavigationSignal::Committed(
+                p["url"].as_str().unwrap_or_default().to_string(),
+            )),
+            "Page.frameStoppedLoading" if self.started && on_main(&p["frameId"]) => Some(NavigationSignal::Ended),
+            "Page.downloadWillBegin" if on_main(&p["frameId"]) => Some(NavigationSignal::Ended),
+            "Inspector.detached" | "Inspector.targetCrashed" => Some(NavigationSignal::Ended),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl NavigationSignals for CdpNavigationSignals<'_> {
+    async fn wait(mut self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError> {
+        let page = self.page;
+        // Playwright's Chromium `inputActionEpilogue`.
+        let _ = page
+            .conn
+            .call_with_timeout(
+                Some(&page.cdp_session_id),
+                "Page.enable",
+                None,
+                ChromiumPage::call_budget(deadline),
+            )
+            .await;
+        let mut nav = MainFrameNavigation {
+            session: &page.cdp_session_id,
+            main: &page.target_id,
+            started: false,
+            document: None,
+        };
+        playright_engine::await_requested_navigation(&mut self.rx, deadline, |ev| nav.signal(ev)).await
+    }
+}
+
+struct CdpHitGuard<'a> {
+    page: &'a ChromiumPage,
+    rx: broadcast::Receiver<CdpEvent>,
+}
+
+impl CdpHitGuard<'_> {
+    /// Resolves once the page started a navigation or opened a dialog. Either way the click's
+    /// events reached the page (a blocked click does neither), and a question to the page would
+    /// wait: Chromium holds page commands while a navigation is pending, and a dialog blocks
+    /// its scripts.
+    async fn page_reacted(&mut self) {
+        let session = self.page.cdp_session_id.as_str();
+        let main = self.page.target_id.as_str();
+        loop {
+            match self.rx.recv().await {
+                Ok(ev) if ev.session_id.as_deref() == Some(session) => {
+                    let on_main = ev.params["frameId"].as_str() == Some(main);
+                    match ev.method.as_str() {
+                        "Page.frameRequestedNavigation" | "Page.frameStartedLoading" if on_main => return,
+                        "Page.javascriptDialogOpening" => return,
+                        _ => {}
+                    }
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl HitGuard for CdpHitGuard<'_> {
+    async fn finish(mut self: Box<Self>) -> HitTarget {
+        let page = self.page;
+        let stop = page.eval_internal_json(playright_engine::HIT_GUARD_STOP_JS, false);
+        // The stop is polled first, so that it is sent even when the page already reacted: a
+        // guard left in the page would judge a later click against this element.
+        tokio::select! {
+            biased;
+            answer = stop => HitTarget::from_stop(answer),
+            _ = self.page_reacted() => HitTarget::Reached,
+            _ = tokio::time::sleep(playright_engine::HIT_GUARD_STOP_BUDGET) => HitTarget::Reached,
+        }
+    }
+}
+
 pub struct ChromiumPage {
     conn: Arc<CdpConnection>,
     target_id: String,
@@ -1266,22 +1469,20 @@ type MediaEmulation = (Option<String>, Option<String>, Option<String>, Option<St
 /// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
 async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) {
     let short = Duration::from_millis(1500);
-    let _ = conn
-        .call_with_timeout(
+    let _ = tokio::join!(
+        conn.call_with_timeout(
             Some(cdp_session_id),
             "Emulation.setFocusEmulationEnabled",
             Some(json!({ "enabled": true })),
             short,
-        )
-        .await;
-    let _ = conn
-        .call_with_timeout(
+        ),
+        conn.call_with_timeout(
             Some(cdp_session_id),
             "Page.setWebLifecycleState",
             Some(json!({ "state": "active" })),
             short,
-        )
-        .await;
+        ),
+    );
 }
 
 fn is_cdp_call_timeout(err: &EngineError) -> bool {
@@ -1437,15 +1638,44 @@ impl ChromiumPage {
             .await;
     }
 
+    /// After a history move or a reload: waits for the new document (then for it to be
+    /// interactive). `raw_rx` was subscribed before the move. Gives up looking for a commit after
+    /// 2 s unless the main frame is loading a document meanwhile: a slow server then gets the
+    /// whole timeout, and the old document is never taken for the new one.
     async fn wait_nav_transition(
         &self,
         prev_url: Option<&str>,
         mut ev_rx: broadcast::Receiver<EngineRawEvent>,
+        mut raw_rx: broadcast::Receiver<CdpEvent>,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
         let start = tokio::time::Instant::now();
         let commit_deadline = start + Duration::from_millis(timeout_ms.min(2000));
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let mut nav = MainFrameNavigation {
+            session: &self.cdp_session_id,
+            main: &self.target_id,
+            started: false,
+            document: None,
+        };
         loop {
+            loop {
+                let ev = match raw_rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                match nav.signal(&ev) {
+                    Some(NavigationSignal::Committed(_)) => {
+                        let elapsed = start.elapsed().as_millis() as u64;
+                        let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                        return self.wait_load_event(rem).await;
+                    }
+                    // No new document after all (a 204, a cancelled load): the page stays.
+                    Some(NavigationSignal::Ended) => return Ok(()),
+                    _ => {}
+                }
+            }
             while let Ok(ev) = ev_rx.try_recv() {
                 if matches!(ev, EngineRawEvent::FrameNavigated { .. }) {
                     let elapsed = start.elapsed().as_millis() as u64;
@@ -1469,8 +1699,17 @@ impl ChromiumPage {
                     }
                 }
             }
-            if tokio::time::Instant::now() >= commit_deadline {
+            let now = tokio::time::Instant::now();
+            let loading = nav.started || nav.document.is_some();
+            if now >= commit_deadline && !loading {
                 break;
+            }
+            if now >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    format!("the new document did not arrive within {timeout_ms}ms"),
+                    true,
+                ));
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -1662,8 +1901,9 @@ impl EnginePage for ChromiumPage {
         let prev_url = self.current_url().await.ok();
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
+        let raw_rx = self.conn.subscribe_events();
         self.eval_json("history.back()", false).await?;
-        self.wait_nav_transition(prev_url.as_deref(), ev_rx, timeout_ms)
+        self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
             .await
     }
 
@@ -1680,14 +1920,16 @@ impl EnginePage for ChromiumPage {
         let prev_url = self.current_url().await.ok();
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
+        let raw_rx = self.conn.subscribe_events();
         self.eval_json("history.forward()", false).await?;
-        self.wait_nav_transition(prev_url.as_deref(), ev_rx, timeout_ms)
+        self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
             .await
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
+        let raw_rx = self.conn.subscribe_events();
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -1708,7 +1950,7 @@ impl EnginePage for ChromiumPage {
                 true,
             )
         })??;
-        self.wait_nav_transition(None, ev_rx, timeout_ms).await
+        self.wait_nav_transition(None, ev_rx, raw_rx, timeout_ms).await
     }
 
     async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError> {
@@ -2627,6 +2869,27 @@ impl EnginePage for ChromiumPage {
 
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent> {
         self.events_tx.subscribe()
+    }
+
+    async fn committed_url(&self) -> Option<(String, u64)> {
+        self.conn.main_frame_url(&self.cdp_session_id)
+    }
+
+    async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError> {
+        // Subscribed before the click: its navigation request must not be missed.
+        let rx = self.conn.subscribe_events();
+        let installed = self
+            .eval_internal_json(playright_engine::HIT_GUARD_INSTALL_JS, false)
+            .await?;
+        Ok((installed.as_str() == Some("installed"))
+            .then(|| Box::new(CdpHitGuard { page: self, rx }) as Box<dyn HitGuard + '_>))
+    }
+
+    fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {
+        Box::new(CdpNavigationSignals {
+            page: self,
+            rx: self.conn.subscribe_events(),
+        })
     }
 
     async fn apply_emulation(
@@ -3694,6 +3957,25 @@ async fn cdp_event_router(
         };
 
         match ev.method.as_str() {
+            "Page.frameNavigated" => {
+                if let (Some(frame), Some(loader)) =
+                    (ev.params["frame"]["id"].as_str(), ev.params["frame"]["loaderId"].as_str())
+                {
+                    let main_frame = ev.params["frame"]["parentId"].is_null();
+                    state_arc
+                        .lock()
+                        .await
+                        .forget_requests_of_gone_documents(frame, Some(loader), main_frame);
+                }
+            }
+            "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
+                if let Some(frame) = ev.params["frameId"].as_str() {
+                    state_arc.lock().await.forget_requests_of_gone_documents(frame, None, false);
+                }
+            }
+            _ => {}
+        }
+        match ev.method.as_str() {
             "Network.requestWillBeSent" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
@@ -3702,6 +3984,7 @@ async fn cdp_event_router(
                 let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
                 let post_data = ev.params["request"]["postData"].as_str().map(cap_post_data);
                 let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
+                let frame_id = ev.params["frameId"].as_str().unwrap_or_default().to_string();
                 let loader_id = ev.params["loaderId"].as_str().unwrap_or_default().to_string();
                 if !req_id.is_empty() {
                     let mut guard = state_arc.lock().await;
@@ -3719,6 +4002,7 @@ async fn cdp_event_router(
                             request_headers,
                             post_data,
                             has_post_data,
+                            frame_id,
                             loader_id,
                         },
                     );
@@ -4011,35 +4295,8 @@ async fn cdp_event_router(
                 }
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
-                // A new document committed in the main frame: the requests of the documents it
-                // replaced (a `fetch` that resolved just before `location.replace`, say) will
-                // never finish, and would keep every settle waiting out its whole timeout.
-                if let Some(loader_id) = ev.params["frame"]["loaderId"].as_str() {
-                    let mut guard = state_arc.lock().await;
-                    let stale: Vec<String> = guard
-                        .in_flight
-                        .iter()
-                        .filter(|(_, req)| req.loader_id != loader_id)
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    for req_id in stale {
-                        guard.in_flight.remove(&req_id);
-                        guard.early_request_headers.remove(&req_id);
-                        // A failed response still waiting for its body is reported without one.
-                        if let Some((method, url, status, detail)) = guard.pending_error_bodies.remove(&req_id) {
-                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
-                                TelemetryEventKind::HttpFailure {
-                                    method,
-                                    url,
-                                    status,
-                                    body_preview: None,
-                                    request_id: Some(req_id),
-                                    detail,
-                                },
-                            ));
-                        }
-                    }
-                }
+                // The requests of the documents this one replaced were forgotten above
+                // (`forget_requests_of_gone_documents`).
                 if let Some(url) = ev.params["frame"]["url"].as_str() {
                     let origin_opt = extract_url_origin(url);
                     let (seeds_arc_opt, _sent) = {
@@ -4218,6 +4475,70 @@ mod router_tests {
 
     fn hdr(v: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("x".to_string(), v.to_string())])
+    }
+
+    fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
+        st.in_flight.insert(
+            id.to_string(),
+            TrackedRequest {
+                method: "GET".into(),
+                url: format!("http://x/{id}"),
+                resource_type: "Fetch".into(),
+                failed_status: None,
+                request_headers: BTreeMap::new(),
+                post_data: None,
+                has_post_data: false,
+                frame_id: frame.into(),
+                loader_id: loader.into(),
+            },
+        );
+    }
+
+    fn in_flight_ids(st: &PageTelemetryState) -> Vec<String> {
+        let mut ids: Vec<String> = st.in_flight.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
+        let mut st = PageTelemetryState::new();
+        track(&mut st, "old-main", "MAIN", "L1");
+        track(&mut st, "old-iframe", "CHILD", "C1");
+        track(&mut st, "new-main", "MAIN", "L2");
+        track(&mut st, "no-loader", "MAIN", "");
+        track(&mut st, "worker", "", "");
+        st.pending_error_bodies
+            .insert("old-main".into(), ("GET".into(), "http://x/old-main".into(), 500, NetworkDetail::default()));
+        let mut rx = st.events_tx.subscribe();
+
+        st.forget_requests_of_gone_documents("MAIN", Some("L2"), true);
+
+        assert_eq!(in_flight_ids(&st), ["new-main", "no-loader", "worker"]);
+        // The 5xx still waiting for its body is reported once, without it.
+        match rx.try_recv() {
+            Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure { url, body_preview, .. })) => {
+                assert_eq!(url, "http://x/old-main");
+                assert!(body_preview.is_none());
+            }
+            other => panic!("expected one HttpFailure, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn iframe_navigation_and_removal_touch_that_frame_only() {
+        let mut st = PageTelemetryState::new();
+        track(&mut st, "main", "MAIN", "L1");
+        track(&mut st, "child-old", "CHILD", "C1");
+        track(&mut st, "child-new", "CHILD", "C2");
+        track(&mut st, "other", "OTHER", "O1");
+
+        st.forget_requests_of_gone_documents("CHILD", Some("C2"), false);
+        assert_eq!(in_flight_ids(&st), ["child-new", "main", "other"]);
+
+        st.forget_requests_of_gone_documents("OTHER", None, false);
+        assert_eq!(in_flight_ids(&st), ["child-new", "main"]);
     }
 
     #[tokio::test]

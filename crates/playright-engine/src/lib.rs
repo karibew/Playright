@@ -6,6 +6,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+
+static URL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number for a new main-frame URL (see `EnginePage::committed_url`). Shared by every page
+/// and engine of the daemon, so it keeps growing when a session gets a new page.
+pub fn next_url_seq() -> u64 {
+    URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
     LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
@@ -217,6 +225,168 @@ pub enum EngineRawEvent {
     Telemetry(TelemetryEventKind),
     FrameNavigated { url: String },
     TargetCrashed { reason: String },
+    /// The main frame was asked to load a new document (a link, a form, `location.assign`).
+    /// Reported by engines whose events reach [`EnginePage::subscribe_events`] in order with
+    /// their RPC replies (WebKit); Chromium's [`NavigationSignals`] reads its CDP stream directly.
+    MainFrameNavigationRequested,
+    /// The main frame committed the requested document.
+    MainFrameNavigationCommitted { url: String },
+    /// The requested navigation ended without a new document (failed, became a download).
+    MainFrameNavigationEnded,
+}
+
+/// Playwright's signal barrier around one input action (`waitForSignalsCreatedBy`): created
+/// before the action, awaited after it.
+#[async_trait]
+pub trait NavigationSignals: Send {
+    /// One round-trip to the page (Playwright's `inputActionEpilogue`); then, if the main frame
+    /// requested a navigation since the barrier was created, wait until it commits, ends without
+    /// a new document, or the page goes away. Returns the URL committed meanwhile, if any.
+    ///
+    /// Fails with `NavigationTimeout` when the navigation is still pending at `deadline`, as
+    /// Playwright fails the action ("waiting for scheduled navigations to finish").
+    async fn wait(self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError>;
+}
+
+/// Arms Playwright's hit target check (`setupHitTargetInterceptor`) on the element the last
+/// `resolve_strict_locator_for_action` found (`window.__pr_loc_target`, in the world of
+/// `eval_internal_json`): the first event of the coming click must land on that element (or
+/// in it), or on the ancestor the actionability check found taking the click for it
+/// (`window.__pr_loc_hit`). Otherwise the page moved something under the point between the
+/// check and the click, and every event of the click is blocked, so that it can be retried.
+/// Answers `installed`, or `notconnected` when the element is gone.
+pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
+  const previous = window.__pr_hit_guard;
+  if (previous) previous.stop();
+  let el = window.__pr_loc_target;
+  if (!el || !el.isConnected) return 'notconnected';
+  if (!el.matches('input, textarea, select') && !el.isContentEditable) {
+    el = el.closest('button, [role=button], a, [role=link]') || el;
+  }
+  const taker = window.__pr_loc_hit;
+  const alt = taker && taker.isConnected ? taker : null;
+  const win = el.ownerDocument.defaultView || window;
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
+  const describe = (n) => {
+    if (!n || n.nodeType !== 1) return 'another element';
+    let s = '<' + n.localName;
+    if (n.id) s += ' id="' + n.id + '"';
+    const cls = typeof n.className === 'string' ? n.className.trim() : '';
+    if (cls) s += ' class="' + cls.slice(0, 60) + '"';
+    return s + '>';
+  };
+  let result;
+  const onEvent = (e) => {
+    if (!e.isTrusted) return;
+    if (result === undefined) {
+      const path = e.composedPath();
+      result = path.includes(el) || (alt && path.includes(alt)) ? 'done' : describe(path[0]);
+    }
+    if (result !== 'done') {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    }
+  };
+  for (const t of types) win.addEventListener(t, onEvent, { capture: true, passive: false });
+  const guard = {
+    stop() {
+      for (const t of types) win.removeEventListener(t, onEvent, { capture: true });
+      if (window.__pr_hit_guard === guard) window.__pr_hit_guard = null;
+      return result === undefined ? 'done' : result;
+    },
+  };
+  window.__pr_hit_guard = guard;
+  return 'installed';
+})()"#;
+
+/// Removes the hit target guard: `done`, or a description of the element the click landed on.
+pub const HIT_GUARD_STOP_JS: &str =
+    "(() => { const g = window.__pr_hit_guard; return g ? g.stop() : 'done'; })()";
+
+/// Whether a click's events reached the element it was aimed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitTarget {
+    Reached,
+    /// They landed on this other element, and were blocked.
+    Missed(String),
+}
+
+impl HitTarget {
+    /// From the answer of [`HIT_GUARD_STOP_JS`]. A failed evaluation means the click did something
+    /// (a navigation replaced the document, a dialog holds the page): reached.
+    pub fn from_stop(answer: Result<serde_json::Value, EngineError>) -> Self {
+        match answer {
+            Ok(serde_json::Value::String(s)) if s != "done" => HitTarget::Missed(s),
+            _ => HitTarget::Reached,
+        }
+    }
+}
+
+/// Longest wait to learn whether a click reached its element. A page still busy then (its own
+/// scripts after the click) is taken as reached: the click is not retried.
+pub const HIT_GUARD_STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// An armed hit target guard (see [`EnginePage::guard_hit_target`]).
+#[async_trait]
+pub trait HitGuard: Send {
+    /// Removes the guard once the click was sent, and tells whether it reached its element.
+    async fn finish(self: Box<Self>) -> HitTarget;
+}
+
+/// What one engine event means for the main-frame navigation an input action requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationSignal {
+    Requested,
+    Committed(String),
+    /// No new document after all (failed, aborted, a download), or the page went away.
+    Ended,
+}
+
+/// The waiting half of [`NavigationSignals::wait`], once the epilogue round-trip is back: reads
+/// the events that came in meanwhile, then, while a requested navigation is pending, waits
+/// for it to commit or end. Like Playwright's barrier, the first commit or end releases every
+/// navigation requested so far.
+pub async fn await_requested_navigation<E: Clone>(
+    rx: &mut broadcast::Receiver<E>,
+    deadline: tokio::time::Instant,
+    mut classify: impl FnMut(&E) -> Option<NavigationSignal> + Send,
+) -> Result<Option<String>, EngineError> {
+    let mut pending = false;
+    let mut committed = None;
+    let mut apply = |signal: Option<NavigationSignal>, pending: &mut bool| match signal {
+        Some(NavigationSignal::Requested) => *pending = true,
+        Some(NavigationSignal::Committed(url)) => {
+            *pending = false;
+            committed = Some(url);
+        }
+        Some(NavigationSignal::Ended) => *pending = false,
+        None => {}
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => apply(classify(&ev), &mut pending),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    while pending {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(ev)) => apply(classify(&ev), &mut pending),
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            // The page is gone: nothing left to wait for.
+            Ok(Err(broadcast::error::RecvError::Closed)) => break,
+            Err(_) => {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    "waiting for scheduled navigations to finish: the action ran, then the \
+                     navigation it started did not commit in time",
+                    false,
+                ))
+            }
+        }
+    }
+    Ok(committed)
 }
 
 #[derive(Debug, Error)]
@@ -422,6 +592,17 @@ pub trait EnginePage: Send + Sync {
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
     async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
+    /// URL of the main frame after its latest navigation (a new document, or a History API /
+    /// fragment change), numbered by `next_url_seq`. Engines record it where they read events
+    /// in order with command replies, so it already holds every navigation that happened
+    /// before a reply that just came in. `None` before the first navigation.
+    async fn committed_url(&self) -> Option<(String, u64)> {
+        None
+    }
+    /// Start watching for main-frame navigations requested by the input action about to run.
+    fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_>;
+    /// Arms [`HIT_GUARD_INSTALL_JS`] before a click; `None` when the element is gone.
+    async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError>;
 
     /// HTTP status of the current main document; `None` for non-HTTP documents or when the
     /// engine cannot tell.
