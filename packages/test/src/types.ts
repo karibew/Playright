@@ -600,10 +600,10 @@ export interface Page {
     options?: TimeoutOption
   ): Promise<Request>;
   route(
-    url: string | RegExp,
+    url: string | RegExp | ((url: URL) => boolean),
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
-  unroute(url: string | RegExp, handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
@@ -671,8 +671,8 @@ export interface BrowserContext {
   /** Fake time for this context's pages. */
   readonly clock: Clock;
   /** Routes the requests of every page of the context, pages opened later included. */
-  route(url: string | RegExp, handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
-  unroute(url: string | RegExp, handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
   pages(): Page[];

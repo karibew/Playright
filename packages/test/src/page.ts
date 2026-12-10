@@ -118,8 +118,11 @@ function abortReason(errorCode: string | undefined): string {
   return reason;
 }
 
+/** What `route`, `unroute` and `frame({ url })` match a URL against, as in Playwright. */
+type UrlMatcher = string | RegExp | ((url: URL) => boolean);
+
 interface RouteEntry {
-  matcher: string | RegExp;
+  matcher: UrlMatcher;
   cdpPattern: string;
   handler: (route: Route, request: Request) => Promise<void> | void;
 }
@@ -158,7 +161,8 @@ function globToRegex(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-function matchesUrlPattern(url: string, pattern: string | RegExp): boolean {
+function matchesUrlPattern(url: string, pattern: UrlMatcher): boolean {
+  if (typeof pattern === 'function') return safeUrlPredicate(url, pattern);
   if (pattern instanceof RegExp) {
     pattern.lastIndex = 0;
     return pattern.test(url);
@@ -179,8 +183,9 @@ function matchesUrlPattern(url: string, pattern: string | RegExp): boolean {
   return false;
 }
 
-function toCdpFetchPattern(pattern: string | RegExp): string {
-  if (pattern instanceof RegExp) return '*';
+/** A RegExp or a predicate intercepts everything; the handler chain filters in JS. */
+function toCdpFetchPattern(pattern: UrlMatcher): string {
+  if (typeof pattern !== 'string') return '*';
   const normalized = pattern.replace(/\*\*\//g, '*');
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
     return normalized;
@@ -189,6 +194,12 @@ function toCdpFetchPattern(pattern: string | RegExp): string {
     return `*://*${normalized}*`;
   }
   return `*${normalized}*`;
+}
+
+/** As Playwright's `unroute`: a predicate by identity, a glob or RegExp by its source. */
+function sameUrlMatcher(a: UrlMatcher, b: UrlMatcher): boolean {
+  if (typeof a === 'function' || typeof b === 'function') return a === b;
+  return String(a) === String(b);
 }
 
 function normalizeFnSource(raw: string): string {
@@ -508,8 +519,7 @@ export class PageImpl implements Page {
     this.frameTree ??= new FrameTree({
       page: () => this,
       evaluate: (script) => this.evaluate(script),
-      matchesUrl: (url, matcher) =>
-        typeof matcher === 'function' ? safeUrlPredicate(url, matcher) : matchesUrlPattern(url, matcher),
+      matchesUrl: matchesUrlPattern,
     });
     return this.frameTree;
   }
@@ -1292,7 +1302,7 @@ export class PageImpl implements Page {
   }
 
   async route(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.routes.push({
@@ -1304,11 +1314,11 @@ export class PageImpl implements Page {
   }
 
   async unroute(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler?: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.routes = this.routes.filter(
-      (r) => String(r.matcher) !== String(url) || (handler !== undefined && r.handler !== handler)
+      (r) => !sameUrlMatcher(r.matcher, url) || (handler !== undefined && r.handler !== handler)
     );
     await this.syncFetchPatterns();
   }
@@ -1862,7 +1872,7 @@ export class BrowserContextImpl implements BrowserContext {
 
   /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
   async route(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
@@ -1870,11 +1880,11 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async unroute(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler?: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.contextRoutes = this.contextRoutes.filter(
-      (r) => String(r.matcher) !== String(url) || (handler !== undefined && r.handler !== handler)
+      (r) => !sameUrlMatcher(r.matcher, url) || (handler !== undefined && r.handler !== handler)
     );
     await this.syncPageRoutes();
   }
