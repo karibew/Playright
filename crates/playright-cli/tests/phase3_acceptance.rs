@@ -650,16 +650,19 @@ test('10 visual baseline per engine matches', async ({{ page }}) => {{
     };
     let mut previous = read_total_mb();
     let mut total_ram = previous;
+    let mut settled = false;
     for _ in 0..25 {
         std::thread::sleep(std::time::Duration::from_millis(200));
         total_ram = read_total_mb();
         if (total_ram - previous).abs() <= 2.0 {
+            settled = true;
             break;
         }
         previous = total_ram;
     }
+    let state = if settled { "once stable" } else { "NOT STABLE after 5 s" };
     println!(
-        "[PASS P3-5A] 20-test Chromium + WebKit matrix passed (20/20, total dual-engine RSS = {total_ram:.1} MB once stable; {end_of_suite_ram:.1} MB at the end of the suite)"
+        "[PASS P3-5A] 20-test Chromium + WebKit matrix passed (20/20, total dual-engine RSS = {total_ram:.1} MB {state}; {end_of_suite_ram:.1} MB at the end of the suite)"
     );
 
     // Criterion 5B: Cross-Engine Visual Diff (diff-engines & --engine both)
