@@ -965,7 +965,7 @@ class LocatorImpl {
     return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode, this.beforeAction, this.onUrlUpdate);
   }
   locator(selector, options) {
-    let next = selector.startsWith("xpath=") || selector.startsWith("//") ? this.append({
+    let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
       kind: "x_path",
       expression: selector.startsWith("xpath=") ? selector.slice(6) : selector
     }) : this.append({ kind: "css", selector });
