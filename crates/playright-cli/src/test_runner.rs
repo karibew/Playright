@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use playright_daemon::config::RuntimePaths;
@@ -152,6 +154,24 @@ struct WorkerJobPayload {
     /// Playwright's `workerInfo.parallelIndex`: the worker's slot, `0..workers`.
     #[serde(default)]
     parallel_index: usize,
+    /// Tests a crashed worker already reported: its replacement does not run them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_tests: Vec<TestKey>,
+}
+
+/// Identifies a test of a spec file across worker processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestKey {
+    file: String,
+    line: u32,
+    title_path: Vec<String>,
+}
+
+impl TestKey {
+    fn of(r: &TestResultEvent) -> Self {
+        Self { file: r.file.clone(), line: r.line, title_path: r.title_path.clone() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -671,8 +691,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         global_hooks: None,
         worker_index: 0,
         parallel_index: 0,
+        exclude_tests: Vec::new(),
     };
-    let mut next_worker_index = 0usize;
+    // Shared with the worker slots: a crashed worker's replacement takes the next index.
+    let next_worker_index = Arc::new(AtomicUsize::new(0));
 
     // globalSetup runs once, after the web servers are up and before any worker starts.
     let resolve_hook = |raw: &Option<String>| {
@@ -759,8 +781,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if chunk.is_empty() {
                 continue;
             }
-            let worker_index = next_worker_index;
-            next_worker_index += 1;
+            let worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
             let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
                 line_filters.get(&chunk[0]).copied()
             } else {
@@ -782,23 +803,23 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             }
             let launcher = launcher.clone();
             let ws_path = worker_script.clone();
+            let next_worker_index = next_worker_index.clone();
 
             join_handles.push(tokio::spawn(async move {
-                run_single_worker(&launcher, &ws_path, &job, machine_stdout).await
+                run_worker_slot(&launcher, &ws_path, job, machine_stdout, &next_worker_index).await
             }));
         }
 
         let mut project_failed = false;
         for h in join_handles {
             // Never bail out here: globalTeardown still has to run.
-            let (chunk_res, crashed_msg) = match h.await {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => (Vec::new(), Some(format!("worker failed: {err}"))),
-                Err(err) => (Vec::new(), Some(format!("worker task failed: {err}"))),
+            let (chunk_res, crash_msgs) = match h.await {
+                Ok(v) => v,
+                Err(err) => (Vec::new(), vec![format!("worker task failed: {err}")]),
             };
             project_failed |= chunk_res.iter().any(|r| r.status == "failed");
             all_results.extend(chunk_res);
-            if let Some(msg) = crashed_msg {
+            for msg in crash_msgs {
                 worker_crashed = true;
                 project_failed = true;
                 eprintln!("{msg}");
@@ -897,12 +918,98 @@ registerHooks({{
     )
 }
 
+/// Runs one worker slot's files. When the worker dies, the test it was running fails with the
+/// worker's error and the files it had not finished go to a new worker, as in Playwright; a
+/// worker that dies before making any progress has its files reported as not run.
+/// Returns every result and the message of each crash.
+async fn run_worker_slot(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    mut job: WorkerJobPayload,
+    machine_stdout: bool,
+    next_worker_index: &AtomicUsize,
+) -> (Vec<TestResultEvent>, Vec<String>) {
+    let mut results: Vec<TestResultEvent> = Vec::new();
+    let mut crash_msgs: Vec<String> = Vec::new();
+    loop {
+        let run = match run_single_worker(launcher, worker_script, &job, machine_stdout).await {
+            Ok(run) => run,
+            Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
+        };
+        let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
+        job.exclude_tests.extend(run.results.iter().map(TestKey::of));
+        results.extend(run.results);
+        let Some(crash) = run.crash else { break };
+        if let Some(mut crashed) = run.in_flight {
+            crashed.status = "failed".to_string();
+            crashed.error_message = Some(crash.clone());
+            job.exclude_tests.push(TestKey::of(&crashed));
+            results.push(crashed);
+        }
+        crash_msgs.push(crash.clone());
+        job.spec_files.retain(|f| !run.done_files.contains(f));
+        if job.spec_files.is_empty() {
+            break;
+        }
+        if !made_progress {
+            // A new worker would die the same way: report what did not run.
+            for file in &job.spec_files {
+                results.push(not_run_result(&job, file, &crash));
+            }
+            break;
+        }
+        job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+    }
+    (results, crash_msgs)
+}
+
+/// A failed entry for a spec file whose worker died before running it: reports must not
+/// read as green when tests were lost.
+fn not_run_result(job: &WorkerJobPayload, file: &str, crash: &str) -> TestResultEvent {
+    let rel = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| Path::new(file).strip_prefix(cwd).ok().map(|p| p.to_string_lossy().to_string()))
+        .unwrap_or_else(|| file.to_string());
+    TestResultEvent {
+        event_type: "test_result".to_string(),
+        file: file.to_string(),
+        line: 0,
+        title: format!("{rel}: not run: the test worker exited"),
+        title_path: Vec::new(),
+        project_name: job.project_name.clone().unwrap_or_default(),
+        engine: String::new(),
+        status: "failed".to_string(),
+        duration_ms: 0,
+        error_message: Some(crash.to_string()),
+        error_location: None,
+        locator: None,
+        expected: None,
+        actual: None,
+        near_matches: None,
+        failure_som_path: None,
+        diff_paths: None,
+        telemetry_events: Vec::new(),
+    }
+}
+
+/// What one worker process reported before it exited.
+#[derive(Default)]
+struct WorkerRun {
+    results: Vec<TestResultEvent>,
+    /// The test that had begun and not finished, as a result without a final status.
+    in_flight: Option<TestResultEvent>,
+    /// Spec files (as given in the job) the worker finished.
+    done_files: Vec<String>,
+    /// Why the worker exited abnormally.
+    crash: Option<String>,
+}
+
 async fn run_single_worker(
     launcher: &JsLauncher,
     worker_script: &Path,
     job: &WorkerJobPayload,
     machine_stdout: bool,
-) -> anyhow::Result<(Vec<TestResultEvent>, Option<String>)> {
+) -> anyhow::Result<WorkerRun> {
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
     cmd.arg(worker_script);
@@ -922,15 +1029,34 @@ async fn run_single_worker(
         buf
     });
 
-    let mut events = Vec::new();
+    let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
-            if let Ok(ev) = serde_json::from_str::<TestResultEvent>(json_str) {
-                events.push(ev);
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
+            match value["type"].as_str() {
+                Some("test_begin") => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("type".into(), "test_result".into());
+                        obj.insert("status".into(), "running".into());
+                        obj.insert("durationMs".into(), 0.into());
+                    }
+                    run.in_flight = serde_json::from_value::<TestResultEvent>(value).ok();
+                }
+                Some("file_done") => {
+                    if let Some(file) = value["file"].as_str() {
+                        run.done_files.push(file.to_string());
+                    }
+                }
+                _ => {
+                    if let Ok(ev) = serde_json::from_value::<TestResultEvent>(value) {
+                        run.in_flight = None;
+                        run.results.push(ev);
+                    }
+                }
             }
         } else {
             forward_line(machine_stdout, &line);
@@ -940,14 +1066,13 @@ async fn run_single_worker(
     let status = child.wait().await?;
     let err_out = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        let crash_msg = if err_out.trim().is_empty() {
+        run.crash = Some(if err_out.trim().is_empty() {
             format!("test worker exited abnormally ({status})")
         } else {
             format!("test worker failed ({status}):\n{err_out}")
-        };
-        return Ok((events, Some(crash_msg)));
+        });
     }
-    Ok((events, None))
+    Ok(run)
 }
 
 fn is_inside_node_modules(pkg_dir: &Path) -> bool {

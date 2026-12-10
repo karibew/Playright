@@ -210,9 +210,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -401,55 +401,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
+      const c = text[i];
       if (c === '"') {
-        i2++;
+        i++;
         break;
       }
       if (c === "\\") {
-        const n = text[i2 + 1];
+        const n = text[i + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
+          const hex = text.slice(i + 2, i + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
+          i += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i2 += 2;
+        i += 2;
         continue;
       }
       out += c;
-      i2++;
+      i++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "'") {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
+      if (text[i] === "'") {
+        if (text[i + 1] === "'") {
           out += "'";
-          i2 += 2;
+          i += 2;
           continue;
         }
-        i2++;
+        i++;
         break;
       }
-      out += text[i2++];
+      out += text[i++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -2399,12 +2399,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -2413,7 +2413,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -3466,10 +3466,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp2 = await this.client.send(this.sessionId, "locator_query", {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp2.data?.payload ?? "");
+        const cur = String(resp.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -5442,8 +5442,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -6423,7 +6423,25 @@ async function main() {
     for (const file of job.specFiles) {
       const absFile = path5.resolve(file);
       const reg = resetRegistry(absFile);
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      } catch (loadErr) {
+        emitEvent({
+          type: "test_result",
+          file: absFile,
+          line: 0,
+          title: `${path5.relative(process.cwd(), absFile)}: failed to load`,
+          titlePath: [],
+          projectName: job.projectName ?? job.engineOverride ?? config.use?.engine ?? "chromium",
+          engine: job.engineOverride ?? config.use?.engine ?? "chromium",
+          status: "failed",
+          durationMs: 0,
+          errorMessage: loadErr instanceof Error ? loadErr.stack ?? loadErr.message : String(loadErr),
+          telemetryEvents: []
+        });
+        emitEvent({ type: "file_done", file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(`forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`);
       }
@@ -6432,9 +6450,13 @@ async function main() {
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
       const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only)
           return false;
+        if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
+          return false;
+        }
         if (grepRe && !grepRe.test(t.titlePath.join(" ")))
           return false;
         if (typeof fileLineFilter === "number" && Math.abs(t.line - fileLineFilter) > 3) {
@@ -6442,8 +6464,10 @@ async function main() {
         }
         return true;
       });
-      if (selected.length === 0)
+      if (selected.length === 0) {
+        emitEvent({ type: "file_done", file });
         continue;
+      }
       const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
       const fileConfigDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
@@ -6535,6 +6559,15 @@ async function main() {
             });
             continue;
           }
+          emitEvent({
+            type: "test_begin",
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine
+          });
           let commonLen = 0;
           while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
             commonLen++;
@@ -6638,9 +6671,9 @@ async function main() {
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs4.mkdir(outputDir, { recursive: true });
-                const file2 = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs4.writeFile(file2, body);
-                testInfo.attachments.push({ name, contentType, path: file2, body });
+                const file = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs4.writeFile(file, body);
+                testInfo.attachments.push({ name, contentType, path: file, body });
               }
             };
             beginTestAbortScope();
@@ -6857,6 +6890,7 @@ ${softSummary}`);
         for (const rc of hookRequestContexts)
           await rc.dispose();
       }
+      emitEvent({ type: "file_done", file });
     }
     if (hookFailures.length > 0) {
       throw hookFailures[0];
