@@ -1364,7 +1364,7 @@ impl DaemonState {
                 |e: playright_vision::VisionError| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false);
             let (annotated, companion) = if want_companion {
                 let (raw, som) = playright_vision::annotate_and_encode_dual_webp_frame(
-                    &raw_frame,
+                    raw_frame,
                     &entry.last_elements,
                 )
                 .map_err(vision_err)?;

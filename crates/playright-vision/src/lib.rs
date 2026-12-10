@@ -109,21 +109,45 @@ pub fn annotate_and_encode_webp_frame(
     annotate_rgba_and_encode_webp(img, css_w, css_h, elements, draw_som)
 }
 
-/// Decodes the capture once and encodes it twice: untouched pixels first, then with
-/// Set-of-Mark overlays. Returns `(raw, annotated)` without a second decode or browser capture.
+/// Decodes the capture once and encodes it twice: untouched pixels, and with Set-of-Mark
+/// overlays. Returns `(raw, annotated)` without a second decode or browser capture. The two
+/// lossless encodes are most of a snap's time: they run side by side.
 pub fn annotate_and_encode_dual_webp_frame(
-    frame: &CapturedFrame,
+    frame: CapturedFrame,
     elements: &[InteractiveElementRaw],
 ) -> Result<(AnnotatedFrame, AnnotatedFrame), VisionError> {
-    let (img, css_w, css_h) = decode_captured_frame(frame)?;
+    let (img, css_w, css_h) = match frame {
+        // The shared-memory pixels become the image as they are, without a copy.
+        CapturedFrame::Rgba8 {
+            pixels,
+            width,
+            height,
+            css_width,
+            css_height,
+        } => (rgba_image(pixels, width, height)?, css_width, css_height),
+        png @ CapturedFrame::Png { .. } => decode_captured_frame(&png)?,
+    };
     let (width, height) = img.dimensions();
+    let marked = img.clone();
+    let (raw, annotated) = std::thread::scope(|scope| {
+        let raw = scope.spawn(|| encode_lossless_webp(&img));
+        let annotated = annotate_rgba_and_encode_webp(marked, css_w, css_h, elements, true);
+        (raw.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), annotated)
+    });
     let raw = AnnotatedFrame {
-        webp_bytes: encode_lossless_webp(&img)?,
+        webp_bytes: raw?,
         width,
         height,
     };
-    let annotated = annotate_rgba_and_encode_webp(img, css_w, css_h, elements, true)?;
-    Ok((raw, annotated))
+    Ok((raw, annotated?))
+}
+
+fn rgba_image(pixels: Vec<u8>, width: u32, height: u32) -> Result<RgbaImage, VisionError> {
+    let len = pixels.len();
+    if width == 0 || height == 0 {
+        return Err(VisionError::InvalidRawBuffer { width, height, len });
+    }
+    RgbaImage::from_raw(width, height, pixels).ok_or(VisionError::InvalidRawBuffer { width, height, len })
 }
 
 fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32), VisionError> {
@@ -862,7 +886,7 @@ mod tests {
             fallback_css: "button".into(),
             backend_node_id: None,
         }];
-        let (raw, som) = annotate_and_encode_dual_webp_frame(&frame, &elements).unwrap();
+        let (raw, som) = annotate_and_encode_dual_webp_frame(frame.clone(), &elements).unwrap();
         let raw_img = image::load_from_memory_with_format(&raw.webp_bytes, ImageFormat::WebP).unwrap().to_rgba8();
         let som_img = image::load_from_memory_with_format(&som.webp_bytes, ImageFormat::WebP).unwrap().to_rgba8();
         assert!(raw_img.pixels().all(|p| *p == Rgba([15, 23, 42, 255])));
