@@ -60,6 +60,8 @@ interface WorkerJob {
   globalHooks?: { setup?: string | null; teardown?: string | null } | null;
   workerIndex?: number;
   parallelIndex?: number;
+  /** Tests a crashed worker already reported: its replacement must not run them again. */
+  excludeTests?: Array<{ file: string; line: number; titlePath: string[] }>;
 }
 
 interface TestResultEvent {
@@ -84,7 +86,24 @@ interface TestResultEvent {
   telemetryEvents: Array<Record<string, unknown>>;
 }
 
-function emitEvent(ev: TestResultEvent): void {
+/**
+ * Tells the coordinator what is in flight, so that a worker that dies can be replaced: the test
+ * it was running fails with its error, and the files it had not finished go to a new worker.
+ */
+type WorkerProgressEvent =
+  | {
+      type: 'test_begin';
+      file: string;
+      line: number;
+      title: string;
+      titlePath: string[];
+      projectName: string;
+      engine: string;
+    }
+  | { type: 'file_loaded'; file: string }
+  | { type: 'file_done'; file: string };
+
+function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
 }
 
@@ -617,21 +636,57 @@ async function main(): Promise<void> {
     for (const file of job.specFiles) {
       const absFile = path.resolve(file);
       const reg = resetRegistry(absFile);
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      } catch (loadErr) {
+        // A file that cannot load fails on its own; the other files still run.
+        const engine =
+          job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? 'chromium';
+        emitEvent({
+          type: 'test_result',
+          file: absFile,
+          line: 0,
+          title: `${path.relative(process.cwd(), absFile)}: failed to load`,
+          titlePath: [],
+          projectName: job.projectName ?? engine,
+          engine,
+          status: 'failed',
+          durationMs: 0,
+          errorMessage:
+            loadErr instanceof Error ? (loadErr.stack ?? loadErr.message) : String(loadErr),
+          telemetryEvents: [],
+        });
+        emitEvent({ type: 'file_done', file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(
           `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
         );
       }
       loadedSuites.push({ absFile, rawFile: file, reg });
+      // Should the worker die before its first test, the coordinator blames the first file
+      // that had not loaded.
+      emitEvent({ type: 'file_loaded', file });
     }
 
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
       const fileLineFilter =
         job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only) return false;
+        if (
+          excluded.some(
+            (e) =>
+              e.line === t.line &&
+              e.titlePath.length === t.titlePath.length &&
+              e.titlePath.every((part, i) => part === t.titlePath[i])
+          )
+        ) {
+          return false;
+        }
         if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
         if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
           return false;
@@ -639,7 +694,10 @@ async function main(): Promise<void> {
         return true;
       });
 
-      if (selected.length === 0) continue;
+      if (selected.length === 0) {
+        emitEvent({ type: 'file_done', file });
+        continue;
+      }
 
       // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
       // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
@@ -747,6 +805,16 @@ async function main(): Promise<void> {
             });
             continue;
           }
+
+          emitEvent({
+            type: 'test_begin',
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine,
+          });
 
           let commonLen = 0;
           while (
@@ -1134,6 +1202,7 @@ async function main(): Promise<void> {
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts) await rc.dispose();
       }
+      emitEvent({ type: 'file_done', file });
     }
     if (hookFailures.length > 0) {
       throw hookFailures[0];

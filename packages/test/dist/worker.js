@@ -6484,18 +6484,42 @@ async function main() {
     for (const file of job.specFiles) {
       const absFile = path5.resolve(file);
       const reg = resetRegistry(absFile);
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      } catch (loadErr) {
+        const engine = job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? "chromium";
+        emitEvent({
+          type: "test_result",
+          file: absFile,
+          line: 0,
+          title: `${path5.relative(process.cwd(), absFile)}: failed to load`,
+          titlePath: [],
+          projectName: job.projectName ?? engine,
+          engine,
+          status: "failed",
+          durationMs: 0,
+          errorMessage: loadErr instanceof Error ? loadErr.stack ?? loadErr.message : String(loadErr),
+          telemetryEvents: []
+        });
+        emitEvent({ type: "file_done", file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(`forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`);
       }
       loadedSuites.push({ absFile, rawFile: file, reg });
+      emitEvent({ type: "file_loaded", file });
     }
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
       const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only)
           return false;
+        if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
+          return false;
+        }
         if (grepRe && !grepRe.test(t.titlePath.join(" ")))
           return false;
         if (typeof fileLineFilter === "number" && Math.abs(t.line - fileLineFilter) > 3) {
@@ -6503,8 +6527,10 @@ async function main() {
         }
         return true;
       });
-      if (selected.length === 0)
+      if (selected.length === 0) {
+        emitEvent({ type: "file_done", file });
         continue;
+      }
       const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
       const fileConfigDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
@@ -6596,6 +6622,15 @@ async function main() {
             });
             continue;
           }
+          emitEvent({
+            type: "test_begin",
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine
+          });
           let commonLen = 0;
           while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
             commonLen++;
@@ -6918,6 +6953,7 @@ ${softSummary}`);
         for (const rc of hookRequestContexts)
           await rc.dispose();
       }
+      emitEvent({ type: "file_done", file });
     }
     if (hookFailures.length > 0) {
       throw hookFailures[0];
