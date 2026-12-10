@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
 import { abortableDelay, isTestAbortedError, PlayRightRpcError } from './ipc.ts';
+import { trackApiCall } from './apiCall.ts';
 import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
@@ -1516,6 +1517,27 @@ function makePollAssertions<T>(
   };
 }
 
+/**
+ * Tracks every async matcher reachable from `target` as `${name}.${matcher}`, so a test
+ * timeout names the assertion it interrupted (`expect.toBeVisible`, `expect.not.toHaveText`).
+ */
+function trackAssertions<T extends object>(target: T, name: string, locator?: LocatorImpl): T {
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof prop !== 'string') return value;
+      if (typeof value === 'function') {
+        return (...args: unknown[]) =>
+          trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () =>
+            (value as (...a: unknown[]) => unknown).apply(t, args)
+          );
+      }
+      if (value && typeof value === 'object') return trackAssertions(value as object, `${name}.${prop}`, locator);
+      return value;
+    },
+  });
+}
+
 /** Prefixes failures of every assertion reachable from `target` with the caller's message. */
 function withMessage<T extends object>(target: T, message: unknown): T {
   const text =
@@ -1571,12 +1593,12 @@ function expectImpl(
   message?: unknown
 ): LocatorAssertions | PageAssertions | ValueAssertions {
   if (isLocatorLike(actual)) {
-    return withMessage(makeLocatorAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), 'expect', actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(makePageAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), 'expect'), message);
   }
-  return withMessage(makeValueAssertions(actual, false, soft), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), 'expect'), message);
 }
 
 const softExpect = Object.assign(
@@ -1585,7 +1607,7 @@ const softExpect = Object.assign(
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => makePollAssertions(fn, false, options, true),
+    ) => trackAssertions(makePollAssertions(fn, false, options, true), 'expect.poll'),
   }
 ) as ExpectFn['soft'];
 
@@ -1596,7 +1618,7 @@ export const expect: ExpectFn = Object.assign(
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => makePollAssertions(fn, false, options),
+    ) => trackAssertions(makePollAssertions(fn, false, options), 'expect.poll'),
     ...asymmetricFactories,
   }
 );

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
+import { instrumentApi } from './apiCall.ts';
 import type {
   AriaRole,
   ByRoleOptions,
@@ -731,3 +732,10 @@ function fmtMatcher(m: StringMatcherPayload): string {
   if (m.match_kind === 'regex') return `/${m.source}/${m.flags}`;
   return JSON.stringify(m.value);
 }
+
+// A test timeout names the action or query it interrupted (`locator.click`) and its locator.
+instrumentApi(LocatorImpl.prototype, 'locator', (l: LocatorImpl) => l.describe(), [
+  'runAction',
+  'runQuery',
+  'runEvaluate',
+]);

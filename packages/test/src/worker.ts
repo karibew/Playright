@@ -2,7 +2,8 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { setActiveExpectContext } from './expect.ts';
+import { pendingApiCall, runInApiCallScope } from './apiCall.ts';
+import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
 import {
   abortRunningTest,
   beginTestAbortScope,
@@ -308,6 +309,25 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
   return { ordered, optionPrefix };
 }
 
+/**
+ * The error of a test that ran out of time. Names the call it was waiting on, its locator and
+ * the spec line that made it, as Playwright does:
+ * `locator.click: Test timeout of 3000ms exceeded.\nCall log:\n  - waiting for getByRole(…)`.
+ */
+function testTimeoutError(ms: number): TestAbortedError {
+  const text = `Test timeout of ${ms}ms exceeded.`;
+  const call = pendingApiCall();
+  if (!call) return new TestAbortedError(text);
+  const err = new TestAbortedError(
+    `${call.name}: ${text}${call.locator ? `\nCall log:\n  - waiting for ${call.locator}` : ''}`
+  );
+  const frames = call.stack.split('\n').slice(1).join('\n');
+  if (frames) err.stack = `${err.name}: ${err.message}\n${frames}`;
+  const ctx = getActiveExpectContext();
+  if (ctx && call.locator) ctx.lastFailedLocator = call.locator;
+  return err;
+}
+
 async function runWithFixtures(
   t: RegisteredTest,
   builtin: Record<string, unknown>,
@@ -361,7 +381,8 @@ async function runWithFixtures(
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        const err = new TestAbortedError(`Test timeout of ${ms}ms exceeded.`);
+        // Read now, before the abort rejects the call and it stops being pending.
+        const err = testTimeoutError(ms);
         // Stop the body for real: its page refuses further calls and whatever it is waiting
         // on (daemon call, waitForTimeout, poll) rejects now.
         timedOut = true;
@@ -488,7 +509,7 @@ async function runWithFixtures(
   };
 
   // `chain` never rejects: every failure is captured in `primaryError`.
-  const chain = invokeNext();
+  const chain = runInApiCallScope(() => invokeNext());
   try {
     const timeoutFired = timeoutRace.then(
       () => false,
@@ -497,7 +518,7 @@ async function runWithFixtures(
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
       if (primaryError === null) {
-        primaryError = new TestAbortedError(`Test timeout of ${testInfo.timeout}ms exceeded.`);
+        primaryError = testTimeoutError(testInfo.timeout);
       }
       // afterEach hooks and fixture teardowns still run, awaited, on their own bounded
       // budget, so they neither get cut off nor overlap the next test.

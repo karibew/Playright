@@ -169,9 +169,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -290,6 +290,60 @@ ${frames}`;
   }
 }
 
+// src/apiCall.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+function state() {
+  const g = globalThis;
+  if (!g.__playrightApiCalls) {
+    g.__playrightApiCalls = {
+      calls: new AsyncLocalStorage,
+      scopes: new AsyncLocalStorage,
+      current: null
+    };
+  }
+  return g.__playrightApiCalls;
+}
+function isThenable(v) {
+  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+}
+function trackApiCall(name, locator, fn) {
+  const st = state();
+  const scope = st.scopes.getStore();
+  if (!scope || st.calls.getStore())
+    return fn();
+  const call = { name, stack: "" };
+  const out = st.calls.run(call, fn);
+  if (!isThenable(out))
+    return out;
+  call.stack = new Error().stack ?? "";
+  try {
+    call.locator = locator?.();
+  } catch {}
+  scope.pending.add(call);
+  const done = () => {
+    scope.pending.delete(call);
+  };
+  out.then(done, done);
+  return out;
+}
+function instrumentApi(proto, prefix, describe, skip = []) {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor" || skip.includes(key))
+      continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || typeof desc.value !== "function")
+      continue;
+    const original = desc.value;
+    const name = `${prefix}.${key}`;
+    Object.defineProperty(proto, key, {
+      ...desc,
+      value: function(...args) {
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+      }
+    });
+  }
+}
+
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
   const lines = snapshot.split(`
@@ -360,55 +414,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
+      const c = text[i];
       if (c === '"') {
-        i2++;
+        i++;
         break;
       }
       if (c === "\\") {
-        const n = text[i2 + 1];
+        const n = text[i + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
+          const hex = text.slice(i + 2, i + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
+          i += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i2 += 2;
+        i += 2;
         continue;
       }
       out += c;
-      i2++;
+      i++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "'") {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
+      if (text[i] === "'") {
+        if (text[i + 1] === "'") {
           out += "'";
-          i2 += 2;
+          i += 2;
           continue;
         }
-        i2++;
+        i++;
         break;
       }
-      out += text[i2++];
+      out += text[i++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -1353,10 +1407,819 @@ function fmtMatcher(m) {
     return `/${m.source}/${m.flags}`;
   return JSON.stringify(m.value);
 }
+instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
+  "runAction",
+  "runQuery",
+  "runEvaluate"
+]);
 
 // src/page.ts
 import fs3 from "node:fs/promises";
 import path3 from "node:path";
+
+// src/clockSource.ts
+var CLOCK_SOURCE = `var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+function __accessProp(key) {
+  return this[key];
+}
+var __toCommonJS = (from) => {
+  var entry = (__moduleCache ??= new WeakMap).get(from), desc;
+  if (entry)
+    return entry;
+  entry = __defProp({}, "__esModule", { value: true });
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (var key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(entry, key))
+        __defProp(entry, key, {
+          get: __accessProp.bind(from, key),
+          enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
+        });
+  }
+  __moduleCache.set(from, entry);
+  return entry;
+};
+var __moduleCache;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+
+// playwright/packages/injected/src/clock.ts
+var exports_clock = {};
+__export(exports_clock, {
+  install: () => install,
+  inject: () => inject,
+  createClock: () => createClock,
+  ClockController: () => ClockController
+});
+module.exports = __toCommonJS(exports_clock);
+class ClockController {
+  _now;
+  _duringTick = false;
+  _timers;
+  _uniqueTimerId = idCounterStart;
+  _embedder;
+  disposables = [];
+  _log = [];
+  _realTime;
+  _currentRealTimeTimer;
+  constructor(embedder) {
+    this._timers = new Map;
+    this._now = { time: asWallTime(0), isFixedTime: false, ticks: 0, origin: asWallTime(-1) };
+    this._embedder = embedder;
+  }
+  uninstall() {
+    this.disposables.forEach((dispose) => dispose());
+    this.disposables.length = 0;
+  }
+  now() {
+    this._replayLogOnce();
+    this._syncRealTime();
+    return this._now.time;
+  }
+  install(time) {
+    this._replayLogOnce();
+    this._innerInstall(asWallTime(time));
+  }
+  setSystemTime(time) {
+    this._replayLogOnce();
+    this._innerSetTime(asWallTime(time));
+  }
+  setFixedTime(time) {
+    this._replayLogOnce();
+    this._innerSetFixedTime(asWallTime(time));
+  }
+  performanceNow() {
+    this._replayLogOnce();
+    this._syncRealTime();
+    return this._now.ticks;
+  }
+  _syncRealTime() {
+    if (!this._realTime)
+      return;
+    const now = this._embedder.performanceNow();
+    const sinceLastSync = now - this._realTime.lastSyncTicks;
+    if (sinceLastSync > 0) {
+      this._advanceNow(shiftTicks(this._now.ticks, sinceLastSync));
+      this._realTime.lastSyncTicks = now;
+    }
+  }
+  _innerSetTime(time) {
+    this._now.time = time;
+    this._now.isFixedTime = false;
+    if (this._now.origin < 0)
+      this._now.origin = this._now.time;
+  }
+  _innerInstall(time) {
+    if (this._now.origin < 0)
+      this._now.ticks = 0;
+    this._innerSetTime(time);
+  }
+  _innerSetFixedTime(time) {
+    this._innerSetTime(time);
+    this._now.isFixedTime = true;
+  }
+  _advanceNow(to) {
+    if (this._now.ticks > to) {
+      return;
+    }
+    if (!this._now.isFixedTime)
+      this._now.time = asWallTime(this._now.time + to - this._now.ticks);
+    this._now.ticks = to;
+  }
+  async log(type, time, param) {
+    this._log.push({ type, time, param });
+  }
+  async runFor(ticks) {
+    this._replayLogOnce();
+    if (ticks < 0)
+      throw new TypeError("Negative ticks are not supported");
+    await this._runWithDisabledRealTimeSync(async () => {
+      await this._runTo(shiftTicks(this._now.ticks, ticks));
+    });
+  }
+  async _runTo(to) {
+    to = Math.ceil(to);
+    if (this._now.ticks > to)
+      return;
+    let firstException;
+    while (true) {
+      const result = await this._callFirstTimer(to);
+      if (!result.timerFound)
+        break;
+      firstException = firstException || result.error;
+    }
+    this._advanceNow(to);
+    if (firstException)
+      throw firstException;
+  }
+  async pauseAt(time) {
+    this._replayLogOnce();
+    await this._innerPause();
+    const toConsume = time - this._now.time;
+    await this._innerFastForwardTo(shiftTicks(this._now.ticks, toConsume));
+    return toConsume;
+  }
+  async _innerPause() {
+    this._realTime = undefined;
+    await this._currentRealTimeTimer?.dispose();
+    this._currentRealTimeTimer = undefined;
+  }
+  resume() {
+    this._replayLogOnce();
+    this._innerResume();
+  }
+  _innerResume() {
+    const now = this._embedder.performanceNow();
+    this._realTime = { startTicks: now, lastSyncTicks: now };
+    this._updateRealTimeTimer();
+  }
+  _updateRealTimeTimer() {
+    if (this._currentRealTimeTimer?.promise) {
+      return;
+    }
+    const firstTimer = this._firstTimer();
+    const nextTick = Math.min(firstTimer ? firstTimer.callAt : this._now.ticks + maxTimeout, this._now.ticks + 100);
+    const callAt = this._currentRealTimeTimer ? Math.min(this._currentRealTimeTimer.callAt, nextTick) : nextTick;
+    if (this._currentRealTimeTimer) {
+      this._currentRealTimeTimer.cancel();
+      this._currentRealTimeTimer = undefined;
+    }
+    const realTimeTimer = {
+      callAt,
+      promise: undefined,
+      cancel: this._embedder.setTimeout(() => {
+        this._replayLogOnce();
+        if (this._currentRealTimeTimer !== realTimeTimer)
+          return;
+        this._syncRealTime();
+        realTimeTimer.promise = this._runTo(this._now.ticks).catch((e) => console.error(e));
+        realTimeTimer.promise.then(() => {
+          if (this._currentRealTimeTimer !== realTimeTimer)
+            return;
+          this._currentRealTimeTimer = undefined;
+          if (this._realTime)
+            this._updateRealTimeTimer();
+        });
+      }, callAt - this._now.ticks),
+      dispose: async () => {
+        realTimeTimer.cancel();
+        await realTimeTimer.promise;
+      }
+    };
+    this._currentRealTimeTimer = realTimeTimer;
+  }
+  async _runWithDisabledRealTimeSync(fn) {
+    if (!this._realTime) {
+      await fn();
+      return;
+    }
+    await this._innerPause();
+    try {
+      await fn();
+    } finally {
+      this._innerResume();
+    }
+  }
+  async fastForward(ticks) {
+    this._replayLogOnce();
+    await this._runWithDisabledRealTimeSync(async () => {
+      await this._innerFastForwardTo(shiftTicks(this._now.ticks, Math.trunc(ticks)));
+    });
+  }
+  async _innerFastForwardTo(to) {
+    if (to < this._now.ticks)
+      throw new Error("Cannot fast-forward to the past");
+    for (const timer of this._timers.values()) {
+      if (to > timer.callAt)
+        timer.callAt = to;
+    }
+    await this._runTo(to);
+  }
+  addTimer(options) {
+    this._replayLogOnce();
+    if (options.type === "AnimationFrame" /* AnimationFrame */ && !options.func)
+      throw new Error("Callback must be provided to requestAnimationFrame calls");
+    if (options.type === "IdleCallback" /* IdleCallback */ && !options.func)
+      throw new Error("Callback must be provided to requestIdleCallback calls");
+    if (["Timeout" /* Timeout */, "Interval" /* Interval */].includes(options.type) && !options.func && options.delay === undefined)
+      throw new Error("Callback must be provided to timer calls");
+    let delay = options.delay ? +options.delay : 0;
+    if (!Number.isFinite(delay))
+      delay = 0;
+    delay = delay > maxTimeout ? 1 : delay;
+    delay = Math.max(0, delay);
+    const timer = {
+      type: options.type,
+      func: options.func,
+      args: options.args || [],
+      delay,
+      callAt: shiftTicks(this._now.ticks, delay || (this._duringTick ? 1 : 0)),
+      createdAt: this._now.ticks,
+      id: this._uniqueTimerId++,
+      error: new Error
+    };
+    this._timers.set(timer.id, timer);
+    if (this._realTime)
+      this._updateRealTimeTimer();
+    return timer.id;
+  }
+  countTimers() {
+    return this._timers.size;
+  }
+  _firstTimer(beforeTick) {
+    let firstTimer = null;
+    for (const timer of this._timers.values()) {
+      const isInRange = beforeTick === undefined || timer.callAt <= beforeTick;
+      if (isInRange && (!firstTimer || compareTimers(firstTimer, timer) === 1))
+        firstTimer = timer;
+    }
+    return firstTimer;
+  }
+  _takeFirstTimer(beforeTick) {
+    const timer = this._firstTimer(beforeTick);
+    if (!timer)
+      return null;
+    this._advanceNow(timer.callAt);
+    if (timer.type === "Interval" /* Interval */)
+      timer.callAt = shiftTicks(timer.callAt, timer.delay);
+    else
+      this._timers.delete(timer.id);
+    return timer;
+  }
+  async _callFirstTimer(beforeTick) {
+    const timer = this._takeFirstTimer(beforeTick);
+    if (!timer)
+      return { timerFound: false };
+    this._duringTick = true;
+    try {
+      if (typeof timer.func !== "function") {
+        let error2;
+        try {
+          (() => {
+            globalThis.eval(timer.func);
+          })();
+        } catch (e) {
+          error2 = e;
+        }
+        await new Promise((f) => this._embedder.postTask(f));
+        return { timerFound: true, error: error2 };
+      }
+      let args = timer.args;
+      if (timer.type === "AnimationFrame" /* AnimationFrame */)
+        args = [this._now.ticks];
+      else if (timer.type === "IdleCallback" /* IdleCallback */)
+        args = [{ didTimeout: false, timeRemaining: () => 0 }];
+      let error;
+      try {
+        timer.func.apply(null, args);
+      } catch (e) {
+        error = e;
+      }
+      await new Promise((f) => this._embedder.postTask(f));
+      return { timerFound: true, error };
+    } finally {
+      this._duringTick = false;
+    }
+  }
+  getTimeToNextFrame() {
+    this._replayLogOnce();
+    return 16 - this._now.ticks % 16;
+  }
+  clearTimer(timerId, type) {
+    this._replayLogOnce();
+    if (!timerId) {
+      return;
+    }
+    const id = Number(timerId);
+    if (Number.isNaN(id) || id < idCounterStart) {
+      const handlerName = getClearHandler(type);
+      new Error(\`Clock: \${handlerName} was invoked to clear a native timer instead of one created by the clock library.\`);
+    }
+    const timer = this._timers.get(id);
+    if (timer) {
+      if (timer.type === type || timer.type === "Timeout" && type === "Interval" || timer.type === "Interval" && type === "Timeout") {
+        this._timers.delete(id);
+      } else {
+        const clear = getClearHandler(type);
+        const schedule = getScheduleHandler(timer.type);
+        throw new Error(\`Cannot clear timer: timer created with \${schedule}() but cleared with \${clear}()\`);
+      }
+    }
+  }
+  _replayLogOnce() {
+    if (!this._log.length)
+      return;
+    let lastLogTime = -1;
+    let isPaused = !this._realTime;
+    for (const { type, time, param } of this._log) {
+      if (!isPaused && lastLogTime !== -1)
+        this._advanceNow(shiftTicks(this._now.ticks, time - lastLogTime));
+      lastLogTime = time;
+      if (type === "install") {
+        this._innerInstall(asWallTime(param));
+      } else if (type === "fastForward" || type === "runFor") {
+        this._advanceNow(shiftTicks(this._now.ticks, param));
+      } else if (type === "pauseAt") {
+        isPaused = true;
+        this._innerSetTime(asWallTime(param));
+      } else if (type === "resume") {
+        isPaused = false;
+      } else if (type === "setFixedTime") {
+        this._innerSetFixedTime(asWallTime(param));
+      } else if (type === "setSystemTime") {
+        this._innerSetTime(asWallTime(param));
+      }
+    }
+    if (!isPaused) {
+      if (lastLogTime > 0)
+        this._advanceNow(shiftTicks(this._now.ticks, this._embedder.dateNow() - lastLogTime));
+      this._innerResume();
+    } else {
+      this._realTime = undefined;
+      if (!this._currentRealTimeTimer?.promise) {
+        this._currentRealTimeTimer?.cancel();
+        this._currentRealTimeTimer = undefined;
+      }
+    }
+    this._log.length = 0;
+  }
+}
+function mirrorDateProperties(target, source) {
+  for (const prop in source) {
+    if (source.hasOwnProperty(prop))
+      target[prop] = source[prop];
+  }
+  target.toString = () => source.toString();
+  target.prototype = source.prototype;
+  target.parse = source.parse;
+  target.UTC = source.UTC;
+  target.prototype.toUTCString = source.prototype.toUTCString;
+  target.isFake = true;
+  return target;
+}
+function createDate(clock, NativeDate) {
+  function ClockDate(year, month, date, hour, minute, second, ms) {
+    if (!(this instanceof ClockDate))
+      return new NativeDate(clock.now()).toString();
+    switch (arguments.length) {
+      case 0:
+        return new NativeDate(clock.now());
+      case 1:
+        return new NativeDate(year);
+      case 2:
+        return new NativeDate(year, month);
+      case 3:
+        return new NativeDate(year, month, date);
+      case 4:
+        return new NativeDate(year, month, date, hour);
+      case 5:
+        return new NativeDate(year, month, date, hour, minute);
+      case 6:
+        return new NativeDate(year, month, date, hour, minute, second);
+      default:
+        return new NativeDate(year, month, date, hour, minute, second, ms);
+    }
+  }
+  ClockDate.now = () => clock.now();
+  return mirrorDateProperties(ClockDate, NativeDate);
+}
+function createIntl(clock, NativeIntl) {
+  const ClockIntl = {};
+  for (const key of Object.getOwnPropertyNames(NativeIntl))
+    ClockIntl[key] = NativeIntl[key];
+  const nativePrototype = NativeIntl.DateTimeFormat.prototype;
+  const nativeFormat = Object.getOwnPropertyDescriptor(nativePrototype, "format").get;
+  const nativeFormatToParts = nativePrototype.formatToParts;
+  ClockIntl.DateTimeFormat = function(...args) {
+    return Reflect.construct(NativeIntl.DateTimeFormat, args, new.target ?? ClockIntl.DateTimeFormat);
+  };
+  ClockIntl.DateTimeFormat.prototype = Object.create(nativePrototype, {
+    ...Object.getOwnPropertyDescriptors(nativePrototype),
+    constructor: { value: ClockIntl.DateTimeFormat, writable: true, configurable: true },
+    format: {
+      get() {
+        const format = nativeFormat.call(this);
+        return (date) => format(date === undefined ? clock.now() : date);
+      },
+      configurable: true
+    },
+    formatToParts: {
+      value(date) {
+        return nativeFormatToParts.call(this, date === undefined ? clock.now() : date);
+      },
+      writable: true,
+      configurable: true
+    }
+  });
+  ClockIntl.DateTimeFormat.supportedLocalesOf = NativeIntl.DateTimeFormat.supportedLocalesOf;
+  return ClockIntl;
+}
+function createTemporal(clock, NativeTemporal) {
+  const NativeNow = NativeTemporal.Now;
+  const instant = () => NativeTemporal.Instant.fromEpochMilliseconds(Math.trunc(clock.now()));
+  const zonedDateTimeISO = (timeZone) => instant().toZonedDateTimeISO(timeZone ?? NativeNow.timeZoneId());
+  const overrides = {
+    instant,
+    zonedDateTimeISO,
+    plainDateTimeISO: (timeZone) => zonedDateTimeISO(timeZone).toPlainDateTime(),
+    plainDateISO: (timeZone) => zonedDateTimeISO(timeZone).toPlainDate(),
+    plainTimeISO: (timeZone) => zonedDateTimeISO(timeZone).toPlainTime()
+  };
+  const ClockNow = Object.create(Object.getPrototypeOf(NativeNow), Object.getOwnPropertyDescriptors(NativeNow));
+  for (const [key, value] of Object.entries(overrides))
+    Object.defineProperty(ClockNow, key, { value, writable: true, enumerable: false, configurable: true });
+  const ClockTemporal = Object.create(Object.getPrototypeOf(NativeTemporal), Object.getOwnPropertyDescriptors(NativeTemporal));
+  Object.defineProperty(ClockTemporal, "Now", { value: ClockNow, writable: true, enumerable: false, configurable: true });
+  return ClockTemporal;
+}
+function compareTimers(a, b) {
+  if (a.callAt < b.callAt)
+    return -1;
+  if (a.callAt > b.callAt)
+    return 1;
+  if (a.type === "Immediate" /* Immediate */ && b.type !== "Immediate" /* Immediate */)
+    return -1;
+  if (a.type !== "Immediate" /* Immediate */ && b.type === "Immediate" /* Immediate */)
+    return 1;
+  if (a.createdAt < b.createdAt)
+    return -1;
+  if (a.createdAt > b.createdAt)
+    return 1;
+  if (a.id < b.id)
+    return -1;
+  if (a.id > b.id)
+    return 1;
+}
+var maxTimeout = Math.pow(2, 31) - 1;
+var idCounterStart = 1000000000000;
+function platformOriginals(globalObject) {
+  const raw = {
+    setTimeout: globalObject.setTimeout,
+    clearTimeout: globalObject.clearTimeout,
+    setInterval: globalObject.setInterval,
+    clearInterval: globalObject.clearInterval,
+    requestAnimationFrame: globalObject.requestAnimationFrame ? globalObject.requestAnimationFrame : undefined,
+    cancelAnimationFrame: globalObject.cancelAnimationFrame ? globalObject.cancelAnimationFrame : undefined,
+    requestIdleCallback: globalObject.requestIdleCallback ? globalObject.requestIdleCallback : undefined,
+    cancelIdleCallback: globalObject.cancelIdleCallback ? globalObject.cancelIdleCallback : undefined,
+    Date: globalObject.Date,
+    performance: globalObject.performance,
+    Intl: globalObject.Intl,
+    AbortSignal: globalObject.AbortSignal,
+    Temporal: globalObject.Temporal
+  };
+  const bound = { ...raw };
+  for (const key of Object.keys(bound)) {
+    if (key !== "Date" && key !== "AbortSignal" && typeof bound[key] === "function")
+      bound[key] = bound[key].bind(globalObject);
+  }
+  return { raw, bound };
+}
+function getScheduleHandler(type) {
+  if (type === "IdleCallback" || type === "AnimationFrame")
+    return \`request\${type}\`;
+  return \`set\${type}\`;
+}
+function createApi(clock, originals, browserName) {
+  return {
+    setTimeout: (func, timeout, ...args) => {
+      const delay = timeout ? +timeout : timeout;
+      return clock.addTimer({
+        type: "Timeout" /* Timeout */,
+        func,
+        args,
+        delay
+      });
+    },
+    clearTimeout: (timerId) => {
+      if (timerId)
+        clock.clearTimer(timerId, "Timeout" /* Timeout */);
+    },
+    setInterval: (func, timeout, ...args) => {
+      const delay = timeout ? +timeout : timeout;
+      return clock.addTimer({
+        type: "Interval" /* Interval */,
+        func,
+        args,
+        delay
+      });
+    },
+    clearInterval: (timerId) => {
+      if (timerId)
+        return clock.clearTimer(timerId, "Interval" /* Interval */);
+    },
+    requestAnimationFrame: (callback) => {
+      return clock.addTimer({
+        type: "AnimationFrame" /* AnimationFrame */,
+        func: callback,
+        delay: clock.getTimeToNextFrame()
+      });
+    },
+    cancelAnimationFrame: (timerId) => {
+      if (timerId)
+        return clock.clearTimer(timerId, "AnimationFrame" /* AnimationFrame */);
+    },
+    requestIdleCallback: (callback, options) => {
+      let timeToNextIdlePeriod = 0;
+      if (clock.countTimers() > 0)
+        timeToNextIdlePeriod = 50;
+      return clock.addTimer({
+        type: "IdleCallback" /* IdleCallback */,
+        func: callback,
+        delay: options?.timeout ? Math.min(options?.timeout, timeToNextIdlePeriod) : timeToNextIdlePeriod
+      });
+    },
+    cancelIdleCallback: (timerId) => {
+      if (timerId)
+        return clock.clearTimer(timerId, "IdleCallback" /* IdleCallback */);
+    },
+    Intl: originals.Intl ? createIntl(clock, originals.Intl) : undefined,
+    Date: createDate(clock, originals.Date),
+    performance: originals.performance ? fakePerformance(clock, originals.performance) : undefined,
+    AbortSignal: originals.AbortSignal ? fakeAbortSignal(clock, originals.AbortSignal, browserName) : undefined,
+    Temporal: originals.Temporal ? createTemporal(clock, originals.Temporal) : undefined
+  };
+}
+function getClearHandler(type) {
+  if (type === "IdleCallback" || type === "AnimationFrame")
+    return \`cancel\${type}\`;
+  return \`clear\${type}\`;
+}
+
+class FakePerformanceEntry {
+  name;
+  entryType;
+  startTime;
+  duration;
+  constructor(name, entryType, startTime, duration) {
+    this.name = name;
+    this.entryType = entryType;
+    this.startTime = startTime;
+    this.duration = duration;
+  }
+  toJSON() {
+    return JSON.stringify({ ...this });
+  }
+}
+function fakePerformance(clock, performance) {
+  const result = {
+    now: () => clock.performanceNow()
+  };
+  result.__defineGetter__("timeOrigin", () => clock._now.origin || 0);
+  for (const key of Object.keys(performance.__proto__)) {
+    if (key === "now" || key === "timeOrigin")
+      continue;
+    if (key === "getEntries" || key === "getEntriesByName" || key === "getEntriesByType")
+      result[key] = () => [];
+    else if (key === "mark")
+      result[key] = (name) => new FakePerformanceEntry(name, "mark", 0, 0);
+    else if (key === "measure")
+      result[key] = (name) => new FakePerformanceEntry(name, "measure", 0, 50);
+    else
+      result[key] = () => {};
+  }
+  return result;
+}
+function fakeAbortSignal(clock, abortSignal, browserName) {
+  Object.defineProperty(abortSignal, "timeout", {
+    value(ms) {
+      const controller = new AbortController;
+      clock.addTimer({
+        delay: ms,
+        type: "Timeout" /* Timeout */,
+        func: () => controller.abort(new DOMException(browserName === "chromium" ? "signal timed out" : "The operation timed out.", "TimeoutError"))
+      });
+      return controller.signal;
+    }
+  });
+  return abortSignal;
+}
+function createClock(globalObject, config = {}) {
+  const originals = platformOriginals(globalObject);
+  const tasks = [];
+  let channel;
+  const embedder = {
+    dateNow: () => originals.raw.Date.now(),
+    performanceNow: () => Math.ceil(originals.raw.performance.now()),
+    setTimeout: (task, timeout) => {
+      const timerId = originals.bound.setTimeout(task, timeout);
+      return () => originals.bound.clearTimeout(timerId);
+    },
+    setInterval: (task, delay) => {
+      const intervalId = originals.bound.setInterval(task, delay);
+      return () => originals.bound.clearInterval(intervalId);
+    },
+    postTask: (task) => {
+      if (!channel) {
+        channel = new globalObject.MessageChannel;
+        channel.port1.onmessage = () => tasks.shift()();
+      }
+      tasks.push(task);
+      channel.port2.postMessage(undefined);
+    }
+  };
+  const clock = new ClockController(embedder);
+  const api = createApi(clock, originals.bound, config.browserName);
+  return { clock, api, originals: originals.raw };
+}
+function install(globalObject, config = {}) {
+  if (globalObject.Date?.isFake) {
+    throw new TypeError(\`Can't install fake timers twice on the same global object.\`);
+  }
+  const { clock, api, originals } = createClock(globalObject, config);
+  const toFake = config.toFake?.length ? config.toFake : Object.keys(originals);
+  for (const method of toFake) {
+    if (method === "Temporal" && !api.Temporal)
+      continue;
+    if (method === "Date") {
+      globalObject.Date = mirrorDateProperties(api.Date, globalObject.Date);
+    } else if (method === "Intl") {
+      globalObject.Intl = api[method];
+    } else if (method === "AbortSignal") {
+      globalObject.AbortSignal = api[method];
+    } else if (method === "Temporal") {
+      globalObject.Temporal = api[method];
+    } else if (method === "performance") {
+      globalObject.performance = api[method];
+      const kEventTimeStamp = Symbol("playwrightEventTimeStamp");
+      Object.defineProperty(Event.prototype, "timeStamp", {
+        get() {
+          if (!this[kEventTimeStamp])
+            this[kEventTimeStamp] = api.performance?.now();
+          return this[kEventTimeStamp];
+        }
+      });
+    } else {
+      globalObject[method] = (...args) => {
+        return api[method].apply(api, args);
+      };
+    }
+    clock.disposables.push(() => {
+      globalObject[method] = originals[method];
+    });
+  }
+  return { clock, api, originals };
+}
+function inject(globalObject, browserName) {
+  const builtins = platformOriginals(globalObject).bound;
+  const { clock: controller } = install(globalObject, { browserName });
+  controller.resume();
+  return {
+    controller,
+    builtins
+  };
+}
+function asWallTime(n) {
+  return n;
+}
+function shiftTicks(ticks, ms) {
+  return ticks + ms;
+}
+`;
+
+// src/clock.ts
+class ClockImpl {
+  installed = false;
+  host;
+  constructor(host) {
+    this.host = host;
+  }
+  async install(options = {}) {
+    await this.installIfNeeded();
+    const time = options.time !== undefined ? parseTime(options.time) : Date.now();
+    await this.record("install", time);
+  }
+  async fastForward(ticks) {
+    await this.installIfNeeded();
+    await this.record("fastForward", parseTicks(ticks));
+  }
+  async pauseAt(time) {
+    await this.installIfNeeded();
+    await this.record("pauseAt", parseTime(time));
+  }
+  async resume() {
+    await this.installIfNeeded();
+    await this.record("resume");
+  }
+  async runFor(ticks) {
+    await this.installIfNeeded();
+    await this.record("runFor", parseTicks(ticks));
+  }
+  async setFixedTime(time) {
+    await this.installIfNeeded();
+    await this.record("setFixedTime", parseTime(time));
+  }
+  async setSystemTime(time) {
+    await this.installIfNeeded();
+    await this.record("setSystemTime", parseTime(time));
+  }
+  async record(method, param) {
+    const arg = param === undefined ? "" : `, ${param}`;
+    await this.host.addInitScript(`globalThis.__prClock && globalThis.__prClock.controller.log(${JSON.stringify(method)}, ${Date.now()}${arg})`);
+    const call = method === "resume" ? "resume()" : `${method}(${param})`;
+    await this.evaluateInPages(`(async () => { await globalThis.__prClock.controller.${call}; })()`);
+  }
+  async installIfNeeded() {
+    if (this.installed)
+      return;
+    const script = `(() => {
+      const module = {};
+      ${CLOCK_SOURCE}
+      if (!globalThis.__prClock)
+        globalThis.__prClock = module.exports.inject(globalThis, ${JSON.stringify(this.host.browserName())});
+    })();`;
+    await this.host.addInitScript(script);
+    await this.evaluateInPages(script);
+    this.installed = true;
+  }
+  async evaluateInPages(script) {
+    for (const page of this.host.pages()) {
+      await page.evaluate(script);
+    }
+  }
+}
+function parseTicks(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value))
+      throw new Error(`Invalid ticks: ${value}`);
+    return value;
+  }
+  if (!value)
+    return 0;
+  const parts = value.split(":");
+  if (parts.length > 3 || !/^(\d\d:){0,2}\d\d?$/.test(value)) {
+    throw new Error(`Clock only understands numbers, 'mm:ss' and 'hh:mm:ss'`);
+  }
+  let ms = 0;
+  for (let i = parts.length - 1;i >= 0; i--) {
+    const n = parseInt(parts[i], 10);
+    if (n >= 60)
+      throw new Error(`Invalid time ${value}`);
+    ms += n * Math.pow(60, parts.length - i - 1);
+  }
+  return ms * 1000;
+}
+function parseTime(time) {
+  if (typeof time === "number")
+    return time;
+  const date = typeof time === "string" ? new Date(time) : time;
+  if (!Number.isFinite(date.getTime()))
+    throw new Error(`Invalid date: ${time}`);
+  return date.getTime();
+}
 
 // src/download.ts
 import fs2 from "node:fs/promises";
@@ -1554,12 +2417,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -1568,7 +2431,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -1832,6 +2695,7 @@ class FrameTree {
     });
   }
 }
+instrumentApi(FrameImpl.prototype, "frame");
 
 // src/page.ts
 function headerHelpers(headers) {
@@ -2621,10 +3485,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp2 = await this.client.send(this.sessionId, "locator_query", {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp2.data?.payload ?? "");
+        const cur = String(resp.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -3263,6 +4127,224 @@ class PageImpl {
     return this.rootLocator().getByTestId(testId);
   }
 }
+
+class BrowserContextImpl {
+  request;
+  primaryPage;
+  openPages;
+  pageWaiters = [];
+  primaryDeferred = false;
+  contextRoutes = [];
+  clockImpl = null;
+  engineName = "chromium";
+  get clock() {
+    if (!this.clockImpl) {
+      this.clockImpl = new ClockImpl({
+        addInitScript: (script) => this.addInitScript(script),
+        pages: () => this.openPages.filter((p) => !p.isClosed()).map((p) => ({ evaluate: (script) => p.evaluate(script) })),
+        browserName: () => this.engineName
+      });
+    }
+    return this.clockImpl;
+  }
+  closeHook = null;
+  closed = false;
+  routeEntries() {
+    return this.contextRoutes;
+  }
+  async route(url, handler) {
+    this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
+    await this.syncPageRoutes();
+  }
+  async unroute(url, handler) {
+    this.contextRoutes = this.contextRoutes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
+    await this.syncPageRoutes();
+  }
+  async unrouteAll() {
+    this.contextRoutes = [];
+    await this.syncPageRoutes();
+  }
+  async syncPageRoutes() {
+    for (const p of this.openPages) {
+      if (!p.isClosed())
+        await p.syncFetchPatterns();
+    }
+  }
+  deferPrimaryPage() {
+    this.primaryDeferred = true;
+  }
+  onClose(hook) {
+    this.closeHook = hook;
+  }
+  isClosed() {
+    return this.closed;
+  }
+  constructor(page) {
+    this.primaryPage = page;
+    this.openPages = [page];
+    page.setBrowserContext(this);
+  }
+  async attachChildSession(sessionId) {
+    const existing = this.openPages.find((p) => p.sessionId === sessionId);
+    if (existing) {
+      return existing;
+    }
+    const childClient = new DaemonSocketClient(this.primaryPage.socketPath);
+    const child = new PageImpl(childClient, this.primaryPage.socketPath, sessionId, {
+      ...this.primaryPage.initOptions,
+      ownsClient: true,
+      isPrimary: false
+    });
+    child.setBrowserContext(this);
+    try {
+      const resp = await child.client.send(child.sessionId, "locator_query", {
+        query: { query: "page_url" }
+      });
+      if (resp.data?.payload) {
+        child.setKnownUrl(String(resp.data.payload));
+      }
+    } catch {}
+    this.openPages.push(child);
+    if (this.contextRoutes.length > 0)
+      await child.syncFetchPatterns();
+    const waiters = [...this.pageWaiters];
+    this.pageWaiters = [];
+    for (const waiter of waiters) {
+      waiter(child);
+    }
+    return child;
+  }
+  hasPageWaiters() {
+    return this.pageWaiters.length > 0;
+  }
+  unregisterPage(page) {
+    this.openPages = this.openPages.filter((p) => p !== page);
+  }
+  async newPage() {
+    if (this.primaryDeferred) {
+      this.primaryDeferred = false;
+      return this.primaryPage;
+    }
+    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_new_page");
+    const payload = resp.data?.payload;
+    if (!payload?.session_id) {
+      throw new Error("context_new_page did not return a child session_id");
+    }
+    const child = await this.attachChildSession(payload.session_id);
+    if (this.hasPageWaiters()) {
+      child.ensurePopupLoop();
+    }
+    return child;
+  }
+  pages() {
+    return this.openPages.filter((p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage));
+  }
+  async waitForEvent(event, options) {
+    if (event !== "page") {
+      throw new Error(`Unsupported context event '${event}'`);
+    }
+    const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
+    return await raceTestAbort(new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled)
+          return;
+        settled = true;
+        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
+        reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
+      }, timeout);
+      const waiter = (page) => {
+        if (settled)
+          return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(page);
+      };
+      this.pageWaiters.push(waiter);
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          p.ensurePopupLoop();
+        }
+      }
+    }));
+  }
+  normalizeCookies(raw) {
+    if (!Array.isArray(raw))
+      return [];
+    return raw.map((c) => {
+      const rec = c;
+      return {
+        name: String(rec.name ?? ""),
+        value: String(rec.value ?? ""),
+        domain: String(rec.domain ?? ""),
+        path: String(rec.path ?? "/"),
+        expires: typeof rec.expires === "number" ? rec.expires : -1,
+        httpOnly: !!rec.httpOnly,
+        secure: !!rec.secure,
+        sameSite: rec.sameSite === "Strict" || rec.sameSite === "Lax" || rec.sameSite === "None" ? rec.sameSite : "Lax"
+      };
+    });
+  }
+  async cookies(urls) {
+    const urlList = urls === undefined ? [] : Array.isArray(urls) ? urls : [urls];
+    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_get_cookies", { urls: urlList });
+    return this.normalizeCookies(resp.data?.payload);
+  }
+  async addCookies(cookies) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_add_cookies", {
+      cookies
+    });
+  }
+  async clearCookies() {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_cookies");
+  }
+  async grantPermissions(permissions, options) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_grant_permissions", {
+      permissions,
+      origin: options?.origin ?? null
+    });
+  }
+  async clearPermissions() {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_permissions");
+  }
+  async addInitScript(script, arg) {
+    const resolved = await resolveInitScriptSource(script, arg);
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_add_init_script", {
+      script: resolved,
+      page_only: false
+    });
+  }
+  async storageState(options) {
+    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
+    const raw = resp.data?.payload ?? {};
+    const state = {
+      cookies: this.normalizeCookies(raw.cookies),
+      origins: Array.isArray(raw.origins) ? raw.origins : []
+    };
+    if (options?.path) {
+      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+    }
+    return state;
+  }
+  async close() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    this.pageWaiters = [];
+    const children = this.openPages.filter((p) => p !== this.primaryPage);
+    for (const child of children) {
+      await child.close();
+    }
+    await this.primaryPage.cleanup();
+    this.primaryPage.markClosed();
+    if (this.closeHook) {
+      const hook = this.closeHook;
+      this.closeHook = null;
+      await hook();
+    }
+  }
+}
 var REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 function safeUrlPredicate(url, predicate) {
   try {
@@ -3520,6 +4602,22 @@ ${text}` : ""}`);
     return response;
   }
 }
+instrumentApi(PageImpl.prototype, "page", undefined, [
+  "refreshFramesAfterNavigation",
+  "runPopupLoop",
+  "ensureDialogLoop",
+  "runDialogLoop",
+  "readConsole",
+  "flushConsole",
+  "deliverConsole",
+  "syncTelemetryWatermark",
+  "runRouteLoop",
+  "syncFetchPatterns",
+  "waitDialogReady",
+  "cleanup"
+]);
+instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, ["attachChildSession", "syncPageRoutes"]);
+instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
 // src/expect.ts
 function getActiveExpectContext() {
@@ -4376,8 +5474,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -4525,6 +5623,21 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
 }
+function trackAssertions(target, name, locator) {
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof prop !== "string")
+        return value;
+      if (typeof value === "function") {
+        return (...args) => trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () => value.apply(t, args));
+      }
+      if (value && typeof value === "object")
+        return trackAssertions(value, `${name}.${prop}`, locator);
+      return value;
+    }
+  });
+}
 function withMessage(target, message) {
   const text = typeof message === "string" ? message : message?.message;
   if (!text)
@@ -4573,19 +5686,19 @@ ${err.message}`;
 }
 function expectImpl(actual, soft = false, message) {
   if (isLocatorLike(actual)) {
-    return withMessage(makeLocatorAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), "expect", actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(makePageAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), "expect"), message);
   }
-  return withMessage(makeValueAssertions(actual, false, soft), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), "expect"), message);
 }
 var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
-  poll: (fn, options) => makePollAssertions(fn, false, options, true)
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true), "expect.poll")
 });
 var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
   soft: softExpect,
-  poll: (fn, options) => makePollAssertions(fn, false, options),
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
   ...asymmetricFactories
 });
 // src/runner.ts
@@ -4973,8 +6086,8 @@ function defineConfig(config) {
   return config;
 }
 export {
-  test,
-  expect,
+  defineConfig,
   devices,
-  defineConfig
+  expect,
+  test
 };

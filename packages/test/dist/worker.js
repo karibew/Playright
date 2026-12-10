@@ -4,6 +4,72 @@ import fs4 from "node:fs/promises";
 import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
+// src/apiCall.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+function state() {
+  const g = globalThis;
+  if (!g.__playrightApiCalls) {
+    g.__playrightApiCalls = {
+      calls: new AsyncLocalStorage,
+      scopes: new AsyncLocalStorage,
+      current: null
+    };
+  }
+  return g.__playrightApiCalls;
+}
+function runInApiCallScope(fn) {
+  const st = state();
+  const scope = { pending: new Set };
+  st.current = scope;
+  return st.scopes.run(scope, fn);
+}
+function isThenable(v) {
+  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+}
+function trackApiCall(name, locator, fn) {
+  const st = state();
+  const scope = st.scopes.getStore();
+  if (!scope || st.calls.getStore())
+    return fn();
+  const call = { name, stack: "" };
+  const out = st.calls.run(call, fn);
+  if (!isThenable(out))
+    return out;
+  call.stack = new Error().stack ?? "";
+  try {
+    call.locator = locator?.();
+  } catch {}
+  scope.pending.add(call);
+  const done = () => {
+    scope.pending.delete(call);
+  };
+  out.then(done, done);
+  return out;
+}
+function instrumentApi(proto, prefix, describe, skip = []) {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor" || skip.includes(key))
+      continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || typeof desc.value !== "function")
+      continue;
+    const original = desc.value;
+    const name = `${prefix}.${key}`;
+    Object.defineProperty(proto, key, {
+      ...desc,
+      value: function(...args) {
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+      }
+    });
+  }
+}
+function pendingApiCall() {
+  let last;
+  for (const call of state().current?.pending ?? [])
+    last = call;
+  return last;
+}
+
 // src/expect.ts
 import assert from "node:assert/strict";
 import { STATUS_CODES } from "node:http";
@@ -210,9 +276,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -401,55 +467,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
+      const c = text[i];
       if (c === '"') {
-        i2++;
+        i++;
         break;
       }
       if (c === "\\") {
-        const n = text[i2 + 1];
+        const n = text[i + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
+          const hex = text.slice(i + 2, i + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
+          i += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i2 += 2;
+        i += 2;
         continue;
       }
       out += c;
-      i2++;
+      i++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "'") {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
+      if (text[i] === "'") {
+        if (text[i + 1] === "'") {
           out += "'";
-          i2 += 2;
+          i += 2;
           continue;
         }
-        i2++;
+        i++;
         break;
       }
-      out += text[i2++];
+      out += text[i++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -1394,6 +1460,11 @@ function fmtMatcher(m) {
     return `/${m.source}/${m.flags}`;
   return JSON.stringify(m.value);
 }
+instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
+  "runAction",
+  "runQuery",
+  "runEvaluate"
+]);
 
 // src/page.ts
 import fs3 from "node:fs/promises";
@@ -2399,12 +2470,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -2413,7 +2484,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -2677,6 +2748,7 @@ class FrameTree {
     });
   }
 }
+instrumentApi(FrameImpl.prototype, "frame");
 
 // src/page.ts
 function headerHelpers(headers) {
@@ -3466,10 +3538,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp2 = await this.client.send(this.sessionId, "locator_query", {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp2.data?.payload ?? "");
+        const cur = String(resp.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -4583,6 +4655,22 @@ ${text}` : ""}`);
     return response;
   }
 }
+instrumentApi(PageImpl.prototype, "page", undefined, [
+  "refreshFramesAfterNavigation",
+  "runPopupLoop",
+  "ensureDialogLoop",
+  "runDialogLoop",
+  "readConsole",
+  "flushConsole",
+  "deliverConsole",
+  "syncTelemetryWatermark",
+  "runRouteLoop",
+  "syncFetchPatterns",
+  "waitDialogReady",
+  "cleanup"
+]);
+instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, ["attachChildSession", "syncPageRoutes"]);
+instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
 // src/expect.ts
 function setActiveExpectContext(ctx) {
@@ -5442,8 +5530,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -5591,6 +5679,21 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
 }
+function trackAssertions(target, name, locator) {
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof prop !== "string")
+        return value;
+      if (typeof value === "function") {
+        return (...args) => trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () => value.apply(t, args));
+      }
+      if (value && typeof value === "object")
+        return trackAssertions(value, `${name}.${prop}`, locator);
+      return value;
+    }
+  });
+}
 function withMessage(target, message) {
   const text = typeof message === "string" ? message : message?.message;
   if (!text)
@@ -5639,19 +5742,19 @@ ${err.message}`;
 }
 function expectImpl(actual, soft = false, message) {
   if (isLocatorLike(actual)) {
-    return withMessage(makeLocatorAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), "expect", actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(makePageAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), "expect"), message);
   }
-  return withMessage(makeValueAssertions(actual, false, soft), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), "expect"), message);
 }
 var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
-  poll: (fn, options) => makePollAssertions(fn, false, options, true)
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true), "expect.poll")
 });
 var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
   soft: softExpect,
-  poll: (fn, options) => makePollAssertions(fn, false, options),
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
   ...asymmetricFactories
 });
 
@@ -6185,6 +6288,25 @@ function selectFixtures(t) {
     visit(k);
   return { ordered, optionPrefix };
 }
+function testTimeoutError(ms) {
+  const text = `Test timeout of ${ms}ms exceeded.`;
+  const call = pendingApiCall();
+  if (!call)
+    return new TestAbortedError(text);
+  const err = new TestAbortedError(`${call.name}: ${text}${call.locator ? `
+Call log:
+  - waiting for ${call.locator}` : ""}`);
+  const frames = call.stack.split(`
+`).slice(1).join(`
+`);
+  if (frames)
+    err.stack = `${err.name}: ${err.message}
+${frames}`;
+  const ctx = getActiveExpectContext();
+  if (ctx && call.locator)
+    ctx.lastFailedLocator = call.locator;
+  return err;
+}
 async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions) {
   if (useOptions.javaScriptEnabled === false) {
     throw new Error("`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.");
@@ -6222,7 +6344,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        const err = new TestAbortedError(`Test timeout of ${ms}ms exceeded.`);
+        const err = testTimeoutError(ms);
         timedOut = true;
         onTimeout(err);
         rejectTimeout?.(err);
@@ -6327,13 +6449,13 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       }
     }
   };
-  const chain = invokeNext();
+  const chain = runInApiCallScope(() => invokeNext());
   try {
     const timeoutFired = timeoutRace.then(() => false, () => true);
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
       if (primaryError === null) {
-        primaryError = new TestAbortedError(`Test timeout of ${testInfo.timeout}ms exceeded.`);
+        primaryError = testTimeoutError(testInfo.timeout);
       }
       const teardownBudget = Math.min(Math.max(testInfo.timeout, 1000), 1e4);
       const finished = await Promise.race([
@@ -6638,9 +6760,9 @@ async function main() {
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs4.mkdir(outputDir, { recursive: true });
-                const file2 = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs4.writeFile(file2, body);
-                testInfo.attachments.push({ name, contentType, path: file2, body });
+                const file = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs4.writeFile(file, body);
+                testInfo.attachments.push({ name, contentType, path: file, body });
               }
             };
             beginTestAbortScope();
