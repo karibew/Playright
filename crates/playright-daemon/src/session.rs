@@ -602,6 +602,8 @@ impl DaemonState {
             renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
             js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
             gpu_mem_available_mb: self.config.engines.chromium.gpu_mem_available_mb,
+            // A visible browser keeps the GPU: someone is watching it.
+            gpu: self.config.engines.chromium.gpu || !self.config.engines.chromium.headless,
         };
 
         let eng = ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts)

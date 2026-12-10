@@ -341,6 +341,7 @@ headless = true
 renderer_process_limit = 6
 js_max_old_space_mb = 256
 gpu_mem_available_mb = 256
+gpu = false                       # Headless renders in software (saves the ~250 MB GPU process); headed always uses the GPU
 default_viewport = { width = 1280, height = 800, device_scale_factor = 1.0 }
 
 [settle]
@@ -361,4 +362,4 @@ ignore_url_patterns = [
 max_som_badges = 120
 ```
 
-These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`.
+These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`, `PLAYRIGHT_CHROME_GPU=1`.
