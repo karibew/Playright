@@ -592,8 +592,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         // Third-party frames: their handle takes the empty token (it only ever configures its own realm).
         for entry in lowTrustFrames {
             let frame = entry.frame
-            webView.evaluateJavaScript("window['\(bridgeKey)'] && window['\(bridgeKey)'].setRoutes('', \(patJson));", in: frame, in: .page) { [weak self] res in
-                if case .failure = res { self?.lowTrustFrames.removeAll { $0.frame === frame } }
+            // Ends in `true`: an older WebKit refuses a completion value it cannot serialise (undefined).
+            webView.evaluateJavaScript("window['\(bridgeKey)'] ? (window['\(bridgeKey)'].setRoutes('', \(patJson)), true) : false;", in: frame, in: .page) { [weak self] res in
+                if case .failure(let err) = res, !Self.isUnsupportedResultType(err) { self?.lowTrustFrames.removeAll { $0.frame === frame } }
             }
         }
     }
@@ -2046,6 +2047,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
     }
 
+    /// `WKError.javaScriptResultTypeIsUnsupported`: the script's value (a Response, a node, a
+    /// function, undefined on an older WebKit) cannot be serialised. The script itself ran; the
+    /// caller gets `undefined`, as Playwright returns for a value it cannot serialise.
+    static func isUnsupportedResultType(_ err: Error) -> Bool {
+        let ns = err as NSError
+        return ns.domain == WKError.errorDomain && ns.code == WKError.Code.javaScriptResultTypeIsUnsupported.rawValue
+    }
+
     func evalScript(_ script: String, awaitPromise: Bool, worldName: String, timeoutMs: Int = 20000, completion: @escaping (Result<String, Error>) -> Void) {
         let evalId = nextEvalId
         nextEvalId += 1
@@ -2067,7 +2076,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 case .success(let val):
                     finish(.success(serializeAnyToJson(val)))
                 case .failure(let err):
-                    finish(.failure(self.formatJsError(err)))
+                    if Self.isUnsupportedResultType(err) { finish(.success(serializeAnyToJson(nil))) }
+                    else { finish(.failure(self.formatJsError(err))) }
                 }
             }
             return
@@ -2079,14 +2089,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             case .success(let val):
                 finish(.success(serializeAnyToJson(val)))
             case .failure(let err):
-                if self.isJsSyntaxError(err) {
+                if Self.isUnsupportedResultType(err) {
+                    finish(.success(serializeAnyToJson(nil)))
+                } else if self.isJsSyntaxError(err) {
                     guard self.pendingEvals[evalId] != nil else { return }
                     self.webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { res2 in
                         switch res2 {
                         case .success(let val2):
                             finish(.success(serializeAnyToJson(val2)))
                         case .failure(let err2):
-                            finish(.failure(self.formatJsError(err2)))
+                            if Self.isUnsupportedResultType(err2) { finish(.success(serializeAnyToJson(nil))) }
+                            else { finish(.failure(self.formatJsError(err2))) }
                         }
                     }
                 } else {
@@ -2170,8 +2183,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             return
         }
+        // WebKit only dispatches a DOM mousemove for the dragged event (not for a bare mouseMoved
+        // from an unfocused host). The event's own button reaches the DOM on some WebKit versions
+        // (older ones), so it is the left button, whose DOM `button` is the 0 of a plain move.
         if let drg = NSEvent.mouseEvent(
-            with: .otherMouseDragged,
+            with: .leftMouseDragged,
             location: pt,
             modifierFlags: heldModifiers,
             timestamp: ts,
@@ -2181,7 +2197,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             clickCount: 0,
             pressure: 0.0
         ) {
-            webView.otherMouseDragged(with: drg)
+            webView.mouseDragged(with: drg)
         }
         if let mv = NSEvent.mouseEvent(
             with: .mouseMoved,
