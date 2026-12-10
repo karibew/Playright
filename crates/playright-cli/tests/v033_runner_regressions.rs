@@ -1476,6 +1476,13 @@ fn test_machine_reporters_write_to_their_output_file() {
     // With neither, the report still goes to stdout.
     let report = env.test_json(&[]);
     assert_passed(&report, "first case");
+
+    // `--json` asks for the report on stdout, whatever the environment says.
+    std::fs::remove_file(env.project_dir.join("from-env.json")).unwrap();
+    let out = env.command(&["test", "--json"]).env("PLAYWRIGHT_JSON_OUTPUT_NAME", "from-env.json").output().unwrap();
+    let text = RunnerEnv::text(&out);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"stats\""), "{text}");
+    assert!(!env.project_dir.join("from-env.json").exists(), "{text}");
 }
 
 /// The engine-agnostic parts of the above must hold on WebKit too.

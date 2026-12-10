@@ -19,6 +19,8 @@ pub struct TestCmdOpts {
     pub grep: Option<String>,
     pub project: Option<String>,
     pub reporter: Option<String>,
+    /// `--json`: the JSON report goes to stdout, replacing every other reporter.
+    pub json: bool,
     pub update_snapshots: bool,
     pub retries: Option<usize>,
     pub forbid_only: bool,
@@ -509,13 +511,17 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         cfg_meta.has_matchers,
     )?;
 
-    let reporters = choose_reporters(
-        opts.reporter.as_deref(),
-        cfg_meta.reporter.as_ref(),
-        &config_dir,
-        &cwd,
-        |var| std::env::var(var).ok(),
-    );
+    let reporters = if opts.json {
+        vec![Reporter { name: "json".to_string(), output_file: None }]
+    } else {
+        choose_reporters(
+            opts.reporter.as_deref(),
+            cfg_meta.reporter.as_ref(),
+            &config_dir,
+            &cwd,
+            |var| std::env::var(var).ok(),
+        )
+    };
     let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
     let results_dir = match cfg_meta.output_dir.as_deref() {
@@ -1588,12 +1594,17 @@ struct Reporter {
 }
 
 impl Reporter {
-    fn is_machine(&self) -> bool {
-        self.name == "json" || self.name == "junit"
+    /// The variable naming a machine reporter's output file; `None` for the other reporters.
+    fn output_env_var(name: &str) -> Option<&'static str> {
+        match name {
+            "json" => Some("PLAYWRIGHT_JSON_OUTPUT_NAME"),
+            "junit" => Some("PLAYWRIGHT_JUNIT_OUTPUT_NAME"),
+            _ => None,
+        }
     }
 
     fn writes_to_stdout(&self) -> bool {
-        self.is_machine() && self.output_file.is_none()
+        Self::output_env_var(&self.name).is_some() && self.output_file.is_none()
     }
 }
 
@@ -1637,12 +1648,7 @@ fn choose_reporters(
         if list.iter().any(|r| r.name == name) {
             continue;
         }
-        let env_var = match name.as_str() {
-            "json" => Some("PLAYWRIGHT_JSON_OUTPUT_NAME"),
-            "junit" => Some("PLAYWRIGHT_JUNIT_OUTPUT_NAME"),
-            _ => None,
-        };
-        let output_file = env_var.and_then(|var| {
+        let output_file = Reporter::output_env_var(&name).and_then(|var| {
             option_file
                 .map(|f| config_dir.join(f))
                 .or_else(|| env(var).filter(|f| !f.is_empty()).map(|f| cwd.join(f)))
@@ -1658,14 +1664,14 @@ fn choose_reporters(
 /// Prints a machine report, or writes it to the reporter's `outputFile`.
 fn emit_machine_report(reporter: &Reporter, body: &str) -> anyhow::Result<()> {
     match &reporter.output_file {
-        Some(path) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, body).map_err(|e| {
+        // Unlike the copies kept in the results directory, a file the user asked for must exist.
+        Some(path) => path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, body))
+            .map_err(|e| {
                 anyhow::anyhow!("failed to write the {} report to {}: {e}", reporter.name, path.display())
-            })
-        }
+            }),
         None => {
             println!("{body}");
             Ok(())

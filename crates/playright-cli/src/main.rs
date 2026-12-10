@@ -850,11 +850,8 @@ async fn real_main() -> anyhow::Result<()> {
                 workers,
                 grep,
                 project,
-                reporter: if cli.json {
-                    Some("json".to_string())
-                } else {
-                    reporter
-                },
+                reporter,
+                json: cli.json,
                 update_snapshots,
                 retries,
                 forbid_only,
