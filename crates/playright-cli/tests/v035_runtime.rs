@@ -620,9 +620,13 @@ test('route and unroute accept a URL predicate', async ({ context, page }) => {
   await page.unroute(isItems);
   await page.reload();
   await expect(page.locator('#items')).toHaveText('1,2');
-  await context.route((url) => url.pathname.endsWith('/items'), (route) => route.fulfill({ json: [6] }));
+  const endsWithItems = (url: URL) => url.pathname.endsWith('/items');
+  await context.route(endsWithItems, (route) => route.fulfill({ json: [6] }));
   await page.reload();
   await expect(page.locator('#items')).toHaveText('6');
+  await context.unroute(endsWithItems);
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('1,2');
 });
 "#;
 

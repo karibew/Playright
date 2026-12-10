@@ -3,7 +3,7 @@ import path from 'node:path';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
-import { FrameTree } from './frame.ts';
+import { FrameTree, type UrlMatcher } from './frame.ts';
 import { abortableDelay, DaemonSocketClient, raceTestAbort } from './ipc.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
@@ -118,9 +118,6 @@ function abortReason(errorCode: string | undefined): string {
   return reason;
 }
 
-/** What `route`, `unroute` and `frame({ url })` match a URL against, as in Playwright. */
-type UrlMatcher = string | RegExp | ((url: URL) => boolean);
-
 interface RouteEntry {
   matcher: UrlMatcher;
   cdpPattern: string;
@@ -196,10 +193,10 @@ function toCdpFetchPattern(pattern: UrlMatcher): string {
   return `*${normalized}*`;
 }
 
-/** As Playwright's `unroute`: a predicate by identity, a glob or RegExp by its source. */
+/** As Playwright's `unroute`: a RegExp by its source and flags, a glob or predicate by equality. */
 function sameUrlMatcher(a: UrlMatcher, b: UrlMatcher): boolean {
-  if (typeof a === 'function' || typeof b === 'function') return a === b;
-  return String(a) === String(b);
+  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+  return a === b;
 }
 
 function normalizeFnSource(raw: string): string {
