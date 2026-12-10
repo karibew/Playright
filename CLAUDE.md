@@ -16,8 +16,8 @@ Rust workspace (`crates/`), TypeScript SDK `@crewkit/playright` (`packages/test`
 - `packages/test/dist/` is tracked: after a change in `packages/test/src`, run `node packages/test/scripts/build.mjs` and commit `dist/` with it.
 
 ## Review, merge, release
-- An independent reviewer reads each change before it goes to a PR on `main`. The user merges.
-- Push, PR, tag and release only on the user's explicit request.
+- An independent reviewer reads each change before it goes to a PR on `main`.
+- The agent pushes, opens the PR, merges it (merge commit) once CI is green and the review favourable, tags and runs the release. Never a force push.
 - Release: bump `version` in `Cargo.toml` (workspace) and `packages/test/package.json` to the same value; pushing tag `vX.Y.Z` runs `.github/workflows/release.yml`, which refuses a mismatch and stamps `Formula/playright.rb` itself.
 
 ## README numbers
