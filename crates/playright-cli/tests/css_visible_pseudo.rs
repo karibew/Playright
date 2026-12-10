@@ -201,6 +201,12 @@ test('v2 :visible in any compound, with every combinator, a list and chaining', 
   // `:visible` inside a quoted attribute value is text, not the pseudo-class.
   await expect(page.locator('[title="a:visible"]')).toHaveText('Literal');
   await expect(page.locator('[title="a:visible"]:visible')).toHaveText('Literal');
+  // Malformed selectors stay errors (no match) instead of turning into looser ones; an escape
+  // after `:visible` continues the identifier, so `:visible\31` is an unknown pseudo-class.
+  await expect(page.locator('> a:visible')).toHaveCount(0);
+  await expect(page.locator('a:visible >')).toHaveCount(0);
+  await expect(page.locator('a:visible,')).toHaveCount(0);
+  await expect(page.locator('a:visible\\31')).toHaveCount(0);
   // It follows visibility changes, as every locator re-resolves.
   await page.evaluate(() => { (document.querySelector('section') as HTMLElement).style.display = 'block'; });
   await expect(page.locator('section:visible > p.x')).toHaveText(['In hidden', 'In shown']);
