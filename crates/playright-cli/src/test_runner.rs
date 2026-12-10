@@ -509,8 +509,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         cfg_meta.has_matchers,
     )?;
 
-    let reporters = choose_reporters(opts.reporter.as_deref(), cfg_meta.reporter.as_ref());
-    let machine_stdout = reporters.iter().any(|r| r == "json" || r == "junit");
+    let reporters = choose_reporters(
+        opts.reporter.as_deref(),
+        cfg_meta.reporter.as_ref(),
+        &config_dir,
+        &cwd,
+        |var| std::env::var(var).ok(),
+    );
+    let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
     let results_dir = match cfg_meta.output_dir.as_deref() {
         Some(dir) => config_dir.join(dir),
@@ -1573,40 +1579,102 @@ fn normalize_reporter_name(raw: &str) -> String {
     }
 }
 
-fn choose_reporters(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) -> Vec<String> {
-    if let Some(r) = cli_arg {
-        return vec![normalize_reporter_name(r)];
+/// A reporter to run once the suite ends.
+#[derive(Debug, Clone, PartialEq)]
+struct Reporter {
+    name: String,
+    /// Where a machine report (`json`, `junit`) is written; `None` prints it to stdout.
+    output_file: Option<PathBuf>,
+}
+
+impl Reporter {
+    fn is_machine(&self) -> bool {
+        self.name == "json" || self.name == "junit"
     }
-    if let Some(v) = cfg_val {
+
+    fn writes_to_stdout(&self) -> bool {
+        self.is_machine() && self.output_file.is_none()
+    }
+}
+
+/// Picks the reporters for a run, with each machine report's destination resolved the way
+/// Playwright does: the reporter's `outputFile` option (relative to the config directory), else
+/// `PLAYWRIGHT_JSON_OUTPUT_NAME` / `PLAYWRIGHT_JUNIT_OUTPUT_NAME` (relative to `cwd`), else stdout.
+fn choose_reporters(
+    cli_arg: Option<&str>,
+    cfg_val: Option<&serde_json::Value>,
+    config_dir: &Path,
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<Reporter> {
+    // (name, `outputFile` option) as written by the user.
+    let mut raw: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(r) = cli_arg {
+        raw.push((r.to_string(), None));
+    } else if let Some(v) = cfg_val {
         if let Some(s) = v.as_str() {
-            return vec![normalize_reporter_name(s)];
-        }
-        if let Some(arr) = v.as_array() {
-            let mut list: Vec<String> = Vec::new();
+            raw.push((s.to_string(), None));
+        } else if let Some(arr) = v.as_array() {
             for x in arr {
-                let raw = x.as_str().map(str::to_string).or_else(|| {
-                    x.as_array()
-                        .and_then(|pair| pair.first())
-                        .and_then(|n| n.as_str())
-                        .map(str::to_string)
-                });
-                if let Some(name) = raw {
-                    let norm = normalize_reporter_name(&name);
-                    if !list.contains(&norm) {
-                        list.push(norm);
-                    }
+                if let Some(s) = x.as_str() {
+                    raw.push((s.to_string(), None));
+                } else if let Some(name) = x.as_array().and_then(|t| t.first()).and_then(|n| n.as_str()) {
+                    let output_file = x
+                        .get(1)
+                        .and_then(|opts| opts.get("outputFile"))
+                        .and_then(|f| f.as_str())
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string);
+                    raw.push((name.to_string(), output_file));
                 }
             }
-            if !list.is_empty() {
-                return list;
-            }
         }
     }
-    vec!["terminal".to_string()]
+
+    let mut list: Vec<Reporter> = Vec::new();
+    for (name, option_file) in raw {
+        let name = normalize_reporter_name(&name);
+        if list.iter().any(|r| r.name == name) {
+            continue;
+        }
+        let env_var = match name.as_str() {
+            "json" => Some("PLAYWRIGHT_JSON_OUTPUT_NAME"),
+            "junit" => Some("PLAYWRIGHT_JUNIT_OUTPUT_NAME"),
+            _ => None,
+        };
+        let output_file = env_var.and_then(|var| {
+            option_file
+                .map(|f| config_dir.join(f))
+                .or_else(|| env(var).filter(|f| !f.is_empty()).map(|f| cwd.join(f)))
+        });
+        list.push(Reporter { name, output_file });
+    }
+    if list.is_empty() {
+        list.push(Reporter { name: "terminal".to_string(), output_file: None });
+    }
+    list
+}
+
+/// Prints a machine report, or writes it to the reporter's `outputFile`.
+fn emit_machine_report(reporter: &Reporter, body: &str) -> anyhow::Result<()> {
+    match &reporter.output_file {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, body).map_err(|e| {
+                anyhow::anyhow!("failed to write the {} report to {}: {e}", reporter.name, path.display())
+            })
+        }
+        None => {
+            println!("{body}");
+            Ok(())
+        }
+    }
 }
 
 fn render_report(
-    reporter: &str,
+    reporter: &Reporter,
     results: &[TestResultEvent],
     elapsed_ms: u64,
     total_rss_mb: Option<f64>,
@@ -1616,7 +1684,7 @@ fn render_report(
     let failed = results.iter().filter(|r| r.status == "failed").count();
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
 
-    match reporter {
+    match reporter.name.as_str() {
         // Playwright's `null` reporter prints nothing.
         "null" => {}
         "json" => {
@@ -1631,11 +1699,9 @@ fn render_report(
                 "tests": results,
             });
             let _ = std::fs::create_dir_all(results_dir);
-            let _ = std::fs::write(
-                results_dir.join("results.json"),
-                serde_json::to_string_pretty(&payload)?,
-            );
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            let body = serde_json::to_string_pretty(&payload)?;
+            let _ = std::fs::write(results_dir.join("results.json"), &body);
+            emit_machine_report(reporter, &body)?;
         }
         "junit" => {
             let mut xml = format!(
@@ -1664,7 +1730,7 @@ fn render_report(
             xml.push_str("</testsuite>\n");
             let _ = std::fs::create_dir_all(results_dir);
             let _ = std::fs::write(results_dir.join("junit.xml"), &xml);
-            println!("{xml}");
+            emit_machine_report(reporter, &xml)?;
         }
         "agent" => {
             for r in results {
@@ -1985,6 +2051,51 @@ mod tests {
         // Selecting one project keeps what it needs, transitively, and nothing else.
         assert_eq!(names(&order_projects(&all, Some("app")).unwrap()), ["seed", "setup", "app"]);
         assert_eq!(names(&order_projects(&all, Some("other")).unwrap()), ["other"]);
+    }
+
+    #[test]
+    fn machine_reporters_resolve_their_output_file_like_playwright() {
+        let cfg_dir = Path::new("/proj/conf");
+        let cwd = Path::new("/proj");
+        let no_env = |_: &str| None;
+        let cfg = serde_json::json!([
+            ["list"],
+            ["json", { "outputFile": "out/results.json" }],
+            ["junit", { "outputFile": "/abs/junit.xml" }]
+        ]);
+        let chosen = choose_reporters(None, Some(&cfg), cfg_dir, cwd, no_env);
+        let files: Vec<(&str, Option<&Path>)> =
+            chosen.iter().map(|r| (r.name.as_str(), r.output_file.as_deref())).collect();
+        assert_eq!(
+            files,
+            [
+                ("terminal", None),
+                ("json", Some(Path::new("/proj/conf/out/results.json"))),
+                ("junit", Some(Path::new("/abs/junit.xml"))),
+            ]
+        );
+        assert!(chosen.iter().all(|r| !r.writes_to_stdout()));
+
+        // Without `outputFile`, the environment variable names the file, relative to the cwd;
+        // `outputFile` wins over it.
+        let env = |k: &str| match k {
+            "PLAYWRIGHT_JSON_OUTPUT_NAME" => Some("env.json".to_string()),
+            "PLAYWRIGHT_JUNIT_OUTPUT_NAME" => Some(String::new()),
+            _ => None,
+        };
+        let chosen = choose_reporters(Some("json"), None, cfg_dir, cwd, env);
+        assert_eq!(chosen[0].output_file.as_deref(), Some(Path::new("/proj/env.json")));
+        let chosen = choose_reporters(None, Some(&cfg), cfg_dir, cwd, env);
+        assert_eq!(chosen[1].output_file.as_deref(), Some(Path::new("/proj/conf/out/results.json")));
+
+        // With neither (an empty variable counts as unset), the report goes to stdout.
+        let chosen = choose_reporters(Some("junit"), None, cfg_dir, cwd, env);
+        assert_eq!(chosen[0].output_file, None);
+        assert!(chosen[0].writes_to_stdout());
+        let chosen = choose_reporters(None, Some(&serde_json::json!("json")), cfg_dir, cwd, no_env);
+        assert!(chosen[0].writes_to_stdout());
+        // Only machine reports occupy stdout.
+        assert!(!choose_reporters(Some("list"), None, cfg_dir, cwd, no_env)[0].writes_to_stdout());
     }
 
     #[test]

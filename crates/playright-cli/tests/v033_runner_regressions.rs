@@ -1431,6 +1431,53 @@ fn test_runner_survives_odd_setups_and_refuses_broken_configs() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("PASS"), "{}", RunnerEnv::text(&out));
 }
 
+/// Issue #17: a `json` / `junit` reporter with `outputFile` writes its report to that file
+/// (relative to the config) and keeps stdout for the terminal reporter, as Playwright does.
+/// Without `outputFile`, `PLAYWRIGHT_JSON_OUTPUT_NAME` / `PLAYWRIGHT_JUNIT_OUTPUT_NAME` name
+/// the file (relative to the working directory).
+#[test]
+fn test_machine_reporters_write_to_their_output_file() {
+    let env = RunnerEnv::new("outfile");
+    env.write(
+        "e2e/one.spec.ts",
+        "import { test, expect } from '@crewkit/playright';\ntest('first case', async () => {\n  expect(1).toBe(1);\n});\n",
+    );
+    env.write(
+        "playright.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({\n  testDir: './e2e',\n  reporter: [['list'], ['json', { outputFile: 'reports/crash-results.json' }], ['junit', { outputFile: 'junit.xml' }]],\n});\n",
+    );
+    let out = env.run(&["test"]);
+    let text = RunnerEnv::text(&out);
+    assert!(out.status.success(), "{text}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("\"stats\"") && !stdout.contains("<testsuite"), "reports leaked to stdout:\n{stdout}");
+    assert!(stdout.contains("first case"), "stdout must carry the terminal report:\n{text}");
+    let raw = std::fs::read_to_string(env.project_dir.join("reports/crash-results.json"))
+        .unwrap_or_else(|e| panic!("no JSON report file ({e}):\n{text}"));
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    assert_passed(&report, "first case");
+    let xml = std::fs::read_to_string(env.project_dir.join("junit.xml"))
+        .unwrap_or_else(|e| panic!("no JUnit report file ({e}):\n{text}"));
+    assert!(xml.contains("<testsuite tests=\"1\""), "{xml}");
+
+    // The environment variable names the file when the reporter has no `outputFile`.
+    env.write(
+        "playright.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({ testDir: './e2e', reporter: 'json' });\n",
+    );
+    let out = env.command(&["test"]).env("PLAYWRIGHT_JSON_OUTPUT_NAME", "from-env.json").output().unwrap();
+    let text = RunnerEnv::text(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("\"stats\""), "{text}");
+    let raw = std::fs::read_to_string(env.project_dir.join("from-env.json"))
+        .unwrap_or_else(|e| panic!("no JSON report file from the env var ({e}):\n{text}"));
+    assert_passed(&serde_json::from_str(&raw).unwrap(), "first case");
+
+    // With neither, the report still goes to stdout.
+    let report = env.test_json(&[]);
+    assert_passed(&report, "first case");
+}
+
 /// The engine-agnostic parts of the above must hold on WebKit too.
 #[cfg(target_os = "macos")]
 #[test]
