@@ -886,6 +886,51 @@ function __prAccName(el, includeHidden = false) {
   });
 }
 
+// Accessible description, ported from Playwright 1.65 `roleUtils.ts`
+// `getElementAccessibleDescription` (Copyright Microsoft Corporation, Apache License 2.0):
+// `aria-describedby` (hidden targets included), else `aria-description`, else `title`.
+function __prAccDescription(el, includeHidden = false) {
+  return __prWithCache(() => {
+    let text = '';
+    if (el.hasAttribute('aria-describedby')) {
+      const refs = __prIdRefs(el, el.getAttribute('aria-describedby'));
+      text = refs.map(ref => __prTextAlt(ref, {
+        includeHidden, visited: new Set(), inDescribedBy: { hidden: __prIsHiddenForAria(ref) },
+      })).join(' ');
+    } else if (el.hasAttribute('aria-description')) {
+      text = el.getAttribute('aria-description') || '';
+    } else {
+      text = el.getAttribute('title') || '';
+    }
+    return __prFlat(text);
+  });
+}
+
+// Playwright 1.65 `roleUtils.ts` `getReadonly` (Copyright Microsoft Corporation, Apache License
+// 2.0): true / false, or 'error' when the element can be neither edited nor read-only.
+const __prReadonlyRoles = ['checkbox', 'combobox', 'grid', 'gridcell', 'listbox', 'radiogroup', 'slider',
+  'spinbutton', 'textbox', 'columnheader', 'rowheader', 'searchbox', 'switch', 'treegrid'];
+function __prReadonly(el) {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(__prTag(el))) return el.hasAttribute('readonly');
+  if (__prReadonlyRoles.includes(__prGetRole(el))) return __prAriaBool(el.getAttribute('aria-readonly')) === true;
+  if (el.isContentEditable) return false;
+  return 'error';
+}
+
+// Playwright 1.65 `injectedScript.ts` `retarget(node, 'follow-label')` (Copyright Microsoft
+// Corporation, Apache License 2.0): a `<label>` (or text inside one) stands for its control.
+function __prRetargetFollowLabel(el) {
+  if (!el.matches('input, textarea, select') && !el.isContentEditable) {
+    el = el.closest('button, [role=button], [role=checkbox], [role=radio]') || el;
+  }
+  if (!el.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')
+      && !el.isContentEditable) {
+    const label = el.closest('label');
+    if (label && label.control) el = label.control;
+  }
+  return el;
+}
+
 function __prNativelyDisabled(el) {
   const t = __prTag(el);
   if (!['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'OPTGROUP'].includes(t)) return false;
@@ -1593,9 +1638,9 @@ pub fn build_resolve_strict_locator_js(
   const nextFrame = () => new Promise(resolve => {{
     let done = false;
     const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};
-    const id = setTimeout(finish, 34);
+    const id = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(finish, 34);
     if (typeof requestAnimationFrame === 'function') {{
-      requestAnimationFrame(() => {{ clearTimeout(id); finish(); }});
+      ((window.__pr_native && window.__pr_native.requestAnimationFrame) || requestAnimationFrame)(() => {{ (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(id); finish(); }});
     }}
   }});
 
@@ -1677,7 +1722,7 @@ pub fn build_resolve_strict_locator_js(
       done = true;
       obs.disconnect();
       clearInterval(iv);
-      clearTimeout(tm);
+      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
       resolve(res);
     }};
     const check = async () => {{
@@ -1697,7 +1742,7 @@ pub fn build_resolve_strict_locator_js(
       obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
     }}
     const iv = setInterval(() => {{ void check(); }}, 60);
-    const tm = setTimeout(() => finish(lastRes), TIMEOUT_MS);
+    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(lastRes), TIMEOUT_MS);
   }});
 }})()"#
     )
@@ -1801,7 +1846,7 @@ pub fn build_query_locator_js(
       done = true;
       obs.disconnect();
       clearInterval(iv);
-      clearTimeout(tm);
+      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
       resolve(v);
     }};
     const check = () => {{
@@ -1816,7 +1861,7 @@ pub fn build_query_locator_js(
       obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
     }}
     const iv = setInterval(check, 60);
-    const tm = setTimeout(() => finish(last.strict_violation ? last : {{ not_found: true }}), TIMEOUT_MS);
+    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last.strict_violation ? last : {{ not_found: true }}), TIMEOUT_MS);
   }}));
 }})()"#
     )
@@ -1916,6 +1961,27 @@ pub fn build_assert_locator_js(
       }};
     }}
 
+    // Playwright's `toBeAttached` is decided by the match count alone: no match passes
+    // `toBeAttached({{ attached: false }})` and `.not.toBeAttached()`.
+    if (ASSERT.assert === 'to_be_attached') {{
+      const want = ASSERT.attached !== false;
+      const isAttached = matched.length === 1;
+      const rawOk = isAttached === want;
+      const passed = NEGATE ? !rawOk : rawOk;
+      const expectedStr = (NEGATE ? 'not ' : '') + (want ? 'attached' : 'detached');
+      const actualStr = isAttached ? 'attached' : 'detached';
+      const call = `toBeAttached(${{want ? '' : '{{ attached: false }}'}})`;
+      return {{
+        passed,
+        strict_violation: false,
+        expected: expectedStr,
+        actual: actualStr,
+        message: passed ? '' : (isAttached
+          ? `expect(locator).${{NEGATE ? 'not.' : ''}}${{call}} failed\n\nExpected: ${{expectedStr}}\nReceived: ${{actualStr}}`
+          : `expect(locator).${{NEGATE ? 'not.' : ''}}${{call}} failed\n\nExpected: ${{expectedStr}}\nError: element(s) not found`),
+      }};
+    }}
+
     if (matched.length === 0) {{
       return {{
         passed: false,
@@ -1926,12 +1992,86 @@ pub fn build_assert_locator_js(
       }};
     }}
 
-    const el = matched[0];
+    let el = matched[0];
     let rawOk = false;
     let expectedStr = '';
     let actualStr = '';
+    // Playwright-named matcher call (`toHaveId(expected)`) for the failure message, when set.
+    let call = '';
+    const showMatcher = (m) => m?.match_kind === 'regex' ? `/${{m.source}}/${{m.flags || ''}}` : JSON.stringify(m?.value ?? '');
+    // No whitespace folding: Playwright compares ids and option values as they are.
+    const matchesPlain = (actual, m) => {{
+      if (m.match_kind === 'regex') return new RegExp(m.source, (m.flags || '').replace(/g/g, '')).test(actual);
+      return actual === m.value;
+    }};
+    // A misuse Playwright reports at once, in both directions (no retry).
+    const fatal = (callName, expected, error) => ({{
+      passed: false,
+      fatal: true,
+      strict_violation: false,
+      expected: (NEGATE ? 'not ' : '') + expected,
+      actual: error,
+      message: `expect(locator).${{NEGATE ? 'not.' : ''}}${{callName}} failed\n\nExpected: ${{NEGATE ? 'not ' : ''}}${{expected}}\nError: ${{error}}`,
+    }});
 
     switch (ASSERT.assert) {{
+      case 'to_be_empty': {{
+        const tag = __prTag(el);
+        const empty = tag === 'INPUT' || tag === 'TEXTAREA' ? !el.value : !(el.textContent || '').trim();
+        rawOk = empty;
+        call = 'toBeEmpty()';
+        expectedStr = 'empty';
+        actualStr = empty ? 'empty' : 'notEmpty';
+        break;
+      }}
+      case 'to_be_editable': {{
+        const want = ASSERT.editable !== false;
+        call = want ? 'toBeEditable()' : 'toBeEditable({{ editable: false }})';
+        const target = __prRetargetFollowLabel(el);
+        const readonly = __prReadonly(target);
+        if (readonly === 'error') {{
+          return fatal(call, want ? 'editable' : 'readOnly',
+            'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]');
+        }}
+        const disabled = __prAriaDisabled(target);
+        const editable = !disabled && !readonly;
+        rawOk = editable === want;
+        expectedStr = want ? 'editable' : 'readOnly';
+        actualStr = disabled ? 'disabled' : readonly ? 'readOnly' : 'editable';
+        break;
+      }}
+      case 'to_have_id': {{
+        const actual = el.id;
+        rawOk = matchesPlain(actual, ASSERT.expected);
+        call = 'toHaveId(expected)';
+        expectedStr = showMatcher(ASSERT.expected);
+        actualStr = JSON.stringify(actual);
+        break;
+      }}
+      case 'to_have_values': {{
+        call = 'toHaveValues(expected)';
+        const shown = `[${{ASSERT.expected.map(showMatcher).join(', ')}}]`;
+        const target = __prRetargetFollowLabel(el);
+        if (__prTag(target) !== 'SELECT' || !target.multiple) {{
+          return fatal(call, shown, 'Not a select element with a multiple attribute');
+        }}
+        const values = [...target.selectedOptions].map(o => o.value);
+        rawOk = values.length === ASSERT.expected.length && values.every((v, i) => matchesPlain(v, ASSERT.expected[i]));
+        expectedStr = shown;
+        actualStr = `[${{values.map(v => JSON.stringify(v)).join(', ')}}]`;
+        break;
+      }}
+      case 'to_have_accessible_name':
+      case 'to_have_accessible_description': {{
+        const isName = ASSERT.assert === 'to_have_accessible_name';
+        const actual = isName ? __prAccName(el) : __prAccDescription(el);
+        const ic = !!ASSERT.ignore_case;
+        rawOk = __prMatches(actual, ASSERT.expected, true, ic, ic);
+        call = isName ? 'toHaveAccessibleName(expected)' : 'toHaveAccessibleDescription(expected)';
+        expectedStr = showMatcher(ASSERT.expected);
+        actualStr = JSON.stringify(actual);
+        break;
+      }}
       case 'to_be_enabled':
         rawOk = __prIsEnabled(el);
         expectedStr = 'enabled';
@@ -2012,6 +2152,15 @@ pub fn build_assert_locator_js(
     }}
 
     const passed = NEGATE ? !rawOk : rawOk;
+    if (call) {{
+      return {{
+        passed,
+        strict_violation: false,
+        expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
+        actual: actualStr,
+        message: passed ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}${{call}} failed\n\nExpected: ${{NEGATE ? 'not ' : ''}}${{expectedStr}}\nReceived: ${{actualStr}}`,
+      }};
+    }}
     return {{
       passed,
       strict_violation: false,
@@ -2022,7 +2171,7 @@ pub fn build_assert_locator_js(
   }}
 
   const immediate = evaluateOnce();
-  if (immediate.passed || TIMEOUT_MS <= 0) return immediate;
+  if (immediate.passed || immediate.fatal || TIMEOUT_MS <= 0) return immediate;
 
   return await new Promise((resolve) => {{
     let done = false;
@@ -2035,14 +2184,14 @@ pub fn build_assert_locator_js(
       window.removeEventListener('change', check, true);
       window.removeEventListener('focusin', check, true);
       clearInterval(iv);
-      clearTimeout(tm);
+      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
       resolve(r);
     }};
     const check = () => {{
       try {{
         const r = evaluateOnce();
         last = r;
-        if (r.passed) finish(r);
+        if (r.passed || r.fatal) finish(r);
       }} catch (_) {{}}
     }};
     const obs = new MutationObserver(check);
@@ -2053,7 +2202,7 @@ pub fn build_assert_locator_js(
     window.addEventListener('change', check, true);
     window.addEventListener('focusin', check, true);
     const iv = setInterval(check, 80);
-    const tm = setTimeout(() => finish(last), TIMEOUT_MS);
+    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last), TIMEOUT_MS);
   }});
 }})()"#
     )
@@ -2121,7 +2270,7 @@ pub fn build_assert_page_js(
       window.removeEventListener('popstate', check);
       window.removeEventListener('hashchange', check);
       clearInterval(iv);
-      clearTimeout(tm);
+      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
       resolve(r);
     }};
     const check = () => {{
@@ -2138,7 +2287,7 @@ pub fn build_assert_page_js(
     window.addEventListener('popstate', check);
     window.addEventListener('hashchange', check);
     const iv = setInterval(check, 60);
-    const tm = setTimeout(() => finish(last), TIMEOUT_MS);
+    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last), TIMEOUT_MS);
   }});
 }})()"#
     )

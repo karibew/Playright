@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>v035 assertions</title></head>
+<body>
+<input id="i-empty"><input id="i-full" value="x"><textarea id="t-empty"></textarea>
+<div id="d-empty">   </div><div id="d-kids"><span></span><img alt=""></div><div id="d-text"> hi </div>
+<input id="ro" readonly><input id="dis" disabled><div id="plain">plain</div>
+<div id="ce" contenteditable="true">ce</div><div id="rtb" role="textbox" aria-readonly="true">r</div>
+<div id="rtb2" role="textbox">r2</div><button id="btn">B</button><select id="sel"><option>a</option></select>
+<label id="lbl">Name <input id="inlbl" readonly></label>
+<select id="multi" multiple><option value="a" selected>A</option><option value="b">B</option><option value="c" selected>C</option></select>
+<span id="d1">First desc</span><span id="d2" hidden>Hidden desc</span>
+<button id="b-desc" aria-describedby="d1 d2">X</button>
+<button id="b-adesc" aria-description="Aria   desc">Y</button>
+<button id="b-title" title="Title desc">Z</button>
+<button id="b-both" aria-describedby="nope" title="T">W</button>
+<input id="named" aria-label="  Full   Name ">
+<input type="checkbox" id="cb">
+<div role="checkbox" id="rcb" aria-checked="false" tabindex="0" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">rc</div>
+<input id="hasid">
+<input type="file" id="files" multiple><input type="file" id="file1">
+<label id="filelbl">Upload <input type="file" id="file2"></label>
+<div id="log"></div>
+<script>
+  for (const id of ['files', 'file1']) {
+    for (const ev of ['input', 'change']) {
+      document.getElementById(id).addEventListener(ev, (e) => {
+        document.getElementById('log').textContent +=
+          id + ':' + ev + ':' + e.bubbles + ':' + e.composed + ':' + e.target.files.length + ';';
+      });
+    }
+  }
+</script>
+</body>
+</html>

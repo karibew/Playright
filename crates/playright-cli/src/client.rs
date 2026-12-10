@@ -43,6 +43,7 @@ fn is_idempotent_for_replay(cmd: &Command) -> bool {
             | Command::ListSessions
             | Command::GetConsole { clear: false, .. }
             | Command::GetNetwork { clear: false, .. }
+            | Command::GetDownloads { .. }
             | Command::ContextGetCookies { .. }
             | Command::ContextStorageState
             | Command::LocatorQuery { .. }

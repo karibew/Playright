@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
 const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
-const version = String(pkgMeta.version || '0.3.4').replace(/^v/, '');
+const version = String(pkgMeta.version || '0.3.5').replace(/^v/, '');
 
 const PLATFORM_MAP = {
   'darwin:arm64': { pkg: '@crewkit/playright-darwin-arm64', target: 'aarch64-apple-darwin' },

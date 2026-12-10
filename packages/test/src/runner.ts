@@ -2,6 +2,7 @@ import type {
   BuiltinFixtures,
   PlayRightUseOptions,
   TestInfo,
+  WorkerInfo,
 } from './types.ts';
 
 export type FixtureDef<Fixtures, V> = (
@@ -35,8 +36,8 @@ export type FixtureDefinitions<Base, Custom> = {
 
 export interface TestScopeHooks {
   id: number;
-  beforeAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
-  afterAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
+  beforeAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
+  afterAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
 }
 
 /** A registered fixture: either a setup function or an overridable option value. */
@@ -132,10 +133,27 @@ export interface RegisteredTest {
   customFixtures: Record<string, RegisteredFixture>;
   beforeEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
   afterEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
-  beforeAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
-  afterAllHooks: Array<(fixtures: Record<string, unknown>) => Promise<void> | void>;
+  beforeAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
+  afterAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
   scopes: TestScopeHooks[];
   fn: (fixtures: Record<string, unknown>, testInfo: TestInfo) => Promise<void> | void;
+  /** Innermost `describe.configure({ mode: 'serial' })` scope: a failure skips the rest. */
+  serialScopeId?: number;
+  /** `describe.configure({ retries })` of the nearest scope that sets it. */
+  retries?: number;
+  tags: string[];
+  annotations: TestAnnotation[];
+}
+
+export interface TestAnnotation {
+  type: string;
+  description?: string;
+}
+
+/** Playwright's `test(title, details, body)` second argument. */
+export interface TestDetails {
+  tag?: string | string[];
+  annotation?: TestAnnotation | TestAnnotation[];
 }
 
 interface DescribeScope {
@@ -151,6 +169,10 @@ interface DescribeScope {
   only?: boolean;
   fixme?: boolean;
   timeoutMs?: number;
+  serial?: boolean;
+  retries?: number;
+  tags?: string[];
+  annotations?: TestAnnotation[];
 }
 
 export interface SuiteRegistry {
@@ -262,9 +284,16 @@ function callerLine(): number {
 
 export interface DescribeFn {
   (title: string, fn: () => void): void;
+  (title: string, details: TestDetails, fn: () => void): void;
+  (fn: () => void): void;
   skip(title: string, fn: () => void): void;
   only(title: string, fn: () => void): void;
   fixme(title: string, fn: () => void): void;
+  /** Tests of the group run in order; after a failure the rest of the group is skipped. */
+  serial: DescribeFn;
+  /** Accepted for compatibility: tests of a file always run in order here. */
+  parallel: DescribeFn;
+  configure(options: { mode?: 'default' | 'parallel' | 'serial'; retries?: number; timeout?: number }): void;
 }
 
 export interface TestType<Fixtures = BuiltinFixtures> {
@@ -272,12 +301,17 @@ export interface TestType<Fixtures = BuiltinFixtures> {
     title: string,
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ): void;
+  (
+    title: string,
+    details: TestDetails,
+    fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
+  ): void;
   describe: DescribeFn;
   beforeAll(
-    fn: (fixtures: Omit<Fixtures, 'page' | 'context'>) => Promise<void> | void
+    fn: (fixtures: Omit<Fixtures, 'page' | 'context'>, workerInfo: WorkerInfo) => Promise<void> | void
   ): void;
   afterAll(
-    fn: (fixtures: Omit<Fixtures, 'page' | 'context'>) => Promise<void> | void
+    fn: (fixtures: Omit<Fixtures, 'page' | 'context'>, workerInfo: WorkerInfo) => Promise<void> | void
   ): void;
   beforeEach(
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
@@ -313,10 +347,25 @@ function buildTestFn<Fixtures>(
 ): TestType<Fixtures> {
   const register = (
     titleOrCond: string | boolean | undefined,
-    fnOrReason?:
+    fnOrReasonOrDetails?:
       | ((fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void)
       | string
+      | TestDetails,
+    maybeFn?: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ) => {
+    let details: TestDetails | undefined;
+    let fnOrReason = fnOrReasonOrDetails as
+      | ((fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void)
+      | string
+      | undefined;
+    if (
+      typeof titleOrCond === 'string' &&
+      fnOrReasonOrDetails &&
+      typeof fnOrReasonOrDetails === 'object'
+    ) {
+      details = fnOrReasonOrDetails;
+      fnOrReason = maybeFn;
+    }
     const reg = getRegistry();
     const scope = topScope();
     if (typeof titleOrCond === 'boolean' || titleOrCond === undefined) {
@@ -365,6 +414,18 @@ function buildTestFn<Fixtures>(
       afterAllHooks: allAfterAll,
       scopes,
       fn: fnOrReason as RegisteredTest['fn'],
+      // The outermost serial group: a failure inside skips the rest of all of it, as Playwright does.
+      serialScopeId: reg.scopeStack.find((s) => s.serial)?.scopeId,
+      retries: [...reg.scopeStack].reverse().find((s) => s.retries !== undefined)?.retries,
+      tags: [
+        ...reg.scopeStack.flatMap((s) => s.tags ?? []),
+        ...detailList(details?.tag),
+        ...(titleOrCond.match(/@[\w-]+/g) ?? []),
+      ],
+      annotations: [
+        ...reg.scopeStack.flatMap((s) => s.annotations ?? []),
+        ...detailList(details?.annotation),
+      ],
     });
   };
 
@@ -373,7 +434,8 @@ function buildTestFn<Fixtures>(
   const pushDescribe = (
     title: string,
     body: () => void,
-    dMode: { skip?: boolean; only?: boolean; fixme?: boolean }
+    dMode: { skip?: boolean; only?: boolean; fixme?: boolean; serial?: boolean },
+    details?: TestDetails
   ) => {
     const reg = getRegistry();
     const parent = topScope();
@@ -382,7 +444,7 @@ function buildTestFn<Fixtures>(
     }
     reg.scopeStack.push({
       scopeId: reg.nextScopeId++,
-      titlePath: [...parent.titlePath, title],
+      titlePath: title ? [...parent.titlePath, title] : parent.titlePath,
       useOptions: {},
       beforeEachHooks: [],
       afterEachHooks: [],
@@ -391,6 +453,9 @@ function buildTestFn<Fixtures>(
       skip: !!mode.skip || !!dMode.skip,
       only: !!mode.only || !!dMode.only,
       fixme: !!mode.fixme || !!dMode.fixme,
+      serial: !!dMode.serial,
+      tags: [...detailList(details?.tag), ...(title.match(/@[\w-]+/g) ?? [])],
+      annotations: detailList(details?.annotation),
     });
     try {
       body();
@@ -399,8 +464,23 @@ function buildTestFn<Fixtures>(
     }
   };
 
-  const describeFn = ((title: string, body: () => void) =>
-    pushDescribe(title, body, {})) as DescribeFn;
+  // `describe(title, body)`, `describe(title, details, body)` or an anonymous `describe(body)`.
+  const describeWith =
+    (dMode: { skip?: boolean; only?: boolean; fixme?: boolean; serial?: boolean }) =>
+    (a: string | (() => void), b?: TestDetails | (() => void), c?: () => void) => {
+      if (typeof a === 'function') return pushDescribe('', a, dMode);
+      if (typeof b === 'function') return pushDescribe(a, b, dMode);
+      return pushDescribe(a, c as () => void, dMode, b);
+    };
+  const describeFn = describeWith({}) as unknown as DescribeFn;
+  describeFn.serial = describeWith({ serial: true }) as unknown as DescribeFn;
+  describeFn.parallel = describeWith({}) as unknown as DescribeFn;
+  describeFn.configure = (options) => {
+    const scope = topScope();
+    if (options?.mode === 'serial') scope.serial = true;
+    if (options?.retries !== undefined) scope.retries = options.retries;
+    if (options?.timeout !== undefined) scope.timeoutMs = options.timeout;
+  };
   describeFn.skip = (title: string, body: () => void) =>
     pushDescribe(title, body, { skip: true });
   describeFn.only = (title: string, body: () => void) =>
@@ -506,6 +586,11 @@ function buildTestFn<Fixtures>(
   }
 
   return fnObj;
+}
+
+function detailList<T>(value: T | T[] | undefined): T[] {
+  if (value === undefined) return [];
+  return Array.isArray(value) ? value : [value];
 }
 
 export const test: TestType<BuiltinFixtures> = buildTestFn<BuiltinFixtures>({});

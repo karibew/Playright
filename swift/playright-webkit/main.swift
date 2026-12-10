@@ -126,6 +126,32 @@ final class OffscreenHostWindow: NSWindow {
 struct PendingRouteReply {
     let interceptId: String
     let replyHandler: @MainActor (Any?, String?) -> Void
+    /// Where the request came from, for the CORS check on a fulfilled response: the origin of
+    /// the issuing frame, its URL, whether it is the main frame, the credentials mode claimed.
+    var frameOrigin: String = ""
+    var requestUrl: String = ""
+    var isMainFrame: Bool = true
+    var credentials: String = "same-origin"
+}
+
+/// An in-flight request of a cross-origin frame: counted for settling only for a short while.
+struct UntrustedFlight {
+    let origin: String
+    let at: Date
+}
+
+/// A subframe running the low-trust bridge, to push route patterns to.
+struct LowTrustFrame {
+    let frame: WKFrameInfo
+    let origin: String
+}
+
+/// Who sent a bridge message: the main frame (token'd) or a subframe (identified by its frame).
+struct MessageSender {
+    /// nil for the main frame.
+    let origin: String?
+    /// A subframe whose origin differs from the top document's.
+    let crossOrigin: Bool
 }
 
 enum PendingDialogHandler {
@@ -135,7 +161,7 @@ enum PendingDialogHandler {
 }
 
 @MainActor
-final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
+final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     let contextId: String
     let pageId: String
     let dataStore: WKWebsiteDataStore
@@ -150,6 +176,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     var deviceScaleFactor: Double
     var rootContextId: String
     var userInitScripts: [String] = []
+    /// Locale/timezone emulation script: always the first user script, so a clock or any other
+    /// init script added later wraps the emulated `Date`/`Intl` rather than the system ones.
+    var emulationScript: String?
     var pendingStorageOrigins: [String: [[String: String]]] = [:]
     var extraHeaders: [String: String]
     var routePatterns: [String] = []
@@ -163,6 +192,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     /// HTTP status of the last main-frame document response (0 when it was not HTTP).
     var lastDocumentStatus: Int = 0
     var isDisposed: Bool = false
+    /// Name of the bridge's non-enumerable `window` property (random per page).
+    /// Secret that every call into the bridge, and every message out of it, carries.
+    /// The live main-frame document's token. Every document gets a fresh one (`nextToken` is
+    /// what the next document is injected with); a token from a document that is gone is refused.
+    var bridgeToken: String = WebKitPageHost.newToken()
+    var nextToken: String = ""
+    var issuedTokens: [String] = []
+    /// A popup (a fresh realm cannot be proven for its first document): no header state in it.
+    let isPopup: Bool
+    static func newToken() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+    let bridgeKey: String = "__pr_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
     private struct PendingEval {
         let workItem: DispatchWorkItem
@@ -175,6 +217,44 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     private var navTimeoutWorkItem: DispatchWorkItem?
     private var nextEvalId: UInt64 = 1
     private var pendingEvals: [UInt64: PendingEval] = [:]
+    /// `response_body` requests waiting for the bridge's answer, by request number.
+    var pendingBodies: [Int: (String) -> Void] = [:]
+    /// Third-party frames running the low-trust bridge (to push route patterns to), and the
+    /// frame origin of each pending route request from one.
+    var lowTrustFrames: [LowTrustFrame] = []
+    var routeOrigins: [String: String] = [:]
+    /// When each third-party frame's in-flight request started: such a request counts for settling
+    /// only for a short while, so a frame that never finishes one cannot stall the page.
+    var untrustedSince: [String: UntrustedFlight] = [:]
+    /// Per cross-origin frame origin: when its settle budget started and its latest request.
+    /// A frame counts for settling for `untrustedSettleWindow` in total, however many requests it
+    /// chains, until it has been idle that long.
+    var untrustedWindows: [String: (start: Date, last: Date)] = [:]
+    static let untrustedSettleWindow: TimeInterval = 2
+    private var nextBodyNo = 1
+
+    /// Asks the page bridge for a kept response body. The answer arrives as a token'd message
+    /// (no promise is awaited in the page's realm); `completion` gets its JSON text.
+    func requestBody(id: String, completion: @escaping (String) -> Void) {
+        let no = nextBodyNo
+        nextBodyNo += 1
+        let unavailable = "{\"unavailable\":true}"
+        var done = false
+        let finish: (String) -> Void = { [weak self] json in
+            if done { return }
+            done = true
+            self?.pendingBodies.removeValue(forKey: no)
+            completion(json)
+        }
+        pendingBodies[no] = finish
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { finish(unavailable) }
+        guard let idJson = encodeJsonString([id]) else { finish(unavailable); return }
+        let script = "(window['\(bridgeKey)'] ? (window['\(bridgeKey)'].getBody('\(bridgeToken)', \(no), \(idJson)[0]), true) : false)"
+        webView.evaluateJavaScript(script, in: nil, in: .page) { res in
+            if case .success(let v) = res, (v as? Bool) == true { return }
+            finish(unavailable)
+        }
+    }
     private var routeCounter: UInt64 = 1
     private var pendingRoutes: [String: PendingRouteReply] = [:]
     private var dialogCounter: UInt64 = 1
@@ -199,6 +279,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         self.viewportHeight = max(1, height)
         self.deviceScaleFactor = max(1.0, deviceScaleFactor)
         self.extraHeaders = extraHeaders
+        self.isPopup = injectedConfiguration != nil
         self.server = server
 
         if let injected = injectedConfiguration {
@@ -268,14 +349,163 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         self.controller.addScriptMessageHandler(self, contentWorld: .page, name: "prRoute")
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
+        nextToken = bridgeToken
+        issuedTokens = [bridgeToken]
         rebuildUserScripts()
+    }
+
+    /// Extra headers as the bridge sees them (none in a popup).
+    var bridgeHeaders: [String: String] { isPopup ? [:] : extraHeaders }
+
+    func resetInFlight() {
+        inFlight.removeAll()
+        untrustedSince.removeAll()
+        untrustedWindows.removeAll()
+    }
+
+    /// A main-frame navigation started: the document it commits is injected with a new token.
+    func rotateToken() {
+        let t = Self.newToken()
+        nextToken = t
+        issuedTokens.append(t)
+        while issuedTokens.count > 32, let i = issuedTokens.firstIndex(where: { $0 != bridgeToken && $0 != t }) {
+            issuedTokens.remove(at: i)
+        }
+        rebuildUserScripts()
+    }
+
+    /// The document that holds `token` announced itself: it is the live one, the others' tokens
+    /// stop being accepted, and it gets the current header and route state.
+    func activateDocument(token: String) {
+        bridgeToken = token
+        let hdrJson = encodeJsonString(bridgeHeaders) ?? "{}"
+        let patJson = encodeJsonString(routePatterns) ?? "[]"
+        webView.evaluateJavaScript("window['\(bridgeKey)'] && (window['\(bridgeKey)'].setHeaders('\(token)', \(hdrJson)), window['\(bridgeKey)'].setRoutes('\(token)', \(patJson)));", in: nil, in: .page, completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        rotateToken()
+    }
+
+    /// `request` with the context's extra headers added, or nil when it has them all (or is not a
+    /// plain http(s) GET).
+    /// True when `to` is the current document's URL with only the fragment differing (or added).
+    static func isFragmentOnlyChange(from: URL?, to: URL?) -> Bool {
+        guard let from = from, let to = to, to.fragment != nil,
+              var a = URLComponents(url: from, resolvingAgainstBaseURL: false),
+              var b = URLComponents(url: to, resolvingAgainstBaseURL: false) else { return false }
+        a.fragment = nil
+        b.fragment = nil
+        return a.string == b.string
+    }
+
+    func requestWithExtraHeaders(_ request: URLRequest) -> URLRequest? {
+        guard !extraHeaders.isEmpty,
+              let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              (request.httpMethod ?? "GET") == "GET" else { return nil }
+        var out = request
+        var changed = false
+        for (k, v) in extraHeaders where request.value(forHTTPHeaderField: k) == nil {
+            out.setValue(v, forHTTPHeaderField: k)
+            changed = true
+        }
+        return changed ? out : nil
+    }
+
+    // MARK: - Downloads
+
+    /// Downloads in flight: id, source URL, suggested name.
+    var activeDownloads: [ObjectIdentifier: (id: String, url: String, name: String, dest: URL)] = [:]
+    var downloadsById: [String: WKDownload] = [:]
+    /// `download="name"` of clicked anchors, by absolute URL.
+    var downloadNameHints: [String: String] = [:]
+
+    /// Stored in a directory private to the root context, removed with it (never ~/Downloads).
+    var downloadDir: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("playright-downloads")
+            .appendingPathComponent(String(ProcessInfo.processInfo.processIdentifier))
+            .appendingPathComponent(rootContextId)
+    }
+
+    func emitDownload(id: String, url: String, name: String, state: String, path: String? = nil, error: String? = nil) {
+        var kind: [String: Any] = [
+            "type": "download", "download_id": id, "url": url,
+            "suggested_filename": name, "state": state,
+        ]
+        if let path { kind["path"] = path }
+        if let error { kind["error"] = error }
+        server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+    }
+
+    func registerDownload(_ download: WKDownload, fallbackURL: URL?) {
+        download.delegate = self
+        let id = UUID().uuidString
+        let url = download.originalRequest?.url?.absoluteString ?? fallbackURL?.absoluteString ?? ""
+        activeDownloads[ObjectIdentifier(download)] = (id, url, "download", downloadDir.appendingPathComponent(id))
+        downloadsById[id] = download
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        registerDownload(download, fallbackURL: navigationAction.request.url)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        registerDownload(download, fallbackURL: navigationResponse.response.url)
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor (URL?) -> Void) {
+        guard let entry = activeDownloads[ObjectIdentifier(download)] else { completionHandler(nil); return }
+        try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+        let name = Self.safeDownloadName(downloadNameHints[entry.url].flatMap { $0.isEmpty ? nil : $0 } ?? suggestedFilename)
+        activeDownloads[ObjectIdentifier(download)] = (entry.id, entry.url, name, entry.dest)
+        emitDownload(id: entry.id, url: entry.url, name: name, state: "started")
+        completionHandler(entry.dest)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        downloadsById.removeValue(forKey: entry.id)
+        emitDownload(id: entry.id, url: entry.url, name: entry.name, state: "completed", path: entry.dest.path)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        guard let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        downloadsById.removeValue(forKey: entry.id)
+        let ns = error as NSError
+        let canceled = ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+        emitDownload(id: entry.id, url: entry.url, name: entry.name, state: canceled ? "canceled" : "failed",
+                     error: canceled ? "canceled" : ns.localizedDescription)
+    }
+
+    func cancelDownload(id: String) -> Bool {
+        guard let d = downloadsById[id] else { return false }
+        // `WKDownload.cancel` does not report through the delegate: report it here.
+        if let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(d)) {
+            downloadsById.removeValue(forKey: id)
+            emitDownload(id: entry.id, url: entry.url, name: entry.name, state: "canceled", error: "canceled")
+        }
+        d.cancel { _ in }
+        return true
     }
 
     func dispose() {
         isDisposed = true
+        // Downloads still running are cancelled before their directory goes.
+        for (_, d) in downloadsById { d.cancel { _ in } }
+        downloadsById.removeAll()
+        activeDownloads.removeAll()
+        downloadNameHints.removeAll()
+        resetInFlight()
+        if rootContextId == contextId {
+            try? FileManager.default.removeItem(at: downloadDir)
+            // The helper's own directory goes once its last context is gone (only if empty).
+            _ = rmdir(downloadDir.deletingLastPathComponent().path)
+        }
+        for (_, finish) in pendingBodies { finish("{\"unavailable\":true}") }
         failPendingEvals(reason: "page disposed")
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 2, userInfo: [NSLocalizedDescriptionKey: "page disposed"])))
-        inFlight.removeAll()
+        resetInFlight()
         if let parent = parentHost {
             parent.popupQueue.removeAll { $0.0 == contextId }
             parentHost = nil
@@ -306,8 +536,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         guard !pendingRoutes.isEmpty else { return }
         let drained = pendingRoutes
         pendingRoutes.removeAll()
+        routeOrigins.removeAll()
         for (_, pending) in drained {
-            pending.replyHandler(["resolution": "abort", "error_reason": reason], nil)
+            pending.replyHandler(Self.jsonReply(["resolution": "abort", "error_reason": reason]), nil)
         }
     }
 
@@ -342,25 +573,37 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     func updateExtraHeaders(_ headers: [String: String]) {
         extraHeaders = headers
         rebuildUserScripts()
-        let hdrJson = encodeJsonString(headers) ?? "{}"
-        webView.evaluateJavaScript("window.__pr_extra_headers = \(hdrJson);", in: nil, in: .page, completionHandler: nil)
+        let hdrJson = encodeJsonString(bridgeHeaders) ?? "{}"
+        webView.evaluateJavaScript("window['\(bridgeKey)'] && window['\(bridgeKey)'].setHeaders('\(bridgeToken)', \(hdrJson));", in: nil, in: .page, completionHandler: nil)
     }
 
     func updateRoutePatterns(_ patterns: [String]) {
         routePatterns = patterns
         if patterns.isEmpty {
             for (_, pending) in pendingRoutes {
-                pending.replyHandler(["resolution": "continue"], nil)
+                pending.replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             }
             pendingRoutes.removeAll()
+        routeOrigins.removeAll()
         }
         rebuildUserScripts()
         let patJson = encodeJsonString(patterns) ?? "[]"
-        webView.evaluateJavaScript("window.__pr_set_routes && window.__pr_set_routes(\(patJson));", in: nil, in: .page, completionHandler: nil)
+        webView.evaluateJavaScript("window['\(bridgeKey)'] && window['\(bridgeKey)'].setRoutes('\(bridgeToken)', \(patJson));", in: nil, in: .page, completionHandler: nil)
+        // Third-party frames: their handle takes the empty token (it only ever configures its own realm).
+        for entry in lowTrustFrames {
+            let frame = entry.frame
+            webView.evaluateJavaScript("window['\(bridgeKey)'] && window['\(bridgeKey)'].setRoutes('', \(patJson));", in: frame, in: .page) { [weak self] res in
+                if case .failure = res { self?.lowTrustFrames.removeAll { $0.frame === frame } }
+            }
+        }
     }
 
     func rebuildUserScripts() {
         controller.removeAllUserScripts()
+
+        if let emu = emulationScript {
+            controller.addUserScript(WKUserScript(source: emu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
 
         // 1. Isolated PlayRight world MutationObserver for Smart Settle
         let settleScript = """
@@ -384,15 +627,400 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
         // 2. Page-world telemetry, console capture, and fetch/XHR network & route interception bridge
         let patternsJson = encodeJsonString(routePatterns) ?? "[]"
-        let headersJson = encodeJsonString(extraHeaders) ?? "{}"
-        let pageBridge = """
-        (() => {
-          if (window.__pr_page_bridge) return;
-          window.__pr_page_bridge = true;
-          window.__pr_extra_headers = \(headersJson);
+        let headersJson = encodeJsonString(bridgeHeaders) ?? "{}"
+        // The token and header state go into the top-level document only; every subframe gets the
+        // low-trust variant (it returns at once in a main frame).
+        controller.addUserScript(WKUserScript(source: pageBridgeSource(trusted: true, patternsJson: patternsJson, headersJson: headersJson), injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        controller.addUserScript(WKUserScript(source: pageBridgeSource(trusted: false, patternsJson: patternsJson, headersJson: headersJson), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
 
+        for s in userInitScripts {
+            controller.addUserScript(WKUserScript(source: s, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+
+        if !pendingStorageOrigins.isEmpty, let seedJson = encodeJsonString(pendingStorageOrigins) {
+            let seedJs = """
+            (() => {
+              try {
+                const map = \(seedJson);
+                const items = map[window.location.origin];
+                if (Array.isArray(items)) {
+                  for (const it of items) {
+                    if (it && typeof it.name === 'string') {
+                      window.localStorage.setItem(it.name, String(it.value ?? ''));
+                    }
+                  }
+                }
+              } catch (_) {}
+            })();
+            """
+            controller.addUserScript(WKUserScript(source: seedJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+    }
+
+    /// The page bridge. `trusted`: the main frame and frames of the top document's origin (carry
+    /// the page token and the extra-header state). Otherwise a low-trust variant for the other
+    /// frames: same fetch/XHR wrappers, routing and telemetry, but no token and no header state,
+    /// so nothing secret ever enters those realms; the daemon authenticates their messages by
+    /// frame origin instead.
+    func pageBridgeSource(trusted: Bool, patternsJson: String, headersJson: String) -> String {
+        let buttonsJS = """
+          // WebKit reads `MouseEvent.buttons` from the system's pressed-button state (the real
+          // pointer, not the synthesized events): track trusted presses and report them instead.
+          try {
+            let held = 0;
+            const bit = (b) => (b === 0 ? 1 : b === 1 ? 4 : b === 2 ? 2 : 0);
+            const track = (e) => {
+              if (!e.isTrusted) return;
+              if (e.type === 'mousedown' || e.type === 'pointerdown') held |= bit(e.button);
+              else if (e.type === 'mouseup' || e.type === 'pointerup') held &= ~bit(e.button);
+              else held = 0;
+            };
+            for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'dragend', 'drop']) {
+              window.addEventListener(t, track, true);
+            }
+            const desc = Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'buttons');
+            if (desc && desc.get) {
+              Object.defineProperty(MouseEvent.prototype, 'buttons', {
+                configurable: true, enumerable: true,
+                get() { const v = desc.get.call(this); return this.isTrusted ? held : v; },
+              });
+            }
+          } catch (_) {}
+
+        """
+        return """
+        (() => {
+          \(trusted ? "" : "if (window === window.top) return;")
+          // Everything the bridge relies on is captured here, before any page script runs, so a
+          // page that later patches a built-in (Object.entries, TextDecoder, btoa, Map, Promise
+          // statics, String/Headers/Response prototypes ...) cannot observe or alter what the
+          // bridge reads (header values, bodies) or writes.
+          const BRIDGE_KEY = '\(bridgeKey)';
+          const TOKEN = '\(trusted ? nextToken : "")';
+          const uncurry = (f) => Function.prototype.call.bind(f);
+          const getter = (proto, name) => uncurry(Object.getOwnPropertyDescriptor(proto, name).get);
+          const apply = Reflect.apply;
+          const Str = String, Num = Number, isArray = Array.isArray, isView = ArrayBuffer.isView;
+          const ObjectEntries = Object.entries, ObjectKeys = Object.keys, ObjectCreate = Object.create;
+          const ObjectFreeze = Object.freeze, defProp = Object.defineProperty;
+          const MapC = Map, PromiseC = Promise, U8 = Uint8Array, TDC = TextDecoder, ABuf = ArrayBuffer, USP = URLSearchParams;
+          const fromCC = String.fromCharCode, btoaF = btoa, atobF = atob;
+          const URLC = URL, RegExpC = RegExp;
+          const urlHref = getter(URL.prototype, 'href');
+          const reExec = uncurry(RegExp.prototype.exec);
+          const sCharCodeAt = uncurry(String.prototype.charCodeAt);
+          const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+          const u8Length = getter(TypedArrayProto, 'length'), u8ByteLength = getter(TypedArrayProto, 'byteLength');
+          const abByteLength = getter(ArrayBuffer.prototype, 'byteLength');
+          const xhrWithCredentials = getter(XMLHttpRequest.prototype, 'withCredentials');
+          const setT = setTimeout, clearT = clearTimeout;
+          const mapGet = uncurry(MapC.prototype.get), mapSet = uncurry(MapC.prototype.set);
+          const mapDelete = uncurry(MapC.prototype.delete), mapKeys = uncurry(MapC.prototype.keys);
+          const mapSize = getter(MapC.prototype, 'size');
+          const iterNext = uncurry(Object.getPrototypeOf(new MapC().keys()).next);
+          const sLower = uncurry(String.prototype.toLowerCase), sSlice = uncurry(String.prototype.slice);
+          const sTrim = uncurry(String.prototype.trim), sIndexOf = uncurry(String.prototype.indexOf);
+          const sTest = (re, str) => reExec(re, str) !== null;
+          const u8Subarray = uncurry(U8.prototype.subarray), u8Set = uncurry(U8.prototype.set);
+          const tdDecode = uncurry(TDC.prototype.decode), uspToString = uncurry(USP.prototype.toString);
+          const headersForEach = uncurry(Headers.prototype.forEach), headerGet = uncurry(Headers.prototype.get);
+          const respHeaders = getter(Response.prototype, 'headers'), respBody = getter(Response.prototype, 'body');
+          const respStatus = getter(Response.prototype, 'status'), respStatusText = getter(Response.prototype, 'statusText');
+          const respClone = uncurry(Response.prototype.clone);
+          const rsGetReader = uncurry(ReadableStream.prototype.getReader);
+          const rdRead = uncurry(ReadableStreamDefaultReader.prototype.read);
+          const rdCancel = uncurry(ReadableStreamDefaultReader.prototype.cancel);
+          const HeadersC = Headers, ResponseC = Response;
+          const wmC = WeakMap, wmGet = uncurry(wmC.prototype.get), wmSet = uncurry(wmC.prototype.set);
+          const promiseResolve = PromiseC.resolve.bind(PromiseC), promiseReject = PromiseC.reject.bind(PromiseC);
+          const promiseThen = uncurry(PromiseC.prototype.then);
+          const jsonParse = JSON.parse, jsonStringify = JSON.stringify;
+          const sUpper = uncurry(String.prototype.toUpperCase), abSlice = uncurry(ABuf.prototype.slice);
+          const EventC = Event;
+          const etAdd = uncurry(EventTarget.prototype.addEventListener), etDispatch = uncurry(EventTarget.prototype.dispatchEvent);
+          const xhrProto = XMLHttpRequest.prototype;
+          const xhrStatus = getter(xhrProto, 'status'), xhrStatusText = getter(xhrProto, 'statusText');
+          const xhrResponseText = getter(xhrProto, 'responseText'), xhrResponse = getter(xhrProto, 'response');
+          const xhrResponseType = getter(xhrProto, 'responseType'), xhrReadyState = getter(xhrProto, 'readyState');
+          const xhrAllHeaders = uncurry(xhrProto.getAllResponseHeaders);
+          const xhrOpenFn = xhrProto.open, xhrSendFn = uncurry(xhrProto.send), xhrSetHeaderRaw = uncurry(xhrProto.setRequestHeader);
+          // Objects that hold or point at a secret (header values, the token) have no prototype:
+          // no accessor a page put on Object.prototype can run against them.
+          const NP = () => ObjectCreate(null);
+          let extraHeadersState = \(trusted ? headersJson : "{}");
+          const docNonce = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+          // Native messages carry the per-page secret: the daemon drops any other (a page script
+          // can call window.webkit.messageHandlers too).
+          let telPost = () => {}, routePostRaw = () => promiseResolve('{"resolution":"continue"}');
+          try {
+            const th = window.webkit.messageHandlers.prTelemetry;
+            telPost = th.postMessage.bind(th);
+            const rh = window.webkit.messageHandlers.prRoute;
+            routePostRaw = rh.postMessage.bind(rh);
+          } catch (_) {}
+          const seal = (payload) => {
+            const o = NP();
+            const es = ObjectEntries(payload);
+            for (let i = 0; i < es.length; i++) o[es[i][0]] = es[i][1];
+            o.__t = TOKEN;
+            return o;
+          };
           const postTel = (payload) => {
-            try { window.webkit.messageHandlers.prTelemetry.postMessage(payload); } catch (_) {}
+            try { telPost(seal(payload)); } catch (_) {}
+          };
+          const routePost = (payload) => routePostRaw(seal(payload));
+
+          \(buttonsJS)
+          // The token and the header state exist only in the top-level document's variant
+          // (injected for the main frame alone). Every subframe, same-origin or not, runs the
+          // low-trust variant: no token, no header state, authenticated by its frame instead.
+          \(trusted ? "postTel({ type: 'doc_hello' }); etAdd(window, 'pageshow', (e) => { if (e.isTrusted && e.persisted) postTel({ type: 'doc_hello' }); });" : "postTel({ type: 'lt_hello' });")
+
+          // `<a download="name">`: the name is not visible to the native side when a download
+          // is reissued with extra headers, so tell it before the navigation happens.
+          document.addEventListener('click', (e) => {
+            try {
+              if (!e.isTrusted) return;
+              const a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
+              const name = a ? a.getAttribute('download') : null;
+              if (a && name) postTel({ type: 'download_hint', url: a.href, name });
+            } catch (_) {}
+          }, true);
+
+          // ---- network detail for request.headers(), postData(), response.headers() ... ----
+          // Bounded: telemetry is also returned in reports.
+          const MAX_HEADERS = 100, MAX_HEADER_VALUE = 4096, MAX_POST = 65536, MAX_BODY = 8 * 1024 * 1024;
+          const BODY_BUDGET = 32 * 1024 * 1024, BODY_ENTRIES = 64;
+          const CAPTURE_IDLE_MS = 1500, CAPTURE_TOTAL_MS = 2000;
+          // Header maps are null-prototype: a setter a page put on Object.prototype never fires.
+          const newMap = () => ObjectCreate(null);
+          const capObj = (o) => {
+            const out = newMap();
+            if (!o) return out;
+            const es = ObjectEntries(o);
+            for (let i = 0; i < es.length && i < MAX_HEADERS; i++) {
+              out[sLower(Str(es[i][0]))] = sSlice(Str(es[i][1]), 0, MAX_HEADER_VALUE);
+            }
+            return out;
+          };
+          const copyInto = (dst, src) => {
+            if (!src) return dst;
+            const es = ObjectEntries(src);
+            for (let i = 0; i < es.length; i++) dst[Str(es[i][0])] = Str(es[i][1]);
+            return dst;
+          };
+          const headersToObj = (h) => {
+            const o = newMap();
+            try { headersForEach(h, (v, k) => { o[k] = v; }); } catch (_) {}
+            return o;
+          };
+          const parseRawHeaders = (raw) => {
+            const o = newMap();
+            const text = Str(raw || '');
+            let start = 0;
+            for (let at = 0; at <= text.length; at++) {
+              const c = at < text.length ? sCharCodeAt(text, at) : 10;
+              if (c !== 10 && c !== 13) continue;
+              const line = sSlice(text, start, at);
+              start = at + 1;
+              const i = sIndexOf(line, ':');
+              if (i > 0) o[sTrim(sSlice(line, 0, i))] = sTrim(sSlice(line, i + 1));
+            }
+            return o;
+          };
+          const toB64 = (buf) => {
+            const bytes = new U8(buf);
+            const n = u8Length(bytes);
+            let bin = '';
+            // The chunk is the argument list itself (an array-like): one char code per byte.
+            for (let i = 0; i < n; i += 0x2000) bin += apply(fromCC, null, u8Subarray(bytes, i, i + 0x2000));
+            return btoaF(bin);
+          };
+
+          // Kept bodies, oldest first. An entry holds either a promise (a body being read) or a
+          // thunk (encoded on demand); `cancel` stops a read still going.
+          const bodies = new MapC();
+          let bodySeq = 1, bodyBytes = 0;
+          const dropBody = (id) => {
+            const e = mapGet(bodies, id);
+            if (!e) return;
+            mapDelete(bodies, id);
+            bodyBytes -= e.size;
+            if (e.cancel) { try { e.cancel(); } catch (_) {} }
+          };
+          const evictBodies = () => {
+            while (mapSize(bodies) > BODY_ENTRIES || bodyBytes > BODY_BUDGET) {
+              const first = iterNext(mapKeys(bodies));
+              if (first.done) break;
+              dropBody(first.value);
+            }
+          };
+          // Ids carry a per-document nonce: an id from another document or frame never resolves
+          // to a different body.
+          const mkEntry = (p, thunk, size, cancel) => {
+            const e = NP();
+            e.p = p; e.thunk = thunk; e.size = size || 0; e.cancel = cancel;
+            return e;
+          };
+          // A kept body / flag as a null-prototype object (it is handed to a promise, whose
+          // resolution looks up `then` on it).
+          const mkRes = (body, base64, flag) => {
+            const o = NP();
+            if (body !== undefined && body !== null) { o.body = body; o.base64 = base64; }
+            if (flag) o[flag] = true;
+            return o;
+          };
+          const keepBody = (entry) => {
+            const id = 'wk-' + docNonce + '-' + (bodySeq++);
+            mapSet(bodies, id, entry);
+            bodyBytes += entry.size;
+            evictBodies();
+            return id;
+          };
+          const settled = (id, value, size) => {
+            const e = mapGet(bodies, id);
+            if (!e) return value;
+            bodyBytes += size - e.size;
+            e.size = size;
+            evictBodies();
+            return value;
+          };
+          const fatalOpts = NP();
+          fatalOpts.fatal = true;
+          const decodeBody = (buf) => {
+            try { return mkRes(tdDecode(new TDC('utf-8', fatalOpts), buf), false); }
+            catch (_) { return mkRes(toB64(buf), true); }
+          };
+          const isTextual = (ct) => sTest(/^(text\\/|application\\/(json|xml|javascript|x-www-form-urlencoded)|[^;]*\\+(json|xml))/i, ct);
+          // Reads a clone chunk by chunk in the background (never awaited by fetch()). Bounded:
+          // by size (MAX_BODY), by idleness and by total time; the reader is cancelled at each
+          // bound, which also releases the tee'd stream. Event streams, and bodies of unknown
+          // length that are not text, are not kept at all.
+          const keepResponseBody = (resp) => {
+            try {
+              const hs = respHeaders(resp);
+              const ct = Str(headerGet(hs, 'content-type') || '');
+              if (sTest(/text\\/event-stream/i, ct)) return undefined;
+              const lenHdr = headerGet(hs, 'content-length');
+              const len = lenHdr == null ? NaN : Num(lenHdr);
+              if (len > MAX_BODY) return keepBody(mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
+              if (!respBody(resp)) return keepBody(mkEntry(promiseResolve(mkRes('', false))));
+              if (len !== len && !isTextual(ct)) return undefined;
+              const reader = rsGetReader(respBody(respClone(resp)));
+              let stop = false, timer = 0, deadline = 0;
+              const cancel = () => { stop = true; try { rdCancel(reader); } catch (_) {} };
+              const rearm = () => { clearT(timer); timer = setT(cancel, CAPTURE_IDLE_MS); };
+              const entry = mkEntry(undefined, undefined, 0, cancel);
+              const id = keepBody(entry);
+              let resolveP;
+              entry.p = new PromiseC((res) => { resolveP = res; });
+              let chunks = NP(), n = 0, total = 0, finished = false;
+              const finish = (value, size) => {
+                if (finished) return;
+                finished = true;
+                clearT(timer); clearT(deadline);
+                resolveP(settled(id, value, size));
+              };
+              deadline = setT(cancel, CAPTURE_TOTAL_MS);
+              rearm();
+              const pump = () => {
+                let rp;
+                try { rp = rdRead(reader); } catch (_) { finish(mkRes(null, false, 'unavailable'), 0); return; }
+                promiseThen(rp, (r) => {
+                  if (stop) { finish(mkRes(null, false, 'unavailable'), 0); return; }
+                  if (r.done) {
+                    const all = new U8(total);
+                    let off = 0;
+                    for (let i = 0; i < n; i++) { u8Set(all, chunks[i], off); off += u8ByteLength(chunks[i]); }
+                    finish(decodeBody(all), total * 2);
+                    return;
+                  }
+                  total += u8ByteLength(r.value);
+                  if (total > MAX_BODY) { cancel(); finish(mkRes(null, false, 'tooLarge'), 0); return; }
+                  chunks[n++] = r.value;
+                  rearm();
+                  pump();
+                }, () => finish(mkRes(null, false, 'unavailable'), 0));
+              };
+              pump();
+              return id;
+            } catch (_) { return undefined; }
+          };
+          // A body already in memory (XHR): checked against the cap now, encoded only on demand.
+          const keepLazyBody = (size, thunk) => {
+            if (size > MAX_BODY) return keepBody(mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
+            return keepBody(mkEntry(undefined, thunk, size * 2));
+          };
+          // The daemon asks for a body by message, not by awaiting a promise in the page's realm
+          // (a page can patch what `await` consults): the answer comes back through the token'd
+          // native channel, as JSON text.
+          const replyBody = (no, value) => {
+            const o = NP();
+            o.type = 'body_result';
+            o.no = no;
+            o.json = jsonStringify(value);
+            postTel(o);
+          };
+          const startBody = (no, id) => {
+            const e = mapGet(bodies, Str(id));
+            if (!e) { replyBody(no, mkRes(null, false, 'unavailable')); return; }
+            if (!e.p) {
+              try { e.p = promiseResolve(e.thunk()); } catch (_) { e.p = promiseResolve(mkRes(null, false, 'unavailable')); }
+            }
+            promiseThen(e.p, (v) => replyBody(no, v), () => replyBody(no, mkRes(null, false, 'unavailable')));
+          };
+          const postDataOf = (body) => {
+            if (typeof body === 'string') return sSlice(body, 0, MAX_POST);
+            if (body instanceof USP) return sSlice(uspToString(body), 0, MAX_POST);
+            if (body instanceof ABuf || isView(body)) {
+              try { return sSlice(tdDecode(new TDC(), body), 0, MAX_POST); } catch (_) { return null; }
+            }
+            return null;
+          };
+          const autoContentType = (body) => {
+            if (typeof body === 'string') return 'text/plain;charset=UTF-8';
+            if (body instanceof USP) return 'application/x-www-form-urlencoded;charset=UTF-8';
+            return null;
+          };
+          const withAutoType = (hdrs, body) => {
+            const out = copyInto(newMap(), hdrs);
+            const t = autoContentType(body);
+            if (t) {
+              const ks = ObjectKeys(out);
+              let has = false;
+              for (let i = 0; i < ks.length; i++) if (sLower(ks[i]) === 'content-type') has = true;
+              if (!has) out['content-type'] = t;
+            }
+            return out;
+          };
+          const reportHttp = (method, url, status, statusText, reqHeaders, postData, respHdrs, bodyId, preview) => {
+            const base = {
+              method, url, status,
+              status_text: Str(statusText || ''),
+              request_headers: capObj(reqHeaders),
+              response_headers: capObj(respHdrs),
+              post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
+              request_id: bodyId || null,
+            };
+            if (status >= 400) postTel({ type: 'http_failure', ...base, body_preview: preview == null ? null : preview });
+            else postTel({ type: 'http_request', ...base });
+          };
+          // Not awaited by fetch(): the telemetry of a >= 400 response waits (bounded) for the
+          // body preview, the others go out at once.
+          const reportFetchResponse = (method, url, resp, reqHeaders, postData) => {
+            try {
+              const bodyId = keepResponseBody(resp);
+              const status = respStatus(resp), statusText = respStatusText(resp);
+              const send = (preview) => reportHttp(method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), bodyId, preview);
+              if (status < 400 || !bodyId) { send(null); return; }
+              const e = mapGet(bodies, bodyId);
+              let done = false, timer = 0;
+              const once = (preview) => { if (done) return; done = true; clearT(timer); send(preview); };
+              timer = setT(() => once(null), 1500);
+              if (e && e.p) {
+                promiseThen(e.p, (b) => once(b && typeof b.body === 'string' && !b.base64 ? sSlice(b.body, 0, 512) : null), () => once(null));
+              } else once(null);
+            } catch (_) {}
           };
 
           const compilePattern = (pat) => {
@@ -402,25 +1030,52 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
               const ch = pat[i];
               if (ch === '*') { out += '.*'; }
               else if (ch === '?') { out += '.'; }
-              else if ('/.+^$()[]{}|\\\\'.includes(ch)) { out += '\\\\' + ch; }
+              else if (sIndexOf('/.+^$()[]{}|\\\\', ch) >= 0) { out += '\\\\' + ch; }
               else { out += ch; }
             }
-            return new RegExp('^' + out + '$');
+            return new RegExpC('^' + out + '$');
           };
 
-          window.__pr_route_regexes = [];
-          window.__pr_set_routes = (list) => {
-            window.__pr_route_regexes = (Array.isArray(list) ? list : []).map(compilePattern);
+          extraHeadersState = copyInto(newMap(), extraHeadersState);
+
+          // Route patterns live in this closure (a page could otherwise empty or edit them).
+          let routeRegexes = [];
+          const setRoutes = (list) => {
+            const next = [];
+            if (isArray(list)) for (let i = 0; i < list.length; i++) next[next.length] = compilePattern(Str(list[i]));
+            routeRegexes = next;
           };
-          window.__pr_set_routes(\(patternsJson));
+          setRoutes(\(patternsJson));
 
           const matchesRoute = (url) => {
-            for (const re of window.__pr_route_regexes) {
+            for (let i = 0; i < routeRegexes.length; i++) {
+              const re = routeRegexes[i];
               re.lastIndex = 0;
-              if (re.test(url)) return true;
+              if (sTest(re, url)) return true;
             }
             return false;
           };
+
+          // The daemon's handle: one non-configurable, non-writable property under a random name.
+          // Every call must carry the per-page secret, which only the daemon's own scripts know:
+          // a page that finds the name (own-property enumeration) still gets nothing from it.
+          const handleObj = NP();
+          handleObj.setHeaders = (t, h) => {
+            if (t !== TOKEN) return;
+            extraHeadersState = copyInto(newMap(), h);
+          };
+          handleObj.setRoutes = (t, list) => {
+            if (t !== TOKEN) return;
+            setRoutes(list);
+          };
+          handleObj.getBody = (t, no, id) => {
+            \(trusted ? "/* trusted-source-marker-7f3a */" : "/* low-trust */")
+            if (t === TOKEN) startBody(no, id);
+          };
+          const handle = ObjectFreeze(handleObj);
+          const handleDesc = NP();
+          handleDesc.value = handle; handleDesc.enumerable = false; handleDesc.configurable = false; handleDesc.writable = false;
+          defProp(window, BRIDGE_KEY, handleDesc);
 
           const fmtArgs = (args) => Array.from(args).map(a => {
             if (typeof a === 'string') return a;
@@ -448,263 +1103,307 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
           });
 
           const b64ToBytes = (b64) => {
-            const bin = atob(b64);
-            const arr = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            const bin = atobF(b64);
+            const arr = new U8(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = sCharCodeAt(bin, i);
             return arr;
           };
 
+          // Native replies are JSON text (a promise resolved with an object would run any
+          // `then` a page put on Object.prototype against it): parsed and copied into
+          // null-prototype objects, so reading a key that is absent never reaches the page.
+          const sealDeep = (v) => {
+            if (v === null || typeof v !== 'object' || isArray(v)) return v;
+            const o = NP();
+            const ks = ObjectKeys(v);
+            for (let i = 0; i < ks.length; i++) o[ks[i]] = sealDeep(v[ks[i]]);
+            return o;
+          };
+          const parseReply = (text) => {
+            try { return sealDeep(jsonParse(Str(text))); } catch (_) { return NP(); }
+          };
+          const askRoute = (payload, onReply, onError) => {
+            let p;
+            try { p = routePost(payload); } catch (e) { onError(e); return; }
+            promiseThen(p, (text) => onReply(parseReply(text)), onError);
+          };
+          // A RequestInit that can only be read through its own properties.
+          const copyInit = (init) => {
+            const out = NP();
+            if (init && typeof init === 'object') {
+              const ks = ObjectKeys(init);
+              for (let i = 0; i < ks.length; i++) out[ks[i]] = init[ks[i]];
+            }
+            return out;
+          };
+          const respInit = (status, headers) => {
+            const o = NP();
+            o.status = status;
+            o.headers = headers;
+            return o;
+          };
+
+          // The request's credentials mode, as the browser would apply it (a subframe's claim is
+          // not trusted by the native side, which decides what a fulfilled response may expose).
+          const credOf = (init, input) => {
+            let c;
+            try {
+              c = init ? init.credentials : undefined;
+              if (c === undefined && input && typeof input === 'object') c = input.credentials;
+            } catch (_) {}
+            return c === 'include' || c === 'omit' ? c : 'same-origin';
+          };
           let reqSeq = 1;
           const origFetch = window.fetch.bind(window);
-          window.fetch = async function(input, init) {
-            const id = 'f-' + (reqSeq++);
-            const rawUrl = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input?.url || ''));
+          window.fetch = function fetch(input, init) {
+            return new PromiseC((resolve, reject) => {
+              try { runFetch(input, init, resolve, reject); } catch (e) { reject(e); }
+            });
+          };
+          const runFetch = (input, init, resolve, reject) => {
+            const id = 'f-' + docNonce + '-' + (reqSeq++);
+            const rawUrl = typeof input === 'string' ? input : (input instanceof URLC ? urlHref(input) : (input?.url || ''));
             let resolvedUrl = rawUrl;
-            try { resolvedUrl = new URL(rawUrl, window.location.href).href; } catch (_) {}
+            try { resolvedUrl = urlHref(new URLC(rawUrl, window.location.href)); } catch (_) {}
             const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
-            const hdrs = {};
-            const extra = window.__pr_extra_headers || {};
-            for (const [k, v] of Object.entries(extra)) hdrs[k] = String(v);
+            const hdrs = newMap();
+            copyInto(hdrs, extraHeadersState);
             if (input && typeof input === 'object' && input.headers && typeof input.headers.forEach === 'function') {
               input.headers.forEach((v, k) => { hdrs[k] = v; });
             }
             if (init && init.headers) {
-              if (init.headers instanceof Headers) {
-                init.headers.forEach((v, k) => { hdrs[k] = v; });
-              } else if (Array.isArray(init.headers)) {
-                for (const [k, v] of init.headers) hdrs[String(k)] = String(v);
+              if (init.headers instanceof HeadersC) {
+                headersForEach(init.headers, (v, k) => { hdrs[k] = v; });
+              } else if (isArray(init.headers)) {
+                for (let i = 0; i < init.headers.length; i++) hdrs[Str(init.headers[i][0])] = Str(init.headers[i][1]);
               } else {
-                for (const [k, v] of Object.entries(init.headers)) hdrs[k] = String(v);
+                copyInto(hdrs, init.headers);
               }
             }
+            let postData = init ? postDataOf(init.body) : null;
 
-            let extractPostData = (body) => {
-              if (typeof body === 'string') return body;
-              if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
-                try { return new TextDecoder().decode(body); } catch (_) { return null; }
-              }
-              return null;
+            // The request itself, with `url` and a null-prototype init whose headers are `hdrs`.
+            const send = (url, initObj, m, reportUrl, reportHeaders, post) => {
+              postTel({ type: 'fetch_start', id, method: m, url: reportUrl });
+              let p;
+              try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
+              promiseThen(p, (resp) => {
+                postTel({ type: 'fetch_end', id });
+                reportFetchResponse(m, reportUrl, resp, reportHeaders, post);
+                resolve(resp);
+              }, (err) => {
+                postTel({ type: 'fetch_end', id });
+                postTel({ type: 'request_failed', method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
+                reject(err);
+              });
             };
-            let postData = init ? extractPostData(init.body) : null;
+            const plain = () => {
+              const finalInit = copyInit(init);
+              if (ObjectKeys(hdrs).length > 0) finalInit.headers = hdrs;
+              send(input, finalInit, method, resolvedUrl, withAutoType(hdrs, init ? init.body : undefined), postData);
+            };
 
-            if (matchesRoute(resolvedUrl)) {
-              let routeRes = null;
-              try {
-                routeRes = await window.webkit.messageHandlers.prRoute.postMessage({
-                  url: resolvedUrl,
-                  method,
-                  headers: hdrs,
-                  post_data: postData,
-                  resource_type: 'fetch'
-                });
-              } catch (bridgeErr) {
-                throw new TypeError(bridgeErr?.message || 'Route bridge failed');
-              }
-              if (routeRes && routeRes.resolution === 'fulfill') {
-                const bytes = routeRes.body_base64 ? b64ToBytes(routeRes.body_base64) : new Uint8Array(0);
-                const rHdrs = new Headers(routeRes.headers || {});
-                const resp = new Response(bytes, { status: Number(routeRes.status || 200), headers: rHdrs });
-                if (resp.status >= 400) {
-                  const txt = routeRes.body_base64 ? new TextDecoder().decode(bytes).slice(0, 512) : null;
-                  postTel({ type: 'http_failure', method, url: resolvedUrl, status: resp.status, body_preview: txt });
-                } else {
-                  postTel({ type: 'http_request', method, url: resolvedUrl, status: resp.status });
-                }
-                return resp;
-              }
-              if (routeRes && routeRes.resolution === 'abort') {
-                postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: routeRes.error_reason || 'Aborted' });
-                throw new TypeError(routeRes.error_reason || 'Aborted');
-              }
-              if (routeRes && routeRes.resolution === 'continue') {
-                const nextUrl = routeRes.url || resolvedUrl;
-                const nextInit = {
-                  ...(init || {}),
-                  method: routeRes.method || method,
-                  headers: routeRes.headers || hdrs
-                };
-                if (routeRes.post_data_base64) {
-                  nextInit.body = b64ToBytes(routeRes.post_data_base64);
-                }
-                return await origFetch(nextUrl, nextInit);
-              }
-            }
-
-            const finalInit = { ...(init || {}) };
-            if (Object.keys(hdrs).length > 0) {
-              finalInit.headers = hdrs;
-            }
-            postTel({ type: 'fetch_start', id, method, url: resolvedUrl });
-            try {
-              const resp = await origFetch(input, finalInit);
-              postTel({ type: 'fetch_end', id });
-              if (resp.status >= 400) {
-                let preview = null;
-                try { preview = (await resp.clone().text()).slice(0, 512); } catch (_) {}
-                postTel({ type: 'http_failure', method, url: resolvedUrl, status: resp.status, body_preview: preview });
+            if (!matchesRoute(resolvedUrl)) { plain(); return; }
+            const payload = { url: resolvedUrl, method, headers: hdrs, post_data: postData, resource_type: 'fetch', credentials: credOf(init, input) };
+            askRoute(payload, (rr) => {
+              if (rr.resolution === 'fulfill') {
+                const bytes = rr.body_base64 ? b64ToBytes(rr.body_base64) : new U8(0);
+                const resp = new ResponseC(bytes, respInit(Num(rr.status || 200), new HeadersC(rr.headers || newMap())));
+                reportFetchResponse(method, resolvedUrl, resp, hdrs, postData);
+                resolve(resp);
+              } else if (rr.resolution === 'abort') {
+                postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted' });
+                reject(new TypeError(rr.error_reason || 'Aborted'));
+              } else if (rr.resolution === 'continue') {
+                const nextUrl = rr.url || resolvedUrl;
+                const nextInit = copyInit(init);
+                nextInit.method = rr.method || method;
+                nextInit.headers = rr.headers || hdrs;
+                if (rr.post_data_base64) nextInit.body = b64ToBytes(rr.post_data_base64);
+                const nextMethod = Str(nextInit.method || method).toUpperCase();
+                const nextPost = rr.post_data_base64 ? postDataOf(nextInit.body) : postData;
+                let abs = nextUrl;
+                try { abs = urlHref(new URLC(nextUrl, window.location.href)); } catch (_) {}
+                send(nextUrl, nextInit, nextMethod, abs, withAutoType(nextInit.headers || newMap(), nextInit.body), nextPost);
               } else {
-                postTel({ type: 'http_request', method, url: resolvedUrl, status: resp.status });
+                plain();
               }
-              return resp;
-            } catch (err) {
+            }, (bridgeErr) => reject(new TypeError((bridgeErr && bridgeErr.message) || 'Route bridge failed')));
+          };
+
+          const attachXhrTelemetry = (xhr, id, method, url, reqHeaders, postData) => {
+            postTel({ type: 'fetch_start', id, method, url });
+            // The body is copied as soon as the response is complete (readyState 4, before the
+            // page's `load` handler runs): what the page holds afterwards (`xhr.response`, which it
+            // can edit) does not decide what body() returns.
+            let snap;
+            const takeSnap = () => {
+              if (snap) return;
+              try { if (xhrReadyState(xhr) !== 4) return; } catch (_) { return; }
+              snap = NP();
+              try {
+                const rt = xhrResponseType(xhr);
+                if (rt === '' || rt === 'text') snap.text = xhrResponseText(xhr);
+                else if (rt === 'json') snap.json = jsonStringify(xhrResponse(xhr));
+                else if (rt === 'arraybuffer') {
+                  const ab = xhrResponse(xhr);
+                  if (ab) {
+                    snap.size = abByteLength(ab);
+                    if (snap.size <= MAX_BODY) snap.copy = abSlice(ab, 0);
+                  }
+                }
+              } catch (_) {}
+            };
+            etAdd(xhr, 'readystatechange', takeSnap);
+            const onEnd = () => {
               postTel({ type: 'fetch_end', id });
-              postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: String(err) });
-              throw err;
+              takeSnap();
+              // The state is read through the prototype's own getters: an XHR instance a page
+              // dressed up (own `status`, `responseText` ...) does not decide what is reported.
+              const status = xhrStatus(xhr);
+              if (status > 0) {
+                let bodyId;
+                const text = snap && typeof snap.text === 'string' ? snap.text : null;
+                if (text !== null) {
+                  bodyId = keepLazyBody(text.length, () => mkRes(text, false));
+                } else if (snap && typeof snap.json === 'string') {
+                  const jtxt = snap.json;
+                  bodyId = keepLazyBody(jtxt.length, () => mkRes(jtxt, false));
+                } else if (snap && snap.size !== undefined) {
+                  const copy = snap.copy;
+                  bodyId = copy ? keepLazyBody(snap.size, () => mkRes(toB64(copy), true)) : keepLazyBody(snap.size, null);
+                }
+                const preview = status >= 400 && text !== null ? sSlice(text, 0, 512) : null;
+                reportHttp(method, url, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), bodyId, preview);
+              } else {
+                postTel({ type: 'request_failed', method, url, error_text: 'XHR failed', request_headers: capObj(reqHeaders), post_data: postData });
+              }
+            };
+            const opts = NP();
+            opts.once = true;
+            etAdd(xhr, 'loadend', onEnd, opts);
+          };
+
+          // Per-XHR state lives here, not as properties a page could read off the object.
+          const xhrState = new wmC();
+          const stateOf = (x) => {
+            let st = wmGet(xhrState, x);
+            if (!st) {
+              st = NP();
+              st.method = 'GET'; st.url = ''; st.async = true; st.headers = newMap();
+              wmSet(xhrState, x, st);
             }
+            return st;
           };
+          XMLHttpRequest.prototype.setRequestHeader = function setRequestHeader(name, value) {
+            stateOf(this).headers[Str(name)] = Str(value);
+            return xhrSetHeaderRaw(this, name, value);
+          };
+          XMLHttpRequest.prototype.open = function open(method, url) {
+            const st = stateOf(this);
+            st.method = sUpper(Str(method || 'GET'));
+            st.async = arguments.length < 3 ? true : arguments[2] !== false;
+            st.headers = newMap();
+            try { st.url = urlHref(new URLC(Str(url), window.location.href)); }
+            catch (_) { st.url = Str(url); }
+            return apply(xhrOpenFn, this, arguments);
+          };
+          XMLHttpRequest.prototype.send = function send(body) {
+            const id = 'x-' + docNonce + '-' + (reqSeq++);
+            const xhr = this;
+            const st = stateOf(xhr);
+            const method = st.method || 'GET';
+            const url = st.url || '';
+            const reqHeaders = copyInto(copyInto(newMap(), extraHeadersState), st.headers);
+            const postData = postDataOf(body);
 
-          const OrigXHR = window.XMLHttpRequest;
-          const origOpen = OrigXHR.prototype.open;
-          const origSend = OrigXHR.prototype.send;
-          const origSetReqHeader = OrigXHR.prototype.setRequestHeader;
-          OrigXHR.prototype.setRequestHeader = function(name, value) {
-            if (!this.__pr_req_headers) this.__pr_req_headers = {};
-            this.__pr_req_headers[String(name)] = String(value);
-            return origSetReqHeader.call(this, name, value);
-          };
-          OrigXHR.prototype.open = function(method, url, ...rest) {
-            this.__pr_method = String(method || 'GET').toUpperCase();
-            this.__pr_async = rest.length === 0 ? true : rest[0] !== false;
-            this.__pr_req_headers = {};
-            try { this.__pr_url = new URL(String(url), window.location.href).href; }
-            catch (_) { this.__pr_url = String(url); }
-            return origOpen.call(this, method, url, ...rest);
-          };
-          OrigXHR.prototype.send = function(body) {
-            const id = 'x-' + (reqSeq++);
-            const method = this.__pr_method || 'GET';
-            const url = this.__pr_url || '';
-            const extra = window.__pr_extra_headers || {};
-            const reqHeaders = { ...extra, ...(this.__pr_req_headers || {}) };
-            const postData = typeof body === 'string' ? body : null;
-
-            if (this.__pr_async !== false && matchesRoute(url)) {
-              const xhr = this;
+            if (st.async !== false && matchesRoute(url)) {
               const emitEvt = (name) => {
-                try { xhr.dispatchEvent(new Event(name)); } catch (_) {}
+                try { etDispatch(xhr, new EventC(name)); } catch (_) {}
                 const handler = xhr['on' + name];
                 if (typeof handler === 'function') {
-                  try { handler.call(xhr, new Event(name)); } catch (_) {}
+                  try { handler.call(xhr, new EventC(name)); } catch (_) {}
                 }
               };
-              window.webkit.messageHandlers.prRoute.postMessage({
-                url,
-                method,
-                headers: reqHeaders,
-                post_data: postData,
-                resource_type: 'xhr'
-              }).then((routeRes) => {
-                if (routeRes && routeRes.resolution === 'fulfill') {
-                  const bytes = routeRes.body_base64 ? b64ToBytes(routeRes.body_base64) : new Uint8Array(0);
-                  const txt = new TextDecoder().decode(bytes);
-                  const status = Number(routeRes.status || 200);
-                  const hdrObj = routeRes.headers || {};
-                  const rawHeaders = Object.entries(hdrObj).map(([k, v]) => `${k}: ${v}`).join('\\r\\n');
+              const fail = () => {
+                defProp(xhr, 'readyState', { configurable: true, value: 4 });
+                defProp(xhr, 'status', { configurable: true, value: 0 });
+                emitEvt('readystatechange');
+                emitEvt('error');
+                emitEvt('loadend');
+              };
+              let xcred = 'same-origin';
+              try { if (xhrWithCredentials(xhr)) xcred = 'include'; } catch (_) {}
+              askRoute({ url, method, headers: reqHeaders, post_data: postData, resource_type: 'xhr', credentials: xcred }, (rr) => {
+                if (rr.resolution === 'fulfill') {
+                  const b64 = rr.body_base64 ? Str(rr.body_base64) : '';
+                  const bytes = b64 ? b64ToBytes(b64) : new U8(0);
+                  const txt = tdDecode(new TDC(), bytes);
+                  const status = Num(rr.status || 200);
+                  const hdrObj = rr.headers || newMap();
+                  const hdrEntries = ObjectEntries(hdrObj);
+                  let rawHeaders = '';
+                  for (let i = 0; i < hdrEntries.length; i++) rawHeaders += (i ? '\\r\\n' : '') + hdrEntries[i][0] + ': ' + hdrEntries[i][1];
+                  const rt = xhrResponseType(xhr);
                   let parsedResp = txt;
-                  if (xhr.responseType === 'arraybuffer') parsedResp = bytes.buffer;
-                  else if (xhr.responseType === 'blob') parsedResp = new Blob([bytes]);
-                  else if (xhr.responseType === 'json') { try { parsedResp = JSON.parse(txt); } catch (_) { parsedResp = null; } }
-                  Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
-                  Object.defineProperty(xhr, 'status', { configurable: true, value: status });
-                  Object.defineProperty(xhr, 'statusText', { configurable: true, value: String(status) });
-                  Object.defineProperty(xhr, 'responseText', { configurable: true, value: txt });
-                  Object.defineProperty(xhr, 'response', { configurable: true, value: parsedResp });
+                  if (rt === 'arraybuffer') parsedResp = abSlice(bytes.buffer, 0);
+                  else if (rt === 'blob') parsedResp = new Blob([bytes]);
+                  else if (rt === 'json') { try { parsedResp = jsonParse(txt); } catch (_) { parsedResp = null; } }
+                  defProp(xhr, 'readyState', { configurable: true, value: 4 });
+                  defProp(xhr, 'status', { configurable: true, value: status });
+                  defProp(xhr, 'statusText', { configurable: true, value: Str(status) });
+                  defProp(xhr, 'responseText', { configurable: true, value: txt });
+                  defProp(xhr, 'response', { configurable: true, value: parsedResp });
                   xhr.getAllResponseHeaders = () => rawHeaders;
                   xhr.getResponseHeader = (k) => {
-                    const lk = String(k).toLowerCase();
-                    for (const [hk, hv] of Object.entries(hdrObj)) {
-                      if (hk.toLowerCase() === lk) return String(hv);
+                    const lk = sLower(Str(k));
+                    for (let i = 0; i < hdrEntries.length; i++) {
+                      if (sLower(hdrEntries[i][0]) === lk) return Str(hdrEntries[i][1]);
                     }
                     return null;
                   };
-                  if (status >= 400) {
-                    postTel({ type: 'http_failure', method, url, status, body_preview: txt.slice(0, 512) });
-                  } else {
-                    postTel({ type: 'http_request', method, url, status });
-                  }
+                  reportHttp(method, url, status, '', reqHeaders, postData, hdrObj,
+                    keepLazyBody(u8ByteLength(bytes), () => mkRes(b64, true)), sSlice(txt, 0, 512));
                   emitEvt('readystatechange');
                   emitEvt('load');
                   emitEvt('loadend');
                   return;
                 }
-                if (routeRes && routeRes.resolution === 'abort') {
-                  postTel({ type: 'request_failed', method, url, error_text: routeRes.error_reason || 'Aborted' });
-                  Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
-                  Object.defineProperty(xhr, 'status', { configurable: true, value: 0 });
-                  emitEvt('readystatechange');
-                  emitEvt('error');
-                  emitEvt('loadend');
+                if (rr.resolution === 'abort') {
+                  postTel({ type: 'request_failed', method, url, error_text: rr.error_reason || 'Aborted' });
+                  fail();
                   return;
                 }
-                const nextUrl = routeRes?.url || url;
-                const nextMethod = routeRes?.method || method;
-                if (routeRes?.url || routeRes?.method) {
-                  origOpen.call(xhr, nextMethod, nextUrl, true);
-                }
-                const merged = routeRes?.headers || reqHeaders;
-                for (const [k, v] of Object.entries(merged)) {
-                  if (!xhr.__pr_req_headers || !(k in xhr.__pr_req_headers) || (routeRes?.headers && k in routeRes.headers)) {
-                    try { origSetReqHeader.call(xhr, k, String(v)); } catch (_) {}
+                const nextUrl = rr.url || url;
+                const nextMethod = rr.method || method;
+                if (rr.url || rr.method) apply(xhrOpenFn, xhr, [nextMethod, nextUrl, true]);
+                const merged = rr.headers || reqHeaders;
+                const mEntries = ObjectEntries(merged);
+                for (let i = 0; i < mEntries.length; i++) {
+                  const k = mEntries[i][0];
+                  if (!(k in st.headers) || (rr.headers && k in rr.headers)) {
+                    try { xhrSetHeaderRaw(xhr, k, Str(mEntries[i][1])); } catch (_) {}
                   }
                 }
-                const nextBody = routeRes?.post_data_base64 ? b64ToBytes(routeRes.post_data_base64) : body;
-                origSend.call(xhr, nextBody);
-              }).catch(() => {
-                Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
-                Object.defineProperty(xhr, 'status', { configurable: true, value: 0 });
-                emitEvt('readystatechange');
-                emitEvt('error');
-                emitEvt('loadend');
-              });
+                const nextBody = rr.post_data_base64 ? b64ToBytes(rr.post_data_base64) : body;
+                attachXhrTelemetry(xhr, id, nextMethod, nextUrl, withAutoType(merged, nextBody), rr.post_data_base64 ? postDataOf(nextBody) : postData);
+                xhrSendFn(xhr, nextBody);
+              }, fail);
               return;
             }
 
-            for (const [k, v] of Object.entries(extra)) {
-              if (!this.__pr_req_headers || !(k in this.__pr_req_headers)) {
-                try { origSetReqHeader.call(this, k, String(v)); } catch (_) {}
+            const xEntries = ObjectEntries(extraHeadersState);
+            for (let i = 0; i < xEntries.length; i++) {
+              if (!(xEntries[i][0] in st.headers)) {
+                try { xhrSetHeaderRaw(xhr, xEntries[i][0], Str(xEntries[i][1])); } catch (_) {}
               }
             }
-            postTel({ type: 'fetch_start', id, method, url });
-            this.addEventListener('loadend', () => {
-              postTel({ type: 'fetch_end', id });
-              if (this.status >= 400) {
-                const txt = typeof this.responseText === 'string' ? this.responseText.slice(0, 512) : null;
-                postTel({ type: 'http_failure', method, url, status: this.status, body_preview: txt });
-              } else if (this.status > 0) {
-                postTel({ type: 'http_request', method, url, status: this.status });
-              } else {
-                postTel({ type: 'request_failed', method, url, error_text: 'XHR failed' });
-              }
-            }, { once: true });
-            return origSend.call(this, body);
+            attachXhrTelemetry(xhr, id, method, url, withAutoType(reqHeaders, body), postData);
+            return xhrSendFn(xhr, body);
           };
         })();
         """
-        controller.addUserScript(WKUserScript(source: pageBridge, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
-
-        for s in userInitScripts {
-            controller.addUserScript(WKUserScript(source: s, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
-        }
-
-        if !pendingStorageOrigins.isEmpty, let seedJson = encodeJsonString(pendingStorageOrigins) {
-            let seedJs = """
-            (() => {
-              try {
-                const map = \(seedJson);
-                const items = map[window.location.origin];
-                if (Array.isArray(items)) {
-                  for (const it of items) {
-                    if (it && typeof it.name === 'string') {
-                      window.localStorage.setItem(it.name, String(it.value ?? ''));
-                    }
-                  }
-                }
-              } catch (_) {}
-            })();
-            """
-            controller.addUserScript(WKUserScript(source: seedJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
-        }
     }
 
     // MARK: - Navigation
@@ -727,7 +1426,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             req.setValue(v, forHTTPHeaderField: k)
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
-        inFlight.removeAll()
+        resetInFlight()
         navCompletion = completion
         scheduleNavTimeout(timeoutMs)
         webView.load(req)
@@ -764,7 +1463,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     func reload(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
         clearPendingDialogs()
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
-        inFlight.removeAll()
+        resetInFlight()
         navCompletion = completion
         scheduleNavTimeout(timeoutMs)
         webView.reload()
@@ -790,19 +1489,20 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        downloadNameHints.removeAll()
         if Self.isNonBlankUrl(webView.url?.absoluteString) {
             sawNavigationActivity = true
             if let origin = Self.normalizedOrigin(webView.url?.absoluteString) {
                 server?.consumePendingStorageOrigin(rootContextId: rootContextId, origin: origin)
             }
         }
-        inFlight.removeAll()
+        resetInFlight()
         abortPendingRoutes(reason: "navigation committed")
         failPendingEvals(reason: "navigation committed during JS evaluation")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        inFlight.removeAll()
+        resetInFlight()
         abortPendingRoutes(reason: "WebContent process terminated")
         clearPendingDialogs()
         failPendingEvals(reason: "WebContent process terminated during JS evaluation")
@@ -831,6 +1531,31 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        // Extra HTTP headers also apply to a link the user clicks (the page bridge only covers
+        // fetch/XHR): reissue the request with them, as a download if it was one.
+        // Left to WebKit: fragment-only links (re-issuing would reload the page and lose the
+        // scroll/`hashchange`), modifier or non-primary clicks (WebKit numbers the buttons 1 left, 2 right, 4 middle) (new tab, download, context menu).
+        if navigationAction.navigationType == .linkActivated,
+           navigationAction.targetFrame?.isMainFrame ?? false,
+           navigationAction.buttonNumber <= 1,
+           navigationAction.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           !Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url),
+           let mutated = requestWithExtraHeaders(navigationAction.request) {
+            decisionHandler(.cancel)
+            if navigationAction.shouldPerformDownload {
+                webView.startDownload(using: mutated) { [weak self] download in
+                    self?.registerDownload(download, fallbackURL: mutated.url)
+                }
+            } else {
+                webView.load(mutated)
+            }
+            return
+        }
+        // `<a download>` (also blob: URLs).
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
         if Self.isNonBlankUrl(navigationAction.request.url?.absoluteString) {
             sawNavigationActivity = true
         }
@@ -861,6 +1586,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
                     "body_preview": NSNull()
                 ]
             ])
+        }
+        // `Content-Disposition: attachment`, or a type the web view cannot display: a download.
+        if let http = navigationResponse.response as? HTTPURLResponse,
+           let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
+           disp.lowercased().hasPrefix("attachment") {
+            decisionHandler(.download)
+            return
+        }
+        if !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
         }
         decisionHandler(.allow)
     }
@@ -988,87 +1724,289 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     // MARK: - WKScriptMessageHandler (Telemetry + Route Interception)
 
+    static func clip(_ s: String, _ n: Int) -> String {
+        s.unicodeScalars.count > n ? String(String.UnicodeScalarView(s.unicodeScalars.prefix(n))) : s
+    }
+
+    /// A header map from a message: bounded count, name and value length (a subframe is not
+    /// trusted to have bounded it).
+    static func clampHeaders(_ v: Any?) -> [String: String] {
+        guard let d = v as? [String: Any] else { return [:] }
+        var out: [String: String] = [:]
+        for (k, val) in d.prefix(100) {
+            guard let sv = val as? String else { continue }
+            out[clip(k, 256)] = clip(sv, 4096)
+        }
+        return out
+    }
+
+    /// `scheme://host[:port]` of a security origin (default ports omitted); `null` when opaque.
+    static func originString(_ o: WKSecurityOrigin) -> String {
+        let scheme = o.protocol.lowercased(), host = o.host.lowercased()
+        if scheme.isEmpty || host.isEmpty { return "null" }
+        let p = o.port
+        if p == 0 || (scheme == "http" && p == 80) || (scheme == "https" && p == 443) { return "\(scheme)://\(host)" }
+        return "\(scheme)://\(host):\(p)"
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "prTelemetry", let dict = message.body as? [String: Any] else { return }
-        let kindType = dict["type"] as? String ?? ""
+        let kindType = clipType(dict["type"])
+        // A document announcing itself: its token (one this page issued) makes it the live one.
+        if kindType == "doc_hello" {
+            if message.frameInfo.isMainFrame, let t = dict["__t"] as? String, issuedTokens.contains(t) { activateDocument(token: t) }
+            return
+        }
+        guard let sender = Self.authenticate(self, message, dict) else { return }
+        // A subframe: authenticated by its frame (no token), confined to its own namespace, tagged.
+        let origin = sender.origin
+        let cross = sender.crossOrigin
+        let ns = origin.map { "\($0)|" } ?? ""
+        if origin != nil, ["download_hint", "body_result"].contains(kindType) { return }
         switch kindType {
+        case "lt_hello":
+            guard let o = origin else { break }
+            // Bounded per origin (a frame may only displace its own origin's entries) and in total.
+            if lowTrustFrames.filter({ $0.origin == o }).count >= 16 {
+                if let i = lowTrustFrames.firstIndex(where: { $0.origin == o }) { lowTrustFrames.remove(at: i) }
+            } else if lowTrustFrames.count >= 64 {
+                break
+            }
+            lowTrustFrames.append(LowTrustFrame(frame: message.frameInfo, origin: o))
         case "fetch_start":
             if let id = dict["id"] as? String, let method = dict["method"] as? String, let url = dict["url"] as? String {
-                inFlight[id] = "\(method) \(url)"
+                let key = ns + Self.clip(id, 128)
+                let now = Date()
+                if cross, let o = origin {
+                    // Cross-origin: per origin and in total, never displacing a trusted entry.
+                    let mine = untrustedSince.filter { $0.value.origin == o }
+                    if mine.count >= 64, let oldest = mine.min(by: { $0.value.at < $1.value.at }) {
+                        inFlight.removeValue(forKey: oldest.key)
+                        untrustedSince.removeValue(forKey: oldest.key)
+                    }
+                    if untrustedSince.count >= 128 { break }
+                    if let w = untrustedWindows[o], now.timeIntervalSince(w.last) < Self.untrustedSettleWindow {
+                        untrustedWindows[o] = (w.start, now)
+                    } else {
+                        if untrustedWindows.count >= 128, let idle = untrustedWindows.first(where: { e in !untrustedSince.values.contains { $0.origin == e.key } }) {
+                            untrustedWindows.removeValue(forKey: idle.key)
+                        }
+                        if untrustedWindows.count < 128 { untrustedWindows[o] = (now, now) }
+                    }
+                    untrustedSince[key] = UntrustedFlight(origin: o, at: now)
+                } else {
+                    // Trusted class (main frame, same-origin subframes): bounded on its own.
+                    if origin != nil {
+                        let mine = inFlight.keys.filter { $0.hasPrefix(ns) && untrustedSince[$0] == nil }
+                        if mine.count >= 64, let oldest = mine.first { inFlight.removeValue(forKey: oldest) }
+                    }
+                    if inFlight.count - untrustedSince.count >= 256, let victim = inFlight.keys.first(where: { untrustedSince[$0] == nil }) {
+                        inFlight.removeValue(forKey: victim)
+                    }
+                }
+                inFlight[key] = "\(Self.clip(method, 16)) \(Self.clip(url, 2048))"
             }
         case "fetch_end":
             if let id = dict["id"] as? String {
-                inFlight.removeValue(forKey: id)
+                let key = ns + Self.clip(id, 128)
+                inFlight.removeValue(forKey: key)
+                untrustedSince.removeValue(forKey: key)
             }
         case "console":
-            let lvl = dict["level"] as? String ?? "info"
-            let msg = dict["message"] as? String ?? ""
+            let lvl = Self.clip(dict["level"] as? String ?? "info", 16)
+            let msg = Self.clip(dict["message"] as? String ?? "", 8192)
             let mapped: [String: Any] = switch lvl {
             case "error": ["type": "console_error", "message": msg]
             case "warn": ["type": "console_warn", "message": msg]
             default: ["type": "console_info", "level": lvl, "message": msg]
             }
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": mapped])
+            var tagged = mapped
+            if let o = origin { tagged["frame_origin"] = o }
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": tagged])
         case "uncaught_error":
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                "kind": ["type": "uncaught_error", "message": dict["message"] as? String ?? "Error"]
-            ])
-        case "http_failure":
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                "kind": [
-                    "type": "http_failure",
-                    "method": dict["method"] as? String ?? "GET",
-                    "url": dict["url"] as? String ?? "",
-                    "status": dict["status"] as? Int ?? 500,
-                    "body_preview": dict["body_preview"] ?? NSNull()
-                ]
-            ])
-        case "http_request":
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                "kind": [
-                    "type": "http_request",
-                    "method": dict["method"] as? String ?? "GET",
-                    "url": dict["url"] as? String ?? "",
-                    "status": dict["status"] as? Int ?? 200
-                ]
-            ])
-        case "request_failed":
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                "kind": [
-                    "type": "request_failed",
-                    "method": dict["method"] as? String ?? "GET",
-                    "url": dict["url"] as? String ?? "",
-                    "error_text": dict["error_text"] as? String ?? "failed"
-                ]
-            ])
+            var k: [String: Any] = ["type": "uncaught_error", "message": Self.clip(dict["message"] as? String ?? "Error", 8192)]
+            if let o = origin { k["frame_origin"] = o }
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": k])
+        case "download_hint":
+            // Only a main-frame click counts, a handful at a time.
+            if message.frameInfo.isMainFrame, let url = dict["url"] as? String, let name = dict["name"] as? String {
+                if downloadNameHints.count >= 64, let oldest = downloadNameHints.keys.first { downloadNameHints.removeValue(forKey: oldest) }
+                downloadNameHints[url] = String(name.prefix(1024))
+            }
+        case "body_result":
+            if message.frameInfo.isMainFrame, let no = (dict["no"] as? NSNumber)?.intValue, let json = dict["json"] as? String {
+                pendingBodies[no]?(json)
+            }
+        case "http_failure", "http_request", "request_failed":
+            var kind: [String: Any] = [
+                "type": kindType,
+                "method": Self.clip(dict["method"] as? String ?? "GET", 16),
+                "url": Self.clip(dict["url"] as? String ?? "", 4096),
+            ]
+            switch kindType {
+            case "http_failure":
+                kind["status"] = (dict["status"] as? NSNumber)?.intValue ?? 500
+                kind["body_preview"] = (dict["body_preview"] as? String).map { Self.clip($0, 512) } ?? NSNull()
+            case "http_request":
+                kind["status"] = (dict["status"] as? NSNumber)?.intValue ?? 200
+            default:
+                kind["error_text"] = Self.clip(dict["error_text"] as? String ?? "failed", 1024)
+            }
+            // Request/response details gathered by the page bridge, re-bounded here.
+            kind["request_headers"] = Self.clampHeaders(dict["request_headers"])
+            kind["response_headers"] = Self.clampHeaders(dict["response_headers"])
+            if let v = dict["status_text"] as? String { kind["status_text"] = Self.clip(v, 256) }
+            if let v = dict["post_data"] as? String { kind["post_data"] = Self.clip(v, 65536) }
+            if let v = dict["request_id"] as? String { kind["request_id"] = Self.clip(v, 128) }
+            if let o = origin { kind["frame_origin"] = o }
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
         default:
             break
         }
     }
 
+    private func clipType(_ v: Any?) -> String { Self.clip((v as? String) ?? "", 32) }
+
+    /// nil: rejected. The main frame must carry the live document's token; a subframe (same
+    /// origin or not) carries the empty one and is identified by its frame. The token never
+    /// exists in a subframe, and a subframe cannot pass for the main frame.
+    static func authenticate(_ page: WebKitPageHost, _ message: WKScriptMessage, _ dict: [String: Any]) -> MessageSender? {
+        let token = dict["__t"] as? String
+        if message.frameInfo.isMainFrame {
+            return token == page.bridgeToken ? MessageSender(origin: nil, crossOrigin: false) : nil
+        }
+        guard token == "" else { return nil }
+        let o = originString(message.frameInfo.securityOrigin)
+        return MessageSender(origin: o, crossOrigin: !page.isSameOriginAsTop(message))
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
-        guard message.name == "prRoute", let dict = message.body as? [String: Any] else {
-            replyHandler(["resolution": "continue"], nil)
+        guard message.name == "prRoute", let dict = message.body as? [String: Any],
+              let sender = Self.authenticate(self, message, dict) else {
+            replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
+            return
+        }
+        let origin = sender.origin
+        // Subframes: bounded per origin and in total, so the main frame keeps room.
+        if let o = origin {
+            if routeOrigins.values.filter({ $0 == o }).count >= 256 || routeOrigins.count >= 512 {
+                replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
+                return
+            }
+        }
+        if pendingRoutes.count >= 1024 {
+            // A page flooding requests: the overflow goes through unrouted.
+            replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             return
         }
         let iid = "wk-route-\(routeCounter)"
         routeCounter += 1
-        pendingRoutes[iid] = PendingRouteReply(interceptId: iid, replyHandler: replyHandler)
+        let url = Self.clip(dict["url"] as? String ?? "", 8192)
+        let credentials = Self.clip(dict["credentials"] as? String ?? "same-origin", 16)
+        pendingRoutes[iid] = PendingRouteReply(
+            interceptId: iid, replyHandler: replyHandler,
+            frameOrigin: Self.originString(message.frameInfo.securityOrigin), requestUrl: url,
+            isMainFrame: origin == nil, credentials: credentials)
+        if let o = origin { routeOrigins[iid] = o }
 
         let payload: [String: Any] = [
             "intercept_id": iid,
-            "url": dict["url"] as? String ?? "",
-            "method": dict["method"] as? String ?? "GET",
-            "resource_type": dict["resource_type"] as? String ?? "fetch",
-            "headers": dict["headers"] as? [String: String] ?? [:],
-            "post_data": dict["post_data"] ?? NSNull()
+            "url": url,
+            "method": Self.clip(dict["method"] as? String ?? "GET", 16),
+            "resource_type": Self.clip(dict["resource_type"] as? String ?? "fetch", 16),
+            "headers": Self.clampHeaders(dict["headers"]),
+            "post_data": (dict["post_data"] as? String).map { Self.clip($0, 65536) } ?? NSNull()
         ]
-        server?.emitEvent(event: "route_intercepted", pageId: pageId, payload: payload)
+        var tagged = payload
+        if let o = origin { tagged["frame_origin"] = o }
+        server?.emitEvent(event: "route_intercepted", pageId: pageId, payload: tagged)
+    }
+
+    /// Route replies go to the page as JSON text: a promise settled with an object makes the
+    /// page's realm look up `then` on it, which a page can hook to read what the reply holds.
+    static func jsonReply(_ obj: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              let text = String(data: data, encoding: .utf8) else { return "{\"resolution\":\"continue\"}" }
+        return text
+    }
+
+    /// A subframe of the top document's own origin.
+    func isSameOriginAsTop(_ message: WKScriptMessage) -> Bool {
+        guard let top = Self.normalizedOrigin(webView.url?.absoluteString) else { return false }
+        return Self.originString(message.frameInfo.securityOrigin) == top
+    }
+
+    /// Whether a fulfilled response may be handed to the frame that issued the request, as the
+    /// browser's CORS check would decide. Same-origin requests and non-HTTP URLs pass. A
+    /// cross-origin response needs `Access-Control-Allow-Origin` naming the frame's origin (or
+    /// `*`, only for a main-frame request that is not credentialed), and for a credentialed
+    /// request `Access-Control-Allow-Credentials: true`. A subframe's claim that its request is
+    /// not credentialed is not believed (the response may have been fetched with the context's
+    /// cookies), so `*` is not enough for it.
+    static func corsAllows(_ pending: PendingRouteReply, headers: [String: Any]) -> Bool {
+        guard let reqOrigin = normalizedOrigin(pending.requestUrl) else { return true }
+        if reqOrigin == pending.frameOrigin { return true }
+        var allow: String?, creds: String?
+        for (k, v) in headers {
+            guard let sv = v as? String else { continue }
+            switch k.lowercased() {
+            case "access-control-allow-origin": allow = sv.trimmingCharacters(in: .whitespaces)
+            case "access-control-allow-credentials": creds = sv.trimmingCharacters(in: .whitespaces).lowercased()
+            default: break
+            }
+        }
+        guard let a = allow else { return false }
+        let credentialed = pending.credentials == "include" || !pending.isMainFrame
+        if a == "*" { return !credentialed }
+        guard a == pending.frameOrigin else { return false }
+        return credentialed ? creds == "true" : true
+    }
+
+    /// Safe file name from an untrusted one (`<a download>`, a Content-Disposition): the part
+    /// after the last separator, no control or bidi-control characters, no leading dots, never
+    /// empty, `.` or `..`, at most 255 bytes. Works on Unicode scalars: a separator followed by
+    /// a combining mark is one `Character`, which a Character-wise split would not see.
+    static func safeDownloadName(_ raw: String) -> String {
+        var scalars = Array(raw.unicodeScalars)
+        let separators: Set<UInt32> = [0x2F, 0x5C, 0x2044, 0x2215, 0x29F8, 0xFF0F, 0xFF3C]
+        if let i = scalars.lastIndex(where: { separators.contains($0.value) }) { scalars = Array(scalars[(i + 1)...]) }
+        func bad(_ v: UInt32) -> Bool {
+            v < 0x20 || (0x7f...0x9f).contains(v) || v == 0x061C || v == 0x200E || v == 0x200F
+                || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0x2028 || v == 0x2029
+        }
+        scalars = scalars.filter { !bad($0.value) }
+        func isSpace(_ u: Unicode.Scalar) -> Bool { u.properties.isWhitespace }
+        func tidy(_ a: [Unicode.Scalar]) -> [Unicode.Scalar] {
+            var x = a
+            while let f = x.first, isSpace(f) || f == "." { x.removeFirst() }
+            while let l = x.last, isSpace(l) || l == "." { x.removeLast() }
+            return x
+        }
+        scalars = tidy(scalars)
+        var out = String.UnicodeScalarView()
+        var bytes = 0
+        for u in scalars {
+            let n = String(u).utf8.count
+            if bytes + n > 255 { break }
+            out.append(u)
+            bytes += n
+        }
+        // The truncation can leave a trailing dot or space, or nothing worth keeping.
+        let name = String(String.UnicodeScalarView(tidy(Array(out))))
+        if name.isEmpty || name == "." || name == ".." { return "download" }
+        return name
     }
 
     func resolveRouteIntercept(interceptId: String, resolution: [String: Any]) {
         guard let pending = pendingRoutes.removeValue(forKey: interceptId) else { return }
-        pending.replyHandler(resolution, nil)
+        routeOrigins.removeValue(forKey: interceptId)
+        if (resolution["resolution"] as? String) == "fulfill",
+           !Self.corsAllows(pending, headers: resolution["headers"] as? [String: Any] ?? [:]) {
+            pending.replyHandler(Self.jsonReply(["resolution": "abort", "error_reason": "Failed to fetch (blocked by CORS policy: no matching Access-Control-Allow-Origin)"]), nil)
+            return
+        }
+        pending.replyHandler(Self.jsonReply(resolution), nil)
     }
 
     // MARK: - JavaScript Execution
@@ -1160,14 +2098,82 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
 
     // MARK: - Native NSEvent Synthesis (isTrusted === true)
 
+    /// Last pointer position and the buttons held by `mouse_down` (until `mouse_up`).
+    var mouseX: Double = 0
+    var mouseY: Double = 0
+    var heldMouseButtons: [String] = []
+    /// Modifier keys held by `set_modifiers`; mouse events carry them.
+    var heldModifiers: NSEvent.ModifierFlags = []
+
+    /// Press and release modifier keys so that `heldModifiers` becomes exactly `names`. Like
+    /// Playwright, both walk Alt, Control, Meta, Shift in that order.
+    func setModifiers(_ names: [String]) {
+        var target: NSEvent.ModifierFlags = []
+        for n in names {
+            switch n.lowercased() {
+            case "meta", "cmd", "command", "controlormeta": target.insert(.command)
+            case "control", "ctrl": target.insert(.control)
+            case "alt", "option": target.insert(.option)
+            case "shift": target.insert(.shift)
+            default: break
+            }
+        }
+        let table: [(NSEvent.ModifierFlags, UInt16)] = [
+            (.option, UInt16(kVK_Option)), (.control, UInt16(kVK_Control)),
+            (.command, UInt16(kVK_Command)), (.shift, UInt16(kVK_Shift)),
+        ]
+        window.makeFirstResponder(webView)
+        let pt = NSPoint(x: Double(viewportWidth) * 0.5, y: Double(viewportHeight) * 0.5)
+        for (flag, code) in table {
+            let want = target.contains(flag)
+            if want == heldModifiers.contains(flag) { continue }
+            if want { heldModifiers.insert(flag) } else { heldModifiers.remove(flag) }
+            if let ev = NSEvent.keyEvent(
+                with: want ? .keyDown : .keyUp, location: pt, modifierFlags: heldModifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code
+            ) {
+                if want { webView.keyDown(with: ev) } else { webView.keyUp(with: ev) }
+            }
+        }
+    }
+
     func mouseMove(x: Double, y: Double) {
+        mouseX = x
+        mouseY = y
         let pt = webView.convert(NSPoint(x: x, y: y), to: nil)
         let ts = ProcessInfo.processInfo.systemUptime
         eventCounter += 1
+        // A move while a button is held is a drag: `buttons` is only set on the dragged events.
+        if let held = heldMouseButtons.first {
+            let dragType: NSEvent.EventType = switch held {
+            case "right": .rightMouseDragged
+            case "middle": .otherMouseDragged
+            default: .leftMouseDragged
+            }
+            if let drg = NSEvent.mouseEvent(
+                with: dragType,
+                location: pt,
+                modifierFlags: heldModifiers,
+                timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: eventCounter,
+                clickCount: 1,
+                pressure: 1.0
+            ) {
+                switch dragType {
+                case .rightMouseDragged: webView.rightMouseDragged(with: drg)
+                case .otherMouseDragged: webView.otherMouseDragged(with: drg)
+                default: webView.mouseDragged(with: drg)
+                }
+            }
+            return
+        }
         if let drg = NSEvent.mouseEvent(
             with: .otherMouseDragged,
             location: pt,
-            modifierFlags: [],
+            modifierFlags: heldModifiers,
             timestamp: ts,
             windowNumber: window.windowNumber,
             context: nil,
@@ -1180,7 +2186,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let mv = NSEvent.mouseEvent(
             with: .mouseMoved,
             location: pt,
-            modifierFlags: [],
+            modifierFlags: heldModifiers,
             timestamp: ts + 0.002,
             windowNumber: window.windowNumber,
             context: nil,
@@ -1189,6 +2195,62 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             pressure: 0.0
         ) {
             webView.mouseMoved(with: mv)
+        }
+    }
+
+    /// `page.mouse.move(x, y, { steps })`: evenly spaced moves from the last position. Each step
+    /// waits for the page to process the previous one, or WebKit coalesces them into one.
+    func mouseMoveSteps(x: Double, y: Double, steps: Int, completion: @escaping @MainActor () -> Void) {
+        let n = max(1, steps)
+        let fx = mouseX
+        let fy = mouseY
+        func step(_ i: Int) {
+            let frac = Double(i) / Double(n)
+            mouseMove(x: fx + (x - fx) * frac, y: fy + (y - fy) * frac)
+            flushIPC {
+                if i < n { step(i + 1) } else { completion() }
+            }
+        }
+        step(1)
+    }
+
+    func mouseButtonEvent(down: Bool, button: String, clickCount: Int) {
+        let pt = webView.convert(NSPoint(x: mouseX, y: mouseY), to: nil)
+        let ts = ProcessInfo.processInfo.systemUptime
+        window.makeFirstResponder(webView)
+        let type: NSEvent.EventType
+        switch (button, down) {
+        case ("right", true): type = .rightMouseDown
+        case ("right", false): type = .rightMouseUp
+        case ("middle", true): type = .otherMouseDown
+        case ("middle", false): type = .otherMouseUp
+        case (_, true): type = .leftMouseDown
+        default: type = .leftMouseUp
+        }
+        if down {
+            if !heldMouseButtons.contains(button) { heldMouseButtons.append(button) }
+        } else {
+            heldMouseButtons.removeAll { $0 == button }
+        }
+        eventCounter += 1
+        guard let ev = NSEvent.mouseEvent(
+            with: type,
+            location: pt,
+            modifierFlags: heldModifiers,
+            timestamp: ts,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: eventCounter,
+            clickCount: max(1, clickCount),
+            pressure: down ? 1.0 : 0.0
+        ) else { return }
+        switch type {
+        case .rightMouseDown: webView.rightMouseDown(with: ev)
+        case .rightMouseUp: webView.rightMouseUp(with: ev)
+        case .otherMouseDown: webView.otherMouseDown(with: ev)
+        case .otherMouseUp: webView.otherMouseUp(with: ev)
+        case .leftMouseUp: webView.mouseUp(with: ev)
+        default: webView.mouseDown(with: ev)
         }
     }
 
@@ -1209,7 +2271,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let down = NSEvent.mouseEvent(
                 with: downType,
                 location: pt,
-                modifierFlags: [],
+                modifierFlags: heldModifiers,
                 timestamp: ts + Double(i - 1) * 0.015,
                 windowNumber: window.windowNumber,
                 context: nil,
@@ -1227,7 +2289,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let up = NSEvent.mouseEvent(
                 with: upType,
                 location: pt,
-                modifierFlags: [],
+                modifierFlags: heldModifiers,
                 timestamp: ts + Double(i - 1) * 0.015 + 0.008,
                 windowNumber: window.windowNumber,
                 context: nil,
@@ -1255,7 +2317,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let down = NSEvent.mouseEvent(
             with: .leftMouseDown,
             location: startPt,
-            modifierFlags: [],
+            modifierFlags: heldModifiers,
             timestamp: ts + 0.005,
             windowNumber: window.windowNumber,
             context: nil,
@@ -1275,7 +2337,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
             if let dragged = NSEvent.mouseEvent(
                 with: .leftMouseDragged,
                 location: ipt,
-                modifierFlags: [],
+                modifierFlags: heldModifiers,
                 timestamp: ts + 0.005 + Double(i) * 0.006,
                 windowNumber: window.windowNumber,
                 context: nil,
@@ -1290,7 +2352,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         if let up = NSEvent.mouseEvent(
             with: .leftMouseUp,
             location: endPt,
-            modifierFlags: [],
+            modifierFlags: heldModifiers,
             timestamp: ts + 0.005 + Double(count + 1) * 0.006,
             windowNumber: window.windowNumber,
             context: nil,
@@ -1300,6 +2362,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScri
         ) {
             webView.mouseUp(with: up)
         }
+        mouseX = tx
+        mouseY = ty
     }
 
     func insertText(_ text: String) {
@@ -1857,13 +2921,33 @@ final class WebKitServer {
             }
             let cookiesArr = params["cookies"] as? [[String: Any]] ?? []
             let store = host.dataStore.httpCookieStore
-            let group = DispatchGroup()
             var setCount = 0
-            for c in cookiesArr {
+            // One cookie at a time, in order: a batch such as [delete X, set X] must end with X set.
+            func step(_ i: Int) {
+                if i >= cookiesArr.count {
+                    self.sendOk(id: reqId, result: ["count": setCount], to: clientFd)
+                    return
+                }
+                let c = cookiesArr[i]
                 guard let name = c["name"] as? String,
                       let value = c["value"] as? String,
-                      let domain = c["domain"] as? String else { continue }
+                      let domain = c["domain"] as? String else { step(i + 1); return }
                 let path = (c["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/"
+                // An expired cookie (`Max-Age=0`, `expires` in the past) deletes the cookie with
+                // that exact name + path + domain (a leading dot aside), as in every other engine.
+                // `-1` is a session cookie.
+                if let exp = (c["expires"] as? NSNumber)?.doubleValue, exp >= 0, exp <= Date().timeIntervalSince1970 {
+                    let norm = { (d: String) -> String in (d.hasPrefix(".") ? String(d.dropFirst()) : d).lowercased() }
+                    let bare = norm(domain)
+                    store.getAllCookies { existing in
+                        let doomed = existing.filter { $0.name == name && $0.path == path && norm($0.domain) == bare }
+                        if doomed.isEmpty { step(i + 1); return }
+                        let inner = DispatchGroup()
+                        for cookie in doomed { inner.enter(); store.delete(cookie) { inner.leave() } }
+                        inner.notify(queue: .main) { step(i + 1) }
+                    }
+                    return
+                }
                 var props: [HTTPCookiePropertyKey: Any] = [
                     .name: name,
                     .value: value,
@@ -1889,13 +2973,12 @@ final class WebKitServer {
                 }
                 if let cookie = HTTPCookie(properties: props) {
                     setCount += 1
-                    group.enter()
-                    store.setCookie(cookie) { group.leave() }
+                    store.setCookie(cookie) { step(i + 1) }
+                } else {
+                    step(i + 1)
                 }
             }
-            group.notify(queue: .main) {
-                self.sendOk(id: reqId, result: ["count": setCount], to: clientFd)
-            }
+            step(0)
 
         case "get_cookies":
             guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
@@ -2139,9 +3222,27 @@ final class WebKitServer {
                 }
             }
 
+        case "response_body":
+            guard let page = pageFor(params), let bodyId = params["request_id"] as? String,
+                  let idJson = encodeJsonString([bodyId]) else {
+                sendErr(id: reqId, message: "invalid response_body args", to: clientFd)
+                return
+            }
+            _ = idJson
+            page.requestBody(id: bodyId) { jsonStr in
+                self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+            }
+
         case "settle_probe":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
-            let pending = Array(page.inFlight.values)
+            let now = Date()
+            let pending = page.inFlight.filter { (k, _) in
+                if let f = page.untrustedSince[k] {
+                    guard let w = page.untrustedWindows[f.origin] else { return false }
+                    return now.timeIntervalSince(w.start) < WebKitPageHost.untrustedSettleWindow
+                }
+                return true
+            }.map { $0.value }
             page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
                 switch res {
                 case .success(let jsonStr):
@@ -2155,7 +3256,43 @@ final class WebKitServer {
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let x = (params["x"] as? NSNumber)?.doubleValue ?? 0
             let y = (params["y"] as? NSNumber)?.doubleValue ?? 0
-            page.mouseMove(x: x, y: y)
+            if let steps = (params["steps"] as? NSNumber)?.intValue, steps > 1 {
+                page.mouseMoveSteps(x: x, y: y, steps: steps) { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+            } else {
+                page.mouseMove(x: x, y: y)
+                page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+            }
+
+        case "cancel_download":
+            guard let page = pageFor(params), let did = params["download_id"] as? String else {
+                sendErr(id: reqId, message: "invalid cancel_download args", to: clientFd)
+                return
+            }
+            if page.cancelDownload(id: did) {
+                sendOk(id: reqId, result: ["ok": true], to: clientFd)
+            } else {
+                sendErr(id: reqId, message: "download not in progress: \(did)", to: clientFd)
+            }
+
+        case "set_modifiers":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            page.setModifiers((params["modifiers"] as? [String]) ?? [])
+            page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "held_modifiers":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            var names: [String] = []
+            if page.heldModifiers.contains(.option) { names.append("Alt") }
+            if page.heldModifiers.contains(.control) { names.append("Control") }
+            if page.heldModifiers.contains(.command) { names.append("Meta") }
+            if page.heldModifiers.contains(.shift) { names.append("Shift") }
+            sendOk(id: reqId, result: ["modifiers": names], to: clientFd)
+
+        case "mouse_down", "mouse_up":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let btn = params["button"] as? String ?? "left"
+            let count = (params["click_count"] as? NSNumber)?.intValue ?? 1
+            page.mouseButtonEvent(down: op == "mouse_down", button: btn, clickCount: count)
             page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
 
         case "mouse_click":
@@ -2250,6 +3387,17 @@ final class WebKitServer {
 
         case "apply_emulation":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            if let tz = params["timezone_id"] as? String, TimeZone(identifier: tz) == nil {
+                sendErr(id: reqId, message: "Invalid timezone ID: \(tz)", to: clientFd)
+                return
+            }
+            if let emu = params["emulation_script"] as? String {
+                // Installed for every later document and frame, and applied to the current one
+                // (the script is idempotent: it only updates the configuration the second time).
+                page.emulationScript = emu
+                page.rebuildUserScripts()
+                page.webView.evaluateJavaScript(emu, in: nil, in: .page, completionHandler: nil)
+            }
             if let cs = params["color_scheme"] as? String {
                 let appearance: NSAppearance?
                 switch cs.lowercased() {

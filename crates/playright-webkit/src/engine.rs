@@ -249,6 +249,28 @@ impl EngineContext for WebKitContext {
         Ok(())
     }
 
+    async fn grant_permissions(
+        &self,
+        permissions: &[String],
+        _origin: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if permissions.is_empty() {
+            return Ok(());
+        }
+        // WKWebView has no per-context permission store (geolocation, camera, microphone and
+        // clipboard prompts go through the system), and a fake grant would let tests pass on
+        // behaviour that never ran.
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            format!(
+                "context.grantPermissions([{}]) is not supported by the WebKit engine \
+                 (WKWebView has no per-context permission API); run this test on Chromium",
+                permissions.join(", ")
+            ),
+            false,
+        ))
+    }
+
     async fn clear_cookies(&self) -> Result<(), EngineError> {
         self.transport
             .call(
@@ -398,7 +420,55 @@ pub struct WebKitPage {
     route_sink: Arc<Mutex<PageRouteSink>>,
 }
 
+/// Fills `__PR_LOCALE__` / `__PR_TZ__` in one pass over the template, so a value that happens to
+/// contain the other placeholder is never substituted again.
+fn fill_emulation_shim(template: &str, locale: Option<&str>, timezone_id: Option<&str>) -> String {
+    let js = |v: Option<&str>| serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    let (loc, tz) = (js(locale), js(timezone_id));
+    let mut out = String::with_capacity(template.len() + loc.len() + tz.len());
+    let mut rest = template;
+    while let Some(i) = rest.find("__PR_") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(t) = tail.strip_prefix("__PR_LOCALE__") {
+            out.push_str(&loc);
+            rest = t;
+        } else if let Some(t) = tail.strip_prefix("__PR_TZ__") {
+            out.push_str(&tz);
+            rest = t;
+        } else {
+            out.push_str("__PR_");
+            rest = &tail["__PR_".len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Locale and timezone emulation page script; `__PR_LOCALE__` / `__PR_TZ__` are filled in.
+const EMULATION_SHIM_JS: &str = include_str!("emulation_shim.js");
+
 impl WebKitPage {
+    async fn mouse_button_op(
+        &self,
+        op: &str,
+        button: MouseButton,
+        click_count: u8,
+    ) -> Result<(), EngineError> {
+        let btn = match button {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        };
+        self.transport
+            .call(
+                op,
+                json!({ "page_id": self.page_id, "button": btn, "click_count": click_count }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn eval_in_world_with_timeout(
         &self,
         world: &str,
@@ -654,6 +724,29 @@ impl EnginePage for WebKitPage {
         Ok(res["title"].as_str().unwrap_or("").to_string())
     }
 
+    async fn response_body(&self, request_id: &str) -> Result<(String, bool), EngineError> {
+        // Bodies are kept by the page bridge (fetch/XHR) under the id the telemetry carried.
+        let res = self
+            .transport
+            .call(
+                "response_body",
+                json!({ "page_id": self.page_id, "request_id": request_id }),
+            )
+            .await?;
+        let v: Value = serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null);
+        match v["body"].as_str() {
+            Some(body) => Ok((body.to_string(), v["base64"].as_bool().unwrap_or(false))),
+            None => {
+                let why = if v["tooLarge"].as_bool().unwrap_or(false) {
+                    "the response body is too large to keep"
+                } else {
+                    "the response body is no longer available (page navigated, or from another frame)"
+                };
+                Err(EngineError::coded(ErrorCode::InvalidRequest, why.to_string(), false))
+            }
+        }
+    }
+
     async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
         self.eval_in_world("page", script, await_promise).await
     }
@@ -758,6 +851,59 @@ impl EnginePage for WebKitPage {
             )
             .await?;
         Ok(())
+    }
+
+    async fn cancel_download(&self, download_id: &str) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "cancel_download",
+                json!({ "page_id": self.page_id, "download_id": download_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn held_modifiers(&self) -> Vec<String> {
+        match self
+            .transport
+            .call("held_modifiers", json!({ "page_id": self.page_id }))
+            .await
+        {
+            Ok(v) => v["modifiers"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn set_modifiers(&self, modifiers: &[String]) -> Result<(), EngineError> {
+        let modifiers = playright_engine::resolve_modifiers(modifiers)?;
+        self.transport
+            .call(
+                "set_modifiers",
+                json!({ "page_id": self.page_id, "modifiers": modifiers }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mouse_move_steps(&self, x: f64, y: f64, steps: u32) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "mouse_move",
+                json!({ "page_id": self.page_id, "x": x, "y": y, "steps": steps.max(1) }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mouse_down(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError> {
+        self.mouse_button_op("mouse_down", button, click_count).await
+    }
+
+    async fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError> {
+        self.mouse_button_op("mouse_up", button, click_count).await
     }
 
     async fn mouse_click(
@@ -1251,19 +1397,31 @@ impl EnginePage for WebKitPage {
         locale: Option<&str>,
         timezone_id: Option<&str>,
     ) -> Result<(), EngineError> {
-        let _ = self
+        // WKWebView has no locale or timezone override: both are emulated by a page-world
+        // user script (`emulation_shim.js`).
+        let emulation_script = (locale.is_some() || timezone_id.is_some()).then(|| {
+            fill_emulation_shim(EMULATION_SHIM_JS, locale, timezone_id)
+        });
+        let res = self
             .transport
             .call(
                 "apply_emulation",
                 json!({
                     "page_id": self.page_id,
                     "color_scheme": color_scheme,
-                    "locale": locale,
                     "timezone_id": timezone_id,
+                    "emulation_script": emulation_script,
                 }),
             )
             .await;
-        Ok(())
+        match res {
+            Err(e) if timezone_id.is_some() => Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                e.to_string(),
+                false,
+            )),
+            _ => Ok(()),
+        }
     }
 
     async fn emulate_media(
@@ -1811,5 +1969,18 @@ impl EnginePage for WebKitPage {
             )
             .await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shim_tests {
+    use super::fill_emulation_shim;
+
+    #[test]
+    fn placeholders_are_filled_in_a_single_pass() {
+        let out = fill_emulation_shim("a=__PR_LOCALE__;b=__PR_TZ__;", Some("x__PR_TZ__y"), Some("Europe/Paris"));
+        assert_eq!(out, "a=\"x__PR_TZ__y\";b=\"Europe/Paris\";");
+        let none = fill_emulation_shim("a=__PR_LOCALE__;b=__PR_TZ__;", None, None);
+        assert_eq!(none, "a=null;b=null;");
     }
 }

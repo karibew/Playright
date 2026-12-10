@@ -930,6 +930,7 @@ impl DaemonState {
                         guard.crashed = true;
                         guard.push(TelemetryEventKind::UncaughtError {
                             message: format!("Target crashed: {reason}"),
+                            frame_origin: None,
                         });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1501,10 +1502,14 @@ impl DaemonState {
                 None => target.to_string(),
             };
             // Without a prior `snap` there is nothing to suggest from; look at the page now.
+            // Best effort and bounded: on a page whose main thread never yields, the lookup
+            // would otherwise wait out the engine's call timeout.
             if entry.last_elements.is_empty() {
-                let _ = self
-                    .refresh_refs_for_entry_with_reason(entry, false, "near-match lookup")
-                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.clamp(500, 2000)),
+                    self.refresh_refs_for_entry_with_reason(entry, false, "near-match lookup"),
+                )
+                .await;
             }
             let mut near = compute_near_matches(&entry.last_elements, &query);
             near.retain(|m| entry.ref_is_disclosable(m.ref_id));

@@ -5,6 +5,8 @@ import type {
   AriaRole,
   ByRoleOptions,
   ClickOptions,
+  HoverOptions,
+  FilePayload,
   ForceTimeoutOptions,
   FrameLocator,
   Locator,
@@ -30,6 +32,54 @@ export function toStringMatcher(
   return exact
     ? { match_kind: 'exact', value: input }
     : { match_kind: 'substring', value: input };
+}
+
+/**
+ * Page-side: sets in-memory files (base64 payloads) on a file input and fires `input` and
+ * `change`. Ported from Playwright 1.65 `injectedScript.ts` `setInputFiles` and the checks of
+ * `server/dom.ts` (Copyright Microsoft Corporation, Apache License 2.0). Returns an error text.
+ */
+const SET_INPUT_FILES_FN = `(input, payloads) => {
+  // retarget(node, 'follow-label'): a <label> stands for its control.
+  if (!input.matches('input, textarea, select') && !input.isContentEditable) {
+    input = input.closest('button, [role=button], [role=checkbox], [role=radio]') || input;
+  }
+  if (!input.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')
+      && !input.isContentEditable) {
+    const label = input.closest('label');
+    if (label && label.control) input = label.control;
+  }
+  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
+  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
+  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
+  const dt = new DataTransfer();
+  for (const p of payloads) {
+    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return null;
+}`;
+
+/** MIME type from a file name, for in-memory files given without one (common types only). */
+const MIME_BY_EXT: Record<string, string> = {
+  txt: 'text/plain', html: 'text/html', htm: 'text/html', css: 'text/css', csv: 'text/csv',
+  js: 'text/javascript', mjs: 'text/javascript', json: 'application/json', xml: 'application/xml',
+  pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip', md: 'text/markdown',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  svg: 'image/svg+xml', ico: 'image/vnd.microsoft.icon', bmp: 'image/bmp', avif: 'image/avif',
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', mp4: 'video/mp4', webm: 'video/webm',
+  wasm: 'application/wasm', doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
+function guessMimeType(name: string): string {
+  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : '';
+  return MIME_BY_EXT[ext] ?? 'application/octet-stream';
 }
 
 export const LOCATOR_BRAND = Symbol.for('playright.LocatorImpl');
@@ -324,6 +374,7 @@ export class LocatorImpl implements Locator {
         button: options?.button ?? 'left',
         click_count: options?.clickCount ?? 1,
         force: !!options?.force,
+        modifiers: options?.modifiers ?? [],
       },
       options?.timeout
     );
@@ -336,6 +387,7 @@ export class LocatorImpl implements Locator {
         button: options?.button ?? 'left',
         click_count: 2,
         force: !!options?.force,
+        modifiers: options?.modifiers ?? [],
       },
       options?.timeout
     );
@@ -409,9 +461,15 @@ export class LocatorImpl implements Locator {
     );
   }
 
-  async hover(options?: ForceTimeoutOptions): Promise<void> {
+  /** `check()` or `uncheck()`, as Playwright's `setChecked`. */
+  async setChecked(checked: boolean, options?: ForceTimeoutOptions): Promise<void> {
+    if (checked) await this.check(options);
+    else await this.uncheck(options);
+  }
+
+  async hover(options?: HoverOptions): Promise<void> {
     await this.runAction(
-      { action: 'hover', force: !!options?.force },
+      { action: 'hover', force: !!options?.force, modifiers: options?.modifiers ?? [] },
       options?.timeout
     );
   }
@@ -425,10 +483,36 @@ export class LocatorImpl implements Locator {
   }
 
   async setInputFiles(
-    files: string | string[],
+    files: string | FilePayload | Array<string | FilePayload>,
     options?: TimeoutOption
   ): Promise<void> {
-    const arr = (Array.isArray(files) ? files : [files]).map((f) => {
+    const list = Array.isArray(files) ? files : [files];
+    const hasPaths = list.some((f) => typeof f === 'string');
+    if (hasPaths && !list.every((f) => typeof f === 'string')) {
+      throw new Error('File paths cannot be mixed with buffers');
+    }
+    if (!hasPaths) {
+      // In-memory files, or `[]` to clear the selection: built in the page, as Playwright does.
+      const payloads = (list as FilePayload[]).map((f) => {
+        if (!f || typeof f !== 'object' || typeof f.name !== 'string' || f.buffer === undefined) {
+          throw new Error('setInputFiles expects file paths or { name, mimeType, buffer } objects');
+        }
+        return {
+          name: f.name,
+          mimeType: f.mimeType || guessMimeType(f.name),
+          buffer: Buffer.from(f.buffer).toString('base64'),
+        };
+      });
+      if (this.beforeAction) await this.beforeAction();
+      const error = await this.evaluate<string | null, typeof payloads>(
+        SET_INPUT_FILES_FN,
+        payloads,
+        { timeout: options?.timeout ?? this.defaultTimeout }
+      );
+      if (error) throw new Error(`${this.describe()}.setInputFiles: ${error}`);
+      return;
+    }
+    const arr = (list as string[]).map((f) => {
       if (typeof f !== 'string' || !f.trim()) {
         throw new Error('setInputFiles requires non-empty file path string(s)');
       }

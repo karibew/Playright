@@ -1,0 +1,865 @@
+//! v0.3.5 Playwright parity of the test runtime, on Chromium and WebKit:
+//!
+//! 1. runner: `describe.configure({ mode: 'serial', retries })`, test details (tags,
+//!    annotations), `testInfo.attach` / `outputPath` / `workerIndex`, `workerInfo` in hooks;
+//! 2. request contexts: the `request` fixture's cookie jar (seeded from `storageState`, fed by
+//!    `Set-Cookie` on every redirect hop), `page.request` / `context.request` sharing the
+//!    browser context's cookies, `playwright.request.newContext()` inheriting the `use`
+//!    options, `dispose()`, richer responses, `form` / `multipart` bodies;
+//! 3. fixtures: `browserName`, `browser.newContext()`, and option fixtures overridden with
+//!    `test.extend` reaching the browser context and the `request` fixture;
+//! 4. `page.clock` (Playwright's injected fake timers), with actions still working while the
+//!    clock is paused;
+//! 5. routing: `route.fetch()` + `fulfill({ response, json })`, `route.fallback()`,
+//!    `unroute(url, handler)`, `context.route()` on pages opened later, abort codes;
+//! 6. the frame tree: `page.frames()`, `frame()`, `mainFrame()`, `parentFrame()`, `title()`.
+//!
+//! Expected values follow Playwright 1.65.2 semantics (fixtures in its `index.ts`, clock in
+//! `server/clock.ts`, routes in `client/network.ts`).
+//!
+//! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command as StdCommand, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const ITEMS_PAGE: &str = r#"<!doctype html><title>items</title><p id="items">loading</p>
+<script>
+fetch('/api/items').then(r => r.json()).then(a => { document.getElementById('items').textContent = a.join(','); })
+  .catch(() => { document.getElementById('items').textContent = 'error'; });
+</script>"#;
+
+const CLOCK_PAGE: &str = r#"<!doctype html><title>clock</title>
+<p id="now"></p><p id="later">waiting</p><p id="clicked">no</p>
+<button id="btn">Start</button>
+<script>
+document.getElementById('now').textContent = new Date().toISOString();
+document.getElementById('btn').addEventListener('click', () => {
+  document.getElementById('clicked').textContent = 'yes';
+  setTimeout(() => { document.getElementById('later').textContent = 'fired'; }, 5000);
+});
+</script>"#;
+
+const FRAMES_PAGE: &str = r#"<!doctype html><title>frames</title><h1>Top</h1>
+<iframe name="outer" title="Outer" src="/frame-a"></iframe>"#;
+const FRAME_A: &str = r#"<!doctype html><title>Frame A</title><p>A</p><iframe title="Inner" src="/frame-b"></iframe>"#;
+const FRAME_B: &str = r#"<!doctype html><title>Frame B</title><figure><figcaption>Chart</figcaption></figure>"#;
+
+struct Req {
+    method: String,
+    path: String,
+    raw_path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Req {
+    fn header(&self, name: &str) -> String {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn read_request(socket: &mut std::net::TcpStream) -> Option<Req> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    let head_end = loop {
+        let n = socket.read(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?.to_string();
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let raw_path = parts.next()?.to_string();
+    let path = raw_path.split('?').next()?.to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .collect();
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    while data.len() < head_end + len {
+        let n = socket.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+    let body = String::from_utf8_lossy(&data[head_end..]).to_string();
+    Some(Req { method, path, raw_path, headers, body })
+}
+
+fn respond(socket: &mut std::net::TcpStream, status: &str, extra: &[(&str, &str)], ctype: &str, body: &str) {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = socket.write_all(head.as_bytes());
+    let _ = socket.write_all(body.as_bytes());
+}
+
+fn start_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut socket) = stream else { continue };
+            std::thread::spawn(move || {
+                let Some(req) = read_request(&mut socket) else { return };
+                let html = "text/html; charset=utf-8";
+                let json = "application/json";
+                let echo = || {
+                    serde_json::json!({
+                        "method": req.method,
+                        "cookie": req.header("cookie"),
+                        "ns": req.header("x-ns"),
+                        "ctype": req.header("content-type"),
+                        "body": req.body,
+                    })
+                    .to_string()
+                };
+                match req.path.as_str() {
+                    "/echo" => respond(&mut socket, "200 OK", &[], json, &echo()),
+                    "/login-fail" => respond(&mut socket, "401 Unauthorized", &[("Set-Cookie", "sid=cookie-secret-77; Path=/")], json, "{}"),
+                    "/logout" => respond(&mut socket, "200 OK", &[("Set-Cookie", "sid=; Path=/; Max-Age=0")], json, "{}"),
+                    "/see-other" => respond(&mut socket, "303 See Other", &[("Location", "/echo")], "text/plain", ""),
+                    "/hop2" => respond(&mut socket, "302 Found", &[("Location", "/redirect-cookie")], "text/plain", ""),
+                    "/query" => respond(&mut socket, "200 OK", &[], json, &serde_json::json!({ "url": req.raw_path }).to_string()),
+                    "/set-cookie" => respond(&mut socket, "200 OK", &[("Set-Cookie", "sid=abc; Path=/; HttpOnly")], json, "{}"),
+                    "/redirect-cookie" => respond(
+                        &mut socket,
+                        "302 Found",
+                        &[("Set-Cookie", "hop=1; Path=/"), ("Location", "/echo")],
+                        "text/plain",
+                        "",
+                    ),
+                    "/ns-page" => respond(
+                        &mut socket,
+                        "200 OK",
+                        &[],
+                        html,
+                        &format!("<!doctype html><title>ns</title><p id=\"ns\">{}</p>", req.header("x-ns")),
+                    ),
+                    "/items-page" => respond(&mut socket, "200 OK", &[], html, ITEMS_PAGE),
+                    "/api/items" => respond(&mut socket, "200 OK", &[], json, "[1,2]"),
+                    "/clock" => respond(&mut socket, "200 OK", &[], html, CLOCK_PAGE),
+                    "/frames" => respond(&mut socket, "200 OK", &[], html, FRAMES_PAGE),
+                    "/frame-a" => respond(&mut socket, "200 OK", &[], html, FRAME_A),
+                    "/frame-b" => respond(&mut socket, "200 OK", &[], html, FRAME_B),
+                    "/favicon.ico" => respond(&mut socket, "204 No Content", &[], "image/x-icon", ""),
+                    _ => respond(&mut socket, "404 Not Found", &[], "text/plain", "not found"),
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+struct RunnerEnv {
+    runtime_dir: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl RunnerEnv {
+    /// A project with a Chromium and a WebKit project sharing `use` (`baseURL`, a header and a
+    /// `storageState` holding one cookie for the server).
+    fn new(name: &str, base: &str) -> Self {
+        let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pr-v035r-{name}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime_dir = dir.join("runtime");
+        let project_dir = dir.join("project");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(project_dir.join("tests")).unwrap();
+        let env = Self { runtime_dir, project_dir };
+        env.write(
+            "state.json",
+            &serde_json::json!({
+                "cookies": [{
+                    "name": "seed", "value": "1", "domain": "127.0.0.1", "path": "/",
+                    "expires": -1, "httpOnly": false, "secure": false, "sameSite": "Lax"
+                }],
+                "origins": []
+            })
+            .to_string(),
+        );
+        env.write(
+            "playright.config.ts",
+            &format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\n\
+                 export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+                 use: {{ baseURL: '{base}', storageState: 'state.json', extraHTTPHeaders: {{ 'x-ns': 'from-config' }} }},\n  \
+                 projects: [\n    \
+                 {{ name: 'chromium', use: {{ engine: 'chromium' }} }},\n    \
+                 {{ name: 'webkit', use: {{ engine: 'webkit' }} }},\n  ],\n}});\n"
+            ),
+        );
+        env
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.project_dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> StdCommand {
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_playright"));
+        cmd.args(args)
+            .current_dir(&self.project_dir)
+            .env("PLAYRIGHT_RUNTIME_DIR", &self.runtime_dir)
+            .env("PLAYRIGHT_MAX_HOT_TABS", "6")
+            .env("PLAYRIGHT_FREEZE_SECS", "600")
+            .env("PLAYRIGHT_HIBERNATE_SECS", "600")
+            .env_remove("PLAYRIGHT_SESSION")
+            .env_remove("AGENT_SESSION_ID")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("PLAYRIGHT_HEADED")
+            .env(
+                "PLAYRIGHT_TEST_PKG_DIR",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"),
+            );
+        // `PLAYRIGHT_TEST_JS_RUNTIME=node cargo test …` replays this file on Node (the built
+        // `dist/`), the runtime npm users get, instead of Bun.
+        if let Ok(runtime) = std::env::var("PLAYRIGHT_TEST_JS_RUNTIME") {
+            cmd.env("PLAYRIGHT_JS_RUNTIME", runtime);
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("failed to execute playright")
+    }
+
+    fn text(out: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn test_json(&self, args: &[&str]) -> Value {
+        let mut full = vec!["test"];
+        full.extend_from_slice(args);
+        full.push("--json");
+        let out = self.run(&full);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let start = stdout.find("{\n  \"stats\"").unwrap_or_else(|| {
+            panic!("no JSON report for {args:?}:\n{}", Self::text(&out))
+        });
+        serde_json::from_str(&stdout[start..])
+            .unwrap_or_else(|e| panic!("bad JSON report for {args:?}: {e}\n{}", Self::text(&out)))
+    }
+}
+
+impl Drop for RunnerEnv {
+    fn drop(&mut self) {
+        let _ = self.run(&["daemon", "stop"]);
+        if let Some(parent) = self.runtime_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+/// Each title has the given status on both engines, and nothing else ran.
+fn assert_statuses(report: &Value, expected: &[(&str, &str)]) {
+    let tests = report["tests"].as_array().expect("tests array");
+    for (title, status) in expected {
+        for engine in ["chromium", "webkit"] {
+            let r = tests
+                .iter()
+                .find(|t| t["title"] == *title && t["engine"] == engine)
+                .unwrap_or_else(|| panic!("no result titled {title:?} on {engine} in {report:#}"));
+            assert_eq!(r["status"], *status, "{title} on {engine}: {r:#}");
+        }
+    }
+    assert_eq!(tests.len(), expected.len() * 2, "unexpected test count in {report:#}");
+}
+
+fn passed<'a>(titles: &[&'a str]) -> Vec<(&'a str, &'a str)> {
+    titles.iter().map(|t| (*t, "passed")).collect()
+}
+
+const RUNNER_SPEC: &str = r#"import fs from 'node:fs';
+import { test, expect } from '@crewkit/playright';
+
+test.describe('serial group', () => {
+  test.describe.configure({ mode: 'serial' });
+  test('s1 passes', async () => {});
+  test('s2 fails', async () => { expect(1).toBe(2); });
+  test('s3 is skipped after a failure', async () => {});
+});
+
+// Playwright 1.65.2: the test that runs a failing beforeAll fails, the rest of its group is skipped.
+test.describe('failing beforeAll', () => {
+  test.beforeAll(() => { throw new Error('boom'); });
+  test('b1 fails with the hook', async () => {});
+  test('b2 is skipped', async () => {});
+});
+
+test.describe('failing beforeAll, serial', () => {
+  test.describe.configure({ mode: 'serial' });
+  test.beforeAll(() => { throw new Error('boom'); });
+  test('c1 fails with the hook', async () => {});
+  test('c2 is skipped', async () => {});
+});
+
+test.describe('retried', () => {
+  test.describe.configure({ retries: 1 });
+  test('r1 passes on its retry', async ({}, testInfo) => {
+    expect(testInfo.retry).toBe(1);
+  });
+});
+
+test('details, attachments and worker indexes', { tag: ['@smoke'], annotation: { type: 'issue', description: 'ISSUE-1' } }, async ({}, testInfo) => {
+  expect(testInfo.tags).toContain('@smoke');
+  expect(testInfo.annotations).toContainEqual({ type: 'issue', description: 'ISSUE-1' });
+  const file = testInfo.outputPath('sub', 'a.txt');
+  fs.writeFileSync(file, 'x');
+  expect(fs.readFileSync(file, 'utf8')).toBe('x');
+  await testInfo.attach('note', { body: 'hello', contentType: 'text/plain' });
+  expect(testInfo.attachments.map((a) => a.name)).toEqual(['note']);
+  expect(testInfo.workerIndex).toBeGreaterThanOrEqual(0);
+  expect(testInfo.parallelIndex).toBe(0);
+  expect(process.env.TEST_WORKER_INDEX).toBe(String(testInfo.workerIndex));
+});
+
+test.describe('hooks', () => {
+  let seen = '';
+  test.beforeAll(async ({ browserName, baseURL }, workerInfo) => {
+    seen = `${workerInfo.project.name}:${browserName}:${baseURL ? 'base' : 'none'}`;
+  });
+  test('workerInfo and worker fixtures in beforeAll', async ({ browserName }) => {
+    expect(seen).toBe(`${browserName}:${browserName}:base`);
+  });
+});
+"#;
+
+const REQUEST_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('request fixture: storageState cookies and Set-Cookie across redirects', async ({ request, baseURL }) => {
+  const res = await request.get('/redirect-cookie');
+  expect(res.url()).toBe(baseURL + '/echo');
+  const body = await res.json();
+  expect(body.cookie).toContain('seed=1');
+  expect(body.cookie).toContain('hop=1');
+  expect(body.ns).toBe('from-config');
+  const state = await request.storageState();
+  expect(state.cookies.map((c) => c.name).sort()).toEqual(['hop', 'seed']);
+});
+
+test('page.request and context.request share the browser cookies', async ({ page, context, baseURL }) => {
+  await page.request.get('/set-cookie');
+  expect((await context.cookies()).map((c) => c.name)).toContain('sid');
+  await page.goto('/echo');
+  expect(await page.locator('body').textContent()).toContain('sid=abc');
+  await context.addCookies([{ name: 'added', value: '1', url: baseURL! }]);
+  const echo = await (await context.request.get('/echo')).json();
+  expect(echo.cookie).toContain('added=1');
+});
+
+test('playwright.request.newContext inherits use options; dispose', async ({ playwright }) => {
+  const inherited = await playwright.request.newContext();
+  const echo = await (await inherited.get('/echo')).json();
+  expect(echo.ns).toBe('from-config');
+  expect(echo.cookie).toContain('seed=1');
+  const own = await playwright.request.newContext({
+    storageState: { cookies: [], origins: [] },
+    extraHTTPHeaders: { 'x-ns': 'own' },
+  });
+  const ownEcho = await (await own.get('/echo')).json();
+  expect(ownEcho.ns).toBe('own');
+  expect(ownEcho.cookie).toBe('');
+  await inherited.dispose();
+  let error = '';
+  try {
+    await inherited.get('/echo');
+  } catch (e) {
+    error = String(e);
+  }
+  expect(error).toContain('disposed');
+});
+
+test('cookie deletions reach the jar and the browser context', async ({ page, context, request }) => {
+  await page.request.get('/set-cookie');
+  expect((await context.cookies()).map((c) => c.name)).toContain('sid');
+  await page.request.get('/logout');
+  expect((await context.cookies()).map((c) => c.name)).not.toContain('sid');
+  await request.get('/set-cookie');
+  await request.get('/logout');
+  expect((await request.storageState()).cookies.map((c) => c.name)).not.toContain('sid');
+});
+
+test('redirects: 303 turns a POST into a GET, maxRedirects, params', async ({ request }) => {
+  const seeOther = await (await request.post('/see-other', { data: { a: 1 } })).json();
+  expect(seeOther.method).toBe('GET');
+  expect(seeOther.body).toBe('');
+  expect(seeOther.ctype).toBe('');
+  const raw = await request.get('/redirect-cookie', { maxRedirects: 0 });
+  expect(raw.status()).toBe(302);
+  let error = '';
+  try {
+    await request.get('/hop2', { maxRedirects: 1 });
+  } catch (e) {
+    error = String(e);
+  }
+  expect(error).toContain('Max redirect count');
+  const q = await (await request.get('/query?a=0', { params: 'a=1&a=2' })).json();
+  expect(q.url).toBe('/query?a=0&a=1&a=2');
+  const kept = await request.get('/redirect-cookie', { maxRedirects: 0, failOnStatusCode: true });
+  expect(kept.status()).toBe(302);
+});
+
+test('API responses, form and multipart bodies, failOnStatusCode', async ({ request }) => {
+  const res = await request.get('/echo');
+  expect(res.statusText()).toBe('OK');
+  expect(res.headersArray()).toContainEqual({ name: 'content-type', value: 'application/json' });
+  expect(await res.headerValue('Content-Type')).toBe('application/json');
+  expect((await res.body()).length).toBeGreaterThan(0);
+  const form = await (await request.post('/echo', { form: { a: '1', b: 'x y' } })).json();
+  expect(form.body).toBe('a=1&b=x+y');
+  expect(form.ctype).toBe('application/x-www-form-urlencoded');
+  const fd = new FormData();
+  fd.append('file', new Blob(['abc'], { type: 'text/plain' }), 'a.txt');
+  const multi = await (await request.post('/echo', { multipart: fd })).json();
+  expect(multi.ctype).toContain('multipart/form-data');
+  expect(multi.body).toContain('filename="a.txt"');
+  let error = '';
+  try {
+    await request.get('/missing', { failOnStatusCode: true });
+  } catch (e) {
+    error = String(e);
+  }
+  expect(error).toContain('404');
+});
+"#;
+
+const FIXTURES_SPEC: &str = r#"import { test as base, expect } from '@crewkit/playright';
+
+const test = base.extend<{}, { ns: string }>({
+  ns: [async ({}, use, workerInfo) => { await use('ns-' + workerInfo.project.name); }, { scope: 'worker' }],
+  extraHTTPHeaders: async ({ extraHTTPHeaders, ns }, use) => {
+    await use({ ...extraHTTPHeaders, 'x-ns': ns });
+  },
+});
+
+test('an overridden extraHTTPHeaders reaches the page and the request fixture', async ({ page, request, browserName }) => {
+  await page.goto('/ns-page');
+  await expect(page.locator('#ns')).toHaveText('ns-' + browserName);
+  expect((await (await request.get('/echo')).json()).ns).toBe('ns-' + browserName);
+});
+
+test('browser.newContext is isolated and inherits use', async ({ browser, context, baseURL }) => {
+  await context.addCookies([{ name: 'main', value: '1', url: baseURL! }]);
+  const other = await browser.newContext();
+  expect(other.pages()).toHaveLength(0);
+  const page = await other.newPage();
+  await page.goto('/echo');
+  const text = await page.locator('body').textContent();
+  expect(text).toContain('seed=1');
+  expect(text).not.toContain('main=1');
+  expect(browser.contexts()).toHaveLength(2);
+  const echo = await (await other.request.get('/echo')).json();
+  expect(echo.cookie).toContain('seed=1');
+  expect(echo.cookie).not.toContain('main=1');
+  await other.close();
+  expect(browser.contexts()).toHaveLength(1);
+});
+
+test.describe('a page shared by a serial group', () => {
+  test.describe.configure({ mode: 'serial' });
+  let shared: import('@crewkit/playright').Page;
+  test.beforeAll(async ({ browser }) => {
+    shared = await browser.newPage();
+  });
+  test.afterAll(async () => {
+    await shared.context().close();
+  });
+  test('first step opens the page', async () => {
+    await shared.goto('/ns-page');
+    await expect(shared.locator('#ns')).toHaveText('from-config');
+  });
+  test('second step sees the same page', async () => {
+    expect(shared.url()).toContain('/ns-page');
+  });
+});
+
+test.describe('a missing storageState file', () => {
+  test.use({ storageState: 'missing.json' });
+  test('fails the test that needs it', async ({ page }) => {
+    await page.goto('/echo');
+  });
+});
+
+test('the next test still runs', async ({ page }) => {
+  await page.goto('/echo');
+  expect(await page.locator('body').textContent()).toContain('seed=1');
+});
+"#;
+
+const CLOCK_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('clock.setFixedTime', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-03-15T08:30:00Z'));
+  await page.goto('/clock');
+  await expect(page.locator('#now')).toHaveText('2026-03-15T08:30:00.000Z');
+});
+
+test('clock.install, pauseAt and runFor drive timers while actions keep working', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.goto('/clock');
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:10Z'));
+  await page.locator('#btn').click();
+  await expect(page.locator('#clicked')).toHaveText('yes');
+  await page.clock.runFor(4000);
+  await expect(page.locator('#later')).toHaveText('waiting');
+  await page.clock.runFor(1000);
+  await expect(page.locator('#later')).toHaveText('fired');
+  expect(await page.evaluate(() => new Date().toISOString())).toBe('2026-01-01T00:00:15.000Z');
+});
+"#;
+
+const ROUTE_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+import type { Route } from '@crewkit/playright';
+
+test('route.fetch and fulfill with a response and json', async ({ page }) => {
+  await page.route('**/api/items', async (route) => {
+    const res = await route.fetch();
+    const items = await res.json();
+    items.push(3);
+    await route.fulfill({ response: res, json: items });
+  });
+  // The navigation waits for the routed request: route.fetch() must not wait for the navigation.
+  const started = Date.now();
+  await page.goto('/items-page');
+  await expect(page.locator('#items')).toHaveText('1,2,3');
+  expect(Date.now() - started).toBeLessThan(5000);
+});
+
+test('a handler may fulfill after it returns', async ({ page }) => {
+  await page.route('**/api/items', (route) => {
+    setTimeout(() => { void route.fulfill({ json: [5] }); }, 300);
+  });
+  await page.goto('/items-page');
+  await expect(page.locator('#items')).toHaveText('5');
+});
+
+test('route.fallback and unroute by handler', async ({ page }) => {
+  const seen: string[] = [];
+  await page.route('**/api/items', async (route) => { seen.push('first'); await route.fulfill({ json: [9] }); });
+  const second = async (route: Route) => { seen.push('second'); await route.fallback(); };
+  await page.route('**/api/items', second);
+  await page.goto('/items-page');
+  await expect(page.locator('#items')).toHaveText('9');
+  expect(seen).toEqual(['second', 'first']);
+  await page.unroute('**/api/items', second);
+  seen.length = 0;
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('9');
+  expect(seen).toEqual(['first']);
+});
+
+test('context.route covers pages opened later; abort codes', async ({ context, page }) => {
+  await context.route('**/api/items', (route) => route.fulfill({ json: [7] }));
+  const second = await context.newPage();
+  await second.goto('/items-page');
+  await expect(second.locator('#items')).toHaveText('7');
+  await page.route('**/api/items', (route) => route.abort('internetdisconnected'));
+  await page.goto('/items-page');
+  await expect(page.locator('#items')).toHaveText('error');
+  let error = '';
+  await page.route('**/api/other', async (route) => {
+    try { await route.abort('nope'); } catch (e) { error = String(e); await route.abort(); }
+  });
+  await page.evaluate(() => fetch('/api/other').catch(() => {}));
+  await expect.poll(() => error).toContain('Invalid error code');
+});
+"#;
+
+const FRAMES_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('the frame tree', async ({ page }) => {
+  await page.goto('/frames');
+  // Right after the navigation, without polling: the snapshot is refreshed by goto().
+  expect(page.mainFrame().url()).toMatch(/\/frames$/);
+  expect(page.frame('outer')?.url()).toMatch(/\/frame-a$/);
+  await expect.poll(() => page.frames().length).toBe(3);
+  const inner = page.frame({ url: /\/frame-b$/ })!;
+  expect(inner).not.toBeNull();
+  expect(inner.parentFrame()!.url()).toMatch(/\/frame-a$/);
+  expect(inner.parentFrame()!.parentFrame()).toBe(page.mainFrame());
+  expect(page.frame('outer')!.url()).toMatch(/\/frame-a$/);
+  expect(await page.frame({ name: 'outer' })!.title()).toBe('Frame A');
+  expect(page.mainFrame().childFrames()).toHaveLength(1);
+  await expect(inner.locator('figcaption')).toHaveText('Chart');
+});
+"#;
+
+#[test]
+fn test_v035_runner_features() {
+    let base = start_server();
+    let env = RunnerEnv::new("runner", &base);
+    env.write("tests/runner.spec.ts", RUNNER_SPEC);
+    let report = env.test_json(&["tests/runner.spec.ts"]);
+    assert_statuses(
+        &report,
+        &[
+            ("s1 passes", "passed"),
+            ("s2 fails", "failed"),
+            ("s3 is skipped after a failure", "skipped"),
+            ("b1 fails with the hook", "failed"),
+            ("b2 is skipped", "skipped"),
+            ("c1 fails with the hook", "failed"),
+            ("c2 is skipped", "skipped"),
+            ("r1 passes on its retry", "passed"),
+            ("details, attachments and worker indexes", "passed"),
+            ("workerInfo and worker fixtures in beforeAll", "passed"),
+        ],
+    );
+}
+
+#[test]
+fn test_v035_request_contexts() {
+    let base = start_server();
+    let env = RunnerEnv::new("request", &base);
+    env.write("tests/request.spec.ts", REQUEST_SPEC);
+    let report = env.test_json(&["tests/request.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "request fixture: storageState cookies and Set-Cookie across redirects",
+            "page.request and context.request share the browser cookies",
+            "playwright.request.newContext inherits use options; dispose",
+            "API responses, form and multipart bodies, failOnStatusCode",
+            "cookie deletions reach the jar and the browser context",
+            "redirects: 303 turns a POST into a GET, maxRedirects, params",
+        ]),
+    );
+}
+
+#[test]
+fn test_v035_fixtures() {
+    let base = start_server();
+    let env = RunnerEnv::new("fixtures", &base);
+    env.write("tests/fixtures.spec.ts", FIXTURES_SPEC);
+    let report = env.test_json(&["tests/fixtures.spec.ts"]);
+    assert_statuses(
+        &report,
+        &[
+            ("an overridden extraHTTPHeaders reaches the page and the request fixture", "passed"),
+            ("browser.newContext is isolated and inherits use", "passed"),
+            ("first step opens the page", "passed"),
+            ("second step sees the same page", "passed"),
+            ("fails the test that needs it", "failed"),
+            ("the next test still runs", "passed"),
+        ],
+    );
+}
+
+#[test]
+fn test_v035_clock() {
+    let base = start_server();
+    let env = RunnerEnv::new("clock", &base);
+    env.write("tests/clock.spec.ts", CLOCK_SPEC);
+    let report = env.test_json(&["tests/clock.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "clock.setFixedTime",
+            "clock.install, pauseAt and runFor drive timers while actions keep working",
+        ]),
+    );
+}
+
+#[test]
+fn test_v035_routes() {
+    let base = start_server();
+    let env = RunnerEnv::new("routes", &base);
+    env.write("tests/routes.spec.ts", ROUTE_SPEC);
+    let report = env.test_json(&["tests/routes.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "route.fetch and fulfill with a response and json",
+            "a handler may fulfill after it returns",
+            "route.fallback and unroute by handler",
+            "context.route covers pages opened later; abort codes",
+        ]),
+    );
+}
+
+#[test]
+fn test_v035_frames() {
+    let base = start_server();
+    let env = RunnerEnv::new("frames", &base);
+    env.write("tests/frames.spec.ts", FRAMES_SPEC);
+    let report = env.test_json(&["tests/frames.spec.ts"]);
+    assert_statuses(&report, &passed(&["the frame tree"]));
+}
+
+const INDEX_SPEC: &str = r#"import fs from 'node:fs';
+import path from 'node:path';
+import { test } from '@crewkit/playright';
+
+test('records its worker indexes', async ({}, testInfo) => {
+  const out = path.join(process.cwd(), 'indexes');
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(
+    path.join(out, `${testInfo.project.name}-${path.basename(testInfo.file)}.json`),
+    JSON.stringify({ w: testInfo.workerIndex, p: testInfo.parallelIndex, env: process.env.TEST_WORKER_INDEX })
+  );
+});
+"#;
+
+/// Two files, two workers per project: every worker has its own `workerIndex`, and the
+/// `parallelIndex` of each project's workers is 0 and 1.
+#[test]
+fn test_v035_worker_indexes() {
+    let base = start_server();
+    let env = RunnerEnv::new("indexes", &base);
+    env.write("tests/a.spec.ts", INDEX_SPEC);
+    env.write("tests/b.spec.ts", INDEX_SPEC);
+    let report = env.test_json(&["--workers", "2"]);
+    assert_eq!(report["stats"]["passed"], 4, "{report:#}");
+    let mut worker_indexes = std::collections::BTreeSet::new();
+    for project in ["chromium", "webkit"] {
+        let mut parallel = std::collections::BTreeSet::new();
+        for file in ["a.spec.ts", "b.spec.ts"] {
+            let raw = std::fs::read_to_string(env.project_dir.join(format!("indexes/{project}-{file}.json")))
+                .expect("index file");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["env"], v["w"].to_string(), "{raw}");
+            worker_indexes.insert(v["w"].as_u64().unwrap());
+            parallel.insert(v["p"].as_u64().unwrap());
+        }
+        assert_eq!(parallel.into_iter().collect::<Vec<_>>(), vec![0, 1], "{project}");
+    }
+    assert_eq!(worker_indexes.len(), 4, "{worker_indexes:?}");
+}
+
+const VISUAL_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('matches the kept baseline', async ({ page }) => {
+  await page.goto('/ns-page');
+  await expect(page.locator('#ns')).toHaveScreenshot('ns.png');
+});
+"#;
+
+/// A migrated suite keeps Playwright's PNG baselines (`<spec>-snapshots/<name>-<project>-<platform>.png`):
+/// they are compared while PlayRight has no baseline of its own, and never overwritten.
+#[test]
+fn test_v035_playwright_png_baselines() {
+    let base = start_server();
+    let env = RunnerEnv::new("pngbase", &base);
+    env.write("tests/visual.spec.ts", VISUAL_SPEC);
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let created = env.test_json(&["--update-snapshots"]);
+    assert_eq!(created["stats"]["passed"], 2, "{created:#}");
+    let ours = env.project_dir.join("tests/__screenshots__/visual.spec.ts");
+    let theirs = env.project_dir.join("tests/visual.spec.ts-snapshots");
+    std::fs::create_dir_all(&theirs).unwrap();
+    for project in ["chromium", "webkit"] {
+        let webp = ours.join(format!("{project}-ns.webp"));
+        let img = image::open(&webp).expect("baseline written by --update-snapshots");
+        img.save(theirs.join(format!("ns-{project}-{platform}.png"))).unwrap();
+        std::fs::remove_file(&webp).unwrap();
+    }
+
+    let report = env.test_json(&[]);
+    assert_eq!(report["stats"]["passed"], 2, "{report:#}");
+    assert!(!ours.join("chromium-ns.webp").exists(), "a Playwright baseline must not trigger a PlayRight write");
+
+    // A different Playwright baseline fails the comparison, still without writing ours.
+    for project in ["chromium", "webkit"] {
+        let png = theirs.join(format!("ns-{project}-{platform}.png"));
+        let mut img = image::open(&png).unwrap().to_rgba8();
+        for p in img.pixels_mut() {
+            p.0 = [255 - p.0[0], 255 - p.0[1], 255 - p.0[2], 255];
+        }
+        img.save(&png).unwrap();
+    }
+    let report = env.test_json(&[]);
+    assert_eq!(report["stats"]["failed"], 2, "{report:#}");
+    assert!(!ours.join("webkit-ns.webp").exists());
+}
+
+const SECRETS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test.use({ extraHTTPHeaders: { authorization: 'Bearer header-secret-55' } });
+
+test('a failed login', async ({ page }) => {
+  await page.goto('/echo');
+  await page.evaluate(() =>
+    fetch('/login-fail', { method: 'POST', body: 'user=a&password=post-secret-33' }).then((r) => r.text())
+  );
+  await page.waitForTimeout(500);
+  expect(1).toBe(2);
+});
+"#;
+
+/// Failure windows and reports carry the failing requests (method, URL, status) but never their
+/// headers or post data: a failed login must not put a password, a session cookie or an
+/// `Authorization` token into results, stdout or the agent reporter.
+#[test]
+fn test_v035_reports_hold_no_request_secrets() {
+    let base = start_server();
+    let env = RunnerEnv::new("secrets", &base);
+    env.write("tests/secrets.spec.ts", SECRETS_SPEC);
+    let json_out = env.run(&["test", "--project", "chromium", "--json"]);
+    let agent_out = env.run(&["test", "--project", "chromium", "--reporter", "agent"]);
+    let json_reporter_out = env.run(&["test", "--project", "chromium", "--reporter", "json"]);
+    let mut haystack = format!(
+        "{}\n{}\n{}",
+        RunnerEnv::text(&json_out),
+        RunnerEnv::text(&agent_out),
+        RunnerEnv::text(&json_reporter_out)
+    );
+    assert!(haystack.contains("/login-fail"), "the failing request is still reported: {haystack}");
+    let mut stack = vec![env.project_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if !path.ends_with("node_modules") {
+                    stack.push(path);
+                }
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                if !path.ends_with("secrets.spec.ts") {
+                    haystack.push_str(&text);
+                }
+            }
+        }
+    }
+    for secret in ["post-secret-33", "cookie-secret-77", "header-secret-55"] {
+        assert!(!haystack.contains(secret), "{secret} leaked into the run output or files");
+    }
+}

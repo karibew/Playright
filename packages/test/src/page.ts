@@ -1,5 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { ClockImpl } from './clock.ts';
+import { DownloadFeed } from './download.ts';
+import { CookieJar } from './cookieJar.ts';
+import { FrameTree } from './frame.ts';
 import { abortableDelay, DaemonSocketClient, raceTestAbort } from './ipc.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
@@ -7,12 +11,15 @@ import type {
   APIRequestContext,
   APIRequestOptions,
   APIResponse,
+  Clock,
+  Frame,
   AriaRole,
   BrowserContext,
   ByRoleOptions,
   Cookie,
   ConsoleMessage,
   Dialog,
+  Download,
   DialogType,
   EmulateMediaOptions,
   ForceTimeoutOptions,
@@ -31,6 +38,85 @@ import type {
   StorageState,
   TimeoutOption,
 } from './types.ts';
+
+/** Header helpers shared by requests and responses (names are case-insensitive). */
+function headerHelpers(headers: () => Record<string, string>) {
+  const array = () => Object.entries(headers()).map(([name, value]) => ({ name, value }));
+  const values = (name: string) =>
+    array()
+      .filter((h) => h.name.toLowerCase() === name.toLowerCase())
+      .map((h) => h.value);
+  return {
+    allHeaders: async () =>
+      Object.fromEntries(Object.entries(headers()).map(([k, v]) => [k.toLowerCase(), v])),
+    headersArray: async () => array(),
+    headerValue: async (name: string) => {
+      const found = values(name);
+      return found.length ? found.join(', ') : null;
+    },
+  };
+}
+
+/** Headers reported by the engine (absent when it does not expose them). */
+function headerRecord(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object') return {};
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k.toLowerCase(), String(v)])
+  );
+}
+
+/** A `Request` from its parts; `response()` defaults to `null`. */
+function makeRequest(parts: {
+  url: () => string;
+  method: () => string;
+  headers: () => Record<string, string>;
+  postData: () => string | null;
+  resourceType: () => string;
+  response?: () => Promise<Response | null>;
+}): Request {
+  return {
+    url: parts.url,
+    method: parts.method,
+    headers: parts.headers,
+    ...headerHelpers(parts.headers),
+    postData: parts.postData,
+    postDataJSON: () => {
+      const data = parts.postData();
+      if (data === null) return null;
+      try {
+        return JSON.parse(data);
+      } catch {
+        return Object.fromEntries(new URLSearchParams(data));
+      }
+    },
+    resourceType: parts.resourceType,
+    response: parts.response ?? (async () => null),
+  };
+}
+
+/** Playwright's `route.abort()` codes, as the engines name them. */
+const ABORT_REASONS: Record<string, string> = {
+  aborted: 'Aborted',
+  accessdenied: 'AccessDenied',
+  addressunreachable: 'AddressUnreachable',
+  blockedbyclient: 'BlockedByClient',
+  blockedbyresponse: 'BlockedByResponse',
+  connectionaborted: 'ConnectionAborted',
+  connectionclosed: 'ConnectionClosed',
+  connectionfailed: 'ConnectionFailed',
+  connectionrefused: 'ConnectionRefused',
+  connectionreset: 'ConnectionReset',
+  internetdisconnected: 'InternetDisconnected',
+  namenotresolved: 'NameNotResolved',
+  timedout: 'TimedOut',
+  failed: 'Failed',
+};
+
+function abortReason(errorCode: string | undefined): string {
+  const reason = ABORT_REASONS[(errorCode ?? 'failed').toLowerCase()];
+  if (!reason) throw new Error(`Invalid error code: ${errorCode}`);
+  return reason;
+}
 
 interface RouteEntry {
   matcher: string | RegExp;
@@ -357,8 +443,22 @@ export class PageImpl implements Page {
     };
 
     this.mouse = {
-      move: async (x: number, y: number) => {
-        await this.client.send(this.sessionId, 'mouse_move', { x, y });
+      move: async (x: number, y: number, opts?: { steps?: number }) => {
+        await this.client.send(this.sessionId, 'mouse_move', { x, y, steps: opts?.steps ?? 1 });
+      },
+      down: async (opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'mouse_down', {
+          button: opts?.button ?? 'left',
+          click_count: opts?.clickCount ?? 1,
+        });
+      },
+      up: async (opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'mouse_up', {
+          button: opts?.button ?? 'left',
+          click_count: opts?.clickCount ?? 1,
+        });
       },
       click: async (
         x: number,
@@ -390,6 +490,54 @@ export class PageImpl implements Page {
 
   context(): BrowserContext {
     return this.browserContext;
+  }
+
+  /** The browser context's API request context: shares its cookies, as in Playwright. */
+  get request(): APIRequestContext {
+    return this.browserContext.request;
+  }
+
+  /** The browser context's clock, as in Playwright. */
+  get clock(): Clock {
+    return this.browserContext.clock;
+  }
+
+  private frameTree: FrameTree | null = null;
+
+  private frameTreeOf(): FrameTree {
+    this.frameTree ??= new FrameTree({
+      page: () => this,
+      evaluate: (script) => this.evaluate(script),
+      matchesUrl: (url, matcher) =>
+        typeof matcher === 'function' ? safeUrlPredicate(url, matcher) : matchesUrlPattern(url, matcher),
+    });
+    return this.frameTree;
+  }
+
+  /**
+   * After a navigation, so that the synchronous `frames()` / `frame()` / `mainFrame()` read the
+   * new document. Bounded: a page held by a dialog must not hold the navigation.
+   */
+  private async refreshFramesAfterNavigation(): Promise<void> {
+    const refresh = this.frameTreeOf().refresh().catch(() => {});
+    await Promise.race([refresh, new Promise<void>((r) => setTimeout(r, 300))]);
+  }
+
+  /** The main frame; its URL and title come from the last frame snapshot. */
+  mainFrame(): Frame {
+    return this.frameTreeOf().main;
+  }
+
+  /**
+   * Frames reachable from the page (same-origin frames; a cross-origin one is listed without
+   * its children). Synchronous as in Playwright: returns the last snapshot and refreshes it.
+   */
+  frames(): Frame[] {
+    return this.frameTreeOf().frames();
+  }
+
+  frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null {
+    return this.frameTreeOf().frame(selector);
   }
 
   isClosed(): boolean {
@@ -569,6 +717,24 @@ export class PageImpl implements Page {
   private consolePump: Promise<void> = Promise.resolve();
   private consoleTimer: ReturnType<typeof setInterval> | null = null;
   private consoleFlushing = false;
+  private downloadFeed: DownloadFeed | null = null;
+
+  private hasDownloadConsumers(): boolean {
+    return (this.listeners.get('download')?.length ?? 0) + (this.onceListeners.get('download')?.length ?? 0) > 0;
+  }
+
+  private ensureDownloadFeed(): void {
+    if (this.downloadFeed || this.closed) return;
+    this.downloadFeed = new DownloadFeed(this.socketPath, this.sessionId, this, (d) => {
+      this.emit('download', d);
+      if (!this.hasDownloadConsumers()) this.stopDownloadFeed();
+    });
+  }
+
+  private stopDownloadFeed(): void {
+    this.downloadFeed?.stop();
+    this.downloadFeed = null;
+  }
 
   private async readConsole(
     feed: DaemonSocketClient
@@ -754,6 +920,7 @@ export class PageImpl implements Page {
     } else {
       this.currentUrl = resolved;
     }
+    await this.refreshFramesAfterNavigation();
     return this.makeDocumentResponse(cap?.http_status);
   }
 
@@ -769,6 +936,7 @@ export class PageImpl implements Page {
     });
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
+    await this.refreshFramesAfterNavigation();
     return this.makeDocumentResponse(cap?.http_status);
   }
 
@@ -781,6 +949,7 @@ export class PageImpl implements Page {
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
+    await this.refreshFramesAfterNavigation();
     return null;
   }
 
@@ -793,6 +962,7 @@ export class PageImpl implements Page {
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
+    await this.refreshFramesAfterNavigation();
     return null;
   }
 
@@ -953,15 +1123,30 @@ export class PageImpl implements Page {
       return cached;
     };
     const text = async () => Buffer.from(await body()).toString('utf8');
-    return {
+    const resHeaders = headerRecord(kind.response_headers);
+    const method = String(kind.method ?? 'GET');
+    let resObj: Response;
+    const request = makeRequest({
+      url: () => reqUrl,
+      method: () => method,
+      headers: () => headerRecord(kind.request_headers),
+      postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
+      resourceType: () => 'fetch',
+      response: async () => resObj,
+    });
+    resObj = {
       url: () => reqUrl,
       status: () => status,
+      statusText: () => String(kind.status_text ?? ''),
       ok: () => status === 0 || (status >= 200 && status < 300),
-      headers: () => ({}),
+      headers: () => ({ ...resHeaders }),
+      ...headerHelpers(() => resHeaders),
+      request: () => request,
       body,
       text,
       json: async () => JSON.parse(await text()),
     };
+    return resObj;
   }
 
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
@@ -972,11 +1157,23 @@ export class PageImpl implements Page {
     if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
     const status = typeof reported === 'number' ? reported : 200;
     const text = () => this.content();
-    return {
+    let docResponse: Response;
+    const request = makeRequest({
+      url: () => url,
+      method: () => 'GET',
+      headers: () => ({}),
+      postData: () => null,
+      resourceType: () => 'document',
+      response: async () => docResponse,
+    });
+    docResponse = {
       url: () => url,
       status: () => status,
+      statusText: () => '',
       ok: () => status >= 200 && status < 300,
       headers: () => ({}),
+      ...headerHelpers(() => ({})),
+      request: () => request,
       body: async () => Buffer.from(await text(), 'utf8'),
       text,
       // A JSON document is shown by the browser inside its own markup: parse what it shows.
@@ -989,6 +1186,7 @@ export class PageImpl implements Page {
         }
       },
     };
+    return docResponse;
   }
 
   async waitForResponse(
@@ -1063,14 +1261,19 @@ export class PageImpl implements Page {
         const reqUrl = String(k.url ?? '');
         if (!reqUrl) continue;
         const method = String(k.method ?? 'GET');
-        const reqObj: Request = {
+        const reqHeaders = headerRecord(k.request_headers);
+        const reqObj: Request = makeRequest({
           url: () => reqUrl,
           method: () => method,
-          headers: () => ({}),
-          postData: () => null,
-          postDataJSON: () => null,
+          headers: () => reqHeaders,
+          postData: () => (typeof k.post_data === 'string' ? k.post_data : null),
           resourceType: () => 'fetch',
-        };
+          // The engine reports a request once answered, with its status: failed ones have none.
+          response: async () =>
+            k.type === 'http_request' && k.status != null
+              ? this.makeNetworkResponse(reqUrl, Number(k.status), k)
+              : null,
+        });
         const matched =
           typeof predicate === 'function'
             ? await predicate(reqObj)
@@ -1100,16 +1303,36 @@ export class PageImpl implements Page {
     await this.syncFetchPatterns();
   }
 
-  async unroute(url: string | RegExp): Promise<void> {
-    this.routes = this.routes.filter((r) => String(r.matcher) !== String(url));
+  async unroute(
+    url: string | RegExp,
+    handler?: (route: Route, request: Request) => Promise<void> | void
+  ): Promise<void> {
+    this.routes = this.routes.filter(
+      (r) => String(r.matcher) !== String(url) || (handler !== undefined && r.handler !== handler)
+    );
     await this.syncFetchPatterns();
   }
 
-  private async syncFetchPatterns(): Promise<void> {
+  async unrouteAll(): Promise<void> {
+    this.routes = [];
+    await this.syncFetchPatterns();
+  }
+
+  private handlerChain(url: string): RouteEntry[] {
+    const contextRoutes = this.browserContext ? this.browserContext.routeEntries() : [];
+    return [...this.routes].reverse().concat([...contextRoutes].reverse())
+      .filter((r) => matchesUrlPattern(url, r.matcher));
+  }
+
+  /** Re-sends the interception patterns (page and context routes) to the daemon. */
+  async syncFetchPatterns(): Promise<void> {
+    const contextRoutes = this.browserContext ? this.browserContext.routeEntries() : [];
+    const all = [...this.routes, ...contextRoutes];
+    if (all.length === 0 && !this.routeClient) return;
     if (!this.routeClient) {
       this.routeClient = new DaemonSocketClient(this.socketPath);
     }
-    const patterns = Array.from(new Set(this.routes.map((r) => r.cdpPattern)));
+    const patterns = Array.from(new Set(all.map((r) => r.cdpPattern)));
     await this.routeClient.send(this.sessionId, 'set_network_routes', { patterns });
 
     if (patterns.length > 0 && !this.routeLoopActive) {
@@ -1131,32 +1354,91 @@ export class PageImpl implements Page {
         if (!payload) continue;
 
         let resolved = false;
-        const reqObj: Request = {
-          url: () => payload.url,
-          method: () => payload.method,
-          headers: () => payload.headers ?? {},
-          postData: () => payload.post_data ?? null,
-          postDataJSON: () => (payload.post_data ? JSON.parse(payload.post_data) : null),
-          resourceType: () => payload.resource_type,
+        // Overrides from `route.fallback()`, seen by the next handlers and applied on continue.
+        let overrides: { url?: string; method?: string; headers?: Record<string, string>; postData?: string | Uint8Array } = {};
+        // One handler step at a time: it ends when the handler fulfills, aborts, continues or
+        // falls back, also later than its return (a handler may answer from a timer).
+        let stepDone = false;
+        let settleStep: ((handled: boolean) => void) | null = null;
+        const markHandled = (done: boolean) => {
+          if (resolved || stepDone) throw new Error('Route is already handled!');
+          stepDone = true;
+          if (done) resolved = true;
+          settleStep?.(done);
         };
+        const postDataText = () =>
+          overrides.postData !== undefined
+            ? typeof overrides.postData === 'string'
+              ? overrides.postData
+              : Buffer.from(overrides.postData).toString('utf8')
+            : (payload.post_data ?? null);
+        const reqObj: Request = makeRequest({
+          url: () => overrides.url ?? payload.url,
+          method: () => overrides.method ?? payload.method,
+          headers: () => overrides.headers ?? payload.headers ?? {},
+          postData: postDataText,
+          resourceType: () => payload.resource_type,
+        });
 
         const routeObj: Route = {
           request: () => reqObj,
+          fetch: async (opts) => {
+            // Not `context.request`: its cookie lookups go through this page's session, which
+            // is busy with the navigation waiting for this very request (a deadlock until the
+            // navigation gives up). Chromium hands the intercepted request with the cookies it
+            // sends; WebKit's interception does not see them, so they are read there. Cookies
+            // the response sets are stored once the handler is done.
+            const contextStore = contextCookieStore(this.browserContext);
+            const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === 'cookie');
+            const fetcher = new APIRequestContextImpl({
+              cookies: {
+                headerFor: async (url) =>
+                  sentCookies || this.browserContext.engineName !== 'webkit'
+                    ? undefined
+                    : contextStore.headerFor(url),
+                store: async (url, setCookies) => {
+                  void contextStore.store(url, setCookies).catch(() => {});
+                },
+                storageState: () => contextStore.storageState(),
+              },
+            });
+            return fetcher.fetch(opts?.url ?? reqObj.url(), {
+              method: opts?.method ?? reqObj.method(),
+              headers: opts?.headers ?? reqObj.headers(),
+              data: opts?.postData ?? reqObj.postData() ?? undefined,
+              maxRedirects: opts?.maxRedirects,
+              timeout: opts?.timeout,
+            });
+          },
+          fallback: async (opts) => {
+            if (resolved || stepDone) throw new Error('Route is already handled!');
+            overrides = { ...overrides, ...(opts ?? {}) };
+            markHandled(false);
+          },
           fulfill: async (opts?: RouteFulfillOptions) => {
-            if (resolved) return;
-            resolved = true;
-            const headers: Record<string, string> = { ...(opts?.headers ?? {}) };
+            markHandled(true);
+            // `response` (from `route.fetch()`) supplies the status, headers and body that the
+            // options leave out, as in Playwright. Its body is already decoded and its length
+            // may change, so its own encoding and length headers are dropped.
+            const base = opts?.response;
+            const baseHeaders: Record<string, string> = {};
+            for (const [k, v] of Object.entries(base?.headers() ?? {})) {
+              if (/^(content-length|content-encoding|transfer-encoding)$/i.test(k)) continue;
+              baseHeaders[k.toLowerCase()] = v;
+            }
+            const headers: Record<string, string> = opts?.headers
+              ? Object.fromEntries(Object.entries(opts.headers).map(([k, v]) => [k.toLowerCase(), String(v)]))
+              : baseHeaders;
+            if (base && opts?.body === undefined && opts?.json === undefined) {
+              opts = { ...opts, body: new Uint8Array(await base.body()) };
+            }
             let bodyBase64 = '';
+            if (opts?.contentType) headers['content-type'] = opts.contentType;
             if (opts?.json !== undefined) {
               const jsonText = JSON.stringify(opts.json);
-              if (!headers['content-type'] && !headers['Content-Type']) {
-                headers['content-type'] = 'application/json';
-              }
+              if (!opts.contentType) headers['content-type'] = 'application/json';
               bodyBase64 = Buffer.from(jsonText, 'utf8').toString('base64');
             } else if (opts?.body !== undefined) {
-              if (opts.contentType && !headers['content-type'] && !headers['Content-Type']) {
-                headers['content-type'] = opts.contentType;
-              }
               bodyBase64 =
                 opts.body instanceof Uint8Array
                   ? Buffer.from(opts.body).toString('base64')
@@ -1166,26 +1448,26 @@ export class PageImpl implements Page {
               intercept_id: payload.intercept_id,
               resolution: {
                 resolution: 'fulfill',
-                status: opts?.status ?? 200,
+                status: opts?.status ?? base?.status() ?? 200,
                 headers,
                 body_base64: bodyBase64,
               },
             });
           },
           abort: async (errorCode?: string) => {
-            if (resolved) return;
-            resolved = true;
+            const reason = abortReason(errorCode);
+            markHandled(true);
             await routeClient.send(this.sessionId, 'resolve_route_intercept', {
               intercept_id: payload.intercept_id,
               resolution: {
                 resolution: 'abort',
-                error_reason: errorCode ?? 'Failed',
+                error_reason: reason,
               },
             });
           },
           continue: async (opts) => {
-            if (resolved) return;
-            resolved = true;
+            markHandled(true);
+            opts = { ...overrides, ...(opts ?? {}) };
             const postDataBase64 =
               opts?.postData !== undefined
                 ? opts.postData instanceof Uint8Array
@@ -1207,15 +1489,24 @@ export class PageImpl implements Page {
 
         void (async () => {
           try {
-            const matching = this.routes.filter((r) => matchesUrlPattern(payload.url, r.matcher));
-            const handler = matching.at(-1)?.handler;
-            if (handler) {
-              await handler(routeObj, reqObj);
+            // Page routes before context routes, the latest registered first; a handler that
+            // calls `route.fallback()` passes the request on to the next one, as in Playwright.
+            for (const entry of this.handlerChain(payload.url)) {
+              stepDone = false;
+              const handled = new Promise<boolean>((resolve) => {
+                settleStep = resolve;
+              });
+              await entry.handler(routeObj, reqObj);
+              if (await handled) break;
             }
+            settleStep = null;
+            stepDone = false;
             if (!resolved) {
               await routeObj.continue();
             }
           } catch {
+            settleStep = null;
+            stepDone = false;
             if (!resolved) {
               try {
                 await routeObj.continue();
@@ -1270,6 +1561,7 @@ export class PageImpl implements Page {
     this.dialogPollClient = null;
     dp?.close();
     this.stopConsoleFeed();
+    this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
@@ -1282,6 +1574,7 @@ export class PageImpl implements Page {
     if (this.closed) return;
     this.closed = true;
     this.stopConsoleFeed();
+    this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit('close');
   }
@@ -1325,6 +1618,7 @@ export class PageImpl implements Page {
 
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
@@ -1338,11 +1632,14 @@ export class PageImpl implements Page {
       this.ensurePopupLoop();
     } else if (event === 'console' || event === 'pageerror') {
       this.ensureConsoleFeed();
+    } else if (event === 'download') {
+      this.ensureDownloadFeed();
     }
   }
 
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
@@ -1356,11 +1653,14 @@ export class PageImpl implements Page {
       this.ensurePopupLoop();
     } else if (event === 'console' || event === 'pageerror') {
       this.ensureConsoleFeed();
+    } else if (event === 'download') {
+      this.ensureDownloadFeed();
     }
   }
 
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
@@ -1382,6 +1682,9 @@ export class PageImpl implements Page {
     if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
     }
+    if (event === 'download' && !this.hasDownloadConsumers()) {
+      this.stopDownloadFeed();
+    }
     if (event === 'dialog' && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
       this.dialogEnablePromise = null;
@@ -1402,6 +1705,7 @@ export class PageImpl implements Page {
   }
 
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
+  waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   async waitForEvent(event: string, options?: TimeoutOption): Promise<any> {
@@ -1529,6 +1833,75 @@ export class BrowserContextImpl implements BrowserContext {
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
   private pageWaiters: Array<(page: Page) => void> = [];
+  /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
+  private primaryDeferred = false;
+  private contextRoutes: RouteEntry[] = [];
+  private clockImpl: ClockImpl | null = null;
+  /** The engine this context runs on (`browserName`). */
+  engineName: 'chromium' | 'webkit' = 'chromium';
+
+  get clock(): Clock {
+    if (!this.clockImpl) {
+      this.clockImpl = new ClockImpl({
+        addInitScript: (script) => this.addInitScript(script),
+        pages: () =>
+          this.openPages
+            .filter((p) => !p.isClosed())
+            .map((p) => ({ evaluate: (script: string) => p.evaluate(script) })),
+        browserName: () => this.engineName,
+      });
+    }
+    return this.clockImpl;
+  }
+  private closeHook: (() => Promise<void>) | null = null;
+  private closed = false;
+
+  routeEntries(): RouteEntry[] {
+    return this.contextRoutes;
+  }
+
+  /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
+  async route(
+    url: string | RegExp,
+    handler: (route: Route, request: Request) => Promise<void> | void
+  ): Promise<void> {
+    this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
+    await this.syncPageRoutes();
+  }
+
+  async unroute(
+    url: string | RegExp,
+    handler?: (route: Route, request: Request) => Promise<void> | void
+  ): Promise<void> {
+    this.contextRoutes = this.contextRoutes.filter(
+      (r) => String(r.matcher) !== String(url) || (handler !== undefined && r.handler !== handler)
+    );
+    await this.syncPageRoutes();
+  }
+
+  async unrouteAll(): Promise<void> {
+    this.contextRoutes = [];
+    await this.syncPageRoutes();
+  }
+
+  private async syncPageRoutes(): Promise<void> {
+    for (const p of this.openPages) {
+      if (!p.isClosed()) await p.syncFetchPatterns();
+    }
+  }
+
+  /** For a context made by `browser.newContext()`: no page until `newPage()`. */
+  deferPrimaryPage(): void {
+    this.primaryDeferred = true;
+  }
+
+  onClose(hook: () => Promise<void>): void {
+    this.closeHook = hook;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
 
   constructor(page: PageImpl) {
     this.primaryPage = page;
@@ -1559,6 +1932,7 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     this.openPages.push(child);
+    if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];
     this.pageWaiters = [];
     for (const waiter of waiters) {
@@ -1576,6 +1950,10 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async newPage(): Promise<Page> {
+    if (this.primaryDeferred) {
+      this.primaryDeferred = false;
+      return this.primaryPage;
+    }
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
       'context_new_page'
@@ -1592,7 +1970,9 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   pages(): Page[] {
-    return this.openPages.filter((p) => !p.isClosed());
+    return this.openPages.filter(
+      (p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage)
+    );
   }
 
   async waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page> {
@@ -1663,6 +2043,17 @@ export class BrowserContextImpl implements BrowserContext {
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
   }
 
+  async grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_grant_permissions', {
+      permissions,
+      origin: options?.origin ?? null,
+    });
+  }
+
+  async clearPermissions(): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_permissions');
+  }
+
   async addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
@@ -1699,6 +2090,8 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     this.pageWaiters = [];
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
@@ -1706,20 +2099,102 @@ export class BrowserContextImpl implements BrowserContext {
     }
     await this.primaryPage.cleanup();
     this.primaryPage.markClosed();
+    if (this.closeHook) {
+      const hook = this.closeHook;
+      this.closeHook = null;
+      await hook();
+    }
   }
+}
+
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+
+function safeUrlPredicate(url: string, predicate: (url: URL) => boolean): boolean {
+  try {
+    return predicate(new URL(url));
+  } catch {
+    return false;
+  }
+}
+
+function removeHeader(headers: Record<string, string>, name: string): void {
+  for (const k of Object.keys(headers)) if (k.toLowerCase() === name.toLowerCase()) delete headers[k];
+}
+
+/** Every `Set-Cookie` of a response (one per header line). */
+function setCookieValues(headers: Headers): string[] {
+  const h = headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof h.getSetCookie === 'function') return h.getSetCookie();
+  const single = headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
+/** Where an API request context reads and stores cookies. */
+export interface RequestCookieStore {
+  headerFor(url: string): Promise<string | undefined>;
+  store(url: string, setCookies: string[]): Promise<void>;
+  storageState(): Promise<StorageState>;
+}
+
+/** A standalone jar (`request` fixture, `playwright.request.newContext`). */
+export function jarCookieStore(jar: CookieJar): RequestCookieStore {
+  return {
+    headerFor: async (url) => jar.headerFor(url),
+    store: async (url, setCookies) => jar.storeFromResponse(url, setCookies),
+    storageState: async () => ({ cookies: jar.all(), origins: [] }),
+  };
+}
+
+/** The browser context's own cookies (`context.request`, `page.request`), as in Playwright. */
+export function contextCookieStore(context: BrowserContextImpl): RequestCookieStore {
+  return {
+    headerFor: async (url) => {
+      const cookies = await context.cookies(url);
+      return cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : undefined;
+    },
+    store: async (url, setCookies) => {
+      if (setCookies.length === 0) return;
+      // Expired cookies included: handed to the browser, they delete its copy (as Playwright).
+      const parsed = CookieJar.parseSetCookies(url, setCookies);
+      if (parsed.length) await context.addCookies(parsed as AddCookieInput[]);
+    },
+    storageState: () => context.storageState(),
+  };
+}
+
+export interface APIRequestContextInit {
+  baseURL?: string;
+  extraHTTPHeaders?: Record<string, string>;
+  cookies?: RequestCookieStore;
+  /** Default timeout of each request, in ms (0: none). */
+  timeout?: number;
 }
 
 export class APIRequestContextImpl implements APIRequestContext {
   private baseURL?: string;
   private extraHeaders: Record<string, string>;
+  private cookieStore: RequestCookieStore;
+  private timeout: number;
+  private disposed: string | null = null;
 
-  constructor(baseURL?: string, extraHeaders?: Record<string, string>) {
-    this.baseURL = baseURL;
-    this.extraHeaders = extraHeaders ?? {};
+  constructor(baseURLOrInit?: string | APIRequestContextInit, extraHeaders?: Record<string, string>) {
+    const init: APIRequestContextInit =
+      typeof baseURLOrInit === 'object' && baseURLOrInit !== null
+        ? baseURLOrInit
+        : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
+    this.baseURL = init.baseURL;
+    this.extraHeaders = init.extraHTTPHeaders ?? {};
+    this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar());
+    // Playwright's default: 30 s per request (0 disables it).
+    this.timeout = init.timeout ?? 30_000;
   }
 
   async get(url: string, options?: APIRequestOptions): Promise<APIResponse> {
     return this.fetch(url, { ...options, method: 'GET' });
+  }
+
+  async head(url: string, options?: APIRequestOptions): Promise<APIResponse> {
+    return this.fetch(url, { ...options, method: 'HEAD' });
   }
 
   async post(url: string, options?: APIRequestOptions): Promise<APIResponse> {
@@ -1738,74 +2213,199 @@ export class APIRequestContextImpl implements APIRequestContext {
     return this.fetch(url, { ...options, method: 'DELETE' });
   }
 
+  async storageState(options?: { path?: string }): Promise<StorageState> {
+    const state = await this.cookieStore.storageState();
+    if (options?.path) {
+      await fs.mkdir(path.dirname(options.path), { recursive: true });
+      await fs.writeFile(options.path, JSON.stringify(state, null, 2));
+    }
+    return state;
+  }
+
+  async dispose(options?: { reason?: string }): Promise<void> {
+    this.disposed = options?.reason ?? 'Request context disposed.';
+  }
+
   async fetch(
-    url: string,
+    urlOrRequest: string | { url(): string; method(): string; headers(): Record<string, string>; postData(): string | null },
     options?: APIRequestOptions & { method?: string }
   ): Promise<APIResponse> {
+    if (this.disposed !== null) {
+      throw new Error(`apiRequestContext.fetch: ${this.disposed}`);
+    }
+    let url: string;
+    let inherited: { method?: string; headers?: Record<string, string>; data?: string } = {};
+    if (typeof urlOrRequest === 'string') {
+      url = urlOrRequest;
+    } else {
+      url = urlOrRequest.url();
+      inherited = {
+        method: urlOrRequest.method(),
+        headers: urlOrRequest.headers(),
+        data: urlOrRequest.postData() ?? undefined,
+      };
+    }
     const resolved = this.baseURL ? new URL(url, this.baseURL).toString() : url;
     const u = new URL(resolved);
     if (options?.params) {
-      for (const [k, v] of Object.entries(options.params)) {
-        u.searchParams.set(k, String(v));
-      }
+      const params =
+        options.params instanceof URLSearchParams
+          ? [...options.params.entries()]
+          : typeof options.params === 'string'
+            ? [...new URLSearchParams(options.params).entries()]
+            : Object.entries(options.params);
+      for (const [k, v] of params) u.searchParams.append(k, String(v));
     }
-    const headers: Record<string, string> = {
-      ...this.extraHeaders,
-      ...(options?.headers ?? {}),
+    // Header names are case-insensitive: a later source replaces an earlier one, as in Playwright.
+    const headers: Record<string, string> = {};
+    const setHeader = (name: string, value: string) => {
+      removeHeader(headers, name);
+      headers[name] = value;
     };
-    let body: string | undefined;
+    for (const source of [this.extraHeaders, inherited.headers ?? {}, options?.headers ?? {}]) {
+      for (const [k, v] of Object.entries(source)) setHeader(k, String(v));
+    }
+    const hasHeader = (name: string) => Object.keys(headers).some((k) => k.toLowerCase() === name);
+    let body: string | Uint8Array | FormData | undefined = inherited.data;
     if (options?.data !== undefined) {
       if (typeof options.data === 'string') {
         body = options.data;
+      } else if (options.data instanceof Uint8Array) {
+        body = options.data;
       } else {
         body = JSON.stringify(options.data);
-        if (!headers['content-type'] && !headers['Content-Type']) {
-          headers['content-type'] = 'application/json';
+        if (!hasHeader('content-type')) headers['content-type'] = 'application/json';
+      }
+    } else if (options?.form !== undefined) {
+      const form = options.form instanceof FormData ? options.form : null;
+      if (form) {
+        body = new URLSearchParams(
+          [...form.entries()].map(([k, v]) => [k, String(v)] as [string, string])
+        ).toString();
+      } else {
+        body = new URLSearchParams(
+          Object.entries(options.form as Record<string, string | number | boolean>).map(
+            ([k, v]) => [k, String(v)] as [string, string]
+          )
+        ).toString();
+      }
+      if (!hasHeader('content-type')) headers['content-type'] = 'application/x-www-form-urlencoded';
+    } else if (options?.multipart instanceof FormData) {
+      body = options.multipart;
+    } else if (options?.multipart !== undefined) {
+      const fd = new FormData();
+      for (const [k, v] of Object.entries(options.multipart)) {
+        if (v && typeof v === 'object' && 'buffer' in v) {
+          const file = v as { name: string; mimeType?: string; buffer: Uint8Array };
+          fd.append(k, new Blob([file.buffer], { type: file.mimeType ?? 'application/octet-stream' }), file.name);
+        } else {
+          fd.append(k, String(v));
         }
       }
+      body = fd;
     }
-    // `maxRedirects: 0` returns the 3xx response itself; `N` follows at most N redirects and
-    // throws beyond that; left out, redirects are followed (the runtime's own limit applies).
-    const limit = options?.maxRedirects;
+    const method = (options?.method ?? inherited.method ?? 'GET').toUpperCase();
+    // Redirects are followed here, one hop at a time, so that cookies set on the way are kept
+    // and sent, as Playwright's request context does. `maxRedirects: 0` returns the 3xx
+    // response itself; `N` follows at most N redirects and throws beyond (default 20).
+    const limit = options?.maxRedirects ?? 20;
+    const timeout = options?.timeout ?? this.timeout;
+    const signal = timeout > 0 ? AbortSignal.timeout(timeout) : undefined;
+    let target = u.toString();
+    let currentMethod = method;
+    let payload = body;
     let res: globalThis.Response;
-    if (limit === undefined) {
-      res = await globalThis.fetch(u.toString(), { method: options?.method ?? 'GET', headers, body });
-    } else {
-      let target = u.toString();
-      let method = options?.method ?? 'GET';
-      let payload = body;
-      for (let hops = 0; ; hops++) {
-        res = await globalThis.fetch(target, { redirect: 'manual', method, headers, body: payload });
-        const location = res.headers.get('location');
-        if (limit === 0 || res.status < 300 || res.status >= 400 || !location) break;
-        if (hops >= limit) throw new Error(`Max redirect count of ${limit} exceeded`);
-        const next = new URL(location, target);
-        // As `fetch` does on its own: credentials are not forwarded to another origin.
-        if (next.origin !== new URL(target).origin) {
-          for (const name of Object.keys(headers)) {
-            if (/^(authorization|cookie|proxy-authorization)$/i.test(name)) delete headers[name];
-          }
-        }
-        target = next.toString();
-        // As browsers do: 303, and 301/302 after a POST, continue as GET without a body.
-        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
-          method = 'GET';
-          payload = undefined;
+    for (let hops = 0; ; hops++) {
+      const hopHeaders = { ...headers };
+      const cookieHeader = await this.cookieStore.headerFor(target);
+      if (cookieHeader && !Object.keys(hopHeaders).some((k) => k.toLowerCase() === 'cookie')) {
+        hopHeaders.cookie = cookieHeader;
+      }
+      try {
+        res = await globalThis.fetch(target, {
+          redirect: 'manual',
+          method: currentMethod,
+          headers: hopHeaders,
+          body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : payload,
+          signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw new Error(`Request timed out after ${timeout}ms`);
+        throw err;
+      }
+      await this.cookieStore.store(target, setCookieValues(res.headers));
+      const location = res.headers.get('location');
+      if (limit === 0 || !REDIRECT_STATUSES.includes(res.status) || !location) break;
+      if (hops >= limit) {
+        await res.body?.cancel();
+        throw new Error(`Max redirect count of ${limit} exceeded`);
+      }
+      await res.body?.cancel();
+      const next = new URL(location, target);
+      // The cookies of the next hop come from the jar; credentials do not go to another origin.
+      removeHeader(headers, 'cookie');
+      if (next.origin !== new URL(target).origin) {
+        removeHeader(headers, 'authorization');
+        removeHeader(headers, 'proxy-authorization');
+      }
+      target = next.toString();
+      // As Playwright: 301/302 after a POST, and 303 after anything but GET/HEAD, continue as
+      // GET without a body or its content headers.
+      if (
+        ((res.status === 301 || res.status === 302) && currentMethod === 'POST') ||
+        (res.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+      ) {
+        currentMethod = 'GET';
+        payload = undefined;
+        for (const h of ['content-encoding', 'content-language', 'content-length', 'content-location', 'content-type']) {
+          removeHeader(headers, h);
         }
       }
     }
-    const textBody = await res.text();
+    const bodyBytes = Buffer.from(await res.arrayBuffer());
     const hdrObj: Record<string, string> = {};
+    const hdrArray: Array<{ name: string; value: string }> = [];
     res.headers.forEach((val, key) => {
+      if (key.toLowerCase() === 'set-cookie') return;
       hdrObj[key] = val;
+      hdrArray.push({ name: key, value: val });
     });
-    return {
-      status: () => res.status,
-      ok: () => res.ok,
-      url: () => res.url,
-      headers: () => hdrObj,
-      text: async () => textBody,
-      json: async () => JSON.parse(textBody),
+    const setCookies = setCookieValues(res.headers);
+    if (setCookies.length) {
+      hdrObj['set-cookie'] = setCookies.join('\n');
+      for (const v of setCookies) hdrArray.push({ name: 'Set-Cookie', value: v });
+    }
+    const finalUrl = target;
+    const status = res.status;
+    const statusText = res.statusText;
+    const response: APIResponse = {
+      // Playwright's channel-owner tag, which `expect(...).toBeOK()` checks.
+      ...({ _apiName: 'APIResponse' } as object),
+      status: () => status,
+      statusText: () => statusText,
+      ok: () => status >= 200 && status <= 299,
+      url: () => finalUrl,
+      headers: () => ({ ...hdrObj }),
+      headersArray: () => hdrArray.map((h) => ({ ...h })),
+      headerValue: async (name: string) => {
+        const lower = name.toLowerCase();
+        const values = hdrArray.filter((h) => h.name.toLowerCase() === lower).map((h) => h.value);
+        return values.length ? values.join(lower === 'set-cookie' ? '\n' : ', ') : null;
+      },
+      headerValues: async (name: string) => {
+        const lower = name.toLowerCase();
+        return hdrArray.filter((h) => h.name.toLowerCase() === lower).map((h) => h.value);
+      },
+      body: async () => Buffer.from(bodyBytes),
+      text: async () => bodyBytes.toString('utf8'),
+      json: async () => JSON.parse(bodyBytes.toString('utf8')),
+      dispose: async () => {},
     };
+    if (options?.failOnStatusCode && (status < 200 || status >= 400)) {
+      let text = bodyBytes.toString('utf8');
+      if (text.length > 1000) text = text.substring(0, 997) + '...';
+      throw new Error(`${status} ${statusText}${text ? `\nResponse text:\n${text}` : ''}`);
+    }
+    return response;
   }
 }

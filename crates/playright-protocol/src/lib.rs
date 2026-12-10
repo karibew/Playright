@@ -232,6 +232,16 @@ pub enum Command {
         clear: bool,
         limit: usize,
     },
+    /// Download lifecycle events (`TelemetryEventKind::Download`) of this session recorded after
+    /// `since_seq`; they are not removed.
+    GetDownloads {
+        #[serde(default)]
+        since_seq: u64,
+    },
+    /// Cancel an in-progress download by its `download_id`.
+    CancelDownload {
+        download_id: String,
+    },
     ListSessions,
     CloseSession {
         target_session: Option<String>,
@@ -277,6 +287,10 @@ pub enum Command {
         #[serde(default)]
         locator: Option<LocatorChain>,
         baseline_path: String,
+        /// A Playwright PNG baseline (`<spec>-snapshots/<name>-<project>-<platform>.png`),
+        /// compared, never written, while `baseline_path` does not exist yet.
+        #[serde(default)]
+        playwright_baseline_path: Option<String>,
         artifact_dir: String,
         #[serde(default)]
         update_snapshots: bool,
@@ -302,6 +316,24 @@ pub enum Command {
     MouseMove {
         x: f64,
         y: f64,
+        /// Intermediate `mousemove` events, as in `page.mouse.move(x, y, { steps })`.
+        #[serde(default = "default_mouse_steps")]
+        steps: u32,
+    },
+    /// Press a button at the pointer's current position and keep it held
+    /// (`page.mouse.down()`); later moves are drags until `MouseUp`.
+    MouseDown {
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        click_count: u8,
+    },
+    /// Release a held button (`page.mouse.up()`).
+    MouseUp {
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        click_count: u8,
     },
     MouseClickAt {
         x: f64,
@@ -350,6 +382,12 @@ pub enum Command {
         cookies: Vec<CookieInputSpec>,
     },
     ContextClearCookies,
+    ContextGrantPermissions {
+        permissions: Vec<String>,
+        #[serde(default)]
+        origin: Option<String>,
+    },
+    ContextClearPermissions,
     ContextAddInitScript {
         script: String,
         #[serde(default)]
@@ -473,6 +511,10 @@ pub struct ClickOpts {
 }
 
 fn default_click_count() -> u8 {
+    1
+}
+
+fn default_mouse_steps() -> u32 {
     1
 }
 
@@ -728,21 +770,70 @@ pub struct TelemetryEvent {
     pub kind: TelemetryEventKind,
 }
 
+impl TelemetryEvent {
+    /// The event without request/response headers and post data. Those carry cookies,
+    /// `Authorization` and form passwords: they are served only on explicit request
+    /// (`get_network`, i.e. `request.headers()`), never in failure windows, capsules or reports.
+    pub fn without_network_detail(mut self) -> Self {
+        match &mut self.kind {
+            TelemetryEventKind::HttpFailure { detail, .. }
+            | TelemetryEventKind::HttpRequest { detail, .. }
+            | TelemetryEventKind::RequestFailed { detail, .. } => {
+                detail.request_headers.clear();
+                detail.response_headers.clear();
+                detail.post_data = None;
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+/// Request/response details of a network telemetry event, bounded by the engines (at most 100
+/// headers, 4 KB per value, 64 KB of post data): what `request.headers()`, `request.postData()`,
+/// `response.headers()` and `response.statusText()` read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkDetail {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub request_headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub response_headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_data: Option<String>,
+    /// Origin of the (sub)frame that reported the request; absent for the main frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_origin: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TelemetryEventKind {
     ConsoleError {
         message: String,
+        /// Origin of the (sub)frame that reported it; absent for the main frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_origin: Option<String>,
     },
     ConsoleWarn {
         message: String,
+        /// Origin of the (sub)frame that reported it; absent for the main frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_origin: Option<String>,
     },
     ConsoleInfo {
         level: String,
         message: String,
+        /// Origin of the (sub)frame that reported it; absent for the main frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_origin: Option<String>,
     },
     UncaughtError {
         message: String,
+        /// Origin of the (sub)frame that reported it; absent for the main frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_origin: Option<String>,
     },
     HttpFailure {
         method: String,
@@ -752,6 +843,8 @@ pub enum TelemetryEventKind {
         /// Engine handle for fetching the full body with `Command::ResponseBody`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        #[serde(flatten, default)]
+        detail: NetworkDetail,
     },
     HttpRequest {
         method: String,
@@ -759,11 +852,15 @@ pub enum TelemetryEventKind {
         status: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        #[serde(flatten, default)]
+        detail: NetworkDetail,
     },
     RequestFailed {
         method: String,
         url: String,
         error_text: String,
+        #[serde(flatten, default)]
+        detail: NetworkDetail,
     },
     FrameworkErrorOverlay {
         framework: String,
@@ -772,6 +869,18 @@ pub enum TelemetryEventKind {
     Dialog {
         dialog_type: String,
         message: String,
+    },
+    /// One step in a download's life. `state` is `started`, `completed`, `canceled` or `failed`;
+    /// `path` (the stored file) is set on `completed`, `error` on `failed`.
+    Download {
+        download_id: String,
+        url: String,
+        suggested_filename: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -910,5 +1019,38 @@ mod protocol_validation_tests {
         assert!(validate_session_id("foo/bar").is_err());
         assert!(validate_session_id("a..b").is_err());
         assert!(validate_session_id(&"a".repeat(65)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod frame_origin_tests {
+    use super::*;
+
+    /// The WebKit helper tags what a subframe reports with the frame's origin: it must survive
+    /// the trip into the protocol (a subframe's console line or request is not the page's own).
+    #[test]
+    fn subframe_events_keep_their_frame_origin() {
+        let console: TelemetryEventKind = serde_json::from_value(serde_json::json!({
+            "type": "console_error", "message": "boom", "frame_origin": "http://other.test:81"
+        }))
+        .unwrap();
+        assert!(matches!(&console, TelemetryEventKind::ConsoleError { frame_origin: Some(o), .. } if o == "http://other.test:81"));
+        let request: TelemetryEventKind = serde_json::from_value(serde_json::json!({
+            "type": "http_request", "method": "GET", "url": "http://x/", "status": 200,
+            "frame_origin": "http://other.test:81"
+        }))
+        .unwrap();
+        match &request {
+            TelemetryEventKind::HttpRequest { detail, .. } => assert_eq!(detail.frame_origin.as_deref(), Some("http://other.test:81")),
+            other => panic!("unexpected {other:?}"),
+        }
+        let main: TelemetryEventKind = serde_json::from_value(serde_json::json!({ "type": "console_warn", "message": "m" })).unwrap();
+        assert!(matches!(&main, TelemetryEventKind::ConsoleWarn { frame_origin: None, .. }));
+        let route: InterceptedRequestPayload = serde_json::from_value(serde_json::json!({
+            "intercept_id": "r1", "url": "http://x/", "method": "GET", "resource_type": "fetch", "headers": {},
+            "frame_origin": "http://other.test:81"
+        }))
+        .unwrap();
+        assert_eq!(route.frame_origin.as_deref(), Some("http://other.test:81"));
     }
 }

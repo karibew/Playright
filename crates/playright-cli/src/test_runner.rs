@@ -146,6 +146,12 @@ struct WorkerJobPayload {
     results_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     global_hooks: Option<GlobalHooksPayload>,
+    /// Playwright's `workerInfo.workerIndex`: unique for each worker process of the run.
+    #[serde(default)]
+    worker_index: usize,
+    /// Playwright's `workerInfo.parallelIndex`: the worker's slot, `0..workers`.
+    #[serde(default)]
+    parallel_index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,7 +669,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         forbid_only: opts.forbid_only,
         results_dir: results_dir.to_string_lossy().to_string(),
         global_hooks: None,
+        worker_index: 0,
+        parallel_index: 0,
     };
+    let mut next_worker_index = 0usize;
 
     // globalSetup runs once, after the web servers are up and before any worker starts.
     let resolve_hook = |raw: &Option<String>| {
@@ -746,10 +755,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
 
         let mut join_handles = Vec::new();
-        for chunk in chunks {
+        for (parallel_index, chunk) in chunks.into_iter().enumerate() {
             if chunk.is_empty() {
                 continue;
             }
+            let worker_index = next_worker_index;
+            next_worker_index += 1;
             let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
                 line_filters.get(&chunk[0]).copied()
             } else {
@@ -760,6 +771,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 line_filter: single_line,
                 project_name: run.name.clone(),
                 project_use: run.r#use.clone(),
+                worker_index,
+                parallel_index,
                 ..job_template.clone()
             };
             if run.unfiltered {

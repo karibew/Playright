@@ -5,9 +5,22 @@ use serde_json::json;
 pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   if (window.__pr_bootstrapped) return;
   window.__pr_bootstrapped = true;
-  window.__pr_last_mutation = performance.now();
+  // Native timers, kept before any page or init script (e.g. a fake clock) replaces them:
+  // the daemon's own scripts must keep real time.
+  const nativeNow = performance.now.bind(performance);
+  Object.defineProperty(window, '__pr_native', {
+    value: Object.freeze({
+      setTimeout: window.setTimeout.bind(window),
+      clearTimeout: window.clearTimeout.bind(window),
+      requestAnimationFrame: typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window) : undefined,
+      now: nativeNow,
+    }),
+    enumerable: false,
+  });
+  window.__pr_last_mutation = nativeNow();
 
-  const touch = () => { window.__pr_last_mutation = performance.now(); };
+  const touch = () => { window.__pr_last_mutation = nativeNow(); };
   const startObserver = () => {
     const target = document.documentElement || document;
     if (!target || window.__pr_observer) return;
@@ -38,7 +51,7 @@ pub const SETTLE_PROBE_JS: &str = r#"(() => {
       }
     }
   } catch (_) {}
-  return { last: window.__pr_last_mutation || 0, now: performance.now(), anims };
+  return { last: window.__pr_last_mutation || 0, now: (window.__pr_native ? window.__pr_native.now() : performance.now()), anims };
 })()"#;
 
 /// Count-only variant of [`SETTLE_PROBE_JS`] for engines whose host reports mutation timing itself.
@@ -63,7 +76,7 @@ pub const FINITE_ANIMATIONS_JS: &str = r#"(() => {
 pub fn build_wait_for_raf_js(count: u8) -> String {
     let bound_ms = (count as u64 * 34).max(34);
     format!(
-        "new Promise(resolve => {{ let n = {count}; let done = false; const finish = () => {{ if (!done) {{ done = true; resolve(true); }} }}; setTimeout(finish, {bound_ms}); const tick = () => {{ if (--n <= 0) finish(); else requestAnimationFrame(tick); }}; if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tick); }})"
+        "new Promise(resolve => {{ let n = {count}; let done = false; const finish = () => {{ if (!done) {{ done = true; resolve(true); }} }}; (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(finish, {bound_ms}); const tick = () => {{ if (--n <= 0) finish(); else ((window.__pr_native && window.__pr_native.requestAnimationFrame) || requestAnimationFrame)(tick); }}; if (typeof requestAnimationFrame === 'function') ((window.__pr_native && window.__pr_native.requestAnimationFrame) || requestAnimationFrame)(tick); }})"
     )
 }
 
@@ -81,17 +94,17 @@ pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {
   try {
     document.querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = 'eager'; });
   } catch (_) {}
-  const pause = (ms) => new Promise(r => setTimeout(r, ms));
+  const pause = (ms) => new Promise(r => (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(r, ms));
   const step = Math.max(200, Math.floor(window.innerHeight * 0.85));
-  const started = performance.now();
+  const started = (window.__pr_native ? window.__pr_native.now() : performance.now());
   let stops = 0;
   try {
-    for (let y = 0; y < docHeight && stops < 16 && performance.now() - started < 1200; y += step) {
+    for (let y = 0; y < docHeight && stops < 16 && (window.__pr_native ? window.__pr_native.now() : performance.now()) - started < 1200; y += step) {
       window.scrollTo(origX, y);
       stops++;
       await pause(60);
     }
-    if (stops < 16 && performance.now() - started < 1200) {
+    if (stops < 16 && (window.__pr_native ? window.__pr_native.now() : performance.now()) - started < 1200) {
       window.scrollTo(origX, docHeight);
       await pause(60);
     }
@@ -680,9 +693,9 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient) {
   const nextFrame = () => new Promise(resolve => {
     let done = false;
     const finish = () => { if (!done) { done = true; resolve(); } };
-    const id = setTimeout(finish, 34);
+    const id = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(finish, 34);
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => { clearTimeout(id); finish(); });
+      ((window.__pr_native && window.__pr_native.requestAnimationFrame) || requestAnimationFrame)(() => { (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(id); finish(); });
     }
   });
   const topRectOf = (target) => {

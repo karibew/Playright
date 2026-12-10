@@ -203,6 +203,11 @@ export interface PlayRightConfig {
   timeout?: number;
   expect?: {
     timeout?: number;
+    /** Defaults for `expect(fn).toPass()`. */
+    toPass?: {
+      timeout?: number;
+      intervals?: number[];
+    };
     toMatchScreenshot?: {
       threshold?: number;
       maxDiffPixels?: number;
@@ -240,9 +245,17 @@ export interface ForceTimeoutOptions extends TimeoutOption {
   force?: boolean;
 }
 
+/** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
+export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
+
 export interface ClickOptions extends ForceTimeoutOptions {
   button?: 'left' | 'right' | 'middle';
   clickCount?: number;
+  modifiers?: KeyModifier[];
+}
+
+export interface HoverOptions extends ForceTimeoutOptions {
+  modifiers?: KeyModifier[];
 }
 
 export interface ScreenshotOptions {
@@ -270,6 +283,13 @@ export interface SelectOptionInput {
   label?: string;
   value?: string;
   index?: number;
+}
+
+/** An in-memory file for `setInputFiles`; `mimeType` may be empty (guessed from `name`). */
+export interface FilePayload {
+  name: string;
+  mimeType: string;
+  buffer: Buffer;
 }
 
 export interface Locator {
@@ -300,10 +320,19 @@ export interface Locator {
   ): Promise<string[]>;
   check(options?: ForceTimeoutOptions): Promise<void>;
   uncheck(options?: ForceTimeoutOptions): Promise<void>;
-  hover(options?: ForceTimeoutOptions): Promise<void>;
+  /** `check()` when `checked`, else `uncheck()`. */
+  setChecked(checked: boolean, options?: ForceTimeoutOptions): Promise<void>;
+  hover(options?: HoverOptions): Promise<void>;
   focus(options?: TimeoutOption): Promise<void>;
   scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void>;
-  setInputFiles(files: string | string[], options?: TimeoutOption): Promise<void>;
+  /**
+   * File paths, or in-memory files (not both in one call); `[]` clears the selection. Fires
+   * `input` and `change`.
+   */
+  setInputFiles(
+    files: string | FilePayload | Array<string | FilePayload>,
+    options?: TimeoutOption
+  ): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
   /** The element's accessibility tree as YAML, the form `toMatchAriaSnapshot` templates use. */
@@ -351,6 +380,27 @@ export interface FrameLocator {
   nth(index: number): FrameLocator;
 }
 
+/** A frame of the page (Playwright's `Frame`, the parts that work through locators). */
+export interface Frame {
+  page(): Page;
+  url(): string;
+  /** The `name` attribute of its `<iframe>` (or its `id`); empty for the main frame. */
+  name(): string;
+  title(): Promise<string>;
+  parentFrame(): Frame | null;
+  childFrames(): Frame[];
+  isDetached(): boolean;
+  locator(selector: string, options?: LocatorFilterOptions): Locator;
+  frameLocator(selector: string): FrameLocator;
+  getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
+  getByText(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByLabel(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByPlaceholder(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByAltText(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByTitle(text: string | RegExp, options?: { exact?: boolean }): Locator;
+  getByTestId(testId: string | RegExp): Locator;
+}
+
 export type DialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
 
 /** A message the page wrote to its console, delivered to `page.on('console', …)`. */
@@ -371,6 +421,21 @@ export interface Dialog {
   defaultValue(): string;
   accept(promptText?: string): Promise<void>;
   dismiss(): Promise<void>;
+}
+
+/** A file the page downloaded; stored privately for the context and removed with it. */
+export interface Download {
+  url(): string;
+  suggestedFilename(): string;
+  page(): Page;
+  /** Waits for the download to finish; rejects if it failed or was canceled. */
+  path(): Promise<string>;
+  saveAs(path: string): Promise<void>;
+  /** `null` when the download completed, else why it did not. */
+  failure(): Promise<string | null>;
+  createReadStream(): Promise<import('node:stream').Readable | null>;
+  delete(): Promise<void>;
+  cancel(): Promise<void>;
 }
 
 export interface Cookie {
@@ -407,6 +472,8 @@ export interface StorageState {
 }
 
 export interface RouteFulfillOptions {
+  /** A response from `route.fetch()`: supplies the status, headers and body left out. */
+  response?: APIResponse;
   status?: number;
   headers?: Record<string, string>;
   contentType?: string;
@@ -414,33 +481,49 @@ export interface RouteFulfillOptions {
   json?: unknown;
 }
 
+export interface RouteOverrides {
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  postData?: string | Uint8Array;
+}
+
 export interface Route {
   request(): Request;
   fulfill(options?: RouteFulfillOptions): Promise<void>;
   abort(errorCode?: string): Promise<void>;
-  continue(options?: {
-    url?: string;
-    method?: string;
-    headers?: Record<string, string>;
-    postData?: string | Uint8Array;
-  }): Promise<void>;
+  continue(options?: RouteOverrides): Promise<void>;
+  /** Hands the request to the next matching handler (or the network), with overrides. */
+  fallback(options?: RouteOverrides): Promise<void>;
+  /** Performs the request from the test side (cookies of the context) and returns its response. */
+  fetch(options?: RouteOverrides & { maxRedirects?: number; timeout?: number }): Promise<APIResponse>;
 }
 
 export interface Request {
   url(): string;
   method(): string;
+  /** Headers the engine reports (may be empty on WebKit; see the docs). */
   headers(): Record<string, string>;
+  allHeaders(): Promise<Record<string, string>>;
+  headersArray(): Promise<Array<{ name: string; value: string }>>;
+  headerValue(name: string): Promise<string | null>;
   postData(): string | null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   postDataJSON(): any;
   resourceType(): string;
+  response(): Promise<Response | null>;
 }
 
 export interface Response {
   url(): string;
   status(): number;
+  statusText(): string;
   ok(): boolean;
   headers(): Record<string, string>;
+  allHeaders(): Promise<Record<string, string>>;
+  headersArray(): Promise<Array<{ name: string; value: string }>>;
+  headerValue(name: string): Promise<string | null>;
+  request(): Request;
   /** Raw response body. Rejects if the browser no longer holds it (e.g. after a navigation). */
   body(): Promise<Uint8Array>;
   text(): Promise<string>;
@@ -463,7 +546,11 @@ export interface Keyboard {
 }
 
 export interface Mouse {
-  move(x: number, y: number): Promise<void>;
+  /** `steps` evenly spaced moves from the last position; while a button is down they are drag events. */
+  move(x: number, y: number, options?: { steps?: number }): Promise<void>;
+  /** Press at the pointer's last position and keep the button held until `up()`. */
+  down(options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  up(options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
   click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
 }
 
@@ -516,10 +603,12 @@ export interface Page {
     url: string | RegExp,
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
-  unroute(url: string | RegExp): Promise<void>;
+  unroute(url: string | RegExp, handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
@@ -534,11 +623,20 @@ export interface Page {
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
+  waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   close(): Promise<void>;
   isClosed(): boolean;
   context(): BrowserContext;
+  /** The context's API request context (shares its cookies). */
+  readonly request: APIRequestContext;
+  /** The context's fake clock. */
+  readonly clock: Clock;
+  mainFrame(): Frame;
+  /** Frames from the last snapshot (refreshed on each call); same-origin frames only. */
+  frames(): Frame[];
+  frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null;
 
   frameLocator(selector: string): FrameLocator;
   dragAndDrop(source: string, target: string, options?: ForceTimeoutOptions): Promise<void>;
@@ -556,15 +654,38 @@ export interface Page {
   mouse: Mouse;
 }
 
+/** Fake time for the pages of a context (Playwright's `Clock`). */
+export interface Clock {
+  install(options?: { time?: number | string | Date }): Promise<void>;
+  fastForward(ticks: number | string): Promise<void>;
+  pauseAt(time: number | string | Date): Promise<void>;
+  resume(): Promise<void>;
+  runFor(ticks: number | string): Promise<void>;
+  setFixedTime(time: number | string | Date): Promise<void>;
+  setSystemTime(time: number | string | Date): Promise<void>;
+}
+
 export interface BrowserContext {
-  /** API request context sharing the test's `baseURL` and extra headers. */
+  /** API request context sharing this context's cookies, `baseURL` and extra headers. */
   readonly request: APIRequestContext;
+  /** Fake time for this context's pages. */
+  readonly clock: Clock;
+  /** Routes the requests of every page of the context, pages opened later included. */
+  route(url: string | RegExp, handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unroute(url: string | RegExp, handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
   pages(): Page[];
   waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page>;
   cookies(urls?: string | string[]): Promise<Cookie[]>;
   addCookies(cookies: AddCookieInput[]): Promise<void>;
   clearCookies(): Promise<void>;
+  /**
+   * Grant permissions (all origins, or `options.origin`). Chromium only: on WebKit this throws
+   * `UnsupportedByEngine` (WKWebView has no per-context permission API).
+   */
+  grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void>;
+  clearPermissions(): Promise<void>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
@@ -575,29 +696,69 @@ export interface BrowserContext {
 
 export interface APIResponse {
   status(): number;
+  statusText(): string;
   ok(): boolean;
   url(): string;
   headers(): Record<string, string>;
+  headersArray(): Array<{ name: string; value: string }>;
+  headerValue(name: string): Promise<string | null>;
+  headerValues(name: string): Promise<string[]>;
+  body(): Promise<Buffer>;
   text(): Promise<string>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   json(): Promise<any>;
+  dispose(): Promise<void>;
 }
 
 export interface APIRequestOptions {
   headers?: Record<string, string>;
   data?: unknown;
-  params?: Record<string, string | number | boolean>;
+  /** URL-encoded form body. */
+  form?: Record<string, string | number | boolean> | FormData;
+  /** multipart/form-data body; a file is `{ name, mimeType, buffer }`. */
+  multipart?:
+    | FormData
+    | Record<string, string | number | boolean | { name: string; mimeType?: string; buffer: Uint8Array }>;
+  params?: Record<string, string | number | boolean> | URLSearchParams | string;
   /** `0` returns a redirect response as is; `N` follows at most N redirects and throws beyond. */
   maxRedirects?: number;
+  /** Throw when the response status is not 2xx. */
+  failOnStatusCode?: boolean;
+  /** Request timeout in ms (0: none). */
+  timeout?: number;
 }
 
 export interface APIRequestContext {
   get(url: string, options?: APIRequestOptions): Promise<APIResponse>;
+  head(url: string, options?: APIRequestOptions): Promise<APIResponse>;
   post(url: string, options?: APIRequestOptions): Promise<APIResponse>;
   put(url: string, options?: APIRequestOptions): Promise<APIResponse>;
   patch(url: string, options?: APIRequestOptions): Promise<APIResponse>;
   delete(url: string, options?: APIRequestOptions): Promise<APIResponse>;
-  fetch(url: string, options?: APIRequestOptions & { method?: string }): Promise<APIResponse>;
+  fetch(
+    urlOrRequest: string | { url(): string; method(): string; headers(): Record<string, string>; postData(): string | null },
+    options?: APIRequestOptions & { method?: string }
+  ): Promise<APIResponse>;
+  /** Cookies this context holds (for a page's or context's `request`, the browser context's). */
+  storageState(options?: { path?: string }): Promise<StorageState>;
+  /** Later calls fail; responses already read stay usable. */
+  dispose(options?: { reason?: string }): Promise<void>;
+}
+
+/** Options of `playwright.request.newContext()`; unset keys come from the test's `use`. */
+export interface APIRequestNewContextOptions {
+  baseURL?: string;
+  extraHTTPHeaders?: Record<string, string>;
+  storageState?: string | StorageState;
+  timeout?: number;
+}
+
+/** Second argument of `beforeAll` / `afterAll` hooks (Playwright's `WorkerInfo`). */
+export interface WorkerInfo {
+  project: { name: string; use: PlayRightUseOptions };
+  workerIndex: number;
+  parallelIndex: number;
+  config: PlayRightConfig;
 }
 
 export interface TestInfo {
@@ -607,11 +768,51 @@ export interface TestInfo {
   line: number;
   retry: number;
   projectName: string;
-  project: { name: string };
+  project: { name: string; use: PlayRightUseOptions };
+  /** Unique index of the worker process running the test. */
+  workerIndex: number;
+  /** The worker's slot, between 0 and `workers - 1`. */
+  parallelIndex: number;
   outputDir: string;
   snapshotPath(...segments: string[]): string;
   /** Milliseconds the current test may run (set by config, `test.setTimeout` or `test.slow`). */
   timeout: number;
+  /** Outcome so far; set before `afterEach` hooks and fixture teardowns run. */
+  status?: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
+  expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
+  annotations: Array<{ type: string; description?: string }>;
+  tags: string[];
+  attachments: Array<{ name: string; contentType: string; path?: string; body?: Buffer }>;
+  /** Records a file or a body with the result (written under the test's output directory). */
+  attach(name: string, options: { body?: string | Buffer; contentType?: string; path?: string }): Promise<void>;
+  /** A path inside the test's own output directory (created on demand). */
+  outputPath(...pathSegments: string[]): string;
+}
+
+/** Options of `browser.newContext()`; unset keys come from the test's `use`, as in Playwright. */
+export interface NewContextOptions {
+  baseURL?: string;
+  storageState?: string | StorageState;
+  extraHTTPHeaders?: Record<string, string>;
+  viewport?: { width: number; height: number } | null;
+  deviceScaleFactor?: number;
+  colorScheme?: 'light' | 'dark' | 'no-preference';
+  locale?: string;
+  timezoneId?: string;
+}
+
+export interface Browser {
+  newContext(options?: NewContextOptions): Promise<BrowserContext>;
+  newPage(options?: NewContextOptions): Promise<Page>;
+  contexts(): BrowserContext[];
+  browserType(): { name(): 'chromium' | 'webkit' };
+  version(): string;
+  isConnected(): boolean;
+}
+
+/** The `playwright` fixture: the parts a test suite uses. */
+export interface PlaywrightFixture {
+  request: { newContext(options?: APIRequestNewContextOptions): Promise<APIRequestContext> };
 }
 
 export interface BuiltinFixtures {
@@ -620,6 +821,15 @@ export interface BuiltinFixtures {
   request: APIRequestContext;
   /** `use.baseURL` of the config / project / `test.use()`, if any. */
   baseURL: string | undefined;
+  browserName: 'chromium' | 'webkit';
+  browser: Browser;
+  playwright: PlaywrightFixture;
+  storageState: string | StorageState | undefined;
+  extraHTTPHeaders: Record<string, string> | undefined;
+  viewport: { width: number; height: number } | null | undefined;
+  locale: string | undefined;
+  timezoneId: string | undefined;
+  colorScheme: 'light' | 'dark' | 'no-preference' | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
