@@ -340,6 +340,8 @@ export interface PageInitOptions {
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
+  /** The viewport the session was leased with. */
+  viewport?: { width: number; height: number } | null;
 }
 
 /**
@@ -390,6 +392,9 @@ export class PageImpl implements Page {
   private claimedResponseSeqs = new Set<number>();
   private claimedRequestSeqs = new Set<number>();
 
+  /** The size the engine emulates, kept in sync by `setViewportSize`. */
+  private viewport: { width: number; height: number } | null = null;
+
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
 
@@ -414,6 +419,9 @@ export class PageImpl implements Page {
     this.settleMode = options.settleMode ?? 'smart';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.viewport = options.viewport
+      ? { width: options.viewport.width, height: options.viewport.height }
+      : null;
 
     this.keyboard = {
       press: async (key: string) => {
@@ -589,7 +597,7 @@ export class PageImpl implements Page {
         if (!this.popupLoopActive || this.closed || this.popupClient !== pollClient) break;
         const payload = resp.data?.payload as { session_id?: string } | null | undefined;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id);
+          const child = await this.browserContext.attachChildSession(payload.session_id, this);
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -989,6 +997,12 @@ export class PageImpl implements Page {
       width: size.width,
       height: size.height,
     });
+    // The daemon clamps each side to at least 1 px.
+    this.viewport = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
+  }
+
+  viewportSize(): { width: number; height: number } | null {
+    return this.viewport ? { ...this.viewport } : null;
   }
 
   async evaluate<R, Arg = unknown>(
@@ -1909,7 +1923,8 @@ export class BrowserContextImpl implements BrowserContext {
     page.setBrowserContext(this);
   }
 
-  async attachChildSession(sessionId: string): Promise<PageImpl> {
+  /** `opener` is the page whose session spawned the child: the daemon gives it that page's viewport. */
+  async attachChildSession(sessionId: string, opener: PageImpl = this.primaryPage): Promise<PageImpl> {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -1919,6 +1934,7 @@ export class BrowserContextImpl implements BrowserContext {
       ...this.primaryPage.initOptions,
       ownsClient: true,
       isPrimary: false,
+      viewport: opener.viewportSize(),
     });
     child.setBrowserContext(this);
     try {

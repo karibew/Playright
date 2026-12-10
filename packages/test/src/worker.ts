@@ -99,6 +99,9 @@ async function loadStorageState(
   return state;
 }
 
+/** The viewport the daemon emulates when a lease names none (`ViewportConfig::default()`). */
+const DAEMON_DEFAULT_VIEWPORT = { width: 1280, height: 800 };
+
 /** Leases a browser context from the daemon with the test's options and seeds its storage. */
 async function leaseBrowserContext(
   client: DaemonSocketClient,
@@ -125,6 +128,7 @@ async function leaseBrowserContext(
   const sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
+    viewport: useOpts.viewport ?? DAEMON_DEFAULT_VIEWPORT,
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,

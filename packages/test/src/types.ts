@@ -579,6 +579,8 @@ export interface Page {
   title(): Promise<string>;
   content(): Promise<string>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
+  /** The page's viewport size, or `null` when it has none. */
+  viewportSize(): { width: number; height: number } | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
