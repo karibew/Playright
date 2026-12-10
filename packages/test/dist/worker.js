@@ -26,7 +26,7 @@ function runInApiCallScope(fn) {
 function isThenable(v) {
   return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
 }
-function trackApiCall(name, locator, fn) {
+function trackApiCall(name, describeLocator, fn) {
   const st = state();
   const scope = st.scopes.getStore();
   if (!scope || st.calls.getStore())
@@ -37,14 +37,17 @@ function trackApiCall(name, locator, fn) {
     return out;
   call.stack = new Error().stack ?? "";
   try {
-    call.locator = locator?.();
+    call.locator = describeLocator?.();
   } catch {}
   scope.pending.add(call);
-  const done = () => {
-    scope.pending.delete(call);
-  };
-  out.then(done, done);
-  return out;
+  const tracked = (async () => {
+    try {
+      return await out;
+    } finally {
+      scope.pending.delete(call);
+    }
+  })();
+  return tracked;
 }
 function instrumentApi(proto, prefix, describe, skip = []) {
   for (const key of Object.getOwnPropertyNames(proto)) {

@@ -65,7 +65,11 @@ function isThenable(v: unknown): v is PromiseLike<unknown> {
  * what a test timeout reports. Synchronous results, calls made from within another tracked
  * call and calls made outside a test are not recorded.
  */
-export function trackApiCall<T>(name: string, locator: (() => string | undefined) | undefined, fn: () => T): T {
+export function trackApiCall<T>(
+  name: string,
+  describeLocator: (() => string | undefined) | undefined,
+  fn: () => T
+): T {
   const st = state();
   const scope = st.scopes.getStore();
   if (!scope || st.calls.getStore()) return fn();
@@ -75,16 +79,22 @@ export function trackApiCall<T>(name: string, locator: (() => string | undefined
   // Still synchronous: the caller's frames are on the stack.
   call.stack = new Error().stack ?? '';
   try {
-    call.locator = locator?.();
+    call.locator = describeLocator?.();
   } catch {
     // A locator that cannot describe itself is simply not named.
   }
   scope.pending.add(call);
-  const done = () => {
-    scope.pending.delete(call);
-  };
-  (out as PromiseLike<unknown>).then(done, done);
-  return out;
+  // Awaited from an async function, not followed with `.then()`: a plain reaction on the
+  // promise would cut the async stack trace, and errors raised after an `await` inside the
+  // call would lose the spec line they come from.
+  const tracked = (async () => {
+    try {
+      return await out;
+    } finally {
+      scope.pending.delete(call);
+    }
+  })();
+  return tracked as T;
 }
 
 /**
