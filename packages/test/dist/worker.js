@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 
 // src/apiCall.ts
 import { AsyncLocalStorage } from "node:async_hooks";
+var API_CALL_SITE = Symbol.for("playright.apiCallSite");
 function state() {
   const g = globalThis;
   if (!g.__playrightApiCalls) {
@@ -43,6 +44,11 @@ function trackApiCall(name, describeLocator, fn) {
   const tracked = (async () => {
     try {
       return await out;
+    } catch (err) {
+      if (err instanceof Error && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
+        Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
+      }
+      throw err;
     } finally {
       scope.pending.delete(call);
     }
@@ -6514,7 +6520,12 @@ function slugify(parts) {
   return parts.join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80);
 }
 function errorLocationInSpec(err, specFile) {
-  const stack = err instanceof Error ? err.stack : undefined;
+  if (!(err instanceof Error))
+    return;
+  const callSite = err[API_CALL_SITE];
+  return locationInStack(err.stack, specFile) ?? (typeof callSite === "string" ? locationInStack(callSite, specFile) : undefined);
+}
+function locationInStack(stack, specFile) {
   if (!stack)
     return;
   const wanted = specFile.replace(/\\/g, "/");

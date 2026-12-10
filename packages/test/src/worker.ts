@@ -2,7 +2,7 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { pendingApiCall, runInApiCallScope } from './apiCall.ts';
+import { API_CALL_SITE, pendingApiCall, runInApiCallScope } from './apiCall.ts';
 import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
 import {
   abortRunningTest,
@@ -251,7 +251,15 @@ function slugify(parts: string[]): string {
 
 /** Position of the spec-file frame closest to where `err` was thrown. */
 function errorLocationInSpec(err: unknown, specFile: string): string | undefined {
-  const stack = err instanceof Error ? err.stack : undefined;
+  if (!(err instanceof Error)) return undefined;
+  const callSite = (err as unknown as Record<symbol, unknown>)[API_CALL_SITE];
+  return (
+    locationInStack(err.stack, specFile) ??
+    (typeof callSite === 'string' ? locationInStack(callSite, specFile) : undefined)
+  );
+}
+
+function locationInStack(stack: string | undefined, specFile: string): string | undefined {
   if (!stack) return undefined;
   const wanted = specFile.replace(/\\/g, '/');
   for (const raw of stack.split('\n')) {

@@ -13,6 +13,12 @@ export interface ApiCall {
   stack: string;
 }
 
+/**
+ * Property of an error thrown by a tracked call: the stack where the spec made that call (the
+ * outermost one). A registered symbol, as the SDK and the worker may be separate bundles.
+ */
+export const API_CALL_SITE: unique symbol = Symbol.for('playright.apiCallSite');
+
 /** The calls of one test. A body that outlived its timeout keeps adding to its own. */
 interface ApiCallScope {
   /** Outermost calls only: a call made inside another (page.fill → locator.fill) is not one. */
@@ -90,6 +96,13 @@ export function trackApiCall<T>(
   const tracked = (async () => {
     try {
       return await out;
+    } catch (err) {
+      // Some runtimes (Bun 1.3) drop the async frames across this wrapper: the error then
+      // carries no spec line. Keep the stack captured above, where the spec made the call.
+      if (err instanceof Error && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
+        Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
+      }
+      throw err;
     } finally {
       scope.pending.delete(call);
     }
