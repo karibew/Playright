@@ -622,7 +622,7 @@ test('w3 a cancelled wheel does not scroll', async ({ page }) => {
 "#;
 
 #[test]
-fn test_mouse_wheel() {
+fn test_v035_mouse_wheel() {
     let base = start_server();
     let env = RunnerEnv::new("wheel");
     env.write("tests/wheel.spec.ts", &with_base(WHEEL_SPEC, &base));

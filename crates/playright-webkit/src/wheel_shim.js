@@ -2,6 +2,8 @@
 // unless a listener cancelled it, the scroll a real wheel would make. Per axis, the delta goes to
 // the nearest ancestor that can still scroll that way (scroll latching: no chaining of a partial
 // remainder), else to the viewport. Called as `(shim)(x, y, deltaX, deltaY, modifiers)`.
+// Known gaps against a native wheel: the event has `isTrusted === false` and no legacy
+// `wheelDelta*`, and it targets the main frame only (over an <iframe> it hits the frame element).
 (function (x, y, dx, dy, mods) {
   dx = Number(dx) || 0;
   dy = Number(dy) || 0;
@@ -31,14 +33,20 @@
   const scrollerFor = (axis, d) => {
     if (!d) return null;
     const prop = axis === 'y' ? 'overflowY' : 'overflowX';
+    const overscroll = axis === 'y' ? 'overscrollBehaviorY' : 'overscrollBehaviorX';
     for (let n = target; n; n = parentOf(n)) {
       if (n === document.body || n === document.documentElement) break;
-      if (/(auto|scroll|overlay)/.test(getComputedStyle(n)[prop]) && room(n, axis, d)) return n;
+      const st = getComputedStyle(n);
+      if (!/(auto|scroll|overlay)/.test(st[prop])) continue;
+      if (room(n, axis, d)) return n;
+      // A scroller at its end with `overscroll-behavior: contain | none` keeps the scroll.
+      if (st[overscroll] && st[overscroll] !== 'auto') return null;
     }
-    const blocked = [document.documentElement, document.body].some(
-      (n) => n && /(hidden|clip)/.test(getComputedStyle(n)[prop]),
-    );
-    return !blocked && room(viewport, axis, d) ? viewport : null;
+    // The viewport's overflow is the root's, or the body's when the root's is `visible`.
+    const html = document.documentElement;
+    let root = getComputedStyle(html)[prop];
+    if (root === 'visible' && document.body) root = getComputedStyle(document.body)[prop];
+    return !/(hidden|clip)/.test(root) && room(viewport, axis, d) ? viewport : null;
   };
   const sx = scrollerFor('x', dx);
   const sy = scrollerFor('y', dy);
