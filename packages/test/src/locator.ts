@@ -134,7 +134,8 @@ export class LocatorImpl implements Locator {
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
-    let next: LocatorImpl = selector.startsWith('xpath=') || selector.startsWith('//')
+    // As in Playwright, a selector starting with `//` or `..` is XPath (`..` is the parent).
+    let next: LocatorImpl = selector.startsWith('xpath=') || selector.startsWith('//') || selector.startsWith('..')
       ? this.append({
           kind: 'x_path',
           expression: selector.startsWith('xpath=') ? selector.slice(6) : selector,
