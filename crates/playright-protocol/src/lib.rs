@@ -660,6 +660,9 @@ pub enum ResponsePayload {
     },
     LeaseCreated {
         session_id: String,
+        /// The viewport the leased page emulates (absent from older daemons).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewport: Option<ViewportConfig>,
     },
     QueryResult(serde_json::Value),
     RouteIntercepted(Option<InterceptedRequestPayload>),

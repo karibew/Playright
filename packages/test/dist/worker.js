@@ -2902,6 +2902,10 @@ class DialogImpl {
     await p;
   }
 }
+function viewportOf(raw) {
+  const vp = raw;
+  return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
+}
 function pageErrorFrom(description) {
   const body = description.replace(/^Uncaught (?:\(in promise\) )?/, "");
   const firstLine = body.split(`
@@ -2946,6 +2950,7 @@ class PageImpl {
   lastWaitRequestSeq = 0;
   claimedResponseSeqs = new Set;
   claimedRequestSeqs = new Set;
+  viewport = null;
   keyboard;
   mouse;
   constructor(client, socketPath, sessionId, options) {
@@ -2964,6 +2969,7 @@ class PageImpl {
     this.settleMode = options.settleMode ?? "smart";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.viewport = viewportOf(options.viewport);
     this.keyboard = {
       press: async (key) => {
         await this.waitDialogReady();
@@ -3100,7 +3106,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id);
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport));
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -3428,6 +3434,10 @@ class PageImpl {
       width: size.width,
       height: size.height
     });
+    this.viewport = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
+  }
+  viewportSize() {
+    return viewportOf(this.viewport);
   }
   async evaluate(fn, arg) {
     await this.waitDialogReady();
@@ -4165,7 +4175,7 @@ class BrowserContextImpl {
     this.openPages = [page];
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId) {
+  async attachChildSession(sessionId, viewport) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -4174,7 +4184,8 @@ class BrowserContextImpl {
     const child = new PageImpl(childClient, this.primaryPage.socketPath, sessionId, {
       ...this.primaryPage.initOptions,
       ownsClient: true,
-      isPrimary: false
+      isPrimary: false,
+      viewport
     });
     child.setBrowserContext(this);
     try {
@@ -4211,7 +4222,7 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    const child = await this.attachChildSession(payload.session_id);
+    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
     }
@@ -6083,9 +6094,11 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as
   });
-  const sessionId = (leaseResp.data?.payload).session_id;
+  const leased = leaseResp.data?.payload;
+  const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
+    viewport: viewportOf(leased.viewport),
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode

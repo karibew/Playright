@@ -172,7 +172,7 @@ fn render_response_human(resp: &RpcResponse) -> String {
                 }
             }
         }
-        Some(ResponsePayload::LeaseCreated { session_id }) => {
+        Some(ResponsePayload::LeaseCreated { session_id, .. }) => {
             out.push_str(&format!("[playright] leased test context {session_id}"));
         }
         Some(ResponsePayload::QueryResult(val)) => {

@@ -625,6 +625,64 @@ test('the frame tree', async ({ page }) => {
 });
 "#;
 
+const VIEWPORT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('page.viewportSize', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 600 });
+  expect(page.viewportSize()).toEqual({ width: 800, height: 600 });
+});
+
+// No `viewport` in the config: the daemon still emulates its 1280x800 default, so that is the
+// size there is to report (Playwright returns `null` only when emulation is off).
+test('without a configured viewport, the emulated size', async ({ page }) => {
+  await page.goto('/');
+  expect(page.viewportSize()).toEqual({ width: 1280, height: 800 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 800]);
+});
+
+test("pages opened later take their opener's viewport", async ({ page, context }) => {
+  await page.goto('/');
+  await page.setViewportSize({ width: 700, height: 500 });
+  const tab = await context.newPage();
+  expect(tab.viewportSize()).toEqual({ width: 700, height: 500 });
+  await tab.goto('/');
+  expect(await tab.evaluate(() => [innerWidth, innerHeight])).toEqual([700, 500]);
+
+  await page.setViewportSize({ width: 600, height: 400 });
+  await page.evaluate(() => {
+    const a = document.createElement('a');
+    a.id = 'pop';
+    a.href = '/';
+    a.target = '_blank';
+    a.textContent = 'pop';
+    document.body.append(a);
+  });
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator('#pop').click()]);
+  await popup.waitForLoadState();
+  expect(popup.viewportSize()).toEqual({ width: 600, height: 400 });
+  expect(await popup.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 400]);
+  expect(tab.viewportSize()).toEqual({ width: 700, height: 500 });
+});
+
+test('browser.newContext({ viewport })', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 500, height: 700 } });
+  const page = await context.newPage();
+  expect(page.viewportSize()).toEqual({ width: 500, height: 700 });
+  await page.goto('/');
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([500, 700]);
+  await context.close();
+});
+
+test.describe('configured viewport', () => {
+  test.use({ viewport: { width: 640, height: 480 } });
+  test('is reported before any setViewportSize', async ({ page }) => {
+    await page.goto('/');
+    expect(page.viewportSize()).toEqual({ width: 640, height: 480 });
+    expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([640, 480]);
+  });
+});
+"#;
+
 #[test]
 fn test_v035_runner_features() {
     let base = start_server();
@@ -867,4 +925,48 @@ fn test_v035_reports_hold_no_request_secrets() {
     for secret in ["post-secret-33", "cookie-secret-77", "header-secret-55"] {
         assert!(!haystack.contains(secret), "{secret} leaked into the run output or files");
     }
+}
+
+/// Issue #13: `page.viewportSize()` reports the size the engine emulates.
+#[test]
+fn test_v035_viewport_size() {
+    let base = start_server();
+    let env = RunnerEnv::new("viewport", &base);
+    env.write("tests/viewport.spec.ts", VIEWPORT_SPEC);
+    let report = env.test_json(&["tests/viewport.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "page.viewportSize",
+            "without a configured viewport, the emulated size",
+            "pages opened later take their opener's viewport",
+            "browser.newContext({ viewport })",
+            "is reported before any setViewportSize",
+        ]),
+    );
+}
+
+const DEFAULT_VIEWPORT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('the daemon default viewport', async ({ page }) => {
+  await page.goto('/');
+  expect(page.viewportSize()).toEqual({ width: 1024, height: 640 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1024, 640]);
+});
+"#;
+
+/// Issue #13: with no `viewport` in the config, `page.viewportSize()` reports the daemon's
+/// `default_viewport` from `config.toml`, not a size the SDK assumes.
+#[test]
+fn test_v035_viewport_size_daemon_default() {
+    let base = start_server();
+    let env = RunnerEnv::new("viewport-default", &base);
+    std::fs::write(
+        env.runtime_dir.join("config.toml"),
+        "[engines.chromium]\ndefault_viewport = { width = 1024, height = 640 }\n",
+    )
+    .unwrap();
+    env.write("tests/default.spec.ts", DEFAULT_VIEWPORT_SPEC);
+    let report = env.test_json(&["tests/default.spec.ts"]);
+    assert_statuses(&report, &passed(&["the daemon default viewport"]));
 }

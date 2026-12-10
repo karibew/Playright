@@ -21,6 +21,7 @@ import {
   contextCookieStore,
   jarCookieStore,
   PageImpl,
+  viewportOf,
 } from './page.ts';
 import {
   fixtureParamNames,
@@ -122,9 +123,12 @@ async function leaseBrowserContext(
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as,
   });
-  const sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
+  const leased = leaseResp.data?.payload as { session_id: string; viewport?: unknown };
+  const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
+    // The daemon reports the viewport it applied: the configured one or its own default.
+    viewport: viewportOf(leased.viewport),
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,

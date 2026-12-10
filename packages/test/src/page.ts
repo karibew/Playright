@@ -37,6 +37,7 @@ import type {
   ScreenshotOptions,
   StorageState,
   TimeoutOption,
+  ViewportSize,
 } from './types.ts';
 
 /** Header helpers shared by requests and responses (names are case-insensitive). */
@@ -340,6 +341,16 @@ export interface PageInitOptions {
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
+  /** The viewport the daemon reported for the session. */
+  viewport?: ViewportSize | null;
+}
+
+/** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
+export function viewportOf(raw: unknown): ViewportSize | null {
+  const vp = raw as { width?: unknown; height?: unknown } | null | undefined;
+  return typeof vp?.width === 'number' && typeof vp.height === 'number'
+    ? { width: vp.width, height: vp.height }
+    : null;
 }
 
 /**
@@ -390,6 +401,9 @@ export class PageImpl implements Page {
   private claimedResponseSeqs = new Set<number>();
   private claimedRequestSeqs = new Set<number>();
 
+  /** The size the engine emulates, kept in sync by `setViewportSize`. */
+  private viewport: ViewportSize | null = null;
+
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
 
@@ -414,6 +428,7 @@ export class PageImpl implements Page {
     this.settleMode = options.settleMode ?? 'smart';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.viewport = viewportOf(options.viewport);
 
     this.keyboard = {
       press: async (key: string) => {
@@ -587,9 +602,15 @@ export class PageImpl implements Page {
           timeout_ms: 250,
         });
         if (!this.popupLoopActive || this.closed || this.popupClient !== pollClient) break;
-        const payload = resp.data?.payload as { session_id?: string } | null | undefined;
+        const payload = resp.data?.payload as
+          | { session_id?: string; viewport?: unknown }
+          | null
+          | undefined;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id);
+          const child = await this.browserContext.attachChildSession(
+            payload.session_id,
+            viewportOf(payload.viewport)
+          );
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -989,6 +1010,12 @@ export class PageImpl implements Page {
       width: size.width,
       height: size.height,
     });
+    // The daemon clamps each side to at least 1 px.
+    this.viewport = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
+  }
+
+  viewportSize(): ViewportSize | null {
+    return viewportOf(this.viewport);
   }
 
   async evaluate<R, Arg = unknown>(
@@ -1909,7 +1936,8 @@ export class BrowserContextImpl implements BrowserContext {
     page.setBrowserContext(this);
   }
 
-  async attachChildSession(sessionId: string): Promise<PageImpl> {
+  /** `viewport` is the one the daemon reported for the child session. */
+  async attachChildSession(sessionId: string, viewport: ViewportSize | null): Promise<PageImpl> {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -1919,6 +1947,7 @@ export class BrowserContextImpl implements BrowserContext {
       ...this.primaryPage.initOptions,
       ownsClient: true,
       isPrimary: false,
+      viewport,
     });
     child.setBrowserContext(this);
     try {
@@ -1958,11 +1987,11 @@ export class BrowserContextImpl implements BrowserContext {
       this.primaryPage.sessionId,
       'context_new_page'
     );
-    const payload = resp.data?.payload as { session_id?: string } | undefined;
+    const payload = resp.data?.payload as { session_id?: string; viewport?: unknown } | undefined;
     if (!payload?.session_id) {
       throw new Error('context_new_page did not return a child session_id');
     }
-    const child = await this.attachChildSession(payload.session_id);
+    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
     }

@@ -182,6 +182,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         if is_lease {
             if let Ok(ResponsePayload::LeaseCreated {
                 session_id: ref leased_sid,
+                ..
             }) = result
             {
                 leased_test_sessions.insert(leased_sid.clone());
@@ -1690,6 +1691,7 @@ async fn dispatch_command(
                 entry.test_emulation = Some((opts.color_scheme, opts.locale, opts.timezone_id));
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: test_sid.clone(),
+                    viewport: Some(entry.viewport.clone()),
                 })
             }
             .await;
@@ -2769,10 +2771,11 @@ async fn dispatch_command(
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 let child_sid = state
-                    .install_child_context(&session_id, engine, vp, prof, child_ctx)
+                    .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                     .await?;
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: child_sid,
+                    viewport: Some(vp),
                 })
             }
             .await;
@@ -2803,9 +2806,12 @@ async fn dispatch_command(
                     match ctx.claim_popup_context(timeout_ms).await {
                         Ok(Some(child_ctx)) => {
                             let child_sid = state
-                                .install_child_context(&session_id, engine, vp, prof, child_ctx)
+                                .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                                 .await;
-                            child_sid.map(|sid| ResponsePayload::LeaseCreated { session_id: sid })
+                            child_sid.map(|sid| ResponsePayload::LeaseCreated {
+                                session_id: sid,
+                                viewport: Some(vp),
+                            })
                         }
                         Ok(None) => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
                         Err(e) => Err(CodedAppError::from_engine(e)),
