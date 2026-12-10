@@ -570,6 +570,13 @@ test('a click on a link answered with a 204 returns and stays on the page', asyn
   expect(page.url()).toBe(B + '/edges');
 });
 
+test('page.url() still follows the History API after a link answered with a 204', async ({ page }) => {
+  await page.goto(B + '/edges');
+  await page.getByRole('link', { name: 'Empty link' }).click();
+  await page.evaluate(() => history.pushState({}, '', '/edges/after'));
+  await expect.poll(() => page.url()).toBe(B + '/edges/after');
+});
+
 test('a click on a download link returns and stays on the page', async ({ page }) => {
   await page.goto(B + '/edges');
   const t0 = Date.now();
@@ -694,6 +701,7 @@ fn test_v036_navigation_wait_edges() {
         &report,
         &[
             "a click on a link answered with a 204 returns and stays on the page",
+            "page.url() still follows the History API after a link answered with a 204",
             "a click on a download link returns and stays on the page",
             "a click on a fragment link returns with the fragment in page.url()",
             "a click whose navigation never commits fails once the action timeout is spent",

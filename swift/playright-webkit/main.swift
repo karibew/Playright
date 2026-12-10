@@ -198,12 +198,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// what the next document is injected with); a token from a document that is gone is refused.
     /// Follows `webView.url` for same-document changes (History API, fragments).
     var urlObservation: NSKeyValueObservation?
-    /// True from the start of a main-frame provisional navigation until it commits or fails: the
-    /// web view then shows the URL being requested, which `page.url()` must not report.
-    var provisionalNavigationInFlight = false
     var bridgeToken: String = WebKitPageHost.newToken()
     var nextToken: String = ""
     var issuedTokens: [String] = []
+    /// True from the start of a main-frame provisional navigation until it commits, fails or turns
+    /// into a download: the web view may then show the URL being requested, which `page.url()`
+    /// must not report.
+    var provisionalNavigationInFlight = false
     /// A popup (a fresh realm cannot be proven for its first document): no header state in it.
     let isPopup: Bool
     static func newToken() -> String {
@@ -357,12 +358,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         // Same-document changes (History API, fragments) never reach the navigation delegate:
         // `page.url()` follows them through the web view's URL. While a document loads, its URL
         // is reported at commit instead (the web view shows a provisional URL until then).
-        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                // Some WebKit versions update `url` before `isLoading`: check both.
-                guard let self = self, !webView.isLoading, !self.provisionalNavigationInFlight,
-                      let url = webView.url?.absoluteString else { return }
-                self.server?.emitEvent(event: "url_changed", pageId: self.pageId, payload: ["url": url])
+                guard let self = self, !self.provisionalNavigationInFlight else { return }
+                self.reportCurrentUrl()
             }
         }
         nextToken = bridgeToken
@@ -470,6 +469,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         registerDownload(download, fallbackURL: navigationResponse.response.url)
         if navigationResponse.isForMainFrame {
+            provisionalNavigationInFlight = false
+            reportCurrentUrl()
             server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
         }
     }
@@ -1528,6 +1529,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        provisionalNavigationInFlight = false
         resetInFlight()
         abortPendingRoutes(reason: "WebContent process terminated")
         clearPendingDialogs()
@@ -1536,8 +1538,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 6, userInfo: [NSLocalizedDescriptionKey: "WebContent process terminated"])))
     }
 
+    /// Reports the main frame's URL to the daemon, unless a document is loading (its URL is then
+    /// reported at commit) or the page is gone.
     func reportCurrentUrl() {
-        guard !webView.isLoading, let url = webView.url?.absoluteString else { return }
+        guard !isDisposed, !webView.isLoading, let url = webView.url?.absoluteString else { return }
         server?.emitEvent(event: "url_changed", pageId: pageId, payload: ["url": url])
     }
 
@@ -1561,8 +1565,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         provisionalNavigationInFlight = false
         sawNavigationActivity = true
-        // The page stays on its document (a 204, a download, a cancel): report its URL again, now
-        // and once WebKit has put it back, in case the requested URL was reported meanwhile.
+        // The page stays on its document: report its URL again before `navigation_ended` releases
+        // the action, and once more on the next turn in case WebKit had not put it back yet.
         reportCurrentUrl()
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.reportCurrentUrl() }
@@ -1634,6 +1638,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     "body_preview": NSNull()
                 ]
             ])
+        }
+        // 204 / 205: no document to show. A browser stays on the page; without this the response,
+        // having no displayable type, would become an empty download.
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse,
+           http.statusCode == 204 || http.statusCode == 205 {
+            decisionHandler(.cancel)
+            return
         }
         // `Content-Disposition: attachment`, or a type the web view cannot display: a download.
         if let http = navigationResponse.response as? HTTPURLResponse,
