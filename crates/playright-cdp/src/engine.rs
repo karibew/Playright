@@ -92,6 +92,9 @@ struct TrackedRequest {
     post_data: Option<String>,
     /// CDP `request.hasPostData`: the request carries a body (possibly not inlined).
     has_post_data: bool,
+    /// CDP `loaderId`: the document the request belongs to. A request of a document the main
+    /// frame navigated away from may never report `loadingFinished` / `loadingFailed`.
+    loader_id: String,
 }
 
 const MAX_HEADERS: usize = 100;
@@ -3502,6 +3505,7 @@ async fn cdp_event_router(
                 let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
                 let post_data = ev.params["request"]["postData"].as_str().map(cap_post_data);
                 let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
+                let loader_id = ev.params["loaderId"].as_str().unwrap_or_default().to_string();
                 if !req_id.is_empty() {
                     let mut guard = state_arc.lock().await;
                     if let Some(extra) = guard.early_request_headers.remove(&req_id) {
@@ -3518,6 +3522,7 @@ async fn cdp_event_router(
                             request_headers,
                             post_data,
                             has_post_data,
+                            loader_id,
                         },
                     );
                 }
@@ -3809,6 +3814,35 @@ async fn cdp_event_router(
                 }
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+                // A new document committed in the main frame: the requests of the documents it
+                // replaced (a `fetch` that resolved just before `location.replace`, say) will
+                // never finish, and would keep every settle waiting out its whole timeout.
+                if let Some(loader_id) = ev.params["frame"]["loaderId"].as_str() {
+                    let mut guard = state_arc.lock().await;
+                    let stale: Vec<String> = guard
+                        .in_flight
+                        .iter()
+                        .filter(|(_, req)| req.loader_id != loader_id)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for req_id in stale {
+                        guard.in_flight.remove(&req_id);
+                        guard.early_request_headers.remove(&req_id);
+                        // A failed response still waiting for its body is reported without one.
+                        if let Some((method, url, status, detail)) = guard.pending_error_bodies.remove(&req_id) {
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::HttpFailure {
+                                    method,
+                                    url,
+                                    status,
+                                    body_preview: None,
+                                    request_id: Some(req_id),
+                                    detail,
+                                },
+                            ));
+                        }
+                    }
+                }
                 if let Some(url) = ev.params["frame"]["url"].as_str() {
                     let origin_opt = extract_url_origin(url);
                     let (seeds_arc_opt, _sent) = {
