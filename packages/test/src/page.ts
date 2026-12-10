@@ -483,6 +483,10 @@ export class PageImpl implements Page {
           click_count: opts?.clickCount ?? 1,
         });
       },
+      wheel: async (deltaX: number, deltaY: number) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'mouse_wheel', { delta_x: deltaX, delta_y: deltaY });
+      },
       click: async (
         x: number,
         y: number,

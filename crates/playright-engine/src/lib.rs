@@ -368,6 +368,9 @@ pub trait EnginePage: Send + Sync {
     async fn mouse_down(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
     /// `page.mouse.up()`: release a button at the pointer's last position.
     async fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
+    /// `page.mouse.wheel(deltaX, deltaY)`: a wheel event at the pointer's last position, deltas
+    /// in CSS pixels. The scroll it causes may land after this returns, as in Playwright.
+    async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError>;
     async fn mouse_click(
         &self,
         x: f64,

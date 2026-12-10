@@ -448,6 +448,9 @@ fn fill_emulation_shim(template: &str, locale: Option<&str>, timezone_id: Option
 /// Locale and timezone emulation page script; `__PR_LOCALE__` / `__PR_TZ__` are filled in.
 const EMULATION_SHIM_JS: &str = include_str!("emulation_shim.js");
 
+/// `page.mouse.wheel()` as a page script: the wheel event at the pointer, then the scroll.
+const WHEEL_SHIM_JS: &str = include_str!("wheel_shim.js");
+
 impl WebKitPage {
     async fn mouse_button_op(
         &self,
@@ -904,6 +907,20 @@ impl EnginePage for WebKitPage {
 
     async fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError> {
         self.mouse_button_op("mouse_up", button, click_count).await
+    }
+
+    /// WebKit has no input-injection call for wheel events at a page point (unlike CDP's
+    /// `mouseWheel`), so a page script dispatches the event and makes the scroll it would cause.
+    async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError> {
+        let pos = self
+            .transport
+            .call("mouse_position", json!({ "page_id": self.page_id }))
+            .await?;
+        let modifiers = self.held_modifiers().await;
+        let args = json!([pos["x"], pos["y"], delta_x, delta_y, modifiers]);
+        let js = format!("({WHEEL_SHIM_JS})(...{args})");
+        self.eval_in_world("playright", &js, false).await?;
+        Ok(())
     }
 
     async fn mouse_click(

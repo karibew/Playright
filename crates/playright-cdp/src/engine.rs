@@ -2027,6 +2027,31 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError> {
+        self.ensure_active_target().await;
+        let (x, y, buttons, modifiers) = {
+            let m = self.mouse.lock().unwrap();
+            (m.x, m.y, m.buttons, m.modifiers)
+        };
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": delta_x,
+                    "deltaY": delta_y,
+                    "buttons": buttons,
+                    "modifiers": modifiers,
+                    "pointerType": "mouse",
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn mouse_click(
         &self,
         x: f64,

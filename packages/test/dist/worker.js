@@ -3021,6 +3021,10 @@ class PageImpl {
           click_count: opts?.clickCount ?? 1
         });
       },
+      wheel: async (deltaX, deltaY) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "mouse_wheel", { delta_x: deltaX, delta_y: deltaY });
+      },
       click: async (x, y, opts) => {
         await this.waitDialogReady();
         const resp = await this.client.send(this.sessionId, "mouse_click_at", {

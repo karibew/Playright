@@ -3287,6 +3287,28 @@ async fn dispatch_command(
             let delta = drain_session_telemetry(state, &session_id).await;
             (res, delta)
         }
+        Command::MouseWheel { delta_x, delta_y } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_wheel(delta_x, delta_y)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "mouse wheel".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
         Command::MouseClickAt {
             x,
             y,
