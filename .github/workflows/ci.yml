@@ -32,18 +32,20 @@ jobs:
         run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Ensure Chromium is available
+      - name: Install the pinned chrome-headless-shell
         shell: bash
+        # Always install, even though the runner ships Google Chrome: headless tests must run
+        # against the build pinned by this release (PINNED_CHROME_HEADLESS_SHELL_VERSION).
+        # On Linux the launcher prefers `chrome-headless-shell` on PATH over `google-chrome`.
         run: |
-          if ! command -v google-chrome >/dev/null 2>&1 && [ ! -e "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
-            cargo run -p playright-cli -- install chromium
-            mkdir -p "$HOME/.local/bin"
-            SHELL_BIN="$(find "$HOME/.playright/browsers" -maxdepth 2 -name chrome-headless-shell -type f | head -n 1)"
-            if [ -n "$SHELL_BIN" ]; then
-              ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
-              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-            fi
-          fi
+          cargo run -p playright-cli -- install chromium
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          test -x "$SHELL_BIN"
+          "$SHELL_BIN" --version
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Full unit & E2E acceptance suite
         run: cargo test --workspace -- --test-threads=1
 
