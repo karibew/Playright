@@ -289,7 +289,7 @@ export interface SelectOptionInput {
 export interface FilePayload {
   name: string;
   mimeType: string;
-  buffer: Buffer;
+  buffer: BinaryBuffer;
 }
 
 export interface Locator {
@@ -433,7 +433,7 @@ export interface Download {
   saveAs(path: string): Promise<void>;
   /** `null` when the download completed, else why it did not. */
   failure(): Promise<string | null>;
-  createReadStream(): Promise<import('node:stream').Readable | null>;
+  createReadStream(): Promise<DownloadReadStream | null>;
   delete(): Promise<void>;
   cancel(): Promise<void>;
 }
@@ -703,7 +703,7 @@ export interface APIResponse {
   headersArray(): Array<{ name: string; value: string }>;
   headerValue(name: string): Promise<string | null>;
   headerValues(name: string): Promise<string[]>;
-  body(): Promise<Buffer>;
+  body(): Promise<BinaryBuffer>;
   text(): Promise<string>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   json(): Promise<any>;
@@ -782,9 +782,9 @@ export interface TestInfo {
   expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
   annotations: Array<{ type: string; description?: string }>;
   tags: string[];
-  attachments: Array<{ name: string; contentType: string; path?: string; body?: Buffer }>;
+  attachments: Array<{ name: string; contentType: string; path?: string; body?: BinaryBuffer }>;
   /** Records a file or a body with the result (written under the test's output directory). */
-  attach(name: string, options: { body?: string | Buffer; contentType?: string; path?: string }): Promise<void>;
+  attach(name: string, options: { body?: string | BinaryBuffer; contentType?: string; path?: string }): Promise<void>;
   /** A path inside the test's own output directory (created on demand). */
   outputPath(...pathSegments: string[]): string;
 }
@@ -845,3 +845,16 @@ export interface TestDetails {
   tag?: string | string[];
   annotation?: TestAnnotation | TestAnnotation[];
 }
+
+/**
+ * Node's `Buffer` when `@types/node` is loaded, `Uint8Array` otherwise: these declarations stay
+ * self-contained (the values are `Buffer`s at run time).
+ */
+export type BinaryBuffer = typeof globalThis extends { Buffer: { prototype: infer B } } ? B : Uint8Array;
+
+/** The Node `Readable` that `download.createReadStream()` returns, typed without `@types/node`. */
+export type DownloadReadStream = {
+  pipe(destination: any, options?: { end?: boolean }): any;
+  on(event: string | symbol, listener: (...args: any[]) => void): any;
+  destroy(error?: Error): any;
+};
