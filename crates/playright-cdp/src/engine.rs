@@ -92,6 +92,10 @@ struct TrackedRequest {
     post_data: Option<String>,
     /// CDP `request.hasPostData`: the request carries a body (possibly not inlined).
     has_post_data: bool,
+    /// Frame and document (loader) that issued the request: once that document is replaced
+    /// or its frame removed, Chrome may never report the end of the request.
+    frame_id: String,
+    loader_id: String,
 }
 
 const MAX_HEADERS: usize = 100;
@@ -163,6 +167,41 @@ fn download_root() -> PathBuf {
 }
 
 impl PageTelemetryState {
+    /// Forgets the requests of documents that are gone: those of `frame_id` issued by another
+    /// document than `current_loader` (the frame navigated), or every request of `frame_id`
+    /// when `current_loader` is `None` (the frame was removed). Chrome does not always send
+    /// `loadingFinished` / `loadingFailed` for them (a `fetch` whose page navigated away before
+    /// its body was read), and a request left in flight would hold every settle until its
+    /// timeout. A 4xx/5xx response still waiting for its body is reported without it.
+    fn forget_requests_of_gone_documents(&mut self, frame_id: &str, current_loader: Option<&str>) {
+        let gone: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, r)| {
+                r.frame_id == frame_id
+                    && match current_loader {
+                        Some(loader) => !r.loader_id.is_empty() && r.loader_id != loader,
+                        None => true,
+                    }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.in_flight.remove(&id);
+            self.early_request_headers.remove(&id);
+            if let Some((method, url, status, detail)) = self.pending_error_bodies.remove(&id) {
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
+                    method,
+                    url,
+                    status,
+                    body_preview: None,
+                    request_id: Some(id),
+                    detail,
+                }));
+            }
+        }
+    }
+
     /// Keeps the headers of a request not seen yet. Bounded: when full, the oldest arrival goes
     /// (its request never showed up).
     fn stash_early_headers(&mut self, req_id: String, headers: BTreeMap<String, String>) {
@@ -3494,6 +3533,21 @@ async fn cdp_event_router(
         };
 
         match ev.method.as_str() {
+            "Page.frameNavigated" => {
+                if let (Some(frame), Some(loader)) =
+                    (ev.params["frame"]["id"].as_str(), ev.params["frame"]["loaderId"].as_str())
+                {
+                    state_arc.lock().await.forget_requests_of_gone_documents(frame, Some(loader));
+                }
+            }
+            "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
+                if let Some(frame) = ev.params["frameId"].as_str() {
+                    state_arc.lock().await.forget_requests_of_gone_documents(frame, None);
+                }
+            }
+            _ => {}
+        }
+        match ev.method.as_str() {
             "Network.requestWillBeSent" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
@@ -3502,6 +3556,8 @@ async fn cdp_event_router(
                 let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
                 let post_data = ev.params["request"]["postData"].as_str().map(cap_post_data);
                 let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
+                let frame_id = ev.params["frameId"].as_str().unwrap_or_default().to_string();
+                let loader_id = ev.params["loaderId"].as_str().unwrap_or_default().to_string();
                 if !req_id.is_empty() {
                     let mut guard = state_arc.lock().await;
                     if let Some(extra) = guard.early_request_headers.remove(&req_id) {
@@ -3518,6 +3574,8 @@ async fn cdp_event_router(
                             request_headers,
                             post_data,
                             has_post_data,
+                            frame_id,
+                            loader_id,
                         },
                     );
                 }
