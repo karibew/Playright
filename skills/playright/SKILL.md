@@ -10,7 +10,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 ## Core Principles (Fastest & Cheapest Token Path)
 
 1. **Rely on Automatic Session Isolation**:
-   - PlayRight automatically isolates your session via `PLAYRIGHT_SESSION`, `AGENT_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_THREAD_ID`, or your terminal TTY+parent PID signature.
+   - PlayRight automatically isolates your session via `PLAYRIGHT_SESSION`, `AGENT_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_THREAD_ID`, or your terminal signature (TTY + terminal session id).
    - Pass `--session <name>` only when intentionally spawning parallel sub-tabs or sharing a session explicitly.
 
 2. **Use Auth Cloning & Human Takeover Instead of Repeating Logins**:

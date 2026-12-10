@@ -1522,18 +1522,25 @@ fn atomic_install_bin(src: &Path, dst: &Path) -> anyhow::Result<()> {
 
 /// Where the skill is mirrored for Claude Code, if anywhere.
 ///
-/// `PLAYRIGHT_CLAUDE_SKILLS_DIR` wins. Otherwise the mirror targets
-/// `~/.claude/skills/playright` when `~/.claude` exists — but only for the default layout: an
-/// explicit `PLAYRIGHT_SKILLS_DIR` (tests, custom prefixes) must never write into the real home.
+/// `PLAYRIGHT_CLAUDE_SKILLS_DIR` wins. Otherwise the mirror targets `skills/playright` in Claude
+/// Code's config directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`) when that directory exists —
+/// but only for the default layout: an explicit `PLAYRIGHT_SKILLS_DIR` (tests, custom prefixes)
+/// must never write into the real home.
 fn claude_skills_mirror_dir(home: &Path) -> Option<PathBuf> {
     claude_skills_mirror_dir_for(
         home,
         std::env::var("PLAYRIGHT_CLAUDE_SKILLS_DIR").ok().as_deref(),
         std::env::var("PLAYRIGHT_SKILLS_DIR").ok().as_deref(),
+        std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
     )
 }
 
-fn claude_skills_mirror_dir_for(home: &Path, explicit: Option<&str>, skills_dir: Option<&str>) -> Option<PathBuf> {
+fn claude_skills_mirror_dir_for(
+    home: &Path,
+    explicit: Option<&str>,
+    skills_dir: Option<&str>,
+    claude_config_dir: Option<&str>,
+) -> Option<PathBuf> {
     if let Some(explicit) = explicit.filter(|s| !s.trim().is_empty()) {
         // Without a trailing slash, so that a symlinked directory is seen as a link.
         let trimmed = explicit.trim_end_matches('/');
@@ -1542,9 +1549,11 @@ fn claude_skills_mirror_dir_for(home: &Path, explicit: Option<&str>, skills_dir:
     if skills_dir.is_some_and(|s| !s.trim().is_empty()) {
         return None;
     }
-    home.join(".claude")
-        .is_dir()
-        .then(|| home.join(".claude").join("skills").join("playright"))
+    let config_dir = match claude_config_dir.filter(|s| !s.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home.join(".claude"),
+    };
+    config_dir.is_dir().then(|| config_dir.join("skills").join("playright"))
 }
 
 fn atomic_install_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
@@ -2076,20 +2085,50 @@ mod skill_mirror_tests {
         let home = std::env::temp_dir().join(format!("pr-mirror-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         // No ~/.claude: no mirror.
-        assert_eq!(claude_skills_mirror_dir_for(&home, None, None), None);
+        assert_eq!(claude_skills_mirror_dir_for(&home, None, None, None), None);
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         assert_eq!(
-            claude_skills_mirror_dir_for(&home, None, Some("  ")),
+            claude_skills_mirror_dir_for(&home, None, Some("  "), None),
             Some(home.join(".claude").join("skills").join("playright"))
         );
         // A custom skills directory never writes into the real home…
-        assert_eq!(claude_skills_mirror_dir_for(&home, None, Some("/custom/skills")), None);
+        assert_eq!(claude_skills_mirror_dir_for(&home, None, Some("/custom/skills"), None), None);
         // …unless the mirror is named explicitly, which always wins (trailing slash trimmed).
         assert_eq!(
-            claude_skills_mirror_dir_for(&home, Some("/elsewhere/claude/"), Some("/custom/skills")),
+            claude_skills_mirror_dir_for(&home, Some("/elsewhere/claude/"), Some("/custom/skills"), None),
             Some(PathBuf::from("/elsewhere/claude"))
         );
-        assert_eq!(claude_skills_mirror_dir_for(&home, Some("/"), None), Some(PathBuf::from("/")));
+        assert_eq!(claude_skills_mirror_dir_for(&home, Some("/"), None, None), Some(PathBuf::from("/")));
+        let _ = std::fs::remove_dir(home.join(".claude"));
+        let _ = std::fs::remove_dir(&home);
+    }
+
+    #[test]
+    fn the_claude_mirror_follows_claude_config_dir() {
+        let home = std::env::temp_dir().join(format!("pr-mirror-cfg-{}", std::process::id()));
+        let config = home.join("claude-alt");
+        let config_str = config.to_str().unwrap().to_string();
+        // A config directory that does not exist: no mirror, even when ~/.claude would exist.
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        assert_eq!(claude_skills_mirror_dir_for(&home, None, None, Some(&config_str)), None);
+        // It exists: the mirror goes there, not into ~/.claude.
+        std::fs::create_dir_all(&config).unwrap();
+        assert_eq!(
+            claude_skills_mirror_dir_for(&home, None, None, Some(&config_str)),
+            Some(config.join("skills").join("playright"))
+        );
+        // A blank value is ignored.
+        assert_eq!(
+            claude_skills_mirror_dir_for(&home, None, None, Some(" ")),
+            Some(home.join(".claude").join("skills").join("playright"))
+        );
+        // A custom skills directory and an explicit mirror keep their precedence.
+        assert_eq!(claude_skills_mirror_dir_for(&home, None, Some("/custom/skills"), Some(&config_str)), None);
+        assert_eq!(
+            claude_skills_mirror_dir_for(&home, Some("/elsewhere"), None, Some(&config_str)),
+            Some(PathBuf::from("/elsewhere"))
+        );
+        let _ = std::fs::remove_dir(&config);
         let _ = std::fs::remove_dir(home.join(".claude"));
         let _ = std::fs::remove_dir(&home);
     }
