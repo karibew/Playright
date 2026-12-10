@@ -462,6 +462,10 @@ test('toBeCloseTo', async () => {
     'Matcher error: expected value must be a number\n\nExpected has type:  string\nExpected has value: "1"');
   let v = 0;
   await expect.poll(() => (v += 0.25), { timeout: 2000, intervals: [10] }).toBeCloseTo(1);
+  expect.soft(0.1 + 0.2).toBeCloseTo(0.3);
+  const custom = await fails(() => expect(0.31, 'ratio is off').toBeCloseTo(0.3));
+  expect(custom.startsWith('ratio is off')).toBe(true);
+  expect(custom).toContain('Expected difference: < 0.005');
 });
 
 test('asymmetric matchers', async () => {

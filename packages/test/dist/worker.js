@@ -4867,6 +4867,14 @@ class StringMatchingMatcher extends AsymmetricMatcher {
     return `String${this.inverse ? "Not" : ""}Matching`;
   }
 }
+function closeTo(expected, received, precision) {
+  if (received === expected && Math.abs(received) === Infinity) {
+    return { pass: true, receivedDiff: 0, expectedDiff: 0 };
+  }
+  const expectedDiff = Math.pow(10, -precision) / 2;
+  const receivedDiff = Math.abs(expected - received);
+  return { pass: receivedDiff < expectedDiff, receivedDiff, expectedDiff };
+}
 
 class CloseToMatcher extends AsymmetricMatcher {
   precision;
@@ -4881,13 +4889,7 @@ class CloseToMatcher extends AsymmetricMatcher {
   asymmetricMatch(other) {
     if (typeof other !== "number")
       return false;
-    let result;
-    if (other === Infinity && this.sample === Infinity)
-      result = true;
-    else if (other === -Infinity && this.sample === -Infinity)
-      result = true;
-    else
-      result = Math.abs(this.sample - other) < Math.pow(10, -this.precision) / 2;
+    const result = closeTo(this.sample, other, this.precision).pass;
     return this.inverse ? !result : result;
   }
   toString() {
@@ -5363,7 +5365,7 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
         clearTransientErrorMeta(ctx);
       const precision = numDigits ?? 2;
       const head = `expect(received).${negate ? "not." : ""}toBeCloseTo(expected` + `${numDigits === undefined ? "" : ", precision"})`;
-      const num = (n) => Object.is(n, -0) ? "-0" : String(n);
+      const fmtNumber = (n) => Object.is(n, -0) ? "-0" : String(n);
       for (const [name, value] of [["received", actual], ["expected", expected]]) {
         if (typeof value === "number")
           continue;
@@ -5378,35 +5380,24 @@ Matcher error: ${name} value must be a number
         return;
       }
       const received = actual;
-      let pass;
-      let receivedDiff = 0;
-      let expectedDiff = 0;
-      if (received === Infinity && expected === Infinity)
-        pass = true;
-      else if (received === -Infinity && expected === -Infinity)
-        pass = true;
-      else {
-        expectedDiff = Math.pow(10, -precision) / 2;
-        receivedDiff = Math.abs(expected - received);
-        pass = receivedDiff < expectedDiff;
-      }
+      const { pass, receivedDiff, expectedDiff } = closeTo(expected, received, precision);
       if (pass !== negate)
         return;
       if (ctx && !inPoll) {
-        ctx.lastExpected = `${negate ? "not " : ""}${num(expected)}`;
-        ctx.lastActual = num(received);
+        ctx.lastExpected = `${negate ? "not " : ""}${fmtNumber(expected)}`;
+        ctx.lastActual = fmtNumber(received);
       }
-      const receivedDiffStr = num(receivedDiff);
-      const expectedDiffStr = receivedDiffStr.includes("e") ? expectedDiff.toExponential(0) : precision >= 0 && precision < 20 ? expectedDiff.toFixed(precision + 1) : num(expectedDiff);
+      const receivedDiffStr = fmtNumber(receivedDiff);
+      const expectedDiffStr = receivedDiffStr.includes("e") ? expectedDiff.toExponential(0) : precision >= 0 && precision < 20 ? expectedDiff.toFixed(precision + 1) : fmtNumber(expectedDiff);
       const pad = negate ? "    " : "";
       const diffs = `Expected precision:  ${pad}  ${precision}
 ` + `Expected difference: ${negate ? "not " : ""}< ${expectedDiffStr}
 ` + `Received difference: ${pad}  ${receivedDiffStr}`;
-      const body = negate ? `Expected: not ${num(expected)}
-` + (receivedDiff === 0 ? "" : `Received:     ${num(received)}
+      const body = negate ? `Expected: not ${fmtNumber(expected)}
+` + (receivedDiff === 0 ? "" : `Received:     ${fmtNumber(received)}
 
-${diffs}`) : `Expected: ${num(expected)}
-Received: ${num(received)}
+${diffs}`) : `Expected: ${fmtNumber(expected)}
+Received: ${fmtNumber(received)}
 
 ${diffs}`;
       handleSoftOrThrow(new Error(`${head}

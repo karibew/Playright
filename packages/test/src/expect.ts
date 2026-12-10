@@ -359,6 +359,19 @@ class StringMatchingMatcher extends AsymmetricMatcher<RegExp> {
   }
 }
 
+/**
+ * Jest's closeness rule, shared by `toBeCloseTo` and `expect.closeTo`: ±Infinity is close to
+ * itself, otherwise `|expected - received| < 10^-precision / 2`.
+ */
+function closeTo(expected: number, received: number, precision: number) {
+  if (received === expected && Math.abs(received) === Infinity) {
+    return { pass: true, receivedDiff: 0, expectedDiff: 0 };
+  }
+  const expectedDiff = Math.pow(10, -precision) / 2;
+  const receivedDiff = Math.abs(expected - received);
+  return { pass: receivedDiff < expectedDiff, receivedDiff, expectedDiff };
+}
+
 class CloseToMatcher extends AsymmetricMatcher<number> {
   readonly precision: number;
   constructor(sample: number, precision = 2, inverse = false) {
@@ -369,10 +382,7 @@ class CloseToMatcher extends AsymmetricMatcher<number> {
   }
   asymmetricMatch(other: unknown): boolean {
     if (typeof other !== 'number') return false;
-    let result: boolean;
-    if (other === Infinity && this.sample === Infinity) result = true;
-    else if (other === -Infinity && this.sample === -Infinity) result = true;
-    else result = Math.abs(this.sample - other) < Math.pow(10, -this.precision) / 2;
+    const result = closeTo(this.sample, other, this.precision).pass;
     return this.inverse ? !result : result;
   }
   toString(): string {
@@ -1202,12 +1212,13 @@ function makeValueAssertions(
     toBeCloseTo(expected, numDigits) {
       const ctx = getActiveExpectContext();
       if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      // `numDigits` in the API, "precision" in Jest's messages.
       const precision = numDigits ?? 2;
       const head =
         `expect(received).${negate ? 'not.' : ''}toBeCloseTo(expected` +
         `${numDigits === undefined ? '' : ', precision'})`;
       // Jest prints -0 as `-0`, other numbers as JavaScript does.
-      const num = (n: number) => (Object.is(n, -0) ? '-0' : String(n));
+      const fmtNumber = (n: number) => (Object.is(n, -0) ? '-0' : String(n));
       for (const [name, value] of [['received', actual], ['expected', expected]] as const) {
         if (typeof value === 'number') continue;
         const label = name === 'received' ? 'Received' : 'Expected';
@@ -1223,36 +1234,27 @@ function makeValueAssertions(
         return;
       }
       const received = actual as number;
-      let pass: boolean;
-      let receivedDiff = 0;
-      let expectedDiff = 0;
-      if (received === Infinity && expected === Infinity) pass = true;
-      else if (received === -Infinity && expected === -Infinity) pass = true;
-      else {
-        expectedDiff = Math.pow(10, -precision) / 2;
-        receivedDiff = Math.abs(expected - received);
-        pass = receivedDiff < expectedDiff;
-      }
+      const { pass, receivedDiff, expectedDiff } = closeTo(expected, received, precision);
       if (pass !== negate) return;
       if (ctx && !inPoll) {
-        ctx.lastExpected = `${negate ? 'not ' : ''}${num(expected)}`;
-        ctx.lastActual = num(received);
+        ctx.lastExpected = `${negate ? 'not ' : ''}${fmtNumber(expected)}`;
+        ctx.lastActual = fmtNumber(received);
       }
-      const receivedDiffStr = num(receivedDiff);
+      const receivedDiffStr = fmtNumber(receivedDiff);
       const expectedDiffStr = receivedDiffStr.includes('e')
         ? expectedDiff.toExponential(0)
         : precision >= 0 && precision < 20
           ? expectedDiff.toFixed(precision + 1)
-          : num(expectedDiff);
+          : fmtNumber(expectedDiff);
       const pad = negate ? '    ' : '';
       const diffs =
         `Expected precision:  ${pad}  ${precision}\n` +
         `Expected difference: ${negate ? 'not ' : ''}< ${expectedDiffStr}\n` +
         `Received difference: ${pad}  ${receivedDiffStr}`;
       const body = negate
-        ? `Expected: not ${num(expected)}\n` +
-          (receivedDiff === 0 ? '' : `Received:     ${num(received)}\n\n${diffs}`)
-        : `Expected: ${num(expected)}\nReceived: ${num(received)}\n\n${diffs}`;
+        ? `Expected: not ${fmtNumber(expected)}\n` +
+          (receivedDiff === 0 ? '' : `Received:     ${fmtNumber(received)}\n\n${diffs}`)
+        : `Expected: ${fmtNumber(expected)}\nReceived: ${fmtNumber(received)}\n\n${diffs}`;
       handleSoftOrThrow(new Error(`${head}\n\n${body}`), soft);
     },
     toHaveLength(len) {
