@@ -384,6 +384,9 @@ enum Subcommands {
         force: bool,
         #[arg(long)]
         dry_run: bool,
+        /// Install Chrome for Testing's current Stable instead of the build pinned by this release
+        #[arg(long)]
+        latest: bool,
     },
     /// Upgrade playright binary, playright-webkit helper, @crewkit/playright SDK, and agent skill
     Upgrade {
@@ -719,11 +722,18 @@ async fn real_main() -> anyhow::Result<()> {
         browser,
         force,
         dry_run,
+        latest,
     } = cli.command
     {
+        let channel = if latest {
+            setup_cmd::ChromiumChannel::LatestStable
+        } else {
+            setup_cmd::ChromiumChannel::Pinned
+        };
         return setup_cmd::run_install_browsers(
             &paths,
             &browser,
+            channel,
             force,
             dry_run,
             cli.json,

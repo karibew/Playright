@@ -310,7 +310,7 @@ When an agent sends a command targeting a `COLD` tab:
 ├── playrightd.pid              # Daemon PID
 ├── playrightd.lock             # `flock` startup mutex
 ├── playrightd.log              # Rotating structured daemon logs
-├── browsers/                   # Optional managed chrome-headless-shell binaries
+├── browsers/                   # Optional managed chrome-headless-shell-<version>/ builds (pinned per release; `.active` names the one the launcher runs)
 ├── profiles/                   # Saved auth profiles (`<name>.json`, 0600)
 ├── hibernated/                 # Serialized COLD tab state (`<session>/<tab>.msgpack`)
 └── cache/

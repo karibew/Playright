@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use playright_cdp::discover_chrome_binary_for_mode;
+use playright_cdp::launcher::{ACTIVE_MANAGED_BROWSER_FILE, PINNED_CHROME_HEADLESS_SHELL_VERSION};
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
 use serde::Serialize;
@@ -13,8 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::client::send_command;
 use crate::test_runner::resolve_test_package_dir;
 
-const DEFAULT_CFT_MANIFEST_URL: &str =
-    "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const DEFAULT_CFT_BASE_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing";
 const DEFAULT_RELEASE_API_URL: &str =
     "https://api.github.com/repos/karibew/Playright/releases/latest";
 const DEFAULT_RELEASE_DOWNLOAD_BASE_URL: &str =
@@ -72,6 +72,32 @@ struct UpgradeReport {
     skill_path: String,
 }
 
+/// Which `chrome-headless-shell` build `playright install chromium` resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromiumChannel {
+    /// The build pinned by this PlayRight release (default; reproducible).
+    Pinned,
+    /// Chrome for Testing's current Stable channel (explicit `--latest` opt-in).
+    LatestStable,
+}
+
+/// Record `target_dir` as the managed build the launcher should run, so a
+/// `--latest` install takes effect and a later default install switches back.
+fn set_active_managed_browser(browsers_root: &Path, target_dir: &Path) -> anyhow::Result<()> {
+    let name = target_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid managed browser dir {}", target_dir.display()))?;
+    let marker = browsers_root.join(ACTIVE_MANAGED_BROWSER_FILE);
+    let tmp = browsers_root.join(format!(
+        "{ACTIVE_MANAGED_BROWSER_FILE}.tmp-{}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, format!("{name}\n"))?;
+    std::fs::rename(&tmp, &marker)?;
+    Ok(())
+}
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -83,6 +109,7 @@ impl Drop for TempDirGuard {
 pub fn run_install_browsers(
     paths: &RuntimePaths,
     browser: &str,
+    channel: ChromiumChannel,
     force: bool,
     dry_run: bool,
     json_out: bool,
@@ -92,7 +119,7 @@ pub fn run_install_browsers(
 
     let b_lower = browser.trim().to_ascii_lowercase();
     if b_lower == "all" {
-        let chrom_rep = install_chromium_shell(paths, force, dry_run)?;
+        let chrom_rep = install_chromium_shell(paths, channel, force, dry_run)?;
         let wk_val = if cfg!(target_os = "macos") {
             let detail = match playright_webkit::resolve_webkit_helper_binary() {
                 Ok(p) => format!("built-in macOS WKWebView helper ready at {}", p.display()),
@@ -165,7 +192,7 @@ pub fn run_install_browsers(
         );
     }
 
-    let rep = install_chromium_shell(paths, force, dry_run)?;
+    let rep = install_chromium_shell(paths, channel, force, dry_run)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&rep)?);
     } else if !quiet {
@@ -260,13 +287,21 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
 
 fn install_chromium_shell(
     paths: &RuntimePaths,
+    channel: ChromiumChannel,
     force: bool,
     dry_run: bool,
 ) -> anyhow::Result<InstallReport> {
     let platform = resolve_cft_platform()?;
-    let env_manifest = std::env::var("PLAYRIGHT_CFT_MANIFEST_URL").ok();
-    let allow_local_http = env_manifest.as_deref().is_some_and(is_local_http_url);
-    let manifest_url = env_manifest.unwrap_or_else(|| DEFAULT_CFT_MANIFEST_URL.to_string());
+    let env_base = std::env::var("PLAYRIGHT_CFT_BASE_URL").ok();
+    let allow_local_http = env_base.as_deref().is_some_and(is_local_http_url);
+    let base_url = env_base.unwrap_or_else(|| DEFAULT_CFT_BASE_URL.to_string());
+    let base_url = base_url.trim_end_matches('/');
+    let manifest_url = match channel {
+        ChromiumChannel::Pinned => format!("{base_url}/{PINNED_CHROME_HEADLESS_SHELL_VERSION}.json"),
+        ChromiumChannel::LatestStable => {
+            format!("{base_url}/last-known-good-versions-with-downloads.json")
+        }
+    };
     validate_download_url(&manifest_url, allow_local_http)?;
 
     let manifest_bytes = curl_fetch_bytes(&manifest_url)?;
@@ -274,18 +309,28 @@ fn install_chromium_shell(
         anyhow::anyhow!("failed to parse Chrome for Testing manifest from {manifest_url}: {e}")
     })?;
 
-    let stable = &manifest["channels"]["Stable"];
-    let version = stable["version"]
+    // Pinned: per-version manifest `{ version, downloads }`.
+    // Latest: `{ channels: { Stable: { version, downloads } } }`.
+    let (release, label) = match channel {
+        ChromiumChannel::Pinned => (&manifest, "manifest"),
+        ChromiumChannel::LatestStable => (&manifest["channels"]["Stable"], "channels.Stable"),
+    };
+    let version = release["version"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("manifest missing channels.Stable.version"))?
+        .ok_or_else(|| anyhow::anyhow!("{label} missing version in {manifest_url}"))?
         .to_string();
     validate_cft_version(&version)?;
+    if channel == ChromiumChannel::Pinned && version != PINNED_CHROME_HEADLESS_SHELL_VERSION {
+        anyhow::bail!(
+            "Chrome for Testing manifest {manifest_url} describes version {version}, expected pinned {PINNED_CHROME_HEADLESS_SHELL_VERSION}"
+        );
+    }
 
-    let downloads = stable["downloads"]["chrome-headless-shell"]
+    let downloads = release["downloads"]["chrome-headless-shell"]
         .as_array()
         .ok_or_else(|| {
-            anyhow::anyhow!("manifest missing channels.Stable.downloads.chrome-headless-shell")
+            anyhow::anyhow!("{label} missing downloads.chrome-headless-shell in {manifest_url}")
         })?;
 
     let entry = downloads
@@ -322,6 +367,7 @@ fn install_chromium_shell(
     }
 
     if !force && target_bin.is_file() {
+        set_active_managed_browser(&browsers_root, &target_dir)?;
         return Ok(InstallReport {
             browser: "chrome-headless-shell".to_string(),
             version,
@@ -396,6 +442,7 @@ fn install_chromium_shell(
             .args(["-cr", &target_dir.to_string_lossy()])
             .status();
     }
+    set_active_managed_browser(&browsers_root, &target_dir)?;
 
     Ok(InstallReport {
         browser: "chrome-headless-shell".to_string(),

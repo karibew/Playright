@@ -7,6 +7,32 @@ pub use playright_engine::process_mem::{
 };
 use playright_protocol::ErrorCode;
 
+/// Chrome for Testing `chrome-headless-shell` build that this PlayRight release
+/// installs and is tested against. `playright install chromium` downloads exactly
+/// this version, so a pinned PlayRight version (and therefore a lockfile) fully
+/// determines the managed browser. Bump it deliberately, as part of a release.
+pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "160.0.8195.19";
+
+/// File under `<runtime>/browsers/` naming the managed build directory that the
+/// most recent `playright install chromium` selected (pinned or `--latest`).
+pub const ACTIVE_MANAGED_BROWSER_FILE: &str = ".active";
+
+const MANAGED_BROWSER_DIR_PREFIX: &str = "chrome-headless-shell-";
+
+/// Managed build named by the `.active` marker, if it is well-formed and installed.
+fn active_managed_browser(browsers_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(browsers_dir.join(ACTIVE_MANAGED_BROWSER_FILE)).ok()?;
+    let name = raw.trim();
+    let valid = name.starts_with(MANAGED_BROWSER_DIR_PREFIX)
+        && !name.contains(['/', '\\'])
+        && !name.contains("..");
+    if !valid {
+        return None;
+    }
+    let candidate = browsers_dir.join(name).join("chrome-headless-shell");
+    candidate.is_file().then_some(candidate)
+}
+
 #[derive(Debug, Clone)]
 pub struct ChromiumLaunchConfig {
     pub binary_path: PathBuf,
@@ -30,7 +56,7 @@ fn parse_managed_browser_version(path: &Path) -> Vec<u64> {
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     let ver_str = name
-        .strip_prefix("chrome-headless-shell-")
+        .strip_prefix(MANAGED_BROWSER_DIR_PREFIX)
         .unwrap_or(name);
     ver_str
         .split(['.', '-'])
@@ -67,9 +93,20 @@ pub fn discover_chrome_binary_for_mode(
         ));
     }
 
-    // Managed chrome-headless-shell under ~/.playright/browsers/ (headless mode only)
+    // Managed chrome-headless-shell under ~/.playright/browsers/ (headless mode only).
+    // Preference: the build selected by the last `playright install`, then the build
+    // pinned by this release, then the newest installed build.
     if headless {
         let browsers_dir = runtime_dir.join("browsers");
+        if let Some(active) = active_managed_browser(&browsers_dir) {
+            return Ok(active);
+        }
+        let pinned = browsers_dir
+            .join(format!("{MANAGED_BROWSER_DIR_PREFIX}{PINNED_CHROME_HEADLESS_SHELL_VERSION}"))
+            .join("chrome-headless-shell");
+        if pinned.is_file() {
+            return Ok(pinned);
+        }
         if let Ok(entries) = std::fs::read_dir(&browsers_dir) {
             let mut dirs: Vec<PathBuf> = entries
                 .flatten()
@@ -268,6 +305,45 @@ mod tests {
         assert!(
             parse_managed_browser_version(Path::new("chrome-headless-shell-100.0.0.0"))
                 > parse_managed_browser_version(Path::new("chrome-headless-shell-99.0.0.0"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn managed_browser_prefers_pinned_build_and_ignores_unsafe_active_marker() {
+        let base = std::env::temp_dir().join(format!("pr-launch-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let browsers = base.join("browsers");
+        let pinned_name = format!("chrome-headless-shell-{PINNED_CHROME_HEADLESS_SHELL_VERSION}");
+        for name in [pinned_name.as_str(), "chrome-headless-shell-999.0.0.0"] {
+            let dir = browsers.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("chrome-headless-shell"), b"#!/bin/sh\n").unwrap();
+        }
+        // A marker pointing outside the browsers dir must not be followed.
+        let outside = base.join("evil");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("chrome-headless-shell"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            browsers.join(ACTIVE_MANAGED_BROWSER_FILE),
+            "chrome-headless-shell-../../evil\n",
+        )
+        .unwrap();
+
+        let prev = std::env::var_os("PLAYRIGHT_CHROME_PATH");
+        unsafe {
+            std::env::remove_var("PLAYRIGHT_CHROME_PATH");
+        }
+        let chosen = discover_chrome_binary_for_mode(&base, "auto", true).unwrap();
+        if let Some(v) = prev {
+            unsafe {
+                std::env::set_var("PLAYRIGHT_CHROME_PATH", v);
+            }
+        }
+        assert_eq!(
+            chosen,
+            browsers.join(&pinned_name).join("chrome-headless-shell"),
+            "pinned build must win over a newer managed build"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
