@@ -1107,10 +1107,27 @@ impl EnginePage for WebKitPage {
                 false,
             ));
         }
-        if cur.as_bool().unwrap_or(false) != checked {
-            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        if cur.as_bool().unwrap_or(false) == checked {
+            return Ok(());
         }
-        Ok(())
+        // As Playwright: the click must change the state. The synthesized click is delivered
+        // asynchronously, so the state is polled for a while; one more click is tried if it never
+        // changed (a first event can be swallowed by window activation).
+        for _attempt in 0..2 {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+            for _ in 0..20 {
+                let now = self.eval_in_world("playright", &js, false).await?;
+                if now.as_bool() == Some(checked) {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        Err(EngineError::coded(
+            ErrorCode::ElementObscured,
+            "Clicking the checkbox did not change its state",
+            true,
+        ))
     }
 
     async fn set_input_files(
