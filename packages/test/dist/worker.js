@@ -123,6 +123,13 @@ function raceTestAbort(promise) {
     });
   });
 }
+async function runHooks(hooks, phase) {
+  for (const hook of hooks) {
+    try {
+      await hook[phase]();
+    } catch {}
+  }
+}
 var DEADLINE_SLACK_MS = 250;
 
 class DaemonSocketClient {
@@ -233,25 +240,28 @@ class DaemonSocketClient {
     }
   }
   sessionHooks = new Map;
-  setSessionHook(sessionId, hook) {
-    if (hook)
-      this.sessionHooks.set(sessionId, hook);
-    else
-      this.sessionHooks.delete(sessionId);
+  setSessionHook(sessionId, hook, key = "default") {
+    let hooks = this.sessionHooks.get(sessionId);
+    if (hook) {
+      if (!hooks)
+        this.sessionHooks.set(sessionId, hooks = new Map);
+      hooks.set(key, hook);
+    } else if (hooks) {
+      hooks.delete(key);
+      if (hooks.size === 0)
+        this.sessionHooks.delete(sessionId);
+    }
   }
   async send(sessionId, cmdType, args, opts) {
-    const hook = this.sessionHooks.get(sessionId);
-    if (!hook)
+    const hooks = this.sessionHooks.get(sessionId);
+    if (!hooks || hooks.size === 0)
       return this.sendRaw(sessionId, cmdType, args, opts);
-    try {
-      await hook.before();
-    } catch {}
+    const list = [...hooks.values()];
+    await runHooks(list, "before");
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      try {
-        await hook.after();
-      } catch {}
+      await runHooks(list, "after");
     }
   }
   async sendRaw(sessionId, cmdType, args, opts) {
@@ -1398,6 +1408,142 @@ function fmtMatcher(m) {
 // src/page.ts
 import fs3 from "node:fs/promises";
 import path3 from "node:path";
+
+// src/cdpSession.ts
+var POLL_WAIT_MS = 500;
+
+class CDPSessionImpl {
+  host;
+  id;
+  hookKey;
+  loopClient;
+  drainClient;
+  listeners = new Map;
+  delivered = 0;
+  detached = false;
+  static async attach(host) {
+    const resp = await host.client.send(host.sessionId, "cdp_session_attach");
+    const id = resp.data?.payload?.cdp_session_id;
+    if (!id)
+      throw new Error("newCDPSession: playrightd returned no CDP session id");
+    return new CDPSessionImpl(host, id);
+  }
+  constructor(host, id) {
+    this.host = host;
+    this.id = id;
+    this.hookKey = `cdp:${id}`;
+    this.loopClient = new DaemonSocketClient(host.socketPath);
+    this.drainClient = new DaemonSocketClient(host.socketPath);
+    host.client.setSessionHook(host.sessionId, { before: async () => {}, after: () => this.read(this.drainClient, 0) }, this.hookKey);
+    this.runLoop();
+  }
+  async send(method, params) {
+    if (this.detached) {
+      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
+    }
+    const resp = await this.host.client.send(this.host.sessionId, "cdp_session_send", {
+      cdp_session_id: this.id,
+      method,
+      params: params ?? {}
+    });
+    return resp.data?.payload ?? {};
+  }
+  on(event, listener) {
+    return this.add(event, listener, false);
+  }
+  addListener(event, listener) {
+    return this.add(event, listener, false);
+  }
+  once(event, listener) {
+    return this.add(event, listener, true);
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return this;
+    const i = list.findIndex((l) => l.fn === listener);
+    if (i >= 0)
+      list.splice(i, 1);
+    if (list.length === 0)
+      this.listeners.delete(event);
+    return this;
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined)
+      this.listeners.clear();
+    else
+      this.listeners.delete(event);
+    return this;
+  }
+  async detach() {
+    if (this.detached)
+      return;
+    this.stop();
+    await this.host.client.send(this.host.sessionId, "cdp_session_detach", {
+      cdp_session_id: this.id
+    });
+  }
+  add(event, fn, once) {
+    let list = this.listeners.get(event);
+    if (!list)
+      this.listeners.set(event, list = []);
+    list.push({ fn, once });
+    return this;
+  }
+  async runLoop() {
+    while (!this.detached) {
+      try {
+        await this.read(this.loopClient, POLL_WAIT_MS);
+      } catch {
+        break;
+      }
+    }
+    this.stop();
+  }
+  async read(client, timeoutMs) {
+    if (this.detached)
+      return;
+    const resp = await client.send(this.host.sessionId, "cdp_session_poll", {
+      cdp_session_id: this.id,
+      after_seq: this.delivered,
+      timeout_ms: timeoutMs
+    });
+    const payload = resp.data?.payload;
+    for (const ev of payload?.events ?? []) {
+      if (this.detached)
+        return;
+      if (ev.seq <= this.delivered)
+        continue;
+      this.delivered = ev.seq;
+      this.emit(ev.method, ev.params);
+    }
+    if (payload?.detached)
+      this.stop();
+  }
+  emit(event, params) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return;
+    for (const l of [...list]) {
+      if (l.once)
+        this.off(event, l.fn);
+      try {
+        l.fn(params);
+      } catch {}
+    }
+  }
+  stop() {
+    if (this.detached)
+      return;
+    this.detached = true;
+    this.host.client.setSessionHook(this.host.sessionId, null, this.hookKey);
+    this.loopClient.close();
+    this.drainClient.close();
+  }
+}
 
 // src/clockSource.ts
 var CLOCK_SOURCE = `var __defProp = Object.defineProperty;
@@ -4329,6 +4475,19 @@ class BrowserContextImpl {
       await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
     }
     return state;
+  }
+  async newCDPSession(page) {
+    if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
+      throw new Error("browserContext.newCDPSession: page must be a page of this context");
+    }
+    if (page.isClosed()) {
+      throw new Error("browserContext.newCDPSession: the page has been closed");
+    }
+    return CDPSessionImpl.attach({
+      client: page.client,
+      socketPath: page.socketPath,
+      sessionId: page.sessionId
+    });
   }
   async close() {
     if (this.closed)

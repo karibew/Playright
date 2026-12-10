@@ -82,6 +82,13 @@ function raceTestAbort(promise) {
     });
   });
 }
+async function runHooks(hooks, phase) {
+  for (const hook of hooks) {
+    try {
+      await hook[phase]();
+    } catch {}
+  }
+}
 var DEADLINE_SLACK_MS = 250;
 
 class DaemonSocketClient {
@@ -192,25 +199,28 @@ class DaemonSocketClient {
     }
   }
   sessionHooks = new Map;
-  setSessionHook(sessionId, hook) {
-    if (hook)
-      this.sessionHooks.set(sessionId, hook);
-    else
-      this.sessionHooks.delete(sessionId);
+  setSessionHook(sessionId, hook, key = "default") {
+    let hooks = this.sessionHooks.get(sessionId);
+    if (hook) {
+      if (!hooks)
+        this.sessionHooks.set(sessionId, hooks = new Map);
+      hooks.set(key, hook);
+    } else if (hooks) {
+      hooks.delete(key);
+      if (hooks.size === 0)
+        this.sessionHooks.delete(sessionId);
+    }
   }
   async send(sessionId, cmdType, args, opts) {
-    const hook = this.sessionHooks.get(sessionId);
-    if (!hook)
+    const hooks = this.sessionHooks.get(sessionId);
+    if (!hooks || hooks.size === 0)
       return this.sendRaw(sessionId, cmdType, args, opts);
-    try {
-      await hook.before();
-    } catch {}
+    const list = [...hooks.values()];
+    await runHooks(list, "before");
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      try {
-        await hook.after();
-      } catch {}
+      await runHooks(list, "after");
     }
   }
   async sendRaw(sessionId, cmdType, args, opts) {
