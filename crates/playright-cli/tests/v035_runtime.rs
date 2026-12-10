@@ -945,3 +945,28 @@ fn test_v035_viewport_size() {
         ]),
     );
 }
+
+const DEFAULT_VIEWPORT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('the daemon default viewport', async ({ page }) => {
+  await page.goto('/');
+  expect(page.viewportSize()).toEqual({ width: 1024, height: 640 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1024, 640]);
+});
+"#;
+
+/// Issue #13: with no `viewport` in the config, `page.viewportSize()` reports the daemon's
+/// `default_viewport` from `config.toml`, not a size the SDK assumes.
+#[test]
+fn test_v035_viewport_size_daemon_default() {
+    let base = start_server();
+    let env = RunnerEnv::new("viewport-default", &base);
+    std::fs::write(
+        env.runtime_dir.join("config.toml"),
+        "[engines.chromium]\ndefault_viewport = { width = 1024, height = 640 }\n",
+    )
+    .unwrap();
+    env.write("tests/default.spec.ts", DEFAULT_VIEWPORT_SPEC);
+    let report = env.test_json(&["tests/default.spec.ts"]);
+    assert_statuses(&report, &passed(&["the daemon default viewport"]));
+}

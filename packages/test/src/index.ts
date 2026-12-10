@@ -39,6 +39,7 @@ export type {
   StorageState,
   StorageStateOrigin,
   TestInfo,
+  ViewportSize,
   VisualDiffOptions,
   WorkerInfo,
 } from './types.ts';

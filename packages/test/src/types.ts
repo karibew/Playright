@@ -554,6 +554,11 @@ export interface Mouse {
   click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
 }
 
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
 export interface Page {
   goto(
     url: string,
@@ -580,7 +585,7 @@ export interface Page {
   content(): Promise<string>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   /** The page's viewport size, or `null` when it has none. */
-  viewportSize(): { width: number; height: number } | null;
+  viewportSize(): ViewportSize | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },

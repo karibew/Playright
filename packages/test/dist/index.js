@@ -2057,6 +2057,10 @@ class DialogImpl {
     await p;
   }
 }
+function viewportOf(raw) {
+  const vp = raw;
+  return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
+}
 function pageErrorFrom(description) {
   const body = description.replace(/^Uncaught (?:\(in promise\) )?/, "");
   const firstLine = body.split(`
@@ -2120,7 +2124,7 @@ class PageImpl {
     this.settleMode = options.settleMode ?? "smart";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
-    this.viewport = options.viewport ? { width: options.viewport.width, height: options.viewport.height } : null;
+    this.viewport = viewportOf(options.viewport);
     this.keyboard = {
       press: async (key) => {
         await this.waitDialogReady();
@@ -2257,7 +2261,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id, this);
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport));
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -2588,7 +2592,7 @@ class PageImpl {
     this.viewport = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
   }
   viewportSize() {
-    return this.viewport ? { ...this.viewport } : null;
+    return viewportOf(this.viewport);
   }
   async evaluate(fn, arg) {
     await this.waitDialogReady();

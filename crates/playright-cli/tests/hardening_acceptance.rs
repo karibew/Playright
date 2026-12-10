@@ -491,7 +491,7 @@ async fn h3_lease_reaping_and_engine_crash_recovery() {
         .await;
         assert_eq!(resp.status, ResponseStatus::Ok, "{resp:?}");
         match resp.data.unwrap() {
-            ResponsePayload::LeaseCreated { session_id } => session_id,
+            ResponsePayload::LeaseCreated { session_id, .. } => session_id,
             other => panic!("unexpected lease payload: {other:?}"),
         }
         // stream dropped here without ReleaseTestContext!
@@ -619,7 +619,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
         next_id += 1;
         assert_eq!(lease_resp.status, ResponseStatus::Ok, "{lease_resp:?}");
         let sid = match lease_resp.data.unwrap() {
-            ResponsePayload::LeaseCreated { session_id } => session_id,
+            ResponsePayload::LeaseCreated { session_id, .. } => session_id,
             other => panic!("unexpected lease payload: {other:?}"),
         };
 
