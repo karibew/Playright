@@ -417,6 +417,30 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forced_colors: Option<String>,
     },
+    /// `browserContext.newCDPSession(page)`: attaches a raw protocol session of its own to the
+    /// page's target (Chromium only). Replies `{ "cdp_session_id": … }`.
+    CdpSessionAttach,
+    /// `cdpSession.send(method, params)` on a session this page attached. Replies the result.
+    CdpSessionSend {
+        cdp_session_id: String,
+        method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
+    },
+    /// Events of a CDP session with a sequence number above `after_seq` (those at or below it
+    /// are acknowledged and dropped), waiting up to `timeout_ms` for one. Replies
+    /// `{ "events": [{ "seq", "method", "params" }], "detached": bool }`.
+    CdpSessionPoll {
+        cdp_session_id: String,
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default)]
+        timeout_ms: u64,
+    },
+    /// `cdpSession.detach()`.
+    CdpSessionDetach {
+        cdp_session_id: String,
+    },
     ContextStorageState,
     ExportTest {
         #[serde(default)]

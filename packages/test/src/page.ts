@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
@@ -16,6 +17,7 @@ import type {
   AriaRole,
   BrowserContext,
   ByRoleOptions,
+  CDPSession,
   Cookie,
   ConsoleMessage,
   Dialog,
@@ -2087,6 +2089,20 @@ export class BrowserContextImpl implements BrowserContext {
       await fs.writeFile(options.path, JSON.stringify(state, null, 2));
     }
     return state;
+  }
+
+  async newCDPSession(page: Page): Promise<CDPSession> {
+    if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
+      throw new Error('browserContext.newCDPSession: page must be a page of this context');
+    }
+    if (page.isClosed()) {
+      throw new Error('browserContext.newCDPSession: the page has been closed');
+    }
+    return CDPSessionImpl.attach({
+      client: page.client,
+      socketPath: page.socketPath,
+      sessionId: page.sessionId,
+    });
   }
 
   async close(): Promise<void> {

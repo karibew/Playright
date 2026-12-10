@@ -691,7 +691,35 @@ export interface BrowserContext {
     arg?: Arg
   ): Promise<void>;
   storageState(options?: { path?: string }): Promise<StorageState>;
+  /**
+   * A raw Chrome DevTools Protocol session attached to `page`'s target. Chromium only: on WebKit
+   * this rejects with `UnsupportedByEngine`.
+   */
+  newCDPSession(page: Page): Promise<CDPSession>;
   close(): Promise<void>;
+}
+
+/**
+ * A raw Chrome DevTools Protocol session (`browserContext.newCDPSession(page)`). Events are the
+ * protocol's (`'Network.requestWillBeSent'`, …); a listener receives the event's params. Events a
+ * command produces reach the listeners before that command resolves.
+ */
+export interface CDPSession {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  send(method: string, params?: Record<string, unknown>): Promise<any>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  on(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  once(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  off(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  addListener(event: string, listener: (params: any) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  removeListener(event: string, listener: (params: any) => void): this;
+  removeAllListeners(event?: string): this;
+  /** Detaches the session; later `send` calls reject. */
+  detach(): Promise<void>;
 }
 
 export interface APIResponse {

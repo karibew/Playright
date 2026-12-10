@@ -13,6 +13,7 @@ export type {
   BrowserContext,
   BuiltinFixtures,
   ByRoleOptions,
+  CDPSession,
   ClickOptions,
   HoverOptions,
   KeyModifier,

@@ -210,9 +210,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -233,25 +233,32 @@ class DaemonSocketClient {
     }
   }
   sessionHooks = new Map;
-  setSessionHook(sessionId, hook) {
-    if (hook)
-      this.sessionHooks.set(sessionId, hook);
-    else
-      this.sessionHooks.delete(sessionId);
+  setSessionHook(sessionId, hook, key = "default") {
+    let hooks = this.sessionHooks.get(sessionId);
+    if (hook) {
+      if (!hooks)
+        this.sessionHooks.set(sessionId, hooks = new Map);
+      hooks.set(key, hook);
+    } else if (hooks) {
+      hooks.delete(key);
+      if (hooks.size === 0)
+        this.sessionHooks.delete(sessionId);
+    }
   }
   async send(sessionId, cmdType, args, opts) {
-    const hook = this.sessionHooks.get(sessionId);
-    if (!hook)
+    const hooks = this.sessionHooks.get(sessionId);
+    if (!hooks || hooks.size === 0)
       return this.sendRaw(sessionId, cmdType, args, opts);
-    try {
-      await hook.before();
-    } catch {}
+    const list = [...hooks.values()];
+    await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.before()).catch(() => {
+      return;
+    })));
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      try {
-        await hook.after();
-      } catch {}
+      await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.after()).catch(() => {
+        return;
+      })));
     }
   }
   async sendRaw(sessionId, cmdType, args, opts) {
@@ -401,55 +408,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
+      const c = text[i];
       if (c === '"') {
-        i2++;
+        i++;
         break;
       }
       if (c === "\\") {
-        const n = text[i2 + 1];
+        const n = text[i + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
+          const hex = text.slice(i + 2, i + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
+          i += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i2 += 2;
+        i += 2;
         continue;
       }
       out += c;
-      i2++;
+      i++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "'") {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
+      if (text[i] === "'") {
+        if (text[i + 1] === "'") {
           out += "'";
-          i2 += 2;
+          i += 2;
           continue;
         }
-        i2++;
+        i++;
         break;
       }
-      out += text[i2++];
+      out += text[i++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -1398,6 +1405,140 @@ function fmtMatcher(m) {
 // src/page.ts
 import fs3 from "node:fs/promises";
 import path3 from "node:path";
+
+// src/cdpSession.ts
+var POLL_WAIT_MS = 500;
+
+class CDPSessionImpl {
+  host;
+  id;
+  hookKey;
+  loopClient;
+  drainClient;
+  listeners = new Map;
+  delivered = 0;
+  detached = false;
+  static async attach(host) {
+    const resp = await host.client.send(host.sessionId, "cdp_session_attach");
+    const id = resp.data?.payload?.cdp_session_id;
+    if (!id)
+      throw new Error("newCDPSession: playrightd returned no CDP session id");
+    return new CDPSessionImpl(host, id);
+  }
+  constructor(host, id) {
+    this.host = host;
+    this.id = id;
+    this.hookKey = `cdp:${id}`;
+    this.loopClient = new DaemonSocketClient(host.socketPath);
+    this.drainClient = new DaemonSocketClient(host.socketPath);
+    host.client.setSessionHook(host.sessionId, { before: async () => {}, after: () => this.read(this.drainClient, 0) }, this.hookKey);
+    this.runLoop();
+  }
+  async send(method, params) {
+    if (this.detached) {
+      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
+    }
+    const resp = await this.host.client.send(this.host.sessionId, "cdp_session_send", {
+      cdp_session_id: this.id,
+      method,
+      params: params ?? {}
+    });
+    return resp.data?.payload ?? {};
+  }
+  on(event, listener) {
+    return this.add(event, listener, false);
+  }
+  addListener(event, listener) {
+    return this.add(event, listener, false);
+  }
+  once(event, listener) {
+    return this.add(event, listener, true);
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return this;
+    const i = list.findIndex((l) => l.fn === listener);
+    if (i >= 0)
+      list.splice(i, 1);
+    if (list.length === 0)
+      this.listeners.delete(event);
+    return this;
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined)
+      this.listeners.clear();
+    else
+      this.listeners.delete(event);
+    return this;
+  }
+  async detach() {
+    if (this.detached)
+      return;
+    this.stop();
+    await this.host.client.send(this.host.sessionId, "cdp_session_detach", {
+      cdp_session_id: this.id
+    });
+  }
+  add(event, fn, once) {
+    let list = this.listeners.get(event);
+    if (!list)
+      this.listeners.set(event, list = []);
+    list.push({ fn, once });
+    return this;
+  }
+  async runLoop() {
+    while (!this.detached) {
+      try {
+        await this.read(this.loopClient, POLL_WAIT_MS);
+      } catch {
+        break;
+      }
+    }
+    this.stop();
+  }
+  async read(client, timeoutMs) {
+    if (this.detached)
+      return;
+    const resp = await client.send(this.host.sessionId, "cdp_session_poll", {
+      cdp_session_id: this.id,
+      after_seq: this.delivered,
+      timeout_ms: timeoutMs
+    });
+    const payload = resp.data?.payload;
+    for (const ev of payload?.events ?? []) {
+      if (ev.seq <= this.delivered)
+        continue;
+      this.delivered = ev.seq;
+      this.emit(ev.method, ev.params);
+    }
+    if (payload?.detached)
+      this.stop();
+  }
+  emit(event, params) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return;
+    for (const l of [...list]) {
+      if (l.once)
+        this.off(event, l.fn);
+      try {
+        l.fn(params);
+      } catch {}
+    }
+  }
+  stop() {
+    if (this.detached)
+      return;
+    this.detached = true;
+    this.host.client.setSessionHook(this.host.sessionId, null, this.hookKey);
+    this.loopClient.close();
+    this.drainClient.close();
+  }
+}
 
 // src/clockSource.ts
 var CLOCK_SOURCE = `var __defProp = Object.defineProperty;
@@ -2399,12 +2540,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -2413,7 +2554,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -3466,10 +3607,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp2 = await this.client.send(this.sessionId, "locator_query", {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp2.data?.payload ?? "");
+        const cur = String(resp.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -4307,6 +4448,19 @@ class BrowserContextImpl {
       await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
     }
     return state;
+  }
+  async newCDPSession(page) {
+    if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
+      throw new Error("browserContext.newCDPSession: page must be a page of this context");
+    }
+    if (page.isClosed()) {
+      throw new Error("browserContext.newCDPSession: the page has been closed");
+    }
+    return CDPSessionImpl.attach({
+      client: page.client,
+      socketPath: page.socketPath,
+      sessionId: page.sessionId
+    });
   }
   async close() {
     if (this.closed)
@@ -5442,8 +5596,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -6638,9 +6792,9 @@ async function main() {
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs4.mkdir(outputDir, { recursive: true });
-                const file2 = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs4.writeFile(file2, body);
-                testInfo.attachments.push({ name, contentType, path: file2, body });
+                const file = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs4.writeFile(file, body);
+                testInfo.attachments.push({ name, contentType, path: file, body });
               }
             };
             beginTestAbortScope();

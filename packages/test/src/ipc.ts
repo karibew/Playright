@@ -330,11 +330,18 @@ export class DaemonSocketClient {
    * is written, `after` once its reply is in (page event listeners use it to collect what the
    * command produced before the caller's next line runs).
    */
-  private sessionHooks = new Map<string, SessionHook>();
+  private sessionHooks = new Map<string, Map<string, SessionHook>>();
 
-  setSessionHook(sessionId: string, hook: SessionHook | null): void {
-    if (hook) this.sessionHooks.set(sessionId, hook);
-    else this.sessionHooks.delete(sessionId);
+  /** Sets (or with `null`, removes) the hook `key` of a session; a session may have several. */
+  setSessionHook(sessionId: string, hook: SessionHook | null, key = 'default'): void {
+    let hooks = this.sessionHooks.get(sessionId);
+    if (hook) {
+      if (!hooks) this.sessionHooks.set(sessionId, (hooks = new Map()));
+      hooks.set(key, hook);
+    } else if (hooks) {
+      hooks.delete(key);
+      if (hooks.size === 0) this.sessionHooks.delete(sessionId);
+    }
   }
 
   /**
@@ -347,21 +354,15 @@ export class DaemonSocketClient {
     args?: unknown,
     opts?: { privileged?: boolean }
   ): Promise<RpcResponseEnvelope> {
-    const hook = this.sessionHooks.get(sessionId);
-    if (!hook) return this.sendRaw(sessionId, cmdType, args, opts);
-    try {
-      await hook.before();
-    } catch {
-      // A failed hook must never fail the command.
-    }
+    const hooks = this.sessionHooks.get(sessionId);
+    if (!hooks || hooks.size === 0) return this.sendRaw(sessionId, cmdType, args, opts);
+    const list = [...hooks.values()];
+    // A failed hook must never fail the command.
+    await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.before()).catch(() => undefined)));
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      try {
-        await hook.after();
-      } catch {
-        // Same as above.
-      }
+      await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.after()).catch(() => undefined)));
     }
   }
 
