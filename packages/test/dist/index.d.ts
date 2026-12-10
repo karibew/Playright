@@ -793,6 +793,17 @@ export interface BuiltinFixtures {
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
 export type FullConfig = PlayRightConfig;
 
+export interface TestAnnotation {
+  type: string;
+  description?: string;
+}
+
+/** Playwright's `test(title, details, body)` second argument. */
+export interface TestDetails {
+  tag?: string | string[];
+  annotation?: TestAnnotation | TestAnnotation[];
+}
+
 export interface LocatorAssertions {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;

@@ -13,8 +13,11 @@ export interface ClockHost {
  */
 export class ClockImpl {
   private installed = false;
+  private readonly host: ClockHost;
 
-  constructor(private readonly host: ClockHost) {}
+  constructor(host: ClockHost) {
+    this.host = host;
+  }
 
   async install(options: { time?: number | string | Date } = {}): Promise<void> {
     await this.installIfNeeded();

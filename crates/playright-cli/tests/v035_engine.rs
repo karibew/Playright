@@ -393,12 +393,16 @@ impl RunnerEnv {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::create_dir_all(project_dir.join("tests")).unwrap();
         let env = Self { runtime_dir, project_dir };
+        let projects: String = engines()
+            .iter()
+            .map(|e| format!("    {{ name: '{e}', use: {{ engine: '{e}' }} }},\n"))
+            .collect();
         env.write(
             "playright.config.ts",
-            "import { defineConfig } from '@crewkit/playright';\n\
-             export default defineConfig({\n  testDir: './tests',\n  projects: [\n    \
-             { name: 'chromium', use: { engine: 'chromium' } },\n    \
-             { name: 'webkit', use: { engine: 'webkit' } },\n  ],\n});\n",
+            &format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\n\
+                 export default defineConfig({{\n  testDir: './tests',\n  projects: [\n{projects}  ],\n}});\n"
+            ),
         );
         env
     }
@@ -469,12 +473,22 @@ impl Drop for RunnerEnv {
     }
 }
 
-/// Every title passed on both engines, and nothing else ran. Lists every failure, not the first.
+/// The engines this host can run: WebKit exists on macOS only (Linux CI runs Chromium alone).
+fn engines() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["chromium", "webkit"]
+    } else {
+        &["chromium"]
+    }
+}
+
+/// Every title passed on every engine of the host, and nothing else ran. Lists every failure,
+/// not the first.
 fn assert_passed_on_both_engines(report: &Value, titles: &[&str]) {
     let tests = report["tests"].as_array().expect("tests array");
     let mut failures = Vec::new();
     for title in titles {
-        for engine in ["chromium", "webkit"] {
+        for &engine in engines() {
             match tests.iter().find(|t| t["title"] == *title && t["engine"] == engine) {
                 None => failures.push(format!("{title} on {engine}: no result")),
                 Some(r) if r["status"] != "passed" => failures.push(format!(
@@ -487,7 +501,7 @@ fn assert_passed_on_both_engines(report: &Value, titles: &[&str]) {
         }
     }
     assert!(failures.is_empty(), "FAILED:\n{}", failures.join("\n"));
-    assert_eq!(tests.len(), titles.len() * 2, "unexpected test count in {report:#}");
+    assert_eq!(tests.len(), titles.len() * engines().len(), "unexpected test count in {report:#}");
 }
 
 const MOUSE_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
@@ -1362,7 +1376,7 @@ fn test_v035_download_lifecycle() {
             "g3 a listener only sees downloads that begin after it was registered",
         ],
     );
-    for engine in ["chromium", "webkit"] {
+    for &engine in engines() {
         let recorded = std::fs::read_to_string(out.join(format!("{engine}.path")))
             .unwrap_or_else(|e| panic!("{engine}: no stored path recorded: {e}"));
         let stored = PathBuf::from(recorded.trim());

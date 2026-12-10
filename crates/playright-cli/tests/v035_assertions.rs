@@ -73,13 +73,18 @@ impl RunnerEnv {
         std::fs::create_dir_all(project_dir.join("tests")).unwrap();
         let env = Self { runtime_dir, project_dir };
         // Both engines run every spec: the page JS of these assertions differs per engine.
+        let projects: String = PROJECTS
+            .iter()
+            .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
+            .collect();
         env.write(
             "playright.config.ts",
-            "import { defineConfig } from '@crewkit/playright';\n\
-             export default defineConfig({\n  testDir: './tests',\n  workers: 1,\n  \
-             expect: { toPass: { timeout: 300 } },\n  \
-             projects: [\n    { name: 'chromium', use: { engine: 'chromium' } },\n    \
-             { name: 'webkit', use: { engine: 'webkit' } },\n  ],\n});\n",
+            &format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\n\
+                 export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+                 expect: {{ toPass: {{ timeout: 300 }} }},\n  \
+                 projects: [\n{projects}  ],\n}});\n"
+            ),
         );
         env
     }
@@ -150,18 +155,21 @@ impl Drop for RunnerEnv {
     }
 }
 
+/// The engines every spec runs on: WebKit exists only on macOS.
+const PROJECTS: &[&str] = if cfg!(target_os = "macos") { &["chromium", "webkit"] } else { &["chromium"] };
+
 fn assert_all_passed(report: &Value, titles: &[&str]) {
     let tests = report["tests"].as_array().expect("tests array");
     for title in titles {
-        for project in ["chromium", "webkit"] {
+        for project in PROJECTS {
             let r = tests
                 .iter()
-                .find(|t| t["title"] == *title && t["projectName"] == project)
+                .find(|t| t["title"] == *title && t["projectName"] == *project)
                 .unwrap_or_else(|| panic!("no result titled {title:?} on {project} in {report:#}"));
             assert_eq!(r["status"], "passed", "{title} on {project}: {r:#}");
         }
     }
-    assert_eq!(tests.len(), 2 * titles.len(), "unexpected test count in {report:#}");
+    assert_eq!(tests.len(), PROJECTS.len() * titles.len(), "unexpected test count in {report:#}");
 }
 
 /// Shared helpers for the specs: `fails(p)` returns the failure message of an assertion, or

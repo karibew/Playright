@@ -212,9 +212,11 @@ impl RunnerEnv {
                 "import {{ defineConfig }} from '@crewkit/playright';\n\
                  export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
                  use: {{ baseURL: '{base}', storageState: 'state.json', extraHTTPHeaders: {{ 'x-ns': 'from-config' }} }},\n  \
-                 projects: [\n    \
-                 {{ name: 'chromium', use: {{ engine: 'chromium' }} }},\n    \
-                 {{ name: 'webkit', use: {{ engine: 'webkit' }} }},\n  ],\n}});\n"
+                 projects: [\n{projects}  ],\n}});\n",
+                projects = PROJECTS
+                    .iter()
+                    .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
+                    .collect::<String>()
             ),
         );
         env
@@ -286,19 +288,22 @@ impl Drop for RunnerEnv {
     }
 }
 
-/// Each title has the given status on both engines, and nothing else ran.
+/// The engines every spec runs on: WebKit exists only on macOS.
+const PROJECTS: &[&str] = if cfg!(target_os = "macos") { &["chromium", "webkit"] } else { &["chromium"] };
+
+/// Each title has the given status on every engine, and nothing else ran.
 fn assert_statuses(report: &Value, expected: &[(&str, &str)]) {
     let tests = report["tests"].as_array().expect("tests array");
     for (title, status) in expected {
-        for engine in ["chromium", "webkit"] {
+        for engine in PROJECTS {
             let r = tests
                 .iter()
-                .find(|t| t["title"] == *title && t["engine"] == engine)
+                .find(|t| t["title"] == *title && t["engine"] == *engine)
                 .unwrap_or_else(|| panic!("no result titled {title:?} on {engine} in {report:#}"));
             assert_eq!(r["status"], *status, "{title} on {engine}: {r:#}");
         }
     }
-    assert_eq!(tests.len(), expected.len() * 2, "unexpected test count in {report:#}");
+    assert_eq!(tests.len(), expected.len() * PROJECTS.len(), "unexpected test count in {report:#}");
 }
 
 fn passed<'a>(titles: &[&'a str]) -> Vec<(&'a str, &'a str)> {
@@ -745,9 +750,9 @@ fn test_v035_worker_indexes() {
     env.write("tests/a.spec.ts", INDEX_SPEC);
     env.write("tests/b.spec.ts", INDEX_SPEC);
     let report = env.test_json(&["--workers", "2"]);
-    assert_eq!(report["stats"]["passed"], 4, "{report:#}");
+    assert_eq!(report["stats"]["passed"], 2 * PROJECTS.len(), "{report:#}");
     let mut worker_indexes = std::collections::BTreeSet::new();
-    for project in ["chromium", "webkit"] {
+    for project in PROJECTS {
         let mut parallel = std::collections::BTreeSet::new();
         for file in ["a.spec.ts", "b.spec.ts"] {
             let raw = std::fs::read_to_string(env.project_dir.join(format!("indexes/{project}-{file}.json")))
@@ -759,7 +764,7 @@ fn test_v035_worker_indexes() {
         }
         assert_eq!(parallel.into_iter().collect::<Vec<_>>(), vec![0, 1], "{project}");
     }
-    assert_eq!(worker_indexes.len(), 4, "{worker_indexes:?}");
+    assert_eq!(worker_indexes.len(), 2 * PROJECTS.len(), "{worker_indexes:?}");
 }
 
 const VISUAL_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
@@ -783,11 +788,11 @@ fn test_v035_playwright_png_baselines() {
         other => other,
     };
     let created = env.test_json(&["--update-snapshots"]);
-    assert_eq!(created["stats"]["passed"], 2, "{created:#}");
+    assert_eq!(created["stats"]["passed"], PROJECTS.len(), "{created:#}");
     let ours = env.project_dir.join("tests/__screenshots__/visual.spec.ts");
     let theirs = env.project_dir.join("tests/visual.spec.ts-snapshots");
     std::fs::create_dir_all(&theirs).unwrap();
-    for project in ["chromium", "webkit"] {
+    for project in PROJECTS {
         let webp = ours.join(format!("{project}-ns.webp"));
         let img = image::open(&webp).expect("baseline written by --update-snapshots");
         img.save(theirs.join(format!("ns-{project}-{platform}.png"))).unwrap();
@@ -795,11 +800,11 @@ fn test_v035_playwright_png_baselines() {
     }
 
     let report = env.test_json(&[]);
-    assert_eq!(report["stats"]["passed"], 2, "{report:#}");
+    assert_eq!(report["stats"]["passed"], PROJECTS.len(), "{report:#}");
     assert!(!ours.join("chromium-ns.webp").exists(), "a Playwright baseline must not trigger a PlayRight write");
 
     // A different Playwright baseline fails the comparison, still without writing ours.
-    for project in ["chromium", "webkit"] {
+    for project in PROJECTS {
         let png = theirs.join(format!("ns-{project}-{platform}.png"));
         let mut img = image::open(&png).unwrap().to_rgba8();
         for p in img.pixels_mut() {
@@ -808,8 +813,8 @@ fn test_v035_playwright_png_baselines() {
         img.save(&png).unwrap();
     }
     let report = env.test_json(&[]);
-    assert_eq!(report["stats"]["failed"], 2, "{report:#}");
-    assert!(!ours.join("webkit-ns.webp").exists());
+    assert_eq!(report["stats"]["failed"], PROJECTS.len(), "{report:#}");
+    assert!(!ours.join("chromium-ns.webp").exists());
 }
 
 const SECRETS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

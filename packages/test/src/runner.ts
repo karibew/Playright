@@ -1,9 +1,13 @@
 import type {
   BuiltinFixtures,
   PlayRightUseOptions,
+  TestAnnotation,
+  TestDetails,
   TestInfo,
   WorkerInfo,
 } from './types.ts';
+
+export type { TestAnnotation, TestDetails };
 
 export type FixtureDef<Fixtures, V> = (
   fixtures: Fixtures,
@@ -145,16 +149,6 @@ export interface RegisteredTest {
   annotations: TestAnnotation[];
 }
 
-export interface TestAnnotation {
-  type: string;
-  description?: string;
-}
-
-/** Playwright's `test(title, details, body)` second argument. */
-export interface TestDetails {
-  tag?: string | string[];
-  annotation?: TestAnnotation | TestAnnotation[];
-}
 
 interface DescribeScope {
   scopeId: number;

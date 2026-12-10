@@ -54,13 +54,20 @@ export class FrameImpl implements Frame {
   detached = false;
   childList: FrameImpl[] = [];
 
+  private readonly tree: FrameTree;
+  private readonly parent: FrameImpl | null;
+  /** `null` for the main frame. */
+  private readonly frameLocatorRef: FrameLocator | null;
+
   constructor(
-    private readonly tree: FrameTree,
-    private readonly parent: FrameImpl | null,
-    /** `null` for the main frame. */
-    private readonly frameLocatorRef: FrameLocator | null,
+    tree: FrameTree,
+    parent: FrameImpl | null,
+    frameLocatorRef: FrameLocator | null,
     snapshot: { url: string; name: string; title: string }
   ) {
+    this.tree = tree;
+    this.parent = parent;
+    this.frameLocatorRef = frameLocatorRef;
     this.snapshot = snapshot;
   }
 
@@ -148,7 +155,10 @@ export class FrameTree {
   private byPath = new Map<string, FrameImpl>();
   private pending: Promise<void> | null = null;
 
-  constructor(readonly host: FrameHost) {
+  readonly host: FrameHost;
+
+  constructor(host: FrameHost) {
+    this.host = host;
     this.main = new FrameImpl(this, null, null, { url: '', name: '', title: '' });
   }
 

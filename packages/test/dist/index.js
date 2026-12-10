@@ -1381,12 +1381,12 @@ function safeDownloadName(raw) {
 }
 
 class DownloadImpl {
+  final = null;
   socketPath;
   sessionId;
   owner;
   id;
   sourceUrl;
-  final = null;
   constructor(socketPath, sessionId, owner, id, sourceUrl, filename) {
     this.socketPath = socketPath;
     this.sessionId = sessionId;
@@ -1470,15 +1470,15 @@ class DownloadImpl {
 }
 
 class DownloadFeed {
-  socketPath;
-  sessionId;
-  owner;
-  onDownload;
   client;
   timer = null;
   seen = new Set;
   busy = false;
   registeredAt = Date.now();
+  socketPath;
+  sessionId;
+  owner;
+  onDownload;
   constructor(socketPath, sessionId, owner, onDownload) {
     this.socketPath = socketPath;
     this.sessionId = sessionId;
@@ -1688,12 +1688,12 @@ var FRAME_TREE_JS = `(() => {
 var FRAME_OWNERS = "iframe, frame";
 
 class FrameImpl {
-  tree;
-  parent;
-  frameLocatorRef;
   snapshot;
   detached = false;
   childList = [];
+  tree;
+  parent;
+  frameLocatorRef;
   constructor(tree, parent, frameLocatorRef, snapshot) {
     this.tree = tree;
     this.parent = parent;
@@ -1760,10 +1760,10 @@ class FrameImpl {
 }
 
 class FrameTree {
-  host;
   main;
   byPath = new Map;
   pending = null;
+  host;
   constructor(host) {
     this.host = host;
     this.main = new FrameImpl(this, null, null, { url: "", name: "", title: "" });

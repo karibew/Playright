@@ -52,14 +52,25 @@ export function safeDownloadName(raw: string): string {
 export class DownloadImpl implements Download {
   private final: { state: string; path: string | null; error: string | null } | null = null;
 
+  private readonly socketPath: string;
+  private readonly sessionId: string;
+  private readonly owner: Page;
+  private readonly id: string;
+  private readonly sourceUrl: string;
+
   constructor(
-    private readonly socketPath: string,
-    private readonly sessionId: string,
-    private readonly owner: Page,
-    private readonly id: string,
-    private readonly sourceUrl: string,
+    socketPath: string,
+    sessionId: string,
+    owner: Page,
+    id: string,
+    sourceUrl: string,
     filename: string
   ) {
+    this.socketPath = socketPath;
+    this.sessionId = sessionId;
+    this.owner = owner;
+    this.id = id;
+    this.sourceUrl = sourceUrl;
     this.filename = safeDownloadName(filename);
   }
 
@@ -159,12 +170,21 @@ export class DownloadFeed {
   /** Only downloads that began after the listener was registered are delivered. */
   private readonly registeredAt = Date.now();
 
+  private readonly socketPath: string;
+  private readonly sessionId: string;
+  private readonly owner: Page;
+  private readonly onDownload: (download: Download) => void;
+
   constructor(
-    private readonly socketPath: string,
-    private readonly sessionId: string,
-    private readonly owner: Page,
-    private readonly onDownload: (download: Download) => void
+    socketPath: string,
+    sessionId: string,
+    owner: Page,
+    onDownload: (download: Download) => void
   ) {
+    this.socketPath = socketPath;
+    this.sessionId = sessionId;
+    this.owner = owner;
+    this.onDownload = onDownload;
     this.client = new DaemonSocketClient(socketPath);
     this.timer = setInterval(() => void this.poll(), 50);
     (this.timer as { unref?: () => void }).unref?.();
