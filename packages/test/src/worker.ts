@@ -99,6 +99,7 @@ type WorkerProgressEvent =
       projectName: string;
       engine: string;
     }
+  | { type: 'file_loaded'; file: string }
   | { type: 'file_done'; file: string };
 
 function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
@@ -635,14 +636,16 @@ async function main(): Promise<void> {
         await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
       } catch (loadErr) {
         // A file that cannot load fails on its own; the other files still run.
+        const engine =
+          job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? 'chromium';
         emitEvent({
           type: 'test_result',
           file: absFile,
           line: 0,
           title: `${path.relative(process.cwd(), absFile)}: failed to load`,
           titlePath: [],
-          projectName: job.projectName ?? job.engineOverride ?? config.use?.engine ?? 'chromium',
-          engine: job.engineOverride ?? config.use?.engine ?? 'chromium',
+          projectName: job.projectName ?? engine,
+          engine,
           status: 'failed',
           durationMs: 0,
           errorMessage:
@@ -658,6 +661,9 @@ async function main(): Promise<void> {
         );
       }
       loadedSuites.push({ absFile, rawFile: file, reg });
+      // Should the worker die before its first test, the coordinator blames the first file
+      // that had not loaded.
+      emitEvent({ type: 'file_loaded', file });
     }
 
     for (const { absFile, rawFile: file, reg } of loadedSuites) {

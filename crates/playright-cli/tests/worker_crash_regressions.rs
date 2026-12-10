@@ -175,20 +175,35 @@ fn spec_that_fails_to_load_is_reported_and_the_rest_still_run() {
     assert_eq!(find(&report, "b2 fails")["status"], "failed", "{report:#}");
 }
 
-/// A worker that dies before starting any test cannot be replaced (a new one would die the same
-/// way): each of its files is reported as not run, so the summary cannot read as green.
+/// A worker that dies while loading a file, before any test: that file is reported as not run
+/// (rerunning it would kill the next worker the same way) and the other files still run.
 #[test]
-fn worker_dying_before_any_test_reports_its_files_as_not_run() {
+fn worker_dying_while_loading_a_file_reports_that_file_as_not_run() {
     let env = RunnerEnv::new("noprogress");
     env.write("tests/a.spec.ts", "process.exit(2);\n");
     env.write("tests/b.spec.ts", OTHER_SPEC);
+    env.write("tests/c.spec.ts", "import { test } from '@crewkit/playright';\ntest('c1 passes', async () => {});\n");
     let (code, report, text) = env.test_json(&[]);
     assert_eq!(code, Some(1), "{text}");
-    assert_stats(&report, 0, 2, 0);
-    for file in ["tests/a.spec.ts", "tests/b.spec.ts"] {
-        let r = find(&report, &format!("{file}: not run: the test worker exited"));
-        assert_eq!(r["status"], "failed", "{report:#}");
-        let msg = r["errorMessage"].as_str().unwrap_or_default();
-        assert!(msg.contains("exit status: 2"), "{msg}");
-    }
+    assert_stats(&report, 2, 2, 0);
+    let r = find(&report, "tests/a.spec.ts: not run: the test worker exited");
+    assert_eq!(r["status"], "failed", "{report:#}");
+    let msg = r["errorMessage"].as_str().unwrap_or_default();
+    assert!(msg.contains("exit status: 2"), "{msg}");
+    assert_eq!(find(&report, "b1 passes")["status"], "passed", "{report:#}");
+    assert_eq!(find(&report, "b2 fails")["status"], "failed", "{report:#}");
+    assert_eq!(find(&report, "c1 passes")["status"], "passed", "{report:#}");
+}
+
+/// A crash while loading a later file blames that file, not the ones loaded before it.
+#[test]
+fn crash_while_loading_a_later_file_blames_that_file() {
+    let env = RunnerEnv::new("laterload");
+    env.write("tests/a.spec.ts", OTHER_SPEC);
+    env.write("tests/b.spec.ts", "process.exit(2);\n");
+    let (code, report, text) = env.test_json(&[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert_stats(&report, 1, 2, 0);
+    find(&report, "tests/b.spec.ts: not run: the test worker exited");
+    assert_eq!(find(&report, "b1 passes")["status"], "passed", "{report:#}");
 }

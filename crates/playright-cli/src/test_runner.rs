@@ -447,6 +447,74 @@ struct TestResultEvent {
     telemetry_events: Vec<serde_json::Value>,
 }
 
+impl TestResultEvent {
+    /// A result for a whole spec file that did not run its tests: titled `<file>: <what>`.
+    fn file_entry(cwd: &Path, file: &str, what: &str, project_name: String, status: &str, message: String) -> Self {
+        let rel = Path::new(file)
+            .strip_prefix(cwd)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| file.to_string());
+        Self {
+            event_type: "test_result".to_string(),
+            file: file.to_string(),
+            line: 0,
+            title: format!("{rel}: {what}"),
+            title_path: Vec::new(),
+            project_name,
+            engine: String::new(),
+            status: status.to_string(),
+            duration_ms: 0,
+            error_message: Some(message),
+            error_location: None,
+            locator: None,
+            expected: None,
+            actual: None,
+            near_matches: None,
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+        }
+    }
+}
+
+/// A worker's `test_begin` event: the test it is running.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestBegin {
+    file: String,
+    line: u32,
+    title: String,
+    title_path: Vec<String>,
+    project_name: String,
+    engine: String,
+}
+
+impl TestBegin {
+    /// The result of a test whose worker died while running it.
+    fn crashed(self, crash: &str) -> TestResultEvent {
+        TestResultEvent {
+            event_type: "test_result".to_string(),
+            file: self.file,
+            line: self.line,
+            title: self.title,
+            title_path: self.title_path,
+            project_name: self.project_name,
+            engine: self.engine,
+            status: "failed".to_string(),
+            duration_ms: 0,
+            error_message: Some(crash.to_string()),
+            error_location: None,
+            locator: None,
+            expected: None,
+            actual: None,
+            near_matches: None,
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NearMatchMeta {
     ref_id: u32,
@@ -738,34 +806,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             eprintln!("Project '{name}' skipped: its dependency '{dep}' failed.");
             // Reports must show that these files did not run: one skipped entry per file.
             for file in &run.files {
-                all_results.push(TestResultEvent {
-                    event_type: "test_result".to_string(),
-                    file: file.clone(),
-                    line: 0,
-                    title: format!(
-                        "{}: project skipped: dependency '{dep}' failed",
-                        Path::new(file)
-                            .strip_prefix(&cwd)
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|_| file.clone())
-                    ),
-                    title_path: Vec::new(),
-                    project_name: name.clone(),
-                    engine: String::new(),
-                    status: "skipped".to_string(),
-                    duration_ms: 0,
-                    error_message: Some(format!(
-                        "Project '{name}' did not run because its dependency '{dep}' failed."
-                    )),
-                    error_location: None,
-                    locator: None,
-                    expected: None,
-                    actual: None,
-                    near_matches: None,
-                    failure_som_path: None,
-                    diff_paths: None,
-                    telemetry_events: Vec::new(),
-                });
+                all_results.push(TestResultEvent::file_entry(
+                    &cwd,
+                    file,
+                    &format!("project skipped: dependency '{dep}' failed"),
+                    name.clone(),
+                    "skipped",
+                    format!("Project '{name}' did not run because its dependency '{dep}' failed."),
+                ));
             }
             failed_projects.insert(name);
             continue;
@@ -804,9 +852,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             let launcher = launcher.clone();
             let ws_path = worker_script.clone();
             let next_worker_index = next_worker_index.clone();
+            let cwd = cwd.clone();
 
             join_handles.push(tokio::spawn(async move {
-                run_worker_slot(&launcher, &ws_path, job, machine_stdout, &next_worker_index).await
+                run_worker_slot(&launcher, &ws_path, &cwd, job, machine_stdout, &next_worker_index).await
             }));
         }
 
@@ -919,12 +968,14 @@ registerHooks({{
 }
 
 /// Runs one worker slot's files. When the worker dies, the test it was running fails with the
-/// worker's error and the files it had not finished go to a new worker, as in Playwright; a
-/// worker that dies before making any progress has its files reported as not run.
+/// worker's error and the files it had not finished go to a new worker, as in Playwright. A
+/// worker that dies before its first test is blamed on the first file it had not loaded: that
+/// file is reported as not run (it would kill the next worker too) and the others go on.
 /// Returns every result and the message of each crash.
 async fn run_worker_slot(
     launcher: &JsLauncher,
     worker_script: &Path,
+    cwd: &Path,
     mut job: WorkerJobPayload,
     machine_stdout: bool,
     next_worker_index: &AtomicUsize,
@@ -940,22 +991,28 @@ async fn run_worker_slot(
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
         let Some(crash) = run.crash else { break };
-        if let Some(mut crashed) = run.in_flight {
-            crashed.status = "failed".to_string();
-            crashed.error_message = Some(crash.clone());
+        if let Some(begun) = run.in_flight {
+            let crashed = begun.crashed(&crash);
             job.exclude_tests.push(TestKey::of(&crashed));
             results.push(crashed);
         }
-        crash_msgs.push(crash.clone());
         job.spec_files.retain(|f| !run.done_files.contains(f));
-        if job.spec_files.is_empty() {
-            break;
-        }
         if !made_progress {
-            // A new worker would die the same way: report what did not run.
-            for file in &job.spec_files {
-                results.push(not_run_result(&job, file, &crash));
+            let culprit = job.spec_files.iter().position(|f| !run.loaded_files.contains(f)).unwrap_or(0);
+            if culprit < job.spec_files.len() {
+                let file = job.spec_files.remove(culprit);
+                results.push(TestResultEvent::file_entry(
+                    cwd,
+                    &file,
+                    "not run: the test worker exited",
+                    job.project_name.clone().unwrap_or_default(),
+                    "failed",
+                    crash.clone(),
+                ));
             }
+        }
+        crash_msgs.push(crash);
+        if job.spec_files.is_empty() {
             break;
         }
         job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
@@ -963,41 +1020,14 @@ async fn run_worker_slot(
     (results, crash_msgs)
 }
 
-/// A failed entry for a spec file whose worker died before running it: reports must not
-/// read as green when tests were lost.
-fn not_run_result(job: &WorkerJobPayload, file: &str, crash: &str) -> TestResultEvent {
-    let rel = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| Path::new(file).strip_prefix(cwd).ok().map(|p| p.to_string_lossy().to_string()))
-        .unwrap_or_else(|| file.to_string());
-    TestResultEvent {
-        event_type: "test_result".to_string(),
-        file: file.to_string(),
-        line: 0,
-        title: format!("{rel}: not run: the test worker exited"),
-        title_path: Vec::new(),
-        project_name: job.project_name.clone().unwrap_or_default(),
-        engine: String::new(),
-        status: "failed".to_string(),
-        duration_ms: 0,
-        error_message: Some(crash.to_string()),
-        error_location: None,
-        locator: None,
-        expected: None,
-        actual: None,
-        near_matches: None,
-        failure_som_path: None,
-        diff_paths: None,
-        telemetry_events: Vec::new(),
-    }
-}
-
 /// What one worker process reported before it exited.
 #[derive(Default)]
 struct WorkerRun {
     results: Vec<TestResultEvent>,
-    /// The test that had begun and not finished, as a result without a final status.
-    in_flight: Option<TestResultEvent>,
+    /// The test that had begun and not finished.
+    in_flight: Option<TestBegin>,
+    /// Spec files (as given in the job) the worker had imported.
+    loaded_files: Vec<String>,
     /// Spec files (as given in the job) the worker finished.
     done_files: Vec<String>,
     /// Why the worker exited abnormally.
@@ -1036,15 +1066,13 @@ async fn run_single_worker(
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
-            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
             match value["type"].as_str() {
-                Some("test_begin") => {
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("type".into(), "test_result".into());
-                        obj.insert("status".into(), "running".into());
-                        obj.insert("durationMs".into(), 0.into());
+                Some("test_begin") => run.in_flight = serde_json::from_value::<TestBegin>(value).ok(),
+                Some("file_loaded") => {
+                    if let Some(file) = value["file"].as_str() {
+                        run.loaded_files.push(file.to_string());
                     }
-                    run.in_flight = serde_json::from_value::<TestResultEvent>(value).ok();
                 }
                 Some("file_done") => {
                     if let Some(file) = value["file"].as_str() {
