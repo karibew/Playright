@@ -880,7 +880,7 @@ test('b2 fails', async () => {
 });
 "#;
 
-/// Issue #9: the `github` reporter prints an `::error` workflow command per failure (as
+/// The `github` reporter prints an `::error` workflow command per failure (as
 /// Playwright's does), on top of the per-test list, with paths relative to `GITHUB_WORKSPACE`.
 #[test]
 fn test_v035_github_reporter_annotations() {

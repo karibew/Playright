@@ -1602,8 +1602,8 @@ fn choose_reporters(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) 
             }
         }
     }
-    // `github` only adds the workflow-command annotations. Like Playwright's, it also lists
-    // every test, which is the terminal reporter's job here.
+    // `github` only adds the workflow-command annotations; the terminal list is kept next to
+    // it so choosing `github` loses none of the output `list` gave.
     if let Some(pos) = list.iter().position(|r| r == "github") {
         if !list.iter().any(|r| r == "terminal") {
             list.insert(pos, "terminal".to_string());
@@ -1707,11 +1707,13 @@ fn render_report(
         // Playwright's `null` reporter prints nothing.
         "null" => {}
         "github" => {
-            // GitHub resolves annotation paths against the repository checkout.
+            // GitHub resolves annotation paths against the repository checkout. Spec paths are
+            // canonical, so the base must be too (a checkout reached through a symlink).
             let base = std::env::var_os("GITHUB_WORKSPACE")
                 .filter(|w| !w.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| std::env::current_dir().ok())
+                .map(|b| b.canonicalize().unwrap_or(b))
                 .unwrap_or_default();
             for line in results.iter().filter_map(|r| github_annotation(r, &base)) {
                 // The runner reads workflow commands from stderr too, so a JSON / JUnit
