@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
 import { abortableDelay, isTestAbortedError, PlayRightRpcError } from './ipc.ts';
 import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
@@ -19,6 +20,7 @@ export interface ActiveExpectContext {
   updateSnapshots: boolean;
   defaultExpectTimeout: number;
   snapshotDir: string;
+  defaultToPass?: { timeout?: number; intervals?: number[] };
   defaultVisualOpts?: {
     threshold?: number;
     maxDiffPixels?: number;
@@ -120,7 +122,15 @@ const VIEWPORT_RATIO_FN = `(el) => new Promise((resolve) => {
  * `toEqual` as Jest defines it: values are compared recursively without coercion (`1` is not
  * `'1'`), properties holding `undefined` are ignored, and object types are not compared.
  */
-function recursiveEquals(a: unknown, b: unknown, seen = new Map<object, object>()): boolean {
+function recursiveEquals(
+  a: unknown,
+  b: unknown,
+  seen = new Map<object, object>(),
+  strict = false
+): boolean {
+  // An asymmetric matcher (`expect.any(Number)`…) on either side decides by itself.
+  const asym = asymmetricResult(a, b);
+  if (asym !== undefined) return asym;
   // `Object.is` for primitives, as Jest: NaN equals NaN, and 0 is not -0.
   if (typeof a === 'number' && typeof b === 'number') return Object.is(a, b);
   if (a === b) return true;
@@ -138,7 +148,7 @@ function recursiveEquals(a: unknown, b: unknown, seen = new Map<object, object>(
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((item, i) => recursiveEquals(item, b[i], seen));
+    return a.every((item, i) => recursiveEquals(item, b[i], seen, strict));
   }
   if (a instanceof Map || b instanceof Map || a instanceof Set || b instanceof Set) {
     try {
@@ -154,20 +164,260 @@ function recursiveEquals(a: unknown, b: unknown, seen = new Map<object, object>(
     const y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
     return x.length === y.length && x.every((v, i) => v === y[i]);
   }
+  // `toStrictEqual` (with matchers inside): types and `undefined` properties count.
+  if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
   const defined = (o: object) =>
-    Object.keys(o).filter((k) => (o as Record<string, unknown>)[k] !== undefined);
+    Object.keys(o).filter((k) => strict || (o as Record<string, unknown>)[k] !== undefined);
   const ka = defined(a);
   const kb = new Set(defined(b));
   if (ka.length !== kb.size) return false;
   return ka.every(
     (k) =>
       kb.has(k) &&
-      recursiveEquals((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], seen)
+      recursiveEquals(
+        (a as Record<string, unknown>)[k],
+        (b as Record<string, unknown>)[k],
+        seen,
+        strict
+      )
   );
 }
 
+// ---- Asymmetric matchers (`expect.any`, `expect.objectContaining`…). ----
+// Same semantics as Jest's `asymmetricMatchers` (MIT License, as bundled by Playwright 1.65.2
+// `expect`), reimplemented here; verdicts checked against Playwright 1.65.2.
+
+const ASYMMETRIC_MATCHER = Symbol.for('jest.asymmetricMatcher');
+
+interface AsymmetricLike {
+  asymmetricMatch(other: unknown): boolean;
+  toString(): string;
+}
+
+/** Duck-typed (the SDK may be loaded twice: worker bundle and spec import). */
+function isAsymmetric(v: unknown): v is AsymmetricLike {
+  return (
+    !!v &&
+    typeof v === 'object' &&
+    typeof (v as { asymmetricMatch?: unknown }).asymmetricMatch === 'function'
+  );
+}
+
+/** Jest's rule: one side a matcher decides; both or neither: regular equality. */
+function asymmetricResult(a: unknown, b: unknown): boolean | undefined {
+  const isA = isAsymmetric(a);
+  const isB = isAsymmetric(b);
+  if (isA && isB) return undefined;
+  if (isA) return a.asymmetricMatch(b);
+  if (isB) return b.asymmetricMatch(a);
+  return undefined;
+}
+
+function containsAsymmetric(v: unknown, seen = new Set<object>()): boolean {
+  if (isAsymmetric(v)) return true;
+  if (!v || typeof v !== 'object' || seen.has(v)) return false;
+  seen.add(v);
+  return Object.values(v).some((x) => containsAsymmetric(x, seen));
+}
+
+function hasProperty(obj: unknown, prop: string): boolean {
+  if (obj === null || obj === undefined) return false;
+  if (Object.prototype.hasOwnProperty.call(obj, prop)) return true;
+  return hasProperty(Object.getPrototypeOf(obj), prop);
+}
+
+abstract class AsymmetricMatcher<T> implements AsymmetricLike {
+  readonly $$typeof = ASYMMETRIC_MATCHER;
+  readonly sample: T;
+  readonly inverse: boolean;
+  constructor(sample: T, inverse = false) {
+    this.sample = sample;
+    this.inverse = inverse;
+  }
+  abstract asymmetricMatch(other: unknown): boolean;
+  /** Jest's printed name, e.g. `StringContaining`. */
+  abstract toString(): string;
+  /** Printed form with the sample, as in Jest's failure messages. */
+  describe(): string {
+    return `${this.toString()} ${fmtValue(this.sample)}`;
+  }
+}
+
+class AnyMatcher extends AsymmetricMatcher<unknown> {
+  constructor(sample: unknown) {
+    if (typeof sample === 'undefined') {
+      throw new TypeError(
+        'any() expects to be passed a constructor function. Please pass one or use anything() to match any object.'
+      );
+    }
+    super(sample);
+  }
+  asymmetricMatch(other: unknown): boolean {
+    const s = this.sample;
+    if (s === String) return typeof other === 'string' || other instanceof String;
+    if (s === Number) return typeof other === 'number' || other instanceof Number;
+    if (s === Function) return typeof other === 'function' || other instanceof Function;
+    if (s === Boolean) return typeof other === 'boolean' || other instanceof Boolean;
+    if (s === BigInt) return typeof other === 'bigint' || other instanceof BigInt;
+    if (s === Symbol) return typeof other === 'symbol' || other instanceof Symbol;
+    if (s === Object) return typeof other === 'object';
+    return typeof s === 'function' && other instanceof (s as new (...args: unknown[]) => unknown);
+  }
+  toString(): string {
+    return 'Any';
+  }
+  describe(): string {
+    return `Any<${(this.sample as { name?: string }).name || 'Function'}>`;
+  }
+}
+
+class AnythingMatcher extends AsymmetricMatcher<void> {
+  constructor() {
+    super(undefined);
+  }
+  asymmetricMatch(other: unknown): boolean {
+    return other !== null && other !== undefined;
+  }
+  toString(): string {
+    return 'Anything';
+  }
+  describe(): string {
+    return 'Anything';
+  }
+}
+
+class ObjectContainingMatcher extends AsymmetricMatcher<Record<string, unknown>> {
+  asymmetricMatch(other: unknown): boolean {
+    if (typeof this.sample !== 'object' || this.sample === null) {
+      throw new Error(
+        `You must provide an object to ${this.toString()}, not '${typeof this.sample}'.`
+      );
+    }
+    let result = true;
+    for (const prop in this.sample) {
+      if (
+        !hasProperty(other, prop) ||
+        !recursiveEquals(this.sample[prop], (other as Record<string, unknown>)[prop])
+      ) {
+        result = false;
+        break;
+      }
+    }
+    return this.inverse ? !result : result;
+  }
+  toString(): string {
+    return `Object${this.inverse ? 'Not' : ''}Containing`;
+  }
+}
+
+class ArrayContainingMatcher extends AsymmetricMatcher<unknown[]> {
+  asymmetricMatch(other: unknown): boolean {
+    if (!Array.isArray(this.sample)) {
+      throw new Error(
+        `You must provide an array to ${this.toString()}, not '${typeof this.sample}'.`
+      );
+    }
+    const result =
+      this.sample.length === 0 ||
+      (Array.isArray(other) &&
+        this.sample.every((item) => other.some((another) => recursiveEquals(item, another))));
+    return this.inverse ? !result : result;
+  }
+  toString(): string {
+    return `Array${this.inverse ? 'Not' : ''}Containing`;
+  }
+}
+
+class StringContainingMatcher extends AsymmetricMatcher<string> {
+  constructor(sample: string, inverse = false) {
+    if (typeof sample !== 'string') throw new Error('Expected is not a string');
+    super(sample, inverse);
+  }
+  asymmetricMatch(other: unknown): boolean {
+    const result = typeof other === 'string' && other.includes(this.sample);
+    return this.inverse ? !result : result;
+  }
+  toString(): string {
+    return `String${this.inverse ? 'Not' : ''}Containing`;
+  }
+}
+
+class StringMatchingMatcher extends AsymmetricMatcher<RegExp> {
+  constructor(sample: string | RegExp, inverse = false) {
+    if (typeof sample !== 'string' && !(sample instanceof RegExp)) {
+      throw new Error('Expected is not a String or a RegExp');
+    }
+    super(new RegExp(sample), inverse);
+  }
+  asymmetricMatch(other: unknown): boolean {
+    this.sample.lastIndex = 0;
+    const result = typeof other === 'string' && this.sample.test(other);
+    return this.inverse ? !result : result;
+  }
+  toString(): string {
+    return `String${this.inverse ? 'Not' : ''}Matching`;
+  }
+}
+
+class CloseToMatcher extends AsymmetricMatcher<number> {
+  readonly precision: number;
+  constructor(sample: number, precision = 2, inverse = false) {
+    if (typeof sample !== 'number') throw new Error('Expected is not a Number');
+    if (typeof precision !== 'number') throw new Error('Precision is not a Number');
+    super(sample, inverse);
+    this.precision = precision;
+  }
+  asymmetricMatch(other: unknown): boolean {
+    if (typeof other !== 'number') return false;
+    let result: boolean;
+    if (other === Infinity && this.sample === Infinity) result = true;
+    else if (other === -Infinity && this.sample === -Infinity) result = true;
+    else result = Math.abs(this.sample - other) < Math.pow(10, -this.precision) / 2;
+    return this.inverse ? !result : result;
+  }
+  toString(): string {
+    return `Number${this.inverse ? 'Not' : ''}CloseTo`;
+  }
+  describe(): string {
+    return `${this.toString()} ${this.sample} (${this.precision} digit${this.precision === 1 ? '' : 's'})`;
+  }
+}
+
+const asymmetricFactories = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  any: (sample: unknown): any => new AnyMatcher(sample),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  anything: (): any => new AnythingMatcher(),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  objectContaining: (sample: Record<string, unknown>): any => new ObjectContainingMatcher(sample),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  arrayContaining: (sample: unknown[]): any => new ArrayContainingMatcher(sample),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  stringContaining: (sample: string): any => new StringContainingMatcher(sample),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  stringMatching: (sample: string | RegExp): any => new StringMatchingMatcher(sample),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  closeTo: (sample: number, precision?: number): any => new CloseToMatcher(sample, precision),
+  not: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    objectContaining: (sample: Record<string, unknown>): any =>
+      new ObjectContainingMatcher(sample, true),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    arrayContaining: (sample: unknown[]): any => new ArrayContainingMatcher(sample, true),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stringContaining: (sample: string): any => new StringContainingMatcher(sample, true),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stringMatching: (sample: string | RegExp): any => new StringMatchingMatcher(sample, true),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    closeTo: (sample: number, precision?: number): any =>
+      new CloseToMatcher(sample, precision, true),
+  },
+};
+
 /** Subset match used by `toMatchObject`: every expected key must be present and match. */
 function matchesObjectSubset(actual: unknown, expected: unknown): boolean {
+  const asym = asymmetricResult(actual, expected);
+  if (asym !== undefined) return asym;
   if (expected instanceof RegExp) {
     // Like Jest: a RegExp is compared as a value (use `expect.stringMatching` to match text).
     return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
@@ -200,11 +450,27 @@ function fmtValue(v: unknown): string {
   if (typeof v === 'string') return JSON.stringify(v);
   if (v instanceof RegExp) return String(v);
   if (v === undefined) return 'undefined';
+  if (isAsymmetric(v)) return describeAsymmetric(v);
   try {
+    if (containsAsymmetric(v)) {
+      // Matchers nested in data print as Jest shows them (`{"n":Any<Number>}`).
+      const shown: string[] = [];
+      const json = JSON.stringify(v, (_k, x) => {
+        if (!isAsymmetric(x)) return x;
+        shown.push(describeAsymmetric(x));
+        return `\u0001${shown.length - 1}\u0001`;
+      });
+      return json.replace(/"\\u0001(\d+)\\u0001"/g, (_m, i) => shown[Number(i)]);
+    }
     return JSON.stringify(v) ?? String(v);
   } catch {
     return String(v);
   }
+}
+
+function describeAsymmetric(v: AsymmetricLike): string {
+  const d = (v as { describe?: () => string }).describe;
+  return typeof d === 'function' ? d.call(v) : v.toString();
 }
 
 /** The `assert_locator` payload for `toMatchAriaSnapshot`, or a Playwright-worded error. */
@@ -245,6 +511,27 @@ export interface LocatorAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
+  /** An `<input>` or `<textarea>` without a value, or an element without text content. */
+  toBeEmpty(options?: TimeoutOption): Promise<void>;
+  /** The locator matches an element in the DOM (`attached: false`: matches none). */
+  toBeAttached(options?: { attached?: boolean; timeout?: number }): Promise<void>;
+  /**
+   * The element is neither disabled nor read-only (`editable: false`: one of them). Fails at once
+   * on an element that cannot be edited at all, as in Playwright.
+   */
+  toBeEditable(options?: { editable?: boolean; timeout?: number }): Promise<void>;
+  toHaveId(id: string | RegExp, options?: TimeoutOption): Promise<void>;
+  /** Values of the selected options of a `<select multiple>`, in order. */
+  toHaveValues(values: Array<string | RegExp>, options?: TimeoutOption): Promise<void>;
+  toHaveAccessibleName(
+    name: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
+  ): Promise<void>;
+  /** From `aria-describedby`, else `aria-description`, else `title`. */
+  toHaveAccessibleDescription(
+    description: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
+  ): Promise<void>;
   /**
    * Matches the element's accessibility tree against a YAML template, partially as in
    * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
@@ -304,6 +591,18 @@ export interface ValueAssertions {
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
+  /** An item of the array (or any iterable) is deeply equal (`toEqual`) to `expected`. */
+  toContainEqual(expected: unknown): void;
+  /**
+   * The response (`request.get()`, `page.goto()`…: anything with `ok()` and `status()`) has a
+   * 2xx status. The failure lists the status and, for a text body, the start of the body.
+   */
+  toBeOK(): Promise<void>;
+  /**
+   * Calls the function until it stops throwing (`.not`: until it throws). `timeout` defaults to
+   * 0, bounded by the test's own timeout only; `intervals` to `[100, 250, 500, 1000]` ms.
+   */
+  toPass(options?: { timeout?: number; intervals?: number[] }): Promise<void>;
 }
 
 export interface PollValueAssertions {
@@ -324,6 +623,7 @@ export interface PollValueAssertions {
   toBeLessThanOrEqual(n: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
+  toContainEqual(expected: unknown): Promise<void>;
 }
 
 function makeLocatorAssertions(
@@ -507,6 +807,36 @@ function makeLocatorAssertions(
     },
     toHaveCount: (count, opts) =>
       runAssert({ assert: 'to_have_count', count }, opts?.timeout),
+    toBeEmpty: (opts) => runAssert({ assert: 'to_be_empty' }, opts?.timeout),
+    toBeAttached: (opts) =>
+      runAssert({ assert: 'to_be_attached', attached: opts?.attached ?? true }, opts?.timeout),
+    toBeEditable: (opts) =>
+      runAssert({ assert: 'to_be_editable', editable: opts?.editable ?? true }, opts?.timeout),
+    toHaveId: (id, opts) =>
+      runAssert({ assert: 'to_have_id', expected: toStringMatcher(id, true) }, opts?.timeout),
+    toHaveValues: (values, opts) =>
+      runAssert(
+        { assert: 'to_have_values', expected: values.map((v) => toStringMatcher(v, true)) },
+        opts?.timeout
+      ),
+    toHaveAccessibleName: (name, opts) =>
+      runAssert(
+        {
+          assert: 'to_have_accessible_name',
+          expected: toStringMatcher(name, true),
+          ignore_case: !!opts?.ignoreCase,
+        },
+        opts?.timeout
+      ),
+    toHaveAccessibleDescription: (description, opts) =>
+      runAssert(
+        {
+          assert: 'to_have_accessible_description',
+          expected: toStringMatcher(description, true),
+          ignore_case: !!opts?.ignoreCase,
+        },
+        opts?.timeout
+      ),
     toMatchAriaSnapshot: async (expected, opts) => {
       let assertion: unknown;
       try {
@@ -701,6 +1031,15 @@ async function runMatchScreenshot(
     specBase,
     `${engine}-${safeName}.webp`
   );
+  // Playwright's default baseline for a named screenshot, kept by a migrated suite:
+  // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
+  let playwrightBaselinePath: string | undefined;
+  if (typeof nameOrOpts === 'string' && /\.png$/i.test(rawName)) {
+    const sanitize = (v: string) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
+    const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitize).join(path.sep);
+    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : '';
+    playwrightBaselinePath = path.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  }
   const artifactDir =
     ctx?.testInfo.outputDir ?? path.join(process.cwd(), 'test-results', safeName);
   const maskChains = (opts?.mask ?? [])
@@ -711,6 +1050,7 @@ async function runMatchScreenshot(
     await client.send(sessionId, 'match_screenshot', {
       locator: locator?.chain,
       baseline_path: baselinePath,
+      playwright_baseline_path: playwrightBaselinePath,
       artifact_dir: artifactDir,
       update_snapshots: !!ctx?.updateSnapshots,
       threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
@@ -759,6 +1099,10 @@ function makeValueAssertions(
 
   const isDeepEqual = (a: unknown, b: unknown, strict: boolean): boolean => {
     if (!strict) return recursiveEquals(a, b);
+    // `assert` knows nothing of asymmetric matchers: compare strictly ourselves then.
+    if (containsAsymmetric(b) || containsAsymmetric(a)) {
+      return recursiveEquals(a, b, new Map(), true);
+    }
     try {
       assert.deepStrictEqual(a, b);
       return true;
@@ -809,7 +1153,7 @@ function makeValueAssertions(
             : actual instanceof Set
               ? actual.has(expected)
               : false;
-      check(has, `Expected ${JSON.stringify(actual)} to contain ${JSON.stringify(expected)}`);
+      check(has, `Expected ${fmtValue(actual)} to contain ${fmtValue(expected)}`);
     },
     toMatch(expected) {
       const str = String(actual);
@@ -823,16 +1167,16 @@ function makeValueAssertions(
       check(ok, `Expected ${JSON.stringify(str)} to match ${String(expected)}`);
     },
     toBeTruthy() {
-      check(Boolean(actual), `Expected ${JSON.stringify(actual)} to be truthy`);
+      check(Boolean(actual), `Expected ${fmtValue(actual)} to be truthy`);
     },
     toBeFalsy() {
-      check(!actual, `Expected ${JSON.stringify(actual)} to be falsy`);
+      check(!actual, `Expected ${fmtValue(actual)} to be falsy`);
     },
     toBeNull() {
-      check(actual === null, `Expected ${JSON.stringify(actual)} to be null`);
+      check(actual === null, `Expected ${fmtValue(actual)} to be null`);
     },
     toBeUndefined() {
-      check(actual === undefined, `Expected ${JSON.stringify(actual)} to be undefined`);
+      check(actual === undefined, `Expected ${fmtValue(actual)} to be undefined`);
     },
     toBeDefined() {
       check(actual !== undefined, 'Expected value to be defined');
@@ -904,7 +1248,153 @@ function makeValueAssertions(
         );
       }
     },
+    toContainEqual(expected) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      const head = `expect(received).${negate ? 'not.' : ''}toContainEqual(expected) // deep equality`;
+      if (actual === null || actual === undefined) {
+        handleSoftOrThrow(
+          new Error(
+            `${head}\n\nMatcher error: received value must not be null nor undefined\n\nReceived has value: ${fmtValue(actual)}`
+          ),
+          soft
+        );
+        return;
+      }
+      let items: unknown[];
+      try {
+        items = Array.from(actual as Iterable<unknown>);
+      } catch {
+        items = [];
+      }
+      const found = items.some((item) => recursiveEquals(item, expected));
+      if (found !== negate) return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? 'not ' : ''}${fmtValue(expected)}`;
+        ctx.lastActual = fmtValue(actual);
+      }
+      handleSoftOrThrow(
+        new Error(
+          `${head}\n\nExpected value: ${negate ? 'not ' : ''}${fmtValue(expected)}\n` +
+            `Received array: ${negate ? '    ' : ''}${fmtValue(actual instanceof Set ? [...actual] : actual)}`
+        ),
+        soft
+      );
+    },
+    async toBeOK() {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      const response = actual as {
+        ok?: () => boolean;
+        status?: () => number;
+        statusText?: () => string;
+        url?: () => string;
+        headers?: () => Record<string, string>;
+        text?: () => Promise<string>;
+      } | null;
+      // Playwright accepts only an APIResponse (`request.get()`, `route.fetch()`), not the
+      // page's network Response.
+      if (
+        !response ||
+        typeof response !== 'object' ||
+        (response as { _apiName?: string })._apiName !== 'APIResponse' ||
+        typeof response.ok !== 'function' ||
+        typeof response.status !== 'function'
+      ) {
+        const received =
+          typeof actual === 'object' && actual !== null
+            ? `${(actual as object).constructor?.name ?? 'Object'} ${fmtValue(actual)}`
+            : String(actual);
+        handleSoftOrThrow(
+          new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`),
+          soft
+        );
+        return;
+      }
+      const ok = !!response.ok();
+      if (ok !== negate) return;
+      const status = response.status();
+      const statusText =
+        (typeof response.statusText === 'function' ? response.statusText() : '') ||
+        HTTP_STATUS_TEXT[status] ||
+        '';
+      const url = typeof response.url === 'function' ? response.url() : '';
+      let bodyText: string | null = null;
+      const contentType = (() => {
+        try {
+          return response.headers?.()?.['content-type'] ?? '';
+        } catch {
+          return '';
+        }
+      })();
+      if (contentType && isTextualMimeType(contentType) && typeof response.text === 'function') {
+        try {
+          bodyText = (await response.text()).substring(0, 1000);
+        } catch {
+          bodyText = null;
+        }
+      }
+      const received = `${status}${statusText ? ` ${statusText}` : ''}`;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = negate ? 'not OK (status outside 200-299)' : 'OK (status 200-299)';
+        ctx.lastActual = received;
+      }
+      handleSoftOrThrow(
+        new Error(
+          `expect(response).${negate ? 'not.' : ''}toBeOK() failed\n\n` +
+            `Call log:\n→ ${url}\n← ${received}` +
+            (bodyText === null ? '' : `\n\nResponse text:\n${bodyText}`)
+        ),
+        soft
+      );
+    },
+    async toPass(options) {
+      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
+      if (typeof actual !== 'function') {
+        handleSoftOrThrow(new Error('expect(fn).toPass() requires a function'), soft);
+        return;
+      }
+      const defaults = getActiveExpectContext()?.defaultToPass;
+      const timeout = options?.timeout ?? defaults?.timeout ?? 0;
+      const intervals = options?.intervals ?? defaults?.intervals ?? [100, 250, 500, 1000];
+      // `0`: no deadline of its own; the test's timeout stops the loop.
+      const deadline = timeout > 0 ? Date.now() + timeout : Number.POSITIVE_INFINITY;
+      let attempt = 0;
+      let lastError: unknown;
+      for (;;) {
+        try {
+          await (actual as () => unknown)();
+          lastError = undefined;
+          if (!negate) return;
+        } catch (err) {
+          if (isTestAbortedError(err)) throw err;
+          lastError = err;
+          if (negate) return;
+        }
+        if (Date.now() >= deadline) break;
+        const wait = intervals[Math.min(attempt++, intervals.length - 1)] ?? 1000;
+        await abortableDelay(Math.max(1, Math.min(wait, deadline - Date.now())));
+      }
+      const timeoutMessage = `Timeout ${timeout}ms exceeded while waiting on the predicate`;
+      const message =
+        lastError !== undefined
+          ? `${lastError instanceof Error ? lastError.message : String(lastError)}\n\nCall Log:\n- ${timeoutMessage}`
+          : timeoutMessage;
+      handleSoftOrThrow(new Error(message), soft);
+    },
   };
+}
+
+const HTTP_STATUS_TEXT: Record<number, string | undefined> = STATUS_CODES;
+
+/**
+ * Ported from Playwright 1.65 `packages/isomorphic/mimeType.ts` `isTextualMimeType`
+ * (Copyright Microsoft Corporation, Apache License 2.0).
+ */
+function isTextualMimeType(mimeType: string): boolean {
+  return /^(text\/.*?|application\/(json|(x-)?javascript|xml.*?|ecmascript|graphql|x-www-form-urlencoded)|image\/svg(\+xml)?|application\/.*?(\+json|\+xml))(;\s*charset=.*)?$/.test(
+    mimeType
+  );
 }
 
 export interface ExpectFn {
@@ -924,6 +1414,29 @@ export interface ExpectFn {
     fn: () => T | Promise<T>,
     options?: { timeout?: number; intervals?: number[]; message?: string }
   ) => PollValueAssertions;
+  // Asymmetric matchers, usable in `toEqual`, `toStrictEqual`, `toMatchObject`, `toContainEqual`
+  // (at any depth) or as the whole expected value. Typed `any` to fit any expected shape.
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  /** Matches any value created by `constructor` (primitives too: `expect.any(Number)`). */
+  any(constructor: unknown): any;
+  /** Matches anything but `null` and `undefined`. */
+  anything(): any;
+  /** An object with (at least) these properties, compared with `toEqual`. */
+  objectContaining(expected: Record<string, unknown>): any;
+  /** An array holding every item of `expected`, in any order. */
+  arrayContaining(expected: unknown[]): any;
+  stringContaining(expected: string): any;
+  stringMatching(expected: string | RegExp): any;
+  /** A number within `10 ** -numDigits / 2` of `expected` (`numDigits` defaults to 2). */
+  closeTo(expected: number, numDigits?: number): any;
+  not: {
+    objectContaining(expected: Record<string, unknown>): any;
+    arrayContaining(expected: unknown[]): any;
+    stringContaining(expected: string): any;
+    stringMatching(expected: string | RegExp): any;
+    closeTo(expected: number, numDigits?: number): any;
+  };
+  /* eslint-enable @typescript-eslint/no-explicit-any */
 }
 
 /** Custom failure message, as `expect(value, 'message')` or `expect(value, { message })`. */
@@ -999,6 +1512,7 @@ function makePollAssertions<T>(
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
+    toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected)),
   };
 }
 
@@ -1083,5 +1597,6 @@ export const expect: ExpectFn = Object.assign(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
     ) => makePollAssertions(fn, false, options),
+    ...asymmetricFactories,
   }
 );

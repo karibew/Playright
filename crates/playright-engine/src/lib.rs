@@ -281,6 +281,22 @@ pub trait EngineContext: Send + Sync {
     ) -> Result<(), EngineError>;
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
     async fn clear_cookies(&self) -> Result<(), EngineError>;
+    /// `context.grantPermissions(permissions, { origin })`; names are validated by the caller.
+    async fn grant_permissions(
+        &self,
+        _permissions: &[String],
+        _origin: Option<&str>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.grantPermissions() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+    /// `context.clearPermissions()`.
+    async fn clear_permissions(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn claim_popup_context(&self, timeout_ms: u64) -> Result<Option<Box<dyn EngineContext>>, EngineError>;
     async fn dispose(&self) -> Result<(), EngineError>;
@@ -328,6 +344,30 @@ pub trait EnginePage: Send + Sync {
     ) -> Result<ActionPointResult, EngineError>;
 
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError>;
+    /// Cancel a download in progress (`download_id` as reported by its `Download` telemetry).
+    async fn cancel_download(&self, _download_id: &str) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "download.cancel() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+    /// Hold exactly these modifier keys (`Alt`, `Control`, `Meta`, `Shift`): pressing the missing
+    /// ones, releasing the others. Mouse events carry them until the next call; `&[]` releases all.
+    async fn set_modifiers(&self, _modifiers: &[String]) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// The modifier keys held now (canonical names), so an action can put them back afterwards.
+    async fn held_modifiers(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `page.mouse.move(x, y, { steps })`: `steps` evenly spaced moves from the pointer's last
+    /// position, with the held buttons reported on each (a drag while one is down).
+    async fn mouse_move_steps(&self, x: f64, y: f64, steps: u32) -> Result<(), EngineError>;
+    /// `page.mouse.down()`: press at the pointer's last position and keep the button held.
+    async fn mouse_down(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
+    /// `page.mouse.up()`: release a button at the pointer's last position.
+    async fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
     async fn mouse_click(
         &self,
         x: f64,
@@ -511,4 +551,56 @@ pub trait EnginePage: Send + Sync {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> Result<(), EngineError>;
+}
+
+/// Modifier names Playwright accepts, resolved the way its `ensureModifiers` does: exact names
+/// (`Alt`, `Control`, `Meta`, `Shift`, `ControlOrMeta`), `ControlOrMeta` being `Meta` on macOS.
+/// Anything else is an `Unknown modifier` error. Returns the canonical names, deduplicated, in
+/// the fixed press order (Alt, Control, Meta, Shift).
+pub fn resolve_modifiers(names: &[String]) -> Result<Vec<&'static str>, EngineError> {
+    let mut held = [false; 4];
+    for n in names {
+        let idx = match n.as_str() {
+            "Alt" => 0,
+            "Control" => 1,
+            "Meta" => 2,
+            "Shift" => 3,
+            "ControlOrMeta" => {
+                if cfg!(target_os = "macos") {
+                    2
+                } else {
+                    1
+                }
+            }
+            other => {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("Unknown modifier {other}"),
+                    false,
+                ))
+            }
+        };
+        held[idx] = true;
+    }
+    Ok(["Alt", "Control", "Meta", "Shift"]
+        .into_iter()
+        .zip(held)
+        .filter_map(|(n, h)| h.then_some(n))
+        .collect())
+}
+
+#[cfg(test)]
+mod modifier_tests {
+    use super::resolve_modifiers;
+
+    #[test]
+    fn resolves_like_playwright() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(resolve_modifiers(&v(&["Shift", "Alt", "Shift"])).unwrap(), vec!["Alt", "Shift"]);
+        let expect = if cfg!(target_os = "macos") { "Meta" } else { "Control" };
+        assert_eq!(resolve_modifiers(&v(&["ControlOrMeta"])).unwrap(), vec![expect]);
+        let err = resolve_modifiers(&v(&["meta"])).unwrap_err().to_string();
+        assert!(err.contains("Unknown modifier meta"), "{err}");
+        assert!(resolve_modifiers(&[]).unwrap().is_empty());
+    }
 }

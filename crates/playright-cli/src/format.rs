@@ -355,12 +355,17 @@ fn format_error_human(err: &RpcError, delta: Option<&TelemetryDelta>) -> String 
     out
 }
 
+/// ` [frame <origin>]` for an event a subframe reported, nothing for the main frame.
+fn frame_tag(origin: &Option<String>) -> String {
+    origin.as_ref().map(|o| format!(" [frame {o}]")).unwrap_or_default()
+}
+
 fn format_telemetry_line(ev: &TelemetryEvent) -> String {
     match &ev.kind {
-        TelemetryEventKind::ConsoleError { message } => format!("console.error: {message}"),
-        TelemetryEventKind::ConsoleWarn { message } => format!("console.warn: {message}"),
-        TelemetryEventKind::ConsoleInfo { level, message } => format!("console.{level}: {message}"),
-        TelemetryEventKind::UncaughtError { message } => format!("pageerror: {message}"),
+        TelemetryEventKind::ConsoleError { message, frame_origin } => format!("console.error{}: {message}", frame_tag(frame_origin)),
+        TelemetryEventKind::ConsoleWarn { message, frame_origin } => format!("console.warn{}: {message}", frame_tag(frame_origin)),
+        TelemetryEventKind::ConsoleInfo { level, message, frame_origin } => format!("console.{level}{}: {message}", frame_tag(frame_origin)),
+        TelemetryEventKind::UncaughtError { message, frame_origin } => format!("pageerror{}: {message}", frame_tag(frame_origin)),
         TelemetryEventKind::HttpFailure {
             method,
             url,
@@ -384,6 +389,7 @@ fn format_telemetry_line(ev: &TelemetryEvent) -> String {
             method,
             url,
             error_text,
+            ..
         } => format!("REQUEST FAILED {method} {url} ({error_text})"),
         TelemetryEventKind::FrameworkErrorOverlay { framework, message } => {
             format!("[{framework} overlay] {message}")
@@ -392,6 +398,12 @@ fn format_telemetry_line(ev: &TelemetryEvent) -> String {
             dialog_type,
             message,
         } => format!("dialog({dialog_type}): {message}"),
+        TelemetryEventKind::Download {
+            url,
+            suggested_filename,
+            state,
+            ..
+        } => format!("download {state}: {suggested_filename} ({url})"),
     }
 }
 

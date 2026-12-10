@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -13,7 +14,14 @@ import {
   TestAbortedError,
   isTestAbortedError,
 } from './ipc.ts';
-import { APIRequestContextImpl, BrowserContextImpl, PageImpl } from './page.ts';
+import { CookieJar, type StorageStateLike } from './cookieJar.ts';
+import {
+  APIRequestContextImpl,
+  BrowserContextImpl,
+  contextCookieStore,
+  jarCookieStore,
+  PageImpl,
+} from './page.ts';
 import {
   fixtureParamNames,
   resetRegistry,
@@ -22,7 +30,16 @@ import {
   type TestScopeHooks,
   type RegisteredFixture,
 } from './runner.ts';
-import type { PlayRightConfig, PlayRightUseOptions, TestInfo } from './types.ts';
+import type {
+  AddCookieInput,
+  APIRequestNewContextOptions,
+  Browser,
+  NewContextOptions,
+  PlayRightConfig,
+  PlayRightUseOptions,
+  TestInfo,
+  WorkerInfo,
+} from './types.ts';
 
 interface WorkerJob {
   socketPath: string;
@@ -40,6 +57,8 @@ interface WorkerJob {
   resultsDir: string;
   /** When set, this process only runs the config's global setup / teardown modules. */
   globalHooks?: { setup?: string | null; teardown?: string | null } | null;
+  workerIndex?: number;
+  parallelIndex?: number;
 }
 
 interface TestResultEvent {
@@ -66,6 +85,135 @@ interface TestResultEvent {
 
 function emitEvent(ev: TestResultEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
+}
+
+/** Reads a `storageState` option: a path (relative to the config's directory) or an object. */
+async function loadStorageState(
+  state: string | StorageStateLike | undefined,
+  configDir: string
+): Promise<StorageStateLike | undefined> {
+  if (state === undefined || state === null) return undefined;
+  if (typeof state === 'string') {
+    return JSON.parse(await fs.readFile(path.resolve(configDir, state), 'utf8')) as StorageStateLike;
+  }
+  return state;
+}
+
+/** Leases a browser context from the daemon with the test's options and seeds its storage. */
+async function leaseBrowserContext(
+  client: DaemonSocketClient,
+  socketPath: string,
+  engine: 'chromium' | 'webkit',
+  useOpts: PlayRightUseOptions,
+  configDir: string
+): Promise<{ sessionId: string; page: PageImpl; context: BrowserContextImpl }> {
+  const leaseResp = await client.send('default', 'lease_test_context', {
+    engine,
+    viewport: useOpts.viewport
+      ? {
+          width: useOpts.viewport.width,
+          height: useOpts.viewport.height,
+          device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+        }
+      : undefined,
+    color_scheme: useOpts.colorScheme,
+    locale: useOpts.locale,
+    timezone_id: useOpts.timezoneId,
+    extra_headers: useOpts.extraHTTPHeaders ?? {},
+    as_profile: useOpts.as,
+  });
+  const sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
+  const page = new PageImpl(client, socketPath, sessionId, {
+    baseURL: useOpts.baseURL,
+    actionTimeout: useOpts.actionTimeout,
+    navigationTimeout: useOpts.navigationTimeout,
+    settleMode: useOpts.settleMode,
+  });
+  const context = new BrowserContextImpl(page);
+  context.engineName = engine;
+  // `context.request` / `page.request`: the context's own cookies, as in Playwright.
+  context.request = new APIRequestContextImpl({
+    baseURL: useOpts.baseURL,
+    extraHTTPHeaders: useOpts.extraHTTPHeaders,
+    cookies: contextCookieStore(context),
+  });
+  try {
+    const rawState = await loadStorageState(useOpts.storageState as string | StorageStateLike | undefined, configDir);
+    if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
+      await context.addCookies(rawState.cookies as AddCookieInput[]);
+    }
+    if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
+      const origins = rawState.origins.filter(
+        (o) => o && typeof o.origin === 'string' && Array.isArray(o.localStorage) && o.localStorage.length > 0
+      );
+      if (origins.length > 0) {
+        await client.send(sessionId, 'context_seed_storage_origins', { origins });
+      }
+    }
+  } catch (err) {
+    // The caller never gets the lease: give it back now.
+    try {
+      await context.close();
+      await client.send(sessionId, 'release_test_context', {}, { privileged: true });
+    } catch {
+      // Best-effort release
+    }
+    throw err;
+  }
+  return { sessionId, page, context };
+}
+
+/**
+ * The `browser` fixture: `newContext()` leases another context, with the given options over
+ * `baseUse()` (the options the test's own context was made with), as in Playwright.
+ */
+function makeBrowser(args: {
+  client: DaemonSocketClient;
+  socketPath: string;
+  engine: 'chromium' | 'webkit';
+  configDir: string;
+  baseUse: () => PlayRightUseOptions;
+  mainContext: () => BrowserContextImpl | null;
+  extraContexts: BrowserContextImpl[];
+}): Browser {
+  const browser: Browser = {
+    newContext: async (o: NewContextOptions = {}) => {
+      const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
+      for (const [k, v] of Object.entries(o)) {
+        (ctxOpts as Record<string, unknown>)[k] = v;
+      }
+      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir);
+      extra.context.deferPrimaryPage();
+      extra.context.onClose(async () => {
+        try {
+          await args.client.send(extra.sessionId, 'release_test_context', {}, { privileged: true });
+        } catch {
+          // Best-effort release
+        }
+      });
+      args.extraContexts.push(extra.context);
+      return extra.context;
+    },
+    newPage: async (o?: NewContextOptions) => (await browser.newContext(o)).newPage(),
+    contexts: () => {
+      const main = args.mainContext();
+      return [...(main ? [main] : []), ...args.extraContexts].filter((c) => !c.isClosed());
+    },
+    browserType: () => ({ name: () => args.engine }),
+    version: () => '',
+    isConnected: () => true,
+  };
+  return browser;
+}
+
+async function closeContexts(contexts: BrowserContextImpl[]): Promise<void> {
+  for (const c of contexts) {
+    try {
+      await c.close();
+    } catch {
+      // Best-effort cleanup
+    }
+  }
 }
 
 function slugify(parts: string[]): string {
@@ -96,7 +244,23 @@ function errorLocationInSpec(err: unknown, specFile: string): string | undefined
  * Fixtures this test needs, dependencies first: those its body and hooks destructure, those
  * they depend on in turn, and every `auto` fixture. Anything else is never set up.
  */
-function selectFixtures(t: RegisteredTest): string[] {
+/**
+ * `use` options the browser context and the `request` fixture are built from. Overriding one
+ * with `test.extend` (e.g. per-worker `extraHTTPHeaders`) changes the context, as in Playwright,
+ * so these fixtures are set up before `page` / `context` / `request` exist.
+ */
+const CONTEXT_OPTION_KEYS = [
+  'baseURL',
+  'storageState',
+  'extraHTTPHeaders',
+  'viewport',
+  'deviceScaleFactor',
+  'locale',
+  'timezoneId',
+  'colorScheme',
+] as const;
+
+function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
   const defs = t.customFixtures;
   const runnable = Object.keys(defs).filter((k) => !defs[k].isOption);
   const wanted = new Set<string>();
@@ -112,13 +276,15 @@ function selectFixtures(t: RegisteredTest): string[] {
   // Built-in fixtures build on each other: a test that only asks for `page` still gets an
   // overridden `context` (cookies, routes, init scripts set up there) and `baseURL`.
   const builtinDeps: Record<string, string[]> = {
-    page: ['context', 'baseURL'],
-    context: ['baseURL'],
-    request: ['baseURL'],
+    page: ['context', ...CONTEXT_OPTION_KEYS],
+    context: [...CONTEXT_OPTION_KEYS],
+    request: [...CONTEXT_OPTION_KEYS],
   };
   for (const name of [...wanted]) {
     for (const dep of builtinDeps[name] ?? []) wanted.add(dep);
   }
+  // Every test gets a browser context: its overridden options always apply.
+  for (const k of CONTEXT_OPTION_KEYS) wanted.add(k);
   const roots = everything ? runnable : runnable.filter((k) => wanted.has(k));
   const ordered: string[] = [];
   const seen = new Set<string>();
@@ -134,8 +300,12 @@ function selectFixtures(t: RegisteredTest): string[] {
     }
     ordered.push(name);
   };
+  // Overridden context options (and what they need) first: the browser context is made
+  // right after them, before any fixture that uses `page`, `context` or `request`.
+  for (const k of CONTEXT_OPTION_KEYS) if (roots.includes(k)) visit(k);
+  const optionPrefix = ordered.length;
   for (const k of roots) visit(k);
-  return ordered;
+  return { ordered, optionPrefix };
 }
 
 async function runWithFixtures(
@@ -152,8 +322,12 @@ async function runWithFixtures(
       '`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.'
     );
   }
-  const keys = selectFixtures(t);
+  const { ordered: keys, optionPrefix } = selectFixtures(t);
+  const createBrowserFixtures = builtin.__createBrowserFixtures as
+    | ((options: Record<string, unknown>) => Promise<Record<string, unknown>>)
+    | undefined;
   const resolved: Record<string, unknown> = { ...builtin };
+  delete resolved.__createBrowserFixtures;
   for (const [name, def] of Object.entries(t.customFixtures)) {
     if (def.isOption) {
       // Config `use`, project `use` and `test.use()` merged, the most specific last.
@@ -207,13 +381,28 @@ async function runWithFixtures(
   // One step per layer of each fixture, oldest override first: each layer receives what the
   // previous one handed to `use()` (or the built-in value for the first).
   const steps: Array<{ name: string; def: RegisteredFixture }> = [];
-  for (const name of keys) {
+  const pushLayers = (name: string) => {
     const layers: RegisteredFixture[] = [];
     for (let layer: RegisteredFixture | undefined = t.customFixtures[name]; layer; layer = layer.parent) {
       if (layer.fn) layers.unshift(layer);
     }
     for (const def of layers) steps.push({ name, def });
+  };
+  keys.slice(0, optionPrefix).forEach(pushLayers);
+  if (createBrowserFixtures) {
+    // `page`, `context` and `request`, made from the context options as resolved so far.
+    steps.push({
+      name: '__browser',
+      def: {
+        fn: async (fixtures: Record<string, unknown>, use: (v: unknown) => Promise<void>) => {
+          const made = await createBrowserFixtures(fixtures);
+          Object.assign(resolved, made);
+          await use(undefined);
+        },
+      } as unknown as RegisteredFixture,
+    });
   }
+  keys.slice(optionPrefix).forEach(pushLayers);
 
   // When the timeout strikes during a fixture's setup the body never starts; the teardown of
   // the fixtures already set up must be able to use the page again.
@@ -281,6 +470,13 @@ async function runWithFixtures(
         if (stopped) liftTestAbort();
         else endTestAbortScope();
       }
+      testInfo.status = timedOut
+        ? 'timedOut'
+        : primaryError === null
+          ? 'passed'
+          : primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:')
+            ? 'skipped'
+            : 'failed';
       for (const hook of t.afterEachHooks) {
         try {
           await hook(resolved, testInfo);
@@ -380,6 +576,9 @@ async function main(): Promise<void> {
     throw new Error('PLAYRIGHT_WORKER_JOB not set');
   }
   const job = JSON.parse(rawJob) as WorkerJob;
+  // As Playwright sets them for the worker process.
+  process.env.TEST_WORKER_INDEX = String(job.workerIndex ?? 0);
+  process.env.TEST_PARALLEL_INDEX = String(job.parallelIndex ?? 0);
 
   let config: PlayRightConfig = {};
   if (job.configPath) {
@@ -438,19 +637,78 @@ async function main(): Promise<void> {
 
       if (selected.length === 0) continue;
 
-      const baseReq = new APIRequestContextImpl(
-        config.use?.baseURL ?? job.projectUse?.baseURL,
-        config.use?.extraHTTPHeaders
-      );
+      // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
+      // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
+      const fileUse: PlayRightUseOptions = { ...(config.use ?? {}), ...(job.projectUse ?? {}) };
+      const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
+      const hookRequestContexts: APIRequestContextImpl[] = [];
+      const newHookRequestContext = async (o: APIRequestNewContextOptions = {}) => {
+        const jar = new CookieJar();
+        const state = await loadStorageState(
+          ('storageState' in o ? o.storageState : fileUse.storageState) as string | StorageStateLike | undefined,
+          fileConfigDir
+        );
+        jar.add(state?.cookies);
+        const rc = new APIRequestContextImpl({
+          baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
+          extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+          cookies: jarCookieStore(jar),
+          timeout: o.timeout,
+        });
+        hookRequestContexts.push(rc);
+        return rc;
+      };
+      // Contexts made by `browser.newContext()` in `beforeAll` live until the file is done.
+      const hookContexts: BrowserContextImpl[] = [];
+      const hookBrowser = makeBrowser({
+        client,
+        socketPath: job.socketPath,
+        engine: job.engineOverride ?? fileUse.engine ?? 'chromium',
+        configDir: fileConfigDir,
+        baseUse: () => fileUse,
+        mainContext: () => null,
+        extraContexts: hookContexts,
+      });
+      // The hooks' `request`, made on first use so that a hook that does not ask for it cannot
+      // fail on it (e.g. a `storageState` file a setup has yet to write).
+      let hookRequest: APIRequestContextImpl | null = null;
+      const hookFixtures: Record<string, unknown> = {
+        browser: hookBrowser,
+        playwright: { request: { newContext: newHookRequestContext } },
+        browserName: job.engineOverride ?? fileUse.engine ?? 'chromium',
+        baseURL: fileUse.baseURL,
+        storageState: fileUse.storageState,
+        extraHTTPHeaders: fileUse.extraHTTPHeaders,
+        viewport: fileUse.viewport,
+        locale: fileUse.locale,
+        timezoneId: fileUse.timezoneId,
+        colorScheme: fileUse.colorScheme,
+      };
+      const workerInfo: WorkerInfo = {
+        project: { name: job.projectName ?? '', use: { ...fileUse } },
+        workerIndex: job.workerIndex ?? 0,
+        parallelIndex: job.parallelIndex ?? 0,
+        config,
+      };
       const activeScopes: TestScopeHooks[] = [];
       const failedScopeErrors = new Map<number, unknown>();
+
+      const runHook = async (
+        h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void
+      ): Promise<void> => {
+        const wanted = fixtureParamNames(h);
+        if (!hookRequest && (wanted === null || wanted.includes('request'))) {
+          hookRequest = await newHookRequestContext();
+        }
+        await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+      };
 
       const closeScopesDownTo = async (targetLen: number): Promise<void> => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop()!;
           for (const h of closing.afterAllHooks) {
             try {
-              await h({ request: baseReq });
+              await runHook(h);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -458,6 +716,8 @@ async function main(): Promise<void> {
         }
       };
 
+      // Serial groups whose test failed: the rest of the group is skipped, as in Playwright.
+      const failedSerial = new Set<number>();
       try {
         for (const t of selected) {
           const useOpts: PlayRightUseOptions = {
@@ -468,7 +728,7 @@ async function main(): Promise<void> {
           const engine = job.engineOverride ?? useOpts.engine ?? 'chromium';
           const projectName = job.projectName ?? engine;
 
-          if (t.skip) {
+          if (t.skip || (t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId))) {
             emitEvent({
               type: 'test_result',
               file: absFile,
@@ -495,6 +755,9 @@ async function main(): Promise<void> {
           await closeScopesDownTo(commonLen);
 
           let scopeBeforeAllErr: unknown = null;
+          // As in Playwright, a failed `beforeAll` fails the test that ran it; the other tests
+          // of its group are skipped.
+          let beforeAllFailedHere = false;
           for (let i = 0; i < commonLen; i++) {
             if (failedScopeErrors.has(t.scopes[i].id)) {
               scopeBeforeAllErr = failedScopeErrors.get(t.scopes[i].id);
@@ -508,9 +771,10 @@ async function main(): Promise<void> {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await h({ request: baseReq });
+                  await runHook(h);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
+                  beforeAllFailedHere = true;
                   failedScopeErrors.set(entering.id, hookErr);
                   break;
                 }
@@ -520,7 +784,23 @@ async function main(): Promise<void> {
             }
           }
 
+          if (scopeBeforeAllErr !== null && !beforeAllFailedHere) {
+            emitEvent({
+              type: 'test_result',
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: 'skipped',
+              durationMs: 0,
+              telemetryEvents: [],
+            });
+            continue;
+          }
           if (scopeBeforeAllErr !== null) {
+            if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
             const errMsg =
               scopeBeforeAllErr instanceof Error
                 ? scopeBeforeAllErr.message
@@ -541,7 +821,7 @@ async function main(): Promise<void> {
             continue;
           }
 
-          const maxAttempts = 1 + (job.retries ?? config.retries ?? 0);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
           let finalEvent: TestResultEvent | null = null;
 
           for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -556,7 +836,9 @@ async function main(): Promise<void> {
               line: t.line,
               retry: attempt,
               projectName,
-              project: { name: projectName },
+              project: { name: projectName, use: { ...useOpts } },
+              workerIndex: job.workerIndex ?? 0,
+              parallelIndex: job.parallelIndex ?? 0,
               outputDir,
               snapshotPath: (...segments: string[]) =>
                 path.join(
@@ -566,17 +848,41 @@ async function main(): Promise<void> {
                   ...segments
                 ),
               timeout: t.timeoutMs ?? config.timeout ?? 30_000,
+              expectedStatus: 'passed',
+              annotations: [...t.annotations],
+              tags: [...t.tags],
+              attachments: [],
+              outputPath: (...segments: string[]) => {
+                const target = path.join(outputDir, ...segments);
+                fsSync.mkdirSync(path.dirname(target), { recursive: true });
+                return target;
+              },
+              attach: async (name, options) => {
+                const contentType =
+                  options.contentType ?? (options.path ? 'application/octet-stream' : 'text/plain');
+                if (options.path) {
+                  testInfo.attachments.push({ name, contentType, path: path.resolve(options.path) });
+                  return;
+                }
+                const body = Buffer.isBuffer(options.body)
+                  ? options.body
+                  : Buffer.from(String(options.body ?? ''), 'utf8');
+                await fs.mkdir(outputDir, { recursive: true });
+                const file = path.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs.writeFile(file, body);
+                testInfo.attachments.push({ name, contentType, path: file, body });
+              },
             };
             beginTestAbortScope();
-            if (engine === 'webkit' && (useOpts.locale || useOpts.timezoneId) && !warnedWebkitLocale) {
+            if (engine === 'webkit' && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error(
-                '[playright] warning: `locale` and `timezoneId` are not emulated by the WebKit engine; ' +
-                  'WebKit tests run with the system locale and time zone.'
+                '[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, ' +
+                  'Intl, Date); the Accept-Language request header keeps the system value.'
               );
             }
 
-            const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
+            let cleanupExtras: (() => Promise<void>) | null = null;
 
             const expectCtx = {
               testInfo,
@@ -585,6 +891,7 @@ async function main(): Promise<void> {
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? '__screenshots__',
               defaultVisualOpts: config.expect?.toMatchScreenshot,
+              defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined as string | undefined,
               lastExpected: undefined as string | undefined,
               lastActual: undefined as string | undefined,
@@ -603,84 +910,86 @@ async function main(): Promise<void> {
             let telemetryEvents: Array<Record<string, unknown>> = [];
 
             try {
-              const leaseResp = await client.send('default', 'lease_test_context', {
+              const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
+              // The options the context was made with (after option fixtures resolved): later
+              // contexts and request contexts inherit them, as in Playwright.
+              let effectiveUse: PlayRightUseOptions = { ...useOpts };
+              let mainContext: BrowserContextImpl | null = null;
+              const extraContexts: BrowserContextImpl[] = [];
+              const requestContexts: APIRequestContextImpl[] = [];
+              const newRequestContext = async (o: APIRequestNewContextOptions = {}) => {
+                const merged = {
+                  baseURL: 'baseURL' in o ? o.baseURL : effectiveUse.baseURL,
+                  extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
+                  storageState: 'storageState' in o ? o.storageState : effectiveUse.storageState,
+                };
+                const jar = new CookieJar();
+                const state = await loadStorageState(merged.storageState, configDir);
+                jar.add(state?.cookies);
+                const rc = new APIRequestContextImpl({
+                  baseURL: merged.baseURL,
+                  extraHTTPHeaders: merged.extraHTTPHeaders,
+                  cookies: jarCookieStore(jar),
+                  timeout: o.timeout,
+                });
+                requestContexts.push(rc);
+                return rc;
+              };
+              const browser = makeBrowser({
+                client,
+                socketPath: job.socketPath,
                 engine,
-                viewport: useOpts.viewport
-                  ? {
-                      width: useOpts.viewport.width,
-                      height: useOpts.viewport.height,
-                      device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
-                    }
-                  : undefined,
-                color_scheme: useOpts.colorScheme,
-                locale: useOpts.locale,
-                timezone_id: useOpts.timezoneId,
-                extra_headers: useOpts.extraHTTPHeaders ?? {},
-                as_profile: useOpts.as,
+                configDir,
+                baseUse: () => effectiveUse,
+                mainContext: () => mainContext,
+                extraContexts,
               });
-              sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
-
-              const page = new PageImpl(client, job.socketPath, sessionId, {
-                baseURL: useOpts.baseURL,
-                actionTimeout: useOpts.actionTimeout,
-                navigationTimeout: useOpts.navigationTimeout,
-                settleMode: useOpts.settleMode,
-              });
-              context = new BrowserContextImpl(page);
-
-              if (useOpts.storageState !== undefined) {
-                const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
-                const rawState =
-                  typeof useOpts.storageState === 'string'
-                    ? (JSON.parse(
-                        await fs.readFile(path.resolve(configDir, useOpts.storageState), 'utf8')
-                      ) as {
-                        cookies?: Array<{
-                          name: string;
-                          value: string;
-                          domain?: string;
-                          path?: string;
-                          expires?: number;
-                          httpOnly?: boolean;
-                          secure?: boolean;
-                          sameSite?: 'Strict' | 'Lax' | 'None';
-                        }>;
-                        origins?: Array<{
-                          origin: string;
-                          localStorage: Array<{ name: string; value: string }>;
-                        }>;
-                      })
-                    : useOpts.storageState;
-                if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
-                  await context.addCookies(rawState.cookies);
-                }
-                if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-                  const origins = rawState.origins.filter(
-                    (o) =>
-                      o &&
-                      typeof o.origin === 'string' &&
-                      Array.isArray(o.localStorage) &&
-                      o.localStorage.length > 0
-                  );
-                  if (origins.length > 0) {
-                    await client.send(sessionId, 'context_seed_storage_origins', { origins });
-                  }
-                }
-              }
+              cleanupExtras = async () => {
+                await closeContexts(extraContexts);
+                for (const rc of requestContexts) await rc.dispose();
+              };
 
               const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
               // A `test.slow()` inside the body must not triple it a second time.
               if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
-              const liveContext = context;
-              context.request = request;
+              const createBrowserFixtures = async (resolvedOpts: Record<string, unknown>) => {
+                const ctxUse: PlayRightUseOptions = { ...useOpts };
+                for (const k of CONTEXT_OPTION_KEYS) {
+                  if (k in resolvedOpts) (ctxUse as Record<string, unknown>)[k] = resolvedOpts[k];
+                }
+                effectiveUse = ctxUse;
+                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir);
+                sessionId = leased.sessionId;
+                context = leased.context;
+                mainContext = leased.context;
+                // The `request` fixture: its own cookie jar, seeded from `storageState`.
+                const request = await newRequestContext();
+                return { page: leased.page, context: leased.context, request };
+              };
               await runWithFixtures(
                 t,
-                { page, context, request, baseURL: useOpts.baseURL },
+                {
+                  __createBrowserFixtures: createBrowserFixtures,
+                  baseURL: useOpts.baseURL,
+                  browserName: engine,
+                  browser,
+                  playwright: { request: { newContext: newRequestContext } },
+                  storageState: useOpts.storageState,
+                  extraHTTPHeaders: useOpts.extraHTTPHeaders,
+                  viewport: useOpts.viewport,
+                  deviceScaleFactor: useOpts.deviceScaleFactor,
+                  locale: useOpts.locale,
+                  timezoneId: useOpts.timezoneId,
+                  colorScheme: useOpts.colorScheme,
+                },
                 testInfo,
                 effectiveTimeout,
                 (err) => {
-                  const ids = new Set<string>([page.sessionId]);
-                  for (const p of liveContext.pages()) ids.add((p as PageImpl).sessionId);
+                  const ids = new Set<string>();
+                  if (sessionId) ids.add(sessionId);
+                  for (const c of [...(mainContext ? [mainContext] : []), ...extraContexts]) {
+                    for (const p of c.pages()) ids.add((p as PageImpl).sessionId);
+                  }
                   abortRunningTest(err, [...ids]);
                 },
                 useOpts as Record<string, unknown>
@@ -693,9 +1002,12 @@ async function main(): Promise<void> {
               }
             } finally {
               setActiveExpectContext(null);
-              if (context) {
+              if (cleanupExtras) await cleanupExtras();
+              // Set from the fixture step (a closure), which narrowing cannot see.
+              const madeContext = context as BrowserContextImpl | null;
+              if (madeContext) {
                 try {
-                  await context.close();
+                  await madeContext.close();
                 } catch {
                   // Best-effort cleanup
                 }
@@ -808,10 +1120,15 @@ async function main(): Promise<void> {
 
           if (finalEvent) {
             emitEvent(finalEvent);
+            if (finalEvent.status === 'failed' && t.serialScopeId !== undefined) {
+              failedSerial.add(t.serialScopeId);
+            }
           }
         }
       } finally {
         await closeScopesDownTo(0);
+        await closeContexts(hookContexts);
+        for (const rc of hookRequestContexts) await rc.dispose();
       }
     }
     if (hookFailures.length > 0) {

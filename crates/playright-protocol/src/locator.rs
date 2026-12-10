@@ -220,6 +220,9 @@ pub enum LocatorActionKind {
         click_count: u8,
         #[serde(default)]
         force: bool,
+        /// Keys held during the click (`Alt`, `Control`, `ControlOrMeta`, `Meta`, `Shift`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
     },
     Fill {
         value: String,
@@ -250,6 +253,8 @@ pub enum LocatorActionKind {
     Hover {
         #[serde(default)]
         force: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
     },
     Focus,
     ScrollIntoView,
@@ -354,6 +359,39 @@ pub enum LocatorAssertionKind {
         #[serde(default)]
         expected: String,
     },
+    /// `<input>` / `<textarea>` without a value, or any other element without text content.
+    ToBeEmpty,
+    /// `attached: false` is Playwright's `toBeAttached({ attached: false })` (a detached match).
+    ToBeAttached {
+        #[serde(default = "default_true")]
+        attached: bool,
+    },
+    /// `editable: false` asserts read-only (disabled or `readonly`).
+    ToBeEditable {
+        #[serde(default = "default_true")]
+        editable: bool,
+    },
+    ToHaveId {
+        expected: StringMatcher,
+    },
+    /// Selected option values of a `<select multiple>`, in order.
+    ToHaveValues {
+        expected: Vec<StringMatcher>,
+    },
+    ToHaveAccessibleName {
+        expected: StringMatcher,
+        #[serde(default)]
+        ignore_case: bool,
+    },
+    ToHaveAccessibleDescription {
+        expected: StringMatcher,
+        #[serde(default)]
+        ignore_case: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -400,6 +438,9 @@ pub struct InterceptedRequestPayload {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub post_data: Option<String>,
+    /// Origin of the frame that issued the request, when it is not the main frame (WebKit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

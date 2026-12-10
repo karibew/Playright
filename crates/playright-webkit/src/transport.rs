@@ -372,6 +372,10 @@ async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Va
         "route_intercepted" => {
             if let Ok(item) = serde_json::from_value::<InterceptedRequestPayload>(payload.clone()) {
                 let mut guard = sink.routes.lock().await;
+                // Bounded: a page flooding requests cannot grow the queue without limit.
+                if guard.intercept_queue.len() >= 2048 {
+                    guard.intercept_queue.pop_front();
+                }
                 guard.intercept_queue.push_back(item);
                 guard.intercept_notify.notify_one();
             }

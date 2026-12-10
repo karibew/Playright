@@ -95,7 +95,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 - **First screenshot run fails by design.** A missing `toMatchScreenshot` / `toHaveScreenshot` baseline is written and the test fails; review the image, then re-run or pass `-u` to accept baselines.
 - **`page.goto()` returns the real HTTP status** (`null` for `data:` / `about:` documents) and waits for the smart settle; pass `{ waitUntil: 'load' }` for Playwright's faster load-only wait.
 - **A test timeout stops the test body**: pending calls reject and later commands for that test are refused.
-- **WebKit limits**: `locale` / `timezoneId` are not emulated (a warning is printed) and `emulateMedia` supports `colorScheme` only.
+- **WebKit limits**: `locale` / `timezoneId` are emulated for page JavaScript only (not the `Accept-Language` header, not workers); `emulateMedia` supports `colorScheme` only; `page.route` and `extraHTTPHeaders` cover `fetch` / XHR and main-frame navigations, not images, scripts, forms, WebSockets or workers.
 
 ## Built-In MCP Mode
 

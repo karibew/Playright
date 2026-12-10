@@ -294,7 +294,11 @@ async fn count_recorded_telemetry(
 
 async fn drain_session_telemetry(state: &DaemonState, session_id: &str) -> Option<TelemetryDelta> {
     if let Some(fast) = state.get_fast_session(session_id).await {
-        let delta = fast.telemetry.lock().await.drain_delta();
+        let mut delta = fast.telemetry.lock().await.drain_delta();
+        delta.events = std::mem::take(&mut delta.events)
+            .into_iter()
+            .map(|ev| ev.without_network_detail())
+            .collect();
         if delta.events.is_empty() && delta.total_dropped == 0 {
             None
         } else {
@@ -489,6 +493,36 @@ async fn dispatch_command(
                 });
             }
             (Ok(ResponsePayload::TelemetryList(list)), None)
+        }
+        Command::GetDownloads { since_seq } => {
+            let Some(fast) = state.get_fast_session(&session_id).await else {
+                return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
+            };
+            let tel = fast.telemetry.lock().await;
+            let list: Vec<_> = tel
+                .events
+                .iter()
+                .filter(|ev| ev.seq > since_seq && matches!(ev.kind, TelemetryEventKind::Download { .. }))
+                .cloned()
+                .collect();
+            (Ok(ResponsePayload::TelemetryList(list)), None)
+        }
+        Command::CancelDownload { download_id } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .cancel_download(&download_id)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "download canceled".to_string(),
+                })
+            }
+            .await;
+            (res, None)
         }
         Command::Open(opts) => {
             let arc = match state.get_or_create_session_checked(&session_id).await {
@@ -1470,7 +1504,14 @@ async fn dispatch_command(
                 for (idx, step) in steps.iter().enumerate() {
                     let generation_before = entry.last_ref_generation;
                     if let Some(ref live) = entry.live {
-                        if let Ok(cur) = live.page.current_url().await {
+                        // Bounded: a page whose main thread never yields cannot answer, and the
+                        // step itself then reports what is wrong within its own timeout.
+                        let probe = tokio::time::timeout(
+                            std::time::Duration::from_millis(1500),
+                            live.page.current_url(),
+                        )
+                        .await;
+                        if let Ok(Ok(cur)) = probe {
                             if cur != last_url {
                                 let reason = format!("batch step #{idx}: page changed to {cur}");
                                 let _ = state
@@ -1503,8 +1544,11 @@ async fn dispatch_command(
                         Err(mut err) => {
                             // Capture failure screenshot if live
                             entry.next_ref_reason = Some(format!("batch step #{idx} failure snap"));
-                            let cap = state
-                                .build_capsule(
+                            // Bounded: on a page whose main thread is busy (an endless loop) the
+                            // capsule never completes, and the step error must still come back.
+                            let cap = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                state.build_capsule(
                                     &mut entry,
                                     true,
                                     false,
@@ -1515,8 +1559,16 @@ async fn dispatch_command(
                                     None,
                                     started.elapsed().as_millis() as u64,
                                     Some(idx),
-                                )
-                                .await;
+                                ),
+                            )
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(CodedAppError::simple(
+                                    ErrorCode::EngineUnavailable,
+                                    "failure capsule timed out",
+                                    true,
+                                ))
+                            });
                             match cap {
                                 Ok(c) => err.details_mut().snapshot_path = c.frame_path,
                                 // The full capsule (ref extraction, overlays) can itself fail on
@@ -1689,6 +1741,7 @@ async fn dispatch_command(
                             )
                         })
                         .cloned()
+                        .map(|ev| ev.without_network_detail())
                         .collect();
                     if all.len() > 10 {
                         all = all.split_off(all.len() - 10);
@@ -1718,7 +1771,7 @@ async fn dispatch_command(
                     LocatorActionKind::Click { force: true, .. }
                         | LocatorActionKind::Check { force: true }
                         | LocatorActionKind::Uncheck { force: true }
-                        | LocatorActionKind::Hover { force: true }
+                        | LocatorActionKind::Hover { force: true, .. }
                         | LocatorActionKind::ScrollIntoView
                         | LocatorActionKind::Focus
                         | LocatorActionKind::SetInputFiles { .. }
@@ -1784,12 +1837,14 @@ async fn dispatch_command(
                     LocatorActionKind::Click {
                         button,
                         click_count,
+                        modifiers,
                         ..
                     } => {
-                        live.page
-                            .mouse_click(x, y, button, click_count)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
+                        let held = with_modifiers(&live.page, &modifiers, async {
+                            live.page.mouse_click(x, y, button, click_count).await
+                        })
+                        .await;
+                        held.map_err(CodedAppError::from_engine)?;
                         should_settle = true;
                     }
                     LocatorActionKind::Fill { value } => {
@@ -1845,11 +1900,12 @@ async fn dispatch_command(
                             .await
                             .map_err(CodedAppError::from_engine)?;
                     }
-                    LocatorActionKind::Hover { .. } => {
-                        live.page
-                            .mouse_move(x, y)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
+                    LocatorActionKind::Hover { modifiers, .. } => {
+                        with_modifiers(&live.page, &modifiers, async {
+                            live.page.mouse_move(x, y).await
+                        })
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
                     }
                     LocatorActionKind::Focus => {
                         live.page
@@ -2341,6 +2397,7 @@ async fn dispatch_command(
         Command::MatchScreenshot {
             locator,
             baseline_path,
+            playwright_baseline_path,
             artifact_dir,
             update_snapshots,
             threshold,
@@ -2430,8 +2487,32 @@ async fn dispatch_command(
                     CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
                 })?;
 
+                let mut baseline_path = baseline_path;
+                // A migrated suite keeps its Playwright baselines: compare against one until
+                // PlayRight has its own (it is never written; --update-snapshots writes ours).
+                let mut playwright_baseline: Option<Vec<u8>> = None;
+                if !update_snapshots && !Path::new(&baseline_path).exists() {
+                    if let Some(pw) = playwright_baseline_path.as_deref().filter(|p| Path::new(p).exists()) {
+                        let png = std::fs::read(pw).map_err(|e| {
+                            CodedAppError::simple(
+                                ErrorCode::InvalidRequest,
+                                format!("failed to read baseline {pw}: {e}"),
+                                false,
+                            )
+                        })?;
+                        let webp = playright_vision::png_to_webp(&png).map_err(|e| {
+                            CodedAppError::simple(
+                                ErrorCode::InvalidRequest,
+                                format!("failed to decode baseline {pw}: {e}"),
+                                false,
+                            )
+                        })?;
+                        playwright_baseline = Some(webp);
+                        baseline_path = pw.to_string();
+                    }
+                }
                 let baseline = Path::new(&baseline_path);
-                let missing = !baseline.exists();
+                let missing = playwright_baseline.is_none() && !baseline.exists();
                 if negate && missing {
                     return Err(CodedAppError::simple(
                         ErrorCode::VisualDiffFailed,
@@ -2474,13 +2555,16 @@ async fn dispatch_command(
                     ));
                 }
 
-                let expected_bytes = std::fs::read(baseline).map_err(|e| {
-                    CodedAppError::simple(
-                        ErrorCode::InvalidRequest,
-                        format!("failed to read baseline {baseline_path}: {e}"),
-                        false,
-                    )
-                })?;
+                let expected_bytes = match playwright_baseline {
+                    Some(bytes) => bytes,
+                    None => std::fs::read(baseline).map_err(|e| {
+                        CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!("failed to read baseline {baseline_path}: {e}"),
+                            false,
+                        )
+                    })?,
+                };
 
                 let art_dir = Path::new(&artifact_dir);
                 let expected_out = art_dir.join("expected.webp");
@@ -2791,6 +2875,58 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
+        Command::ContextGrantPermissions { permissions, origin } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                if let Some(bad) = permissions.iter().find(|p| !is_known_permission(p)) {
+                    return Err(CodedAppError::from_engine(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("Unknown permission: {bad}"),
+                        false,
+                    )));
+                }
+                // Same origin normalisation as Playwright: `new URL(origin).origin`.
+                let origin = match origin.as_deref().filter(|o| !o.is_empty()) {
+                    None => None,
+                    Some(o) => Some(normalize_origin(o).ok_or_else(|| {
+                        CodedAppError::from_engine(EngineError::coded(
+                            ErrorCode::InvalidRequest,
+                            format!("Invalid URL: {o}"),
+                            false,
+                        ))
+                    })?),
+                };
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .grant_permissions(&permissions, origin.as_deref())
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "permissions granted".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextClearPermissions => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .clear_permissions()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "permissions cleared".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
         Command::ContextAddInitScript { script, page_only } => {
             let arc = state.get_or_create_session(&session_id).await;
             let (root_sid, ctx, page) = {
@@ -3079,7 +3215,7 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
-        Command::MouseMove { x, y } => {
+        Command::MouseMove { x, y, steps } => {
             let arc = match state.get_or_create_session_checked(&session_id).await {
                 Ok(a) => a,
                 Err(e) => return (Err(e), None),
@@ -3089,11 +3225,55 @@ async fn dispatch_command(
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 live.page
-                    .mouse_move(x, y)
+                    .mouse_move_steps(x, y, steps.clamp(1, 1000))
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 Ok(ResponsePayload::Ack {
                     message: "mouse moved".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::MouseDown { button, click_count } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_down(button, click_count.max(1))
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "mouse down".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::MouseUp { button, click_count } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .mouse_up(button, click_count.max(1))
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "mouse up".to_string(),
                 })
             }
             .await;
@@ -3414,4 +3594,95 @@ async fn attach_http_status(capsule: &mut playright_protocol::ContextCapsule, en
     if let Some(live) = entry.live.as_ref() {
         capsule.http_status = live.page.document_http_status().await;
     }
+}
+
+/// Permission names Playwright 1.65 accepts in `context.grantPermissions`.
+const KNOWN_PERMISSIONS: &[&str] = &[
+    "geolocation",
+    "midi",
+    "midi-sysex",
+    "notifications",
+    "camera",
+    "microphone",
+    "background-sync",
+    "ambient-light-sensor",
+    "accelerometer",
+    "gyroscope",
+    "magnetometer",
+    "clipboard-read",
+    "clipboard-write",
+    "payment-handler",
+    "storage-access",
+    "local-fonts",
+    "local-network-access",
+    "screen-wake-lock",
+];
+
+fn is_known_permission(name: &str) -> bool {
+    KNOWN_PERMISSIONS.contains(&name)
+}
+
+/// `new URL(origin).origin` for an http(s) origin or URL: `scheme://host[:port]`, default port dropped.
+fn normalize_origin(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let authority = authority.strip_suffix(default_port).unwrap_or(&authority);
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// Puts the modifier keys back as they were when dropped before it was disarmed (the action
+/// future was cancelled): Playwright restores them after the action too.
+struct ModifierRestore {
+    page: std::sync::Arc<dyn playright_engine::EnginePage>,
+    previous: Vec<String>,
+    armed: bool,
+}
+
+impl Drop for ModifierRestore {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let page = self.page.clone();
+        let previous = std::mem::take(&mut self.previous);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = page.set_modifiers(&previous).await;
+            });
+        }
+    }
+}
+
+/// Run `action` with `modifiers` held (keydown before; afterwards the previously held set is
+/// restored, also on failure or cancellation), as Playwright's `ensureModifiers` does.
+/// `ControlOrMeta` is resolved by the engine.
+async fn with_modifiers<T>(
+    page: &std::sync::Arc<dyn playright_engine::EnginePage>,
+    modifiers: &[String],
+    action: impl std::future::Future<Output = Result<T, EngineError>>,
+) -> Result<T, EngineError> {
+    if modifiers.is_empty() {
+        return action.await;
+    }
+    // Unknown names fail before any key is pressed.
+    playright_engine::resolve_modifiers(modifiers)?;
+    let previous = page.held_modifiers().await;
+    let mut restore = ModifierRestore { page: page.clone(), previous: previous.clone(), armed: true };
+    // A partial press must not stay held: on error the guard puts the previous set back.
+    page.set_modifiers(modifiers).await?;
+    let result = action.await;
+    restore.armed = false;
+    let release = page.set_modifiers(&previous).await;
+    let value = result?;
+    release?;
+    Ok(value)
 }

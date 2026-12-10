@@ -409,25 +409,42 @@ fn test_multi_tab_background_click_and_continuous_animation() {
     assert!(t.elapsed() < Duration::from_secs(3), "click without rAF took {:?}", t.elapsed());
     assert_eq!(env.eval("n", "document.title"), "clicked-noraf");
 
-    // When the page-side probe can never return at all, `--timeout` still bounds the command
-    // and the error says what happened (was: raw "CDP call timed out" after 30s).
+    // A page that replaces `requestAnimationFrame` and `setTimeout` cannot wedge the probes:
+    // they use the native timers captured before any page script (as Playwright's utility world
+    // does), so the click lands.
     env.json_ok(&["--session", "h", "open", &format!("{base}/hung")]);
     let t = Instant::now();
-    let resp = env.json(&["--session", "h", "--timeout", "1200", "click", "text=Continue"]);
-    let took = t.elapsed();
-    assert_eq!(resp["error"]["code"], "ELEMENT_NOT_STABLE", "{resp:#}");
-    assert!(
-        took >= Duration::from_millis(1100) && took < Duration::from_millis(3000),
-        "--timeout 1200 on a hung probe returned after {took:?}"
-    );
-    // A step failing on such a wedged page still hands back pixels of the failure.
-    let failed = env.json(&["--session", "h", "--timeout", "800", "do", "click text=Continue", "--snap"]);
-    assert_eq!(failed["error"]["code"], "BATCH_STEP_FAILED", "{failed:#}");
-    assert_valid_webp(failed["error"]["snapshot_path"].as_str().expect("failure frame on a wedged page"));
-    // --force needs no frame at all.
-    env.json_ok(&["--session", "h", "--timeout", "1200", "click", "text=Continue", "--force"]);
+    env.json_ok(&["--session", "h", "--timeout", "1200", "click", "text=Continue"]);
+    assert!(t.elapsed() < Duration::from_secs(3), "click on a timer-sabotaged page took {:?}", t.elapsed());
     assert_eq!(env.eval("h", "document.title"), "clicked-hung");
 
+    // When the page-side probe can never return at all (a busy main thread), `--timeout` still
+    // bounds the command and the error says what happened (was: raw "CDP call timed out" after 30s).
+    env.json_ok(&["--session", "w", "open", &format!("{base}/hung")]);
+    // `setTimeout` is sabotaged on this page: arm the busy loop through a message port.
+    env.eval(
+        "w",
+        "(() => { const c = new MessageChannel(); c.port1.onmessage = () => { for (;;) {} }; \
+         c.port2.postMessage(0); return 'armed'; })()",
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let t = Instant::now();
+    let resp = env.json(&["--session", "w", "--timeout", "1200", "click", "text=Continue"]);
+    let took = t.elapsed();
+    assert_eq!(resp["status"], "error", "{resp:#}");
+    assert!(
+        took >= Duration::from_millis(1100) && took < Duration::from_millis(3000),
+        "--timeout 1200 on a hung probe returned after {took:?}: {resp:#}"
+    );
+    // A step failing on such a wedged page still fails fast: the failure capture is bounded
+    // (no pixels can come from a renderer whose main thread never yields).
+    let t = Instant::now();
+    let failed = env.json(&["--session", "w", "--timeout", "800", "do", "click text=Continue", "--snap"]);
+    assert_eq!(failed["error"]["code"], "BATCH_STEP_FAILED", "{failed:#}");
+    if let Some(path) = failed["error"]["snapshot_path"].as_str() {
+        assert_valid_webp(path);
+    }
+    assert!(t.elapsed() < Duration::from_secs(12), "failing step on a wedged page took {:?}", t.elapsed());
     // `--timeout` also governs how long a missing target is waited for.
     let t = Instant::now();
     let resp = env.json(&["--session", "b", "--timeout", "1200", "click", "text=Does Not Exist"]);

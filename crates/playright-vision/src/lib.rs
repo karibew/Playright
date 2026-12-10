@@ -500,6 +500,22 @@ pub struct CropRect {
     pub height: f64,
 }
 
+/// A PNG (a Playwright baseline) as lossless WebP, the format visual diffs compare.
+pub fn png_to_webp(png_bytes: &[u8]) -> Result<Vec<u8>, VisionError> {
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    encode_lossless_webp(&img)
+}
+
+/// Playwright's `enclosingIntRect` (server/helper): floor the start, ceil the end, each with a
+/// 1e-3 tolerance so that a float-noise edge does not add a pixel row or column.
+pub fn enclosing_int_rect(r: CropRect) -> CropRect {
+    let x = (r.x + 1e-3).floor();
+    let y = (r.y + 1e-3).floor();
+    let x2 = (r.x + r.width - 1e-3).ceil();
+    let y2 = (r.y + r.height - 1e-3).ceil();
+    CropRect { x, y, width: x2 - x, height: y2 - y }
+}
+
 /// Decodes raw PNG screenshot, optionally applies mask rects (#FF00FF), crops to element rect,
 /// and encodes lossless WebP.
 pub fn prepare_screenshot_webp(
@@ -544,12 +560,15 @@ fn prepare_rgba_screenshot_webp(
     }
 
     let final_img = if let Some(c) = crop {
-        let x = ((c.x * scale_x).floor() as i32).max(0) as u32;
-        let y = ((c.y * scale_y).floor() as i32).max(0) as u32;
-        let w = ((c.width * scale_x).ceil() as u32)
+        // Playwright's `enclosingIntRect`: the CSS-pixel rectangle snapped outwards to whole
+        // pixels (with a 1e-3 tolerance), so a box at y = 10.5 with height 28 covers 29 rows.
+        let r = enclosing_int_rect(c);
+        let x = ((r.x * scale_x).round() as i64).max(0) as u32;
+        let y = ((r.y * scale_y).round() as i64).max(0) as u32;
+        let w = ((r.width * scale_x).round() as u32)
             .max(1)
             .min(img.width().saturating_sub(x).max(1));
-        let h = ((c.height * scale_y).ceil() as u32)
+        let h = ((r.height * scale_y).round() as u32)
             .max(1)
             .min(img.height().saturating_sub(y).max(1));
         image::imageops::crop_imm(
@@ -1017,5 +1036,19 @@ mod tests {
             encode_lossless_webp(&RgbaImage::new(16_384, 1)),
             Err(VisionError::DimensionsExceedWebpLimit { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod enclosing_rect_tests {
+    use super::*;
+
+    #[test]
+    fn snaps_outwards_like_playwright() {
+        let r = enclosing_int_rect(CropRect { x: 4.25, y: 10.5, width: 28.0, height: 28.0 });
+        assert_eq!((r.x, r.y, r.width, r.height), (4.0, 10.0, 29.0, 29.0));
+        // Float noise on an integral box adds nothing.
+        let r = enclosing_int_rect(CropRect { x: 3.0000001, y: 7.0, width: 27.9999999, height: 28.0 });
+        assert_eq!((r.x, r.y, r.width, r.height), (3.0, 7.0, 28.0, 28.0));
     }
 }

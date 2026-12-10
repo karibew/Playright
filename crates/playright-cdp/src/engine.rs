@@ -15,7 +15,7 @@ use playright_engine::{
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail, PageAssertionKind,
     RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
@@ -88,12 +88,50 @@ struct TrackedRequest {
     url: String,
     resource_type: String,
     failed_status: Option<u16>,
+    request_headers: BTreeMap<String, String>,
+    post_data: Option<String>,
+    /// CDP `request.hasPostData`: the request carries a body (possibly not inlined).
+    has_post_data: bool,
 }
+
+const MAX_HEADERS: usize = 100;
+const MAX_HEADER_VALUE: usize = 4096;
+const MAX_POST_DATA: usize = 64 * 1024;
+
+/// A CDP headers object as a bounded, lower-cased map.
+fn cap_headers(v: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj.iter().take(MAX_HEADERS) {
+            let text = val.as_str().map(ToString::to_string).unwrap_or_else(|| val.to_string());
+            out.insert(k.to_ascii_lowercase(), text.chars().take(MAX_HEADER_VALUE).collect());
+        }
+    }
+    out
+}
+
+fn cap_post_data(s: &str) -> String {
+    if s.len() <= MAX_POST_DATA {
+        return s.to_string();
+    }
+    let mut end = MAX_POST_DATA;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Most `requestWillBeSentExtraInfo` header sets kept for a request not seen yet.
+const EARLY_HEADERS_MAX: usize = 256;
 
 #[derive(Debug)]
 struct PageTelemetryState {
     in_flight: HashMap<String, TrackedRequest>,
-    pending_error_bodies: HashMap<String, (String, String, u16)>,
+    pending_error_bodies: HashMap<String, (String, String, u16, NetworkDetail)>,
+    /// `requestWillBeSentExtraInfo` headers that arrived before their `requestWillBeSent`.
+    early_request_headers: HashMap<String, BTreeMap<String, String>>,
+    /// Arrival order of `early_request_headers` keys (may hold keys already removed).
+    early_order: VecDeque<String>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     intercept_queue: VecDeque<InterceptedRequestPayload>,
     intercept_notify: Arc<Notify>,
@@ -105,14 +143,54 @@ struct PageTelemetryState {
     origin_seeds: Option<OriginSeedMap>,
     /// Emulated (media type, color scheme, reduced motion, forced colors) currently in force.
     media_emulation: MediaEmulation,
+    /// Ids of the frames of this page (the target id is the main frame's), to route a download
+    /// reported by the browser to the page that started it.
+    frames: HashSet<String>,
+    /// The browser context this page lives in, for the download directory.
+    browser_context_id: String,
+}
+
+/// Where a browser context's downloads are stored: private to the daemon, removed when the
+/// context is disposed (never the user's Downloads folder).
+fn download_dir(browser_context_id: &str) -> PathBuf {
+    download_root().join(browser_context_id)
+}
+
+fn download_root() -> PathBuf {
+    std::env::temp_dir()
+        .join("playright-downloads")
+        .join(std::process::id().to_string())
 }
 
 impl PageTelemetryState {
+    /// Keeps the headers of a request not seen yet. Bounded: when full, the oldest arrival goes
+    /// (its request never showed up).
+    fn stash_early_headers(&mut self, req_id: String, headers: BTreeMap<String, String>) {
+        if !self.early_request_headers.contains_key(&req_id) {
+            while self.early_request_headers.len() >= EARLY_HEADERS_MAX {
+                match self.early_order.pop_front() {
+                    Some(old) => {
+                        self.early_request_headers.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+            self.early_order.push_back(req_id.clone());
+            if self.early_order.len() > EARLY_HEADERS_MAX * 4 {
+                let live: HashSet<String> = self.early_request_headers.keys().cloned().collect();
+                self.early_order.retain(|k| live.contains(k));
+            }
+        }
+        self.early_request_headers.entry(req_id).or_default().extend(headers);
+    }
+
     fn new() -> Self {
         let (events_tx, _) = broadcast::channel(512);
         Self {
             in_flight: HashMap::new(),
             pending_error_bodies: HashMap::new(),
+            early_request_headers: HashMap::new(),
+            early_order: VecDeque::new(),
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
@@ -123,6 +201,8 @@ impl PageTelemetryState {
             dialog_notify: Arc::new(Notify::new()),
             origin_seeds: None,
             media_emulation: (None, None, None, None),
+            frames: HashSet::new(),
+            browser_context_id: String::new(),
         }
     }
 }
@@ -329,6 +409,7 @@ impl BrowserEngine for ChromiumEngine {
             origin_seeds,
             target_create_lock: Arc::new(Mutex::new(())),
             headless: self.launch_cfg.headless,
+            permissions: Arc::new(Mutex::new(BTreeMap::new())),
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
@@ -343,6 +424,7 @@ impl BrowserEngine for ChromiumEngine {
         self.shutting_down.store(true, Ordering::Relaxed);
         let _ = self.conn.call(None, "Browser.close", None).await;
         self.conn.shutdown().await;
+        let _ = std::fs::remove_dir_all(download_root());
         Ok(())
     }
 }
@@ -393,7 +475,9 @@ async fn create_slot_standalone(
         .ok_or_else(|| EngineError::Internal("missing sessionId".into()))?
         .to_string();
 
-    let telemetry_state = PageTelemetryState::new();
+    let mut telemetry_state = PageTelemetryState::new();
+    telemetry_state.frames.insert(target_id.clone());
+    telemetry_state.browser_context_id = browser_context_id.clone();
     let events_tx = telemetry_state.events_tx.clone();
     let telemetry = Arc::new(Mutex::new(telemetry_state));
     dispatchers
@@ -401,6 +485,20 @@ async fn create_slot_standalone(
         .await
         .insert(cdp_session_id.clone(), telemetry.clone());
 
+    // Downloads are stored (named by guid) in a directory private to this context.
+    let dir = download_dir(&browser_context_id);
+    let _ = std::fs::create_dir_all(&dir);
+    conn.call(
+        None,
+        "Browser.setDownloadBehavior",
+        Some(json!({
+            "behavior": "allowAndName",
+            "browserContextId": browser_context_id,
+            "downloadPath": dir.to_string_lossy(),
+            "eventsEnabled": true,
+        })),
+    )
+    .await?;
     for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
         conn.call(Some(&cdp_session_id), domain, None).await?;
     }
@@ -438,6 +536,31 @@ pub struct ChromiumContext {
     origin_seeds: OriginSeedMap,
     target_create_lock: Arc<Mutex<()>>,
     headless: bool,
+    /// Permissions granted so far, by origin (`"*"` = every origin): a grant replaces what the
+    /// browser holds for that origin, so each call re-sends the accumulated list, as Playwright does.
+    permissions: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+}
+
+/// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
+fn cdp_permission_types(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "geolocation" => &["geolocation"],
+        "midi" => &["midi"],
+        "notifications" => &["notifications"],
+        "camera" => &["videoCapture"],
+        "microphone" => &["audioCapture"],
+        "background-sync" => &["backgroundSync"],
+        "ambient-light-sensor" | "accelerometer" | "gyroscope" | "magnetometer" => &["sensors"],
+        "clipboard-read" => &["clipboardReadWrite"],
+        "clipboard-write" => &["clipboardSanitizedWrite"],
+        "payment-handler" => &["paymentHandler"],
+        "midi-sysex" => &["midiSysex"],
+        "storage-access" => &["storageAccess"],
+        "local-fonts" => &["localFonts"],
+        "local-network-access" => &["localNetworkAccess", "localNetwork", "loopbackNetwork"],
+        "screen-wake-lock" => &["wakeLockScreen"],
+        _ => return None,
+    })
 }
 
 impl ChromiumContext {
@@ -476,6 +599,8 @@ impl ChromiumContext {
 
         let mut telemetry_state = PageTelemetryState::new();
         telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
+        telemetry_state.frames.insert(target_id.clone());
+        telemetry_state.browser_context_id = self.browser_context_id.clone();
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
@@ -578,6 +703,7 @@ impl ChromiumContext {
             origin_seeds: Arc::clone(&self.origin_seeds),
             target_create_lock: Arc::clone(&self.target_create_lock),
             headless: self.headless,
+            permissions: Arc::clone(&self.permissions),
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))
@@ -599,6 +725,8 @@ impl EngineContext for ChromiumContext {
             events_tx: self.events_tx.clone(),
             viewport: self.viewport.clone(),
             headless: self.headless,
+            mouse: std::sync::Mutex::new(MouseState::default()),
+            browser_context_id: self.browser_context_id.clone(),
         }))
     }
 
@@ -781,6 +909,71 @@ impl EngineContext for ChromiumContext {
         Ok(())
     }
 
+    async fn grant_permissions(
+        &self,
+        permissions: &[String],
+        origin: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let key = origin.unwrap_or("*").to_string();
+        let mut held = self.permissions.lock().await;
+        let mut list = held.get(&key).cloned().unwrap_or_default();
+        for p in permissions {
+            if !list.contains(p) {
+                list.push(p.clone());
+            }
+        }
+        let mut protocol: Vec<&str> = Vec::new();
+        for p in &list {
+            let types = cdp_permission_types(p).ok_or_else(|| {
+                EngineError::coded(ErrorCode::InvalidRequest, format!("Unknown permission: {p}"), false)
+            })?;
+            protocol.extend_from_slice(types);
+        }
+        let mut params = json!({
+            "browserContextId": self.browser_context_id,
+            "permissions": protocol,
+        });
+        if origin.is_some() {
+            params["origin"] = json!(key);
+        }
+        let first = self
+            .conn
+            .call(None, "Browser.grantPermissions", Some(params.clone()))
+            .await;
+        if first.is_err() && list.iter().any(|p| p == "local-network-access") {
+            // Older Chromium builds only know `localNetworkAccess`.
+            let fallback: Vec<&str> = list
+                .iter()
+                .flat_map(|p| {
+                    if p == "local-network-access" {
+                        &["localNetworkAccess"][..]
+                    } else {
+                        cdp_permission_types(p).unwrap_or(&[])
+                    }
+                })
+                .copied()
+                .collect();
+            params["permissions"] = json!(fallback);
+            self.conn.call(None, "Browser.grantPermissions", Some(params)).await?;
+        } else {
+            first?;
+        }
+        held.insert(key, list);
+        Ok(())
+    }
+
+    async fn clear_permissions(&self) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                None,
+                "Browser.resetPermissions",
+                Some(json!({ "browserContextId": self.browser_context_id })),
+            )
+            .await?;
+        self.permissions.lock().await.clear();
+        Ok(())
+    }
+
     async fn clear_cookies(&self) -> Result<(), EngineError> {
         self.conn
             .call(
@@ -917,6 +1110,8 @@ impl EngineContext for ChromiumContext {
             )
             .await;
         if self.owns_browser_context {
+            let _ = std::fs::remove_dir_all(download_dir(&self.browser_context_id));
+            let _ = std::fs::remove_dir(download_root());
             let _ = self
                 .conn
                 .call(
@@ -938,6 +1133,61 @@ pub struct ChromiumPage {
     events_tx: broadcast::Sender<EngineRawEvent>,
     viewport: Arc<Mutex<ViewportConfig>>,
     headless: bool,
+    /// Pointer position and held buttons, shared by `mouse.move/down/up` and every action that
+    /// moves the pointer (as Playwright's `Mouse` does).
+    mouse: std::sync::Mutex<MouseState>,
+    browser_context_id: String,
+}
+
+/// CDP modifier bits: Alt 1, Control 2, Meta 4, Shift 8 (canonical names, see
+/// `playright_engine::resolve_modifiers`).
+fn modifier_bit(name: &str) -> u32 {
+    match name {
+        "Alt" => 1,
+        "Control" => 2,
+        "Meta" => 4,
+        "Shift" => 8,
+        _ => 0,
+    }
+}
+
+/// Last pointer position and the buttons currently held (bit 1 left, 2 right, 4 middle).
+#[derive(Default)]
+struct MouseState {
+    x: f64,
+    y: f64,
+    buttons: u8,
+    /// Modifier keys held by `set_modifiers` (CDP bits).
+    modifiers: u32,
+}
+
+fn mouse_button_name(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+    }
+}
+
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 4,
+    }
+}
+
+/// The `button` CDP reports on a move: the held button (left, then right, then middle).
+fn held_button_name(buttons: u8) -> &'static str {
+    if buttons & 1 != 0 {
+        "left"
+    } else if buttons & 2 != 0 {
+        "right"
+    } else if buttons & 4 != 0 {
+        "middle"
+    } else {
+        "none"
+    }
 }
 
 type MediaEmulation = (Option<String>, Option<String>, Option<String>, Option<String>);
@@ -1629,6 +1879,14 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        // A move while a button is held is a drag: CDP needs `button` and `buttons` for the page
+        // to see `mousemove` with the right `buttons`.
+        let (buttons, modifiers) = {
+            let mut m = self.mouse.lock().unwrap();
+            m.x = x;
+            m.y = y;
+            (m.buttons, m.modifiers)
+        };
         self.conn
             .call(
                 Some(&self.cdp_session_id),
@@ -1637,9 +1895,132 @@ impl EnginePage for ChromiumPage {
                     "type": "mouseMoved",
                     "x": x,
                     "y": y,
+                    "button": held_button_name(buttons),
+                    "buttons": buttons,
+                    "modifiers": modifiers,
                 })),
             )
             .await?;
+        Ok(())
+    }
+
+    async fn held_modifiers(&self) -> Vec<String> {
+        let bits = self.mouse.lock().unwrap().modifiers;
+        [(1, "Alt"), (2, "Control"), (4, "Meta"), (8, "Shift")]
+            .into_iter()
+            .filter(|(b, _)| bits & b != 0)
+            .map(|(_, n)| n.to_string())
+            .collect()
+    }
+
+    async fn set_modifiers(&self, modifiers: &[String]) -> Result<(), EngineError> {
+        // Playwright walks its modifier list in this fixed order to press and to release
+        // (`ensureModifiers`): (bit, key, code, virtual key code).
+        const KEYS: [(u32, &str, &str, u32); 4] = [
+            (1, "Alt", "AltLeft", 18),
+            (2, "Control", "ControlLeft", 17),
+            (4, "Meta", "MetaLeft", 91),
+            (8, "Shift", "ShiftLeft", 16),
+        ];
+        let held = playright_engine::resolve_modifiers(modifiers)?;
+        let target = held.iter().fold(0u32, |acc, m| acc | modifier_bit(m));
+        for (bit, key, code, vk) in KEYS {
+            let (want, now_held) = (target & bit != 0, self.mouse.lock().unwrap().modifiers & bit != 0);
+            if want == now_held {
+                continue;
+            }
+            let after = {
+                let m = self.mouse.lock().unwrap();
+                if want { m.modifiers | bit } else { m.modifiers & !bit }
+            };
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchKeyEvent",
+                    Some(json!({
+                        "type": if want { "rawKeyDown" } else { "keyUp" },
+                        "modifiers": after, "key": key, "code": code,
+                        "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "location": 1,
+                    })),
+                )
+                .await?;
+            // Recorded only once the browser took the event.
+            self.mouse.lock().unwrap().modifiers = after;
+        }
+        Ok(())
+    }
+
+    async fn cancel_download(&self, download_id: &str) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                None,
+                "Browser.cancelDownload",
+                Some(json!({ "guid": download_id, "browserContextId": self.browser_context_id })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mouse_move_steps(&self, x: f64, y: f64, steps: u32) -> Result<(), EngineError> {
+        let (from_x, from_y) = {
+            let m = self.mouse.lock().unwrap();
+            (m.x, m.y)
+        };
+        let steps = steps.max(1);
+        for i in 1..=steps {
+            let frac = f64::from(i) / f64::from(steps);
+            self.mouse_move(from_x + (x - from_x) * frac, from_y + (y - from_y) * frac)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn mouse_down(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError> {
+        self.ensure_active_target().await;
+        let (x, y, buttons, modifiers) = {
+            let m = self.mouse.lock().unwrap();
+            (m.x, m.y, m.buttons | mouse_button_bit(button), m.modifiers)
+        };
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mousePressed",
+                    "x": x,
+                    "y": y,
+                    "button": mouse_button_name(button),
+                    "buttons": buttons,
+                    "modifiers": modifiers,
+                    "clickCount": click_count,
+                })),
+            )
+            .await?;
+        self.mouse.lock().unwrap().buttons = buttons;
+        Ok(())
+    }
+
+    async fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError> {
+        let (x, y, buttons, modifiers) = {
+            let m = self.mouse.lock().unwrap();
+            (m.x, m.y, m.buttons & !mouse_button_bit(button), m.modifiers)
+        };
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mouseReleased",
+                    "x": x,
+                    "y": y,
+                    "button": mouse_button_name(button),
+                    "buttons": buttons,
+                    "modifiers": modifiers,
+                    "clickCount": click_count,
+                })),
+            )
+            .await?;
+        self.mouse.lock().unwrap().buttons = buttons;
         Ok(())
     }
 
@@ -1657,6 +2038,7 @@ impl EnginePage for ChromiumPage {
         };
         self.ensure_active_target().await;
         self.mouse_move(x, y).await?;
+        let modifiers = self.mouse.lock().unwrap().modifiers;
         for count in 1..=click_count {
             self.conn
                 .call(
@@ -1667,6 +2049,7 @@ impl EnginePage for ChromiumPage {
                         "x": x,
                         "y": y,
                         "button": btn,
+                        "modifiers": modifiers,
                         "clickCount": count,
                     })),
                 )
@@ -1680,6 +2063,7 @@ impl EnginePage for ChromiumPage {
                         "x": x,
                         "y": y,
                         "button": btn,
+                        "modifiers": modifiers,
                         "clickCount": count,
                     })),
                 )
@@ -2852,6 +3236,11 @@ impl EnginePage for ChromiumPage {
                 })),
             )
             .await?;
+        {
+            let mut m = self.mouse.lock().unwrap();
+            m.x = tx;
+            m.y = ty;
+        }
         Ok(())
     }
 
@@ -2942,14 +3331,136 @@ pub fn build_hibernation_restore_dom_js(
     build_restore_drafts_js(scroll_x, scroll_y, drafts)
 }
 
+/// `Network.getRequestPostData`, bounded: the body of a request too large to be inlined.
+async fn fetch_request_post_data(conn: &CdpConnection, sid: &str, req_id: &str) -> Option<String> {
+    match tokio::time::timeout(
+        Duration::from_millis(300),
+        conn.call(Some(sid), "Network.getRequestPostData", Some(json!({ "requestId": req_id }))),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v["postData"].as_str().map(cap_post_data),
+        _ => None,
+    }
+}
+
+type DownloadOwners = HashMap<String, (Arc<Mutex<PageTelemetryState>>, String, String)>;
+
+/// A `Browser.downloadWillBegin` (`begin`) or `Browser.downloadProgress` for its owner page.
+/// `false`: nobody owns it yet (a progress is non-final or for a known download otherwise).
+async fn route_download_event(
+    dispatchers: &TelemetryMap,
+    downloads: &mut DownloadOwners,
+    begin: bool,
+    params: &Value,
+) -> bool {
+    if begin {
+        return route_download_begin(dispatchers, downloads, params).await;
+    }
+    let guid = params["guid"].as_str().unwrap_or_default();
+    let state = params["state"].as_str().unwrap_or_default();
+    if state == "inProgress" || guid.is_empty() {
+        return true;
+    }
+    let Some((st, url, name)) = downloads.remove(guid) else {
+        return false;
+    };
+    let guard = st.lock().await;
+    let (state, path, error) = if state == "completed" {
+        let p = download_dir(&guard.browser_context_id).join(guid);
+        ("completed", Some(p.to_string_lossy().to_string()), None)
+    } else {
+        ("canceled", None, Some("canceled".to_string()))
+    };
+    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::Download {
+        download_id: guid.to_string(),
+        url,
+        suggested_filename: name,
+        state: state.to_string(),
+        path,
+        error,
+    }));
+    true
+}
+
+/// Retries the queued download events in arrival order (a begin before its progress); an event
+/// still unowned after 10 s is dropped.
+async fn retry_unrouted_downloads(
+    dispatchers: &TelemetryMap,
+    downloads: &mut DownloadOwners,
+    queue: &mut VecDeque<(std::time::Instant, bool, Value)>,
+) {
+    let waiting = std::mem::take(queue);
+    for (at, begin, params) in waiting {
+        if at.elapsed() > Duration::from_secs(10) {
+            continue;
+        }
+        if !route_download_event(dispatchers, downloads, begin, &params).await {
+            queue.push_back((at, begin, params));
+        }
+    }
+}
+
+/// Hands a `Browser.downloadWillBegin` to the page owning its frame (true), or reports that no
+/// page does (yet).
+async fn route_download_begin(
+    dispatchers: &TelemetryMap,
+    downloads: &mut DownloadOwners,
+    params: &Value,
+) -> bool {
+    let frame_id = params["frameId"].as_str().unwrap_or_default();
+    let guid = params["guid"].as_str().unwrap_or_default().to_string();
+    if guid.is_empty() {
+        return true;
+    }
+    let url = params["url"].as_str().unwrap_or_default().to_string();
+    let name = params["suggestedFilename"].as_str().unwrap_or("download").to_string();
+    let mut owner = None;
+    for st in dispatchers.read().await.values() {
+        if st.lock().await.frames.contains(frame_id) {
+            owner = Some(st.clone());
+            break;
+        }
+    }
+    let Some(st) = owner else {
+        return false;
+    };
+    let _ = st.lock().await.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::Download {
+        download_id: guid.clone(),
+        url: url.clone(),
+        suggested_filename: name.clone(),
+        state: "started".to_string(),
+        path: None,
+        error: None,
+    }));
+    downloads.insert(guid, (st, url, name));
+    true
+}
+
 async fn cdp_event_router(
     conn: Arc<CdpConnection>,
     dispatchers: TelemetryMap,
     shutting_down: Arc<AtomicBool>,
 ) {
     let mut rx = conn.subscribe_events();
+    // guid -> (page that started the download, url, suggested filename)
+    let mut downloads: HashMap<String, (Arc<Mutex<PageTelemetryState>>, String, String)> = HashMap::new();
+    // Download events (`true`: willBegin, `false`: a terminal progress) whose frame or download
+    // no page owns yet, retried when a frame attaches and on a short tick.
+    let mut unrouted_downloads: VecDeque<(std::time::Instant, bool, Value)> = VecDeque::new();
     loop {
-        let ev: CdpEvent = match rx.recv().await {
+        let received = if unrouted_downloads.is_empty() {
+            rx.recv().await
+        } else {
+            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+                    continue;
+                }
+            }
+        };
+        let ev: CdpEvent = match received {
             Ok(ev) => ev,
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 warn!("CDP event router lagged by {n} events");
@@ -2961,6 +3472,20 @@ async fn cdp_event_router(
             break;
         }
         let Some(sid) = ev.session_id.clone() else {
+            // Browser-level events: downloads are reported here, by frame.
+            match ev.method.as_str() {
+                "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
+                    let begin = ev.method == "Browser.downloadWillBegin";
+                    if !route_download_event(&dispatchers, &mut downloads, begin, &ev.params).await {
+                        // The frame may not be attached yet, or the page not registered.
+                        if unrouted_downloads.len() >= 32 {
+                            unrouted_downloads.pop_front();
+                        }
+                        unrouted_downloads.push_back((std::time::Instant::now(), begin, ev.params.clone()));
+                    }
+                }
+                _ => {}
+            }
             continue;
         };
         let state_opt = { dispatchers.read().await.get(&sid).cloned() };
@@ -2974,35 +3499,88 @@ async fn cdp_event_router(
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
                 let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let resource_type = ev.params["type"].as_str().unwrap_or("Other").to_string();
+                let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
+                let post_data = ev.params["request"]["postData"].as_str().map(cap_post_data);
+                let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
                 if !req_id.is_empty() {
-                    state_arc.lock().await.in_flight.insert(
+                    let mut guard = state_arc.lock().await;
+                    if let Some(extra) = guard.early_request_headers.remove(&req_id) {
+                        request_headers.extend(extra);
+                    }
+                    // A redirect re-uses the request id: the new hop replaces the old one.
+                    guard.in_flight.insert(
                         req_id,
                         TrackedRequest {
                             method,
                             url,
                             resource_type,
                             failed_status: None,
+                            request_headers,
+                            post_data,
+                            has_post_data,
                         },
                     );
+                }
+            }
+            "Network.requestWillBeSentExtraInfo" => {
+                // The headers actually sent: cookies, extra headers and `route.continue` edits.
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if req_id.is_empty() {
+                    continue;
+                }
+                let headers = cap_headers(&ev.params["headers"]);
+                let mut guard = state_arc.lock().await;
+                if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                    req.request_headers.extend(headers);
+                } else {
+                    guard.stash_early_headers(req_id, headers);
                 }
             }
             "Network.responseReceived" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let status = ev.params["response"]["status"].as_u64().unwrap_or(0) as u16;
                 let url = ev.params["response"]["url"].as_str().unwrap_or_default().to_string();
+                let response_headers = cap_headers(&ev.params["response"]["headers"]);
+                let status_text = ev.params["response"]["statusText"].as_str().map(ToString::to_string);
+                // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
+                // off the router loop (it would otherwise stall every other event for up to the
+                // timeout): errors fetch it when they finish, the others in a task.
                 let mut guard = state_arc.lock().await;
-                let method = guard
-                    .in_flight
-                    .get(&req_id)
-                    .map(|r| r.method.clone())
-                    .unwrap_or_else(|| "GET".to_string());
+                let (method, request_headers, post_data, has_post_data) = match guard.in_flight.get_mut(&req_id) {
+                    Some(r) => (r.method.clone(), r.request_headers.clone(), r.post_data.clone(), r.has_post_data),
+                    None => ("GET".to_string(), BTreeMap::new(), None, false),
+                };
+                // Only a request that carries a body (not a GET/OPTIONS ...) has one to fetch.
+                let needs_post_data = post_data.is_none() && has_post_data;
+                let detail = NetworkDetail {
+                    request_headers,
+                    response_headers,
+                    status_text,
+                    post_data,
+                    frame_origin: None,
+                };
                 if status >= 400 {
                     if let Some(req) = guard.in_flight.get_mut(&req_id) {
                         req.failed_status = Some(status);
                     }
                     guard
                         .pending_error_bodies
-                        .insert(req_id, (method, url, status));
+                        .insert(req_id, (method, url, status, detail));
+                } else if needs_post_data {
+                    drop(guard);
+                    let (conn_clone, sid_clone, state_clone) = (conn.clone(), sid.clone(), state_arc.clone());
+                    tokio::spawn(async move {
+                        let mut detail = detail;
+                        detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+                        let guard = state_clone.lock().await;
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                            method,
+                            url,
+                            status,
+                            request_id: (!req_id.is_empty()).then_some(req_id),
+                            detail,
+                        }));
+                    });
                 } else {
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                         TelemetryEventKind::HttpRequest {
@@ -3010,25 +3588,33 @@ async fn cdp_event_router(
                             url,
                             status,
                             request_id: (!req_id.is_empty()).then_some(req_id),
+                            detail,
                         },
                     ));
                 }
             }
             "Network.loadingFinished" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let fetch_post;
                 let maybe_err = {
                     let mut guard = state_arc.lock().await;
                     let err_info = guard.pending_error_bodies.remove(&req_id);
+                    fetch_post = err_info.is_some()
+                        && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
+                    guard.early_request_headers.remove(&req_id);
                     if err_info.is_none() {
                         guard.in_flight.remove(&req_id);
                     }
                     err_info
                 };
-                if let Some((method, url, status)) = maybe_err {
+                if let Some((method, url, status, mut detail)) = maybe_err {
                     let conn_clone = conn.clone();
                     let sid_clone = sid.clone();
                     let state_clone = state_arc.clone();
                     tokio::spawn(async move {
+                        if detail.post_data.is_none() && fetch_post {
+                            detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+                        }
                         let body_preview = match tokio::time::timeout(
                             Duration::from_millis(500),
                             conn_clone.call(
@@ -3068,6 +3654,7 @@ async fn cdp_event_router(
                                 status,
                                 body_preview,
                                 request_id: Some(req_id.clone()),
+                                detail,
                             },
                         ));
                         guard.in_flight.remove(&req_id);
@@ -3082,8 +3669,9 @@ async fn cdp_event_router(
                     .to_string();
                 let mut guard = state_arc.lock().await;
                 let removed = guard.in_flight.remove(&req_id);
+                guard.early_request_headers.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
-                if let Some((method, url, status)) = maybe_err {
+                if let Some((method, url, status, detail)) = maybe_err {
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                         TelemetryEventKind::HttpFailure {
                             method,
@@ -3091,6 +3679,7 @@ async fn cdp_event_router(
                             status,
                             body_preview: None,
                             request_id: None,
+                            detail,
                         },
                     ));
                 } else if let Some(req) = removed {
@@ -3100,6 +3689,11 @@ async fn cdp_event_router(
                                 method: req.method,
                                 url: req.url,
                                 error_text,
+                                detail: NetworkDetail {
+                                    request_headers: req.request_headers,
+                                    post_data: req.post_data,
+                                    ..NetworkDetail::default()
+                                },
                             },
                         ));
                     }
@@ -3127,11 +3721,12 @@ async fn cdp_event_router(
                     })
                     .unwrap_or_default();
                 let kind = match level.as_str() {
-                    "error" => TelemetryEventKind::ConsoleError { message: args_txt },
-                    "warning" => TelemetryEventKind::ConsoleWarn { message: args_txt },
+                    "error" => TelemetryEventKind::ConsoleError { message: args_txt, frame_origin: None },
+                    "warning" => TelemetryEventKind::ConsoleWarn { message: args_txt, frame_origin: None },
                     _ => TelemetryEventKind::ConsoleInfo {
                         level,
                         message: args_txt,
+                        frame_origin: None,
                     },
                 };
                 let _ = state_arc
@@ -3149,7 +3744,7 @@ async fn cdp_event_router(
                     .take(512)
                     .collect::<String>();
                 let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
-                    TelemetryEventKind::UncaughtError { message: desc },
+                    TelemetryEventKind::UncaughtError { message: desc, frame_origin: None },
                 ));
             }
             "Page.javascriptDialogOpening" => {
@@ -3197,6 +3792,21 @@ async fn cdp_event_router(
             }
             "Page.javascriptDialogClosed" => {
                 state_arc.lock().await.active_dialog_id = None;
+            }
+            "Page.frameAttached" => {
+                if let Some(id) = ev.params["frameId"].as_str() {
+                    state_arc.lock().await.frames.insert(id.to_string());
+                }
+                retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+            }
+            // A swap (cross-process navigation) keeps the frame: only a removal prunes it.
+            "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
+                if let Some(id) = ev.params["frameId"].as_str() {
+                    let mut guard = state_arc.lock().await;
+                    if guard.frames.len() > 1 {
+                        guard.frames.remove(id);
+                    }
+                }
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                 if let Some(url) = ev.params["frame"]["url"].as_str() {
@@ -3257,6 +3867,7 @@ async fn cdp_event_router(
                         resource_type,
                         headers,
                         post_data,
+                        frame_origin: None,
                     };
                     let mut guard = state_arc.lock().await;
                     guard.intercept_queue.push_back(payload);
@@ -3362,4 +3973,67 @@ fn ua_override_params(user_agent: &str, locale: &str, metadata: Option<Value>) -
         params["userAgentMetadata"] = meta;
     }
     params
+}
+
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+
+    fn state() -> Arc<Mutex<PageTelemetryState>> {
+        let mut st = PageTelemetryState::new();
+        st.browser_context_id = "ctx".to_string();
+        Arc::new(Mutex::new(st))
+    }
+
+    fn hdr(v: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("x".to_string(), v.to_string())])
+    }
+
+    #[tokio::test]
+    async fn early_headers_evict_the_oldest_arrival() {
+        let mut st = PageTelemetryState::new();
+        for i in 0..EARLY_HEADERS_MAX + 5 {
+            st.stash_early_headers(format!("r{i}"), hdr("v"));
+        }
+        assert_eq!(st.early_request_headers.len(), EARLY_HEADERS_MAX);
+        for i in 0..5 {
+            assert!(!st.early_request_headers.contains_key(&format!("r{i}")), "r{i} should be evicted");
+        }
+        assert!(st.early_request_headers.contains_key("r5"));
+        assert!(st.early_request_headers.contains_key(&format!("r{}", EARLY_HEADERS_MAX + 4)));
+        // A second set for a known request merges instead of evicting.
+        st.stash_early_headers("r5".to_string(), BTreeMap::from([("y".to_string(), "w".to_string())]));
+        assert_eq!(st.early_request_headers.len(), EARLY_HEADERS_MAX);
+        assert_eq!(st.early_request_headers["r5"].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn download_events_wait_for_their_frame_and_keep_the_terminal_progress() {
+        let page = state();
+        let mut rx = page.lock().await.events_tx.subscribe();
+        let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+        dispatchers.write().await.insert("sess".to_string(), page.clone());
+        let mut owners: DownloadOwners = HashMap::new();
+        let mut queue = VecDeque::new();
+        let begin = json!({ "frameId": "F1", "guid": "g1", "url": "http://x/f", "suggestedFilename": "f.csv" });
+        let done = json!({ "guid": "g1", "state": "completed" });
+        // Neither the begin nor the (terminal) progress has an owner yet: both are held.
+        for (is_begin, params) in [(true, &begin), (false, &done)] {
+            if !route_download_event(&dispatchers, &mut owners, is_begin, params).await {
+                queue.push_back((std::time::Instant::now(), is_begin, params.clone()));
+            }
+        }
+        assert_eq!(queue.len(), 2);
+        retry_unrouted_downloads(&dispatchers, &mut owners, &mut queue).await;
+        assert_eq!(queue.len(), 2, "still no page owns frame F1");
+        // The page registers its frame: the next retry delivers both, in order.
+        page.lock().await.frames.insert("F1".to_string());
+        retry_unrouted_downloads(&dispatchers, &mut owners, &mut queue).await;
+        assert!(queue.is_empty());
+        let mut states = Vec::new();
+        while let Ok(EngineRawEvent::Telemetry(TelemetryEventKind::Download { state, path, .. })) = rx.try_recv() {
+            states.push((state, path.is_some()));
+        }
+        assert_eq!(states, vec![("started".to_string(), false), ("completed".to_string(), true)]);
+    }
 }

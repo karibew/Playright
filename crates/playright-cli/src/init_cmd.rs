@@ -239,7 +239,7 @@ pub fn run_codemod(
                     });
                 }
             }
-            let rewritten = rewrite_playwright_imports(&content);
+            let rewritten = rewrite_config_imports(&rewrite_playwright_imports(&content));
             if rewritten != content {
                 has_playwright_signals = true;
                 if transform.runs_imports() {
@@ -1006,6 +1006,59 @@ fn uses_bare_playwright_package(input: &str) -> bool {
     .any(|pat| input.contains(pat))
 }
 
+/// Points relative imports of the Playwright config (`'../playwright.config'`, often used to
+/// share `STORAGE_STATE` or a base URL) at the migrated `playright.config` file, with the
+/// extension the migration gives it.
+fn rewrite_config_imports(input: &str) -> String {
+    const NEEDLE: &str = "/playwright.config";
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find(NEEDLE) {
+        let at = cursor + rel;
+        let after = at + NEEDLE.len();
+        // The specifier must be a quoted relative path: `'./…`, `'../…`, `"../../…`.
+        let before = &input[..at + 1];
+        let quote_pos = before.rfind(['\'', '"', '`']);
+        let rest = &input[after..];
+        let ext_len = [".ts", ".mts", ".cts", ".mjs", ".cjs", ".js", ""]
+            .iter()
+            .find(|e| {
+                rest.starts_with(**e)
+                    && rest[e.len()..].starts_with(['\'', '"', '`'])
+            })
+            .map(|e| e.len());
+        // The closing quote must be the opening one (no slicing: a multi-byte character or the
+        // end of input may follow the needle).
+        let closing = ext_len.and_then(|len| rest[len..].chars().next());
+        let relative = quote_pos.is_some_and(|q| {
+            let spec = &input[q + 1..at + 1];
+            (spec.starts_with("./") || spec.starts_with("../"))
+                && !spec.contains(char::is_whitespace)
+                && input[q..].chars().next() == closing
+        });
+        match (ext_len, relative) {
+            (Some(len), true) => {
+                let ext = &rest[..len];
+                // Same mapping as the config file itself.
+                let new_ext = match ext {
+                    ".cts" | ".js" | ".cjs" => "",
+                    other => other,
+                };
+                out.push_str(&input[cursor..at]);
+                out.push_str("/playright.config");
+                out.push_str(new_ext);
+                cursor = after + len;
+            }
+            _ => {
+                out.push_str(&input[cursor..after]);
+                cursor = after;
+            }
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 fn rewrite_playwright_imports(input: &str) -> String {
     let mut s = input
         .replace("@playwright/test/test", "@crewkit/playright/test")
@@ -1223,6 +1276,36 @@ mod tests {
         assert!(masked.contains("'http://x'"));
         assert!(masked.contains("b(\"//no\");"));
         assert!(!masked.contains("Firefox"));
+    }
+
+    #[test]
+    fn config_import_rewrite_never_panics_on_odd_endings() {
+        for input in [
+            "import c from './playwright.config",
+            "import c from './playwright.config\u{2019};",
+            "const p = './playwright.config\u{e9}';",
+        ] {
+            let _ = rewrite_config_imports(input);
+        }
+        assert_eq!(
+            rewrite_config_imports("import c from './playwright.config\u{2019};"),
+            "import c from './playwright.config\u{2019};"
+        );
+    }
+
+    #[test]
+    fn relative_config_imports_follow_the_migrated_config() {
+        let src = "import { STORAGE_STATE } from '../playwright.config';\n\
+                   import cfg from \"./playwright.config.ts\";\n\
+                   const c = require('../../playwright.config.js');\n\
+                   import x from 'playwright.config';\n\
+                   // see ../playwright.config for details\n";
+        let out = rewrite_config_imports(src);
+        assert!(out.contains("from '../playright.config';"), "{out}");
+        assert!(out.contains("from \"./playright.config.ts\";"), "{out}");
+        assert!(out.contains("require('../../playright.config');"), "{out}");
+        assert!(out.contains("from 'playwright.config';"), "bare specifier kept: {out}");
+        assert!(out.contains("see ../playwright.config for"), "comment kept: {out}");
     }
 
     #[test]

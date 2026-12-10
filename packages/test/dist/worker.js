@@ -1,11 +1,13 @@
 // src/worker.ts
-import fs3 from "node:fs/promises";
-import path4 from "node:path";
+import fsSync from "node:fs";
+import fs4 from "node:fs/promises";
+import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/expect.ts
 import assert from "node:assert/strict";
-import path3 from "node:path";
+import { STATUS_CODES } from "node:http";
+import path4 from "node:path";
 
 // src/ipc.ts
 import net from "node:net";
@@ -875,6 +877,67 @@ function toStringMatcher(input, exact) {
   }
   return exact ? { match_kind: "exact", value: input } : { match_kind: "substring", value: input };
 }
+var SET_INPUT_FILES_FN = `(input, payloads) => {
+  // retarget(node, 'follow-label'): a <label> stands for its control.
+  if (!input.matches('input, textarea, select') && !input.isContentEditable) {
+    input = input.closest('button, [role=button], [role=checkbox], [role=radio]') || input;
+  }
+  if (!input.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')
+      && !input.isContentEditable) {
+    const label = input.closest('label');
+    if (label && label.control) input = label.control;
+  }
+  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
+  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
+  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
+  const dt = new DataTransfer();
+  for (const p of payloads) {
+    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return null;
+}`;
+var MIME_BY_EXT = {
+  txt: "text/plain",
+  html: "text/html",
+  htm: "text/html",
+  css: "text/css",
+  csv: "text/csv",
+  js: "text/javascript",
+  mjs: "text/javascript",
+  json: "application/json",
+  xml: "application/xml",
+  pdf: "application/pdf",
+  zip: "application/zip",
+  gz: "application/gzip",
+  md: "text/markdown",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  ico: "image/vnd.microsoft.icon",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  wasm: "application/wasm",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+};
+function guessMimeType(name) {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
 var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
 function isLocatorLike(val) {
   return val instanceof LocatorImpl || typeof val === "object" && val !== null && val[LOCATOR_BRAND] === true;
@@ -1077,7 +1140,8 @@ class LocatorImpl {
       action: "click",
       button: options?.button ?? "left",
       click_count: options?.clickCount ?? 1,
-      force: !!options?.force
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? []
     }, options?.timeout);
   }
   async dblclick(options) {
@@ -1085,7 +1149,8 @@ class LocatorImpl {
       action: "click",
       button: options?.button ?? "left",
       click_count: 2,
-      force: !!options?.force
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? []
     }, options?.timeout);
   }
   async fill(value, options) {
@@ -1127,8 +1192,14 @@ class LocatorImpl {
   async uncheck(options) {
     await this.runAction({ action: "uncheck", force: !!options?.force }, options?.timeout);
   }
+  async setChecked(checked, options) {
+    if (checked)
+      await this.check(options);
+    else
+      await this.uncheck(options);
+  }
   async hover(options) {
-    await this.runAction({ action: "hover", force: !!options?.force }, options?.timeout);
+    await this.runAction({ action: "hover", force: !!options?.force, modifiers: options?.modifiers ?? [] }, options?.timeout);
   }
   async focus(options) {
     await this.runAction({ action: "focus" }, options?.timeout);
@@ -1137,7 +1208,30 @@ class LocatorImpl {
     await this.runAction({ action: "scroll_into_view" }, options?.timeout);
   }
   async setInputFiles(files, options) {
-    const arr = (Array.isArray(files) ? files : [files]).map((f) => {
+    const list = Array.isArray(files) ? files : [files];
+    const hasPaths = list.some((f) => typeof f === "string");
+    if (hasPaths && !list.every((f) => typeof f === "string")) {
+      throw new Error("File paths cannot be mixed with buffers");
+    }
+    if (!hasPaths) {
+      const payloads = list.map((f) => {
+        if (!f || typeof f !== "object" || typeof f.name !== "string" || f.buffer === undefined) {
+          throw new Error("setInputFiles expects file paths or { name, mimeType, buffer } objects");
+        }
+        return {
+          name: f.name,
+          mimeType: f.mimeType || guessMimeType(f.name),
+          buffer: Buffer.from(f.buffer).toString("base64")
+        };
+      });
+      if (this.beforeAction)
+        await this.beforeAction();
+      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: options?.timeout ?? this.defaultTimeout });
+      if (error)
+        throw new Error(`${this.describe()}.setInputFiles: ${error}`);
+      return;
+    }
+    const arr = list.map((f) => {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setInputFiles requires non-empty file path string(s)");
       }
@@ -1302,8 +1396,1349 @@ function fmtMatcher(m) {
 }
 
 // src/page.ts
+import fs3 from "node:fs/promises";
+import path3 from "node:path";
+
+// src/clockSource.ts
+var CLOCK_SOURCE = `var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+function __accessProp(key) {
+  return this[key];
+}
+var __toCommonJS = (from) => {
+  var entry = (__moduleCache ??= new WeakMap).get(from), desc;
+  if (entry)
+    return entry;
+  entry = __defProp({}, "__esModule", { value: true });
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (var key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(entry, key))
+        __defProp(entry, key, {
+          get: __accessProp.bind(from, key),
+          enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
+        });
+  }
+  __moduleCache.set(from, entry);
+  return entry;
+};
+var __moduleCache;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+
+// playwright/packages/injected/src/clock.ts
+var exports_clock = {};
+__export(exports_clock, {
+  install: () => install,
+  inject: () => inject,
+  createClock: () => createClock,
+  ClockController: () => ClockController
+});
+module.exports = __toCommonJS(exports_clock);
+class ClockController {
+  _now;
+  _duringTick = false;
+  _timers;
+  _uniqueTimerId = idCounterStart;
+  _embedder;
+  disposables = [];
+  _log = [];
+  _realTime;
+  _currentRealTimeTimer;
+  constructor(embedder) {
+    this._timers = new Map;
+    this._now = { time: asWallTime(0), isFixedTime: false, ticks: 0, origin: asWallTime(-1) };
+    this._embedder = embedder;
+  }
+  uninstall() {
+    this.disposables.forEach((dispose) => dispose());
+    this.disposables.length = 0;
+  }
+  now() {
+    this._replayLogOnce();
+    this._syncRealTime();
+    return this._now.time;
+  }
+  install(time) {
+    this._replayLogOnce();
+    this._innerInstall(asWallTime(time));
+  }
+  setSystemTime(time) {
+    this._replayLogOnce();
+    this._innerSetTime(asWallTime(time));
+  }
+  setFixedTime(time) {
+    this._replayLogOnce();
+    this._innerSetFixedTime(asWallTime(time));
+  }
+  performanceNow() {
+    this._replayLogOnce();
+    this._syncRealTime();
+    return this._now.ticks;
+  }
+  _syncRealTime() {
+    if (!this._realTime)
+      return;
+    const now = this._embedder.performanceNow();
+    const sinceLastSync = now - this._realTime.lastSyncTicks;
+    if (sinceLastSync > 0) {
+      this._advanceNow(shiftTicks(this._now.ticks, sinceLastSync));
+      this._realTime.lastSyncTicks = now;
+    }
+  }
+  _innerSetTime(time) {
+    this._now.time = time;
+    this._now.isFixedTime = false;
+    if (this._now.origin < 0)
+      this._now.origin = this._now.time;
+  }
+  _innerInstall(time) {
+    if (this._now.origin < 0)
+      this._now.ticks = 0;
+    this._innerSetTime(time);
+  }
+  _innerSetFixedTime(time) {
+    this._innerSetTime(time);
+    this._now.isFixedTime = true;
+  }
+  _advanceNow(to) {
+    if (this._now.ticks > to) {
+      return;
+    }
+    if (!this._now.isFixedTime)
+      this._now.time = asWallTime(this._now.time + to - this._now.ticks);
+    this._now.ticks = to;
+  }
+  async log(type, time, param) {
+    this._log.push({ type, time, param });
+  }
+  async runFor(ticks) {
+    this._replayLogOnce();
+    if (ticks < 0)
+      throw new TypeError("Negative ticks are not supported");
+    await this._runWithDisabledRealTimeSync(async () => {
+      await this._runTo(shiftTicks(this._now.ticks, ticks));
+    });
+  }
+  async _runTo(to) {
+    to = Math.ceil(to);
+    if (this._now.ticks > to)
+      return;
+    let firstException;
+    while (true) {
+      const result = await this._callFirstTimer(to);
+      if (!result.timerFound)
+        break;
+      firstException = firstException || result.error;
+    }
+    this._advanceNow(to);
+    if (firstException)
+      throw firstException;
+  }
+  async pauseAt(time) {
+    this._replayLogOnce();
+    await this._innerPause();
+    const toConsume = time - this._now.time;
+    await this._innerFastForwardTo(shiftTicks(this._now.ticks, toConsume));
+    return toConsume;
+  }
+  async _innerPause() {
+    this._realTime = undefined;
+    await this._currentRealTimeTimer?.dispose();
+    this._currentRealTimeTimer = undefined;
+  }
+  resume() {
+    this._replayLogOnce();
+    this._innerResume();
+  }
+  _innerResume() {
+    const now = this._embedder.performanceNow();
+    this._realTime = { startTicks: now, lastSyncTicks: now };
+    this._updateRealTimeTimer();
+  }
+  _updateRealTimeTimer() {
+    if (this._currentRealTimeTimer?.promise) {
+      return;
+    }
+    const firstTimer = this._firstTimer();
+    const nextTick = Math.min(firstTimer ? firstTimer.callAt : this._now.ticks + maxTimeout, this._now.ticks + 100);
+    const callAt = this._currentRealTimeTimer ? Math.min(this._currentRealTimeTimer.callAt, nextTick) : nextTick;
+    if (this._currentRealTimeTimer) {
+      this._currentRealTimeTimer.cancel();
+      this._currentRealTimeTimer = undefined;
+    }
+    const realTimeTimer = {
+      callAt,
+      promise: undefined,
+      cancel: this._embedder.setTimeout(() => {
+        this._replayLogOnce();
+        if (this._currentRealTimeTimer !== realTimeTimer)
+          return;
+        this._syncRealTime();
+        realTimeTimer.promise = this._runTo(this._now.ticks).catch((e) => console.error(e));
+        realTimeTimer.promise.then(() => {
+          if (this._currentRealTimeTimer !== realTimeTimer)
+            return;
+          this._currentRealTimeTimer = undefined;
+          if (this._realTime)
+            this._updateRealTimeTimer();
+        });
+      }, callAt - this._now.ticks),
+      dispose: async () => {
+        realTimeTimer.cancel();
+        await realTimeTimer.promise;
+      }
+    };
+    this._currentRealTimeTimer = realTimeTimer;
+  }
+  async _runWithDisabledRealTimeSync(fn) {
+    if (!this._realTime) {
+      await fn();
+      return;
+    }
+    await this._innerPause();
+    try {
+      await fn();
+    } finally {
+      this._innerResume();
+    }
+  }
+  async fastForward(ticks) {
+    this._replayLogOnce();
+    await this._runWithDisabledRealTimeSync(async () => {
+      await this._innerFastForwardTo(shiftTicks(this._now.ticks, Math.trunc(ticks)));
+    });
+  }
+  async _innerFastForwardTo(to) {
+    if (to < this._now.ticks)
+      throw new Error("Cannot fast-forward to the past");
+    for (const timer of this._timers.values()) {
+      if (to > timer.callAt)
+        timer.callAt = to;
+    }
+    await this._runTo(to);
+  }
+  addTimer(options) {
+    this._replayLogOnce();
+    if (options.type === "AnimationFrame" /* AnimationFrame */ && !options.func)
+      throw new Error("Callback must be provided to requestAnimationFrame calls");
+    if (options.type === "IdleCallback" /* IdleCallback */ && !options.func)
+      throw new Error("Callback must be provided to requestIdleCallback calls");
+    if (["Timeout" /* Timeout */, "Interval" /* Interval */].includes(options.type) && !options.func && options.delay === undefined)
+      throw new Error("Callback must be provided to timer calls");
+    let delay = options.delay ? +options.delay : 0;
+    if (!Number.isFinite(delay))
+      delay = 0;
+    delay = delay > maxTimeout ? 1 : delay;
+    delay = Math.max(0, delay);
+    const timer = {
+      type: options.type,
+      func: options.func,
+      args: options.args || [],
+      delay,
+      callAt: shiftTicks(this._now.ticks, delay || (this._duringTick ? 1 : 0)),
+      createdAt: this._now.ticks,
+      id: this._uniqueTimerId++,
+      error: new Error
+    };
+    this._timers.set(timer.id, timer);
+    if (this._realTime)
+      this._updateRealTimeTimer();
+    return timer.id;
+  }
+  countTimers() {
+    return this._timers.size;
+  }
+  _firstTimer(beforeTick) {
+    let firstTimer = null;
+    for (const timer of this._timers.values()) {
+      const isInRange = beforeTick === undefined || timer.callAt <= beforeTick;
+      if (isInRange && (!firstTimer || compareTimers(firstTimer, timer) === 1))
+        firstTimer = timer;
+    }
+    return firstTimer;
+  }
+  _takeFirstTimer(beforeTick) {
+    const timer = this._firstTimer(beforeTick);
+    if (!timer)
+      return null;
+    this._advanceNow(timer.callAt);
+    if (timer.type === "Interval" /* Interval */)
+      timer.callAt = shiftTicks(timer.callAt, timer.delay);
+    else
+      this._timers.delete(timer.id);
+    return timer;
+  }
+  async _callFirstTimer(beforeTick) {
+    const timer = this._takeFirstTimer(beforeTick);
+    if (!timer)
+      return { timerFound: false };
+    this._duringTick = true;
+    try {
+      if (typeof timer.func !== "function") {
+        let error2;
+        try {
+          (() => {
+            globalThis.eval(timer.func);
+          })();
+        } catch (e) {
+          error2 = e;
+        }
+        await new Promise((f) => this._embedder.postTask(f));
+        return { timerFound: true, error: error2 };
+      }
+      let args = timer.args;
+      if (timer.type === "AnimationFrame" /* AnimationFrame */)
+        args = [this._now.ticks];
+      else if (timer.type === "IdleCallback" /* IdleCallback */)
+        args = [{ didTimeout: false, timeRemaining: () => 0 }];
+      let error;
+      try {
+        timer.func.apply(null, args);
+      } catch (e) {
+        error = e;
+      }
+      await new Promise((f) => this._embedder.postTask(f));
+      return { timerFound: true, error };
+    } finally {
+      this._duringTick = false;
+    }
+  }
+  getTimeToNextFrame() {
+    this._replayLogOnce();
+    return 16 - this._now.ticks % 16;
+  }
+  clearTimer(timerId, type) {
+    this._replayLogOnce();
+    if (!timerId) {
+      return;
+    }
+    const id = Number(timerId);
+    if (Number.isNaN(id) || id < idCounterStart) {
+      const handlerName = getClearHandler(type);
+      new Error(\`Clock: \${handlerName} was invoked to clear a native timer instead of one created by the clock library.\`);
+    }
+    const timer = this._timers.get(id);
+    if (timer) {
+      if (timer.type === type || timer.type === "Timeout" && type === "Interval" || timer.type === "Interval" && type === "Timeout") {
+        this._timers.delete(id);
+      } else {
+        const clear = getClearHandler(type);
+        const schedule = getScheduleHandler(timer.type);
+        throw new Error(\`Cannot clear timer: timer created with \${schedule}() but cleared with \${clear}()\`);
+      }
+    }
+  }
+  _replayLogOnce() {
+    if (!this._log.length)
+      return;
+    let lastLogTime = -1;
+    let isPaused = !this._realTime;
+    for (const { type, time, param } of this._log) {
+      if (!isPaused && lastLogTime !== -1)
+        this._advanceNow(shiftTicks(this._now.ticks, time - lastLogTime));
+      lastLogTime = time;
+      if (type === "install") {
+        this._innerInstall(asWallTime(param));
+      } else if (type === "fastForward" || type === "runFor") {
+        this._advanceNow(shiftTicks(this._now.ticks, param));
+      } else if (type === "pauseAt") {
+        isPaused = true;
+        this._innerSetTime(asWallTime(param));
+      } else if (type === "resume") {
+        isPaused = false;
+      } else if (type === "setFixedTime") {
+        this._innerSetFixedTime(asWallTime(param));
+      } else if (type === "setSystemTime") {
+        this._innerSetTime(asWallTime(param));
+      }
+    }
+    if (!isPaused) {
+      if (lastLogTime > 0)
+        this._advanceNow(shiftTicks(this._now.ticks, this._embedder.dateNow() - lastLogTime));
+      this._innerResume();
+    } else {
+      this._realTime = undefined;
+      if (!this._currentRealTimeTimer?.promise) {
+        this._currentRealTimeTimer?.cancel();
+        this._currentRealTimeTimer = undefined;
+      }
+    }
+    this._log.length = 0;
+  }
+}
+function mirrorDateProperties(target, source) {
+  for (const prop in source) {
+    if (source.hasOwnProperty(prop))
+      target[prop] = source[prop];
+  }
+  target.toString = () => source.toString();
+  target.prototype = source.prototype;
+  target.parse = source.parse;
+  target.UTC = source.UTC;
+  target.prototype.toUTCString = source.prototype.toUTCString;
+  target.isFake = true;
+  return target;
+}
+function createDate(clock, NativeDate) {
+  function ClockDate(year, month, date, hour, minute, second, ms) {
+    if (!(this instanceof ClockDate))
+      return new NativeDate(clock.now()).toString();
+    switch (arguments.length) {
+      case 0:
+        return new NativeDate(clock.now());
+      case 1:
+        return new NativeDate(year);
+      case 2:
+        return new NativeDate(year, month);
+      case 3:
+        return new NativeDate(year, month, date);
+      case 4:
+        return new NativeDate(year, month, date, hour);
+      case 5:
+        return new NativeDate(year, month, date, hour, minute);
+      case 6:
+        return new NativeDate(year, month, date, hour, minute, second);
+      default:
+        return new NativeDate(year, month, date, hour, minute, second, ms);
+    }
+  }
+  ClockDate.now = () => clock.now();
+  return mirrorDateProperties(ClockDate, NativeDate);
+}
+function createIntl(clock, NativeIntl) {
+  const ClockIntl = {};
+  for (const key of Object.getOwnPropertyNames(NativeIntl))
+    ClockIntl[key] = NativeIntl[key];
+  const nativePrototype = NativeIntl.DateTimeFormat.prototype;
+  const nativeFormat = Object.getOwnPropertyDescriptor(nativePrototype, "format").get;
+  const nativeFormatToParts = nativePrototype.formatToParts;
+  ClockIntl.DateTimeFormat = function(...args) {
+    return Reflect.construct(NativeIntl.DateTimeFormat, args, new.target ?? ClockIntl.DateTimeFormat);
+  };
+  ClockIntl.DateTimeFormat.prototype = Object.create(nativePrototype, {
+    ...Object.getOwnPropertyDescriptors(nativePrototype),
+    constructor: { value: ClockIntl.DateTimeFormat, writable: true, configurable: true },
+    format: {
+      get() {
+        const format = nativeFormat.call(this);
+        return (date) => format(date === undefined ? clock.now() : date);
+      },
+      configurable: true
+    },
+    formatToParts: {
+      value(date) {
+        return nativeFormatToParts.call(this, date === undefined ? clock.now() : date);
+      },
+      writable: true,
+      configurable: true
+    }
+  });
+  ClockIntl.DateTimeFormat.supportedLocalesOf = NativeIntl.DateTimeFormat.supportedLocalesOf;
+  return ClockIntl;
+}
+function createTemporal(clock, NativeTemporal) {
+  const NativeNow = NativeTemporal.Now;
+  const instant = () => NativeTemporal.Instant.fromEpochMilliseconds(Math.trunc(clock.now()));
+  const zonedDateTimeISO = (timeZone) => instant().toZonedDateTimeISO(timeZone ?? NativeNow.timeZoneId());
+  const overrides = {
+    instant,
+    zonedDateTimeISO,
+    plainDateTimeISO: (timeZone) => zonedDateTimeISO(timeZone).toPlainDateTime(),
+    plainDateISO: (timeZone) => zonedDateTimeISO(timeZone).toPlainDate(),
+    plainTimeISO: (timeZone) => zonedDateTimeISO(timeZone).toPlainTime()
+  };
+  const ClockNow = Object.create(Object.getPrototypeOf(NativeNow), Object.getOwnPropertyDescriptors(NativeNow));
+  for (const [key, value] of Object.entries(overrides))
+    Object.defineProperty(ClockNow, key, { value, writable: true, enumerable: false, configurable: true });
+  const ClockTemporal = Object.create(Object.getPrototypeOf(NativeTemporal), Object.getOwnPropertyDescriptors(NativeTemporal));
+  Object.defineProperty(ClockTemporal, "Now", { value: ClockNow, writable: true, enumerable: false, configurable: true });
+  return ClockTemporal;
+}
+function compareTimers(a, b) {
+  if (a.callAt < b.callAt)
+    return -1;
+  if (a.callAt > b.callAt)
+    return 1;
+  if (a.type === "Immediate" /* Immediate */ && b.type !== "Immediate" /* Immediate */)
+    return -1;
+  if (a.type !== "Immediate" /* Immediate */ && b.type === "Immediate" /* Immediate */)
+    return 1;
+  if (a.createdAt < b.createdAt)
+    return -1;
+  if (a.createdAt > b.createdAt)
+    return 1;
+  if (a.id < b.id)
+    return -1;
+  if (a.id > b.id)
+    return 1;
+}
+var maxTimeout = Math.pow(2, 31) - 1;
+var idCounterStart = 1000000000000;
+function platformOriginals(globalObject) {
+  const raw = {
+    setTimeout: globalObject.setTimeout,
+    clearTimeout: globalObject.clearTimeout,
+    setInterval: globalObject.setInterval,
+    clearInterval: globalObject.clearInterval,
+    requestAnimationFrame: globalObject.requestAnimationFrame ? globalObject.requestAnimationFrame : undefined,
+    cancelAnimationFrame: globalObject.cancelAnimationFrame ? globalObject.cancelAnimationFrame : undefined,
+    requestIdleCallback: globalObject.requestIdleCallback ? globalObject.requestIdleCallback : undefined,
+    cancelIdleCallback: globalObject.cancelIdleCallback ? globalObject.cancelIdleCallback : undefined,
+    Date: globalObject.Date,
+    performance: globalObject.performance,
+    Intl: globalObject.Intl,
+    AbortSignal: globalObject.AbortSignal,
+    Temporal: globalObject.Temporal
+  };
+  const bound = { ...raw };
+  for (const key of Object.keys(bound)) {
+    if (key !== "Date" && key !== "AbortSignal" && typeof bound[key] === "function")
+      bound[key] = bound[key].bind(globalObject);
+  }
+  return { raw, bound };
+}
+function getScheduleHandler(type) {
+  if (type === "IdleCallback" || type === "AnimationFrame")
+    return \`request\${type}\`;
+  return \`set\${type}\`;
+}
+function createApi(clock, originals, browserName) {
+  return {
+    setTimeout: (func, timeout, ...args) => {
+      const delay = timeout ? +timeout : timeout;
+      return clock.addTimer({
+        type: "Timeout" /* Timeout */,
+        func,
+        args,
+        delay
+      });
+    },
+    clearTimeout: (timerId) => {
+      if (timerId)
+        clock.clearTimer(timerId, "Timeout" /* Timeout */);
+    },
+    setInterval: (func, timeout, ...args) => {
+      const delay = timeout ? +timeout : timeout;
+      return clock.addTimer({
+        type: "Interval" /* Interval */,
+        func,
+        args,
+        delay
+      });
+    },
+    clearInterval: (timerId) => {
+      if (timerId)
+        return clock.clearTimer(timerId, "Interval" /* Interval */);
+    },
+    requestAnimationFrame: (callback) => {
+      return clock.addTimer({
+        type: "AnimationFrame" /* AnimationFrame */,
+        func: callback,
+        delay: clock.getTimeToNextFrame()
+      });
+    },
+    cancelAnimationFrame: (timerId) => {
+      if (timerId)
+        return clock.clearTimer(timerId, "AnimationFrame" /* AnimationFrame */);
+    },
+    requestIdleCallback: (callback, options) => {
+      let timeToNextIdlePeriod = 0;
+      if (clock.countTimers() > 0)
+        timeToNextIdlePeriod = 50;
+      return clock.addTimer({
+        type: "IdleCallback" /* IdleCallback */,
+        func: callback,
+        delay: options?.timeout ? Math.min(options?.timeout, timeToNextIdlePeriod) : timeToNextIdlePeriod
+      });
+    },
+    cancelIdleCallback: (timerId) => {
+      if (timerId)
+        return clock.clearTimer(timerId, "IdleCallback" /* IdleCallback */);
+    },
+    Intl: originals.Intl ? createIntl(clock, originals.Intl) : undefined,
+    Date: createDate(clock, originals.Date),
+    performance: originals.performance ? fakePerformance(clock, originals.performance) : undefined,
+    AbortSignal: originals.AbortSignal ? fakeAbortSignal(clock, originals.AbortSignal, browserName) : undefined,
+    Temporal: originals.Temporal ? createTemporal(clock, originals.Temporal) : undefined
+  };
+}
+function getClearHandler(type) {
+  if (type === "IdleCallback" || type === "AnimationFrame")
+    return \`cancel\${type}\`;
+  return \`clear\${type}\`;
+}
+
+class FakePerformanceEntry {
+  name;
+  entryType;
+  startTime;
+  duration;
+  constructor(name, entryType, startTime, duration) {
+    this.name = name;
+    this.entryType = entryType;
+    this.startTime = startTime;
+    this.duration = duration;
+  }
+  toJSON() {
+    return JSON.stringify({ ...this });
+  }
+}
+function fakePerformance(clock, performance) {
+  const result = {
+    now: () => clock.performanceNow()
+  };
+  result.__defineGetter__("timeOrigin", () => clock._now.origin || 0);
+  for (const key of Object.keys(performance.__proto__)) {
+    if (key === "now" || key === "timeOrigin")
+      continue;
+    if (key === "getEntries" || key === "getEntriesByName" || key === "getEntriesByType")
+      result[key] = () => [];
+    else if (key === "mark")
+      result[key] = (name) => new FakePerformanceEntry(name, "mark", 0, 0);
+    else if (key === "measure")
+      result[key] = (name) => new FakePerformanceEntry(name, "measure", 0, 50);
+    else
+      result[key] = () => {};
+  }
+  return result;
+}
+function fakeAbortSignal(clock, abortSignal, browserName) {
+  Object.defineProperty(abortSignal, "timeout", {
+    value(ms) {
+      const controller = new AbortController;
+      clock.addTimer({
+        delay: ms,
+        type: "Timeout" /* Timeout */,
+        func: () => controller.abort(new DOMException(browserName === "chromium" ? "signal timed out" : "The operation timed out.", "TimeoutError"))
+      });
+      return controller.signal;
+    }
+  });
+  return abortSignal;
+}
+function createClock(globalObject, config = {}) {
+  const originals = platformOriginals(globalObject);
+  const tasks = [];
+  let channel;
+  const embedder = {
+    dateNow: () => originals.raw.Date.now(),
+    performanceNow: () => Math.ceil(originals.raw.performance.now()),
+    setTimeout: (task, timeout) => {
+      const timerId = originals.bound.setTimeout(task, timeout);
+      return () => originals.bound.clearTimeout(timerId);
+    },
+    setInterval: (task, delay) => {
+      const intervalId = originals.bound.setInterval(task, delay);
+      return () => originals.bound.clearInterval(intervalId);
+    },
+    postTask: (task) => {
+      if (!channel) {
+        channel = new globalObject.MessageChannel;
+        channel.port1.onmessage = () => tasks.shift()();
+      }
+      tasks.push(task);
+      channel.port2.postMessage(undefined);
+    }
+  };
+  const clock = new ClockController(embedder);
+  const api = createApi(clock, originals.bound, config.browserName);
+  return { clock, api, originals: originals.raw };
+}
+function install(globalObject, config = {}) {
+  if (globalObject.Date?.isFake) {
+    throw new TypeError(\`Can't install fake timers twice on the same global object.\`);
+  }
+  const { clock, api, originals } = createClock(globalObject, config);
+  const toFake = config.toFake?.length ? config.toFake : Object.keys(originals);
+  for (const method of toFake) {
+    if (method === "Temporal" && !api.Temporal)
+      continue;
+    if (method === "Date") {
+      globalObject.Date = mirrorDateProperties(api.Date, globalObject.Date);
+    } else if (method === "Intl") {
+      globalObject.Intl = api[method];
+    } else if (method === "AbortSignal") {
+      globalObject.AbortSignal = api[method];
+    } else if (method === "Temporal") {
+      globalObject.Temporal = api[method];
+    } else if (method === "performance") {
+      globalObject.performance = api[method];
+      const kEventTimeStamp = Symbol("playwrightEventTimeStamp");
+      Object.defineProperty(Event.prototype, "timeStamp", {
+        get() {
+          if (!this[kEventTimeStamp])
+            this[kEventTimeStamp] = api.performance?.now();
+          return this[kEventTimeStamp];
+        }
+      });
+    } else {
+      globalObject[method] = (...args) => {
+        return api[method].apply(api, args);
+      };
+    }
+    clock.disposables.push(() => {
+      globalObject[method] = originals[method];
+    });
+  }
+  return { clock, api, originals };
+}
+function inject(globalObject, browserName) {
+  const builtins = platformOriginals(globalObject).bound;
+  const { clock: controller } = install(globalObject, { browserName });
+  controller.resume();
+  return {
+    controller,
+    builtins
+  };
+}
+function asWallTime(n) {
+  return n;
+}
+function shiftTicks(ticks, ms) {
+  return ticks + ms;
+}
+`;
+
+// src/clock.ts
+class ClockImpl {
+  installed = false;
+  host;
+  constructor(host) {
+    this.host = host;
+  }
+  async install(options = {}) {
+    await this.installIfNeeded();
+    const time = options.time !== undefined ? parseTime(options.time) : Date.now();
+    await this.record("install", time);
+  }
+  async fastForward(ticks) {
+    await this.installIfNeeded();
+    await this.record("fastForward", parseTicks(ticks));
+  }
+  async pauseAt(time) {
+    await this.installIfNeeded();
+    await this.record("pauseAt", parseTime(time));
+  }
+  async resume() {
+    await this.installIfNeeded();
+    await this.record("resume");
+  }
+  async runFor(ticks) {
+    await this.installIfNeeded();
+    await this.record("runFor", parseTicks(ticks));
+  }
+  async setFixedTime(time) {
+    await this.installIfNeeded();
+    await this.record("setFixedTime", parseTime(time));
+  }
+  async setSystemTime(time) {
+    await this.installIfNeeded();
+    await this.record("setSystemTime", parseTime(time));
+  }
+  async record(method, param) {
+    const arg = param === undefined ? "" : `, ${param}`;
+    await this.host.addInitScript(`globalThis.__prClock && globalThis.__prClock.controller.log(${JSON.stringify(method)}, ${Date.now()}${arg})`);
+    const call = method === "resume" ? "resume()" : `${method}(${param})`;
+    await this.evaluateInPages(`(async () => { await globalThis.__prClock.controller.${call}; })()`);
+  }
+  async installIfNeeded() {
+    if (this.installed)
+      return;
+    const script = `(() => {
+      const module = {};
+      ${CLOCK_SOURCE}
+      if (!globalThis.__prClock)
+        globalThis.__prClock = module.exports.inject(globalThis, ${JSON.stringify(this.host.browserName())});
+    })();`;
+    await this.host.addInitScript(script);
+    await this.evaluateInPages(script);
+    this.installed = true;
+  }
+  async evaluateInPages(script) {
+    for (const page of this.host.pages()) {
+      await page.evaluate(script);
+    }
+  }
+}
+function parseTicks(value) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value))
+      throw new Error(`Invalid ticks: ${value}`);
+    return value;
+  }
+  if (!value)
+    return 0;
+  const parts = value.split(":");
+  if (parts.length > 3 || !/^(\d\d:){0,2}\d\d?$/.test(value)) {
+    throw new Error(`Clock only understands numbers, 'mm:ss' and 'hh:mm:ss'`);
+  }
+  let ms = 0;
+  for (let i = parts.length - 1;i >= 0; i--) {
+    const n = parseInt(parts[i], 10);
+    if (n >= 60)
+      throw new Error(`Invalid time ${value}`);
+    ms += n * Math.pow(60, parts.length - i - 1);
+  }
+  return ms * 1000;
+}
+function parseTime(time) {
+  if (typeof time === "number")
+    return time;
+  const date = typeof time === "string" ? new Date(time) : time;
+  if (!Number.isFinite(date.getTime()))
+    throw new Error(`Invalid date: ${time}`);
+  return date.getTime();
+}
+
+// src/download.ts
 import fs2 from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import path2 from "node:path";
+async function readDownloadEvents(client, sessionId) {
+  const resp = await client.send(sessionId, "get_downloads", { since_seq: 0 }, { privileged: true });
+  const list = resp.data?.payload ?? [];
+  return [...list].sort((a, b) => a.seq - b.seq);
+}
+function safeDownloadName(raw) {
+  const parts = String(raw ?? "").split(/[\\/\u2044\u2215\u29f8\uff0f\uff3c]/).filter((p) => p.length > 0);
+  let name = (parts[parts.length - 1] ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+  while (Buffer.byteLength(name, "utf8") > 255)
+    name = Array.from(name).slice(0, -1).join("");
+  name = name.replace(/^\.+/, (dots) => "_".repeat(dots.length)).replace(/[. ]+$/, "");
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(name))
+    name = `_${name}`;
+  if (name === "" || /^_+$/.test(name))
+    return "download";
+  return name;
+}
+
+class DownloadImpl {
+  final = null;
+  socketPath;
+  sessionId;
+  owner;
+  id;
+  sourceUrl;
+  constructor(socketPath, sessionId, owner, id, sourceUrl, filename) {
+    this.socketPath = socketPath;
+    this.sessionId = sessionId;
+    this.owner = owner;
+    this.id = id;
+    this.sourceUrl = sourceUrl;
+    this.filename = safeDownloadName(filename);
+  }
+  filename;
+  url() {
+    return this.sourceUrl;
+  }
+  suggestedFilename() {
+    return this.filename;
+  }
+  page() {
+    return this.owner;
+  }
+  async finished() {
+    if (this.final)
+      return this.final;
+    const client = new DaemonSocketClient(this.socketPath);
+    try {
+      for (;; ) {
+        const events = await readDownloadEvents(client, this.sessionId);
+        for (const ev of events) {
+          if (ev.kind.download_id !== this.id)
+            continue;
+          const state = ev.kind.state ?? "";
+          if (state === "completed" || state === "canceled" || state === "failed") {
+            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+            return this.final;
+          }
+        }
+        if (this.owner.isClosed()) {
+          throw new Error("Target page, context or browser has been closed");
+        }
+        await abortableDelay(40);
+      }
+    } finally {
+      client.close();
+    }
+  }
+  async path() {
+    const f = await this.finished();
+    if (f.state !== "completed" || !f.path) {
+      throw new Error(f.error ?? `download ${f.state}`);
+    }
+    return f.path;
+  }
+  async saveAs(destination) {
+    const source = await this.path();
+    await fs2.mkdir(path2.dirname(path2.resolve(destination)), { recursive: true });
+    await fs2.copyFile(source, destination);
+  }
+  async failure() {
+    const f = await this.finished();
+    return f.state === "completed" ? null : f.error ?? f.state;
+  }
+  async createReadStream() {
+    const f = await this.finished();
+    if (f.state !== "completed" || !f.path)
+      return null;
+    return createReadStream(f.path);
+  }
+  async delete() {
+    const f = await this.finished();
+    if (f.path)
+      await fs2.rm(f.path, { force: true });
+  }
+  async cancel() {
+    if (this.final)
+      return;
+    const client = new DaemonSocketClient(this.socketPath);
+    try {
+      await client.send(this.sessionId, "cancel_download", { download_id: this.id });
+    } catch {} finally {
+      client.close();
+    }
+  }
+}
+
+class DownloadFeed {
+  client;
+  timer = null;
+  seen = new Set;
+  busy = false;
+  registeredAt = Date.now();
+  socketPath;
+  sessionId;
+  owner;
+  onDownload;
+  constructor(socketPath, sessionId, owner, onDownload) {
+    this.socketPath = socketPath;
+    this.sessionId = sessionId;
+    this.owner = owner;
+    this.onDownload = onDownload;
+    this.client = new DaemonSocketClient(socketPath);
+    this.timer = setInterval(() => void this.poll(), 50);
+    this.timer.unref?.();
+    this.poll();
+  }
+  async poll() {
+    const client = this.client;
+    if (!client || this.busy)
+      return;
+    this.busy = true;
+    try {
+      const events = await readDownloadEvents(client, this.sessionId);
+      const first = new Map;
+      for (const ev of events) {
+        const id = ev.kind.download_id;
+        if (id && !first.has(id))
+          first.set(id, ev);
+      }
+      for (const [id, ev] of first) {
+        if (this.seen.has(id))
+          continue;
+        this.seen.add(id);
+        if (ev.timestamp_ms < this.registeredAt)
+          continue;
+        this.onDownload(new DownloadImpl(this.socketPath, this.sessionId, this.owner, id, ev.kind.url ?? "", ev.kind.suggested_filename ?? "download"));
+      }
+    } catch {} finally {
+      this.busy = false;
+    }
+  }
+  stop() {
+    if (this.timer)
+      clearInterval(this.timer);
+    this.timer = null;
+    const client = this.client;
+    this.client = null;
+    client?.close();
+  }
+}
+
+// src/cookieJar.ts
+function domainMatches(host, cookieDomain) {
+  const d = cookieDomain.replace(/^\./, "").toLowerCase();
+  const h = host.toLowerCase();
+  if (h === d)
+    return true;
+  return cookieDomain.startsWith(".") && h.endsWith("." + d);
+}
+function pathMatches(requestPath, cookiePath) {
+  if (requestPath === cookiePath)
+    return true;
+  if (!requestPath.startsWith(cookiePath))
+    return false;
+  return cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/";
+}
+function defaultPath(url) {
+  const p = url.pathname;
+  if (!p.startsWith("/") || p.lastIndexOf("/") === 0)
+    return "/";
+  return p.slice(0, p.lastIndexOf("/"));
+}
+function isLocalHost(host) {
+  return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+class CookieJar {
+  cookies = [];
+  add(cookies) {
+    for (const c of cookies ?? []) {
+      let domain = c.domain;
+      let path3 = c.path;
+      let secure = c.secure;
+      if (c.url) {
+        const u = new URL(c.url);
+        domain = domain ?? u.hostname;
+        path3 = path3 ?? "/";
+        secure = secure ?? u.protocol === "https:";
+      }
+      if (!domain)
+        continue;
+      this.upsert({
+        name: c.name,
+        value: c.value,
+        domain: domain.toLowerCase(),
+        path: path3 ?? "/",
+        expires: c.expires ?? -1,
+        httpOnly: !!c.httpOnly,
+        secure: !!secure,
+        sameSite: c.sameSite ?? "Lax"
+      });
+    }
+  }
+  upsert(cookie) {
+    this.cookies = this.cookies.filter((c) => !(c.name === cookie.name && c.domain === cookie.domain && c.path === cookie.path));
+    const expired = cookie.expires !== -1 && cookie.expires * 1000 <= Date.now();
+    if (!expired)
+      this.cookies.push(cookie);
+  }
+  storeFromResponse(url, setCookies) {
+    for (const cookie of CookieJar.parseSetCookies(url, setCookies))
+      this.upsert(cookie);
+  }
+  static parseSetCookies(url, setCookies) {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    const out = [];
+    for (const raw of setCookies) {
+      const parts = raw.split(";");
+      const first = parts.shift() ?? "";
+      const eq = first.indexOf("=");
+      if (eq <= 0)
+        continue;
+      const cookie = {
+        name: first.slice(0, eq).trim(),
+        value: first.slice(eq + 1).trim(),
+        domain: host,
+        path: defaultPath(u),
+        expires: -1,
+        httpOnly: false,
+        secure: false,
+        sameSite: "Lax"
+      };
+      let maxAgeSeen = false;
+      for (const attr of parts) {
+        const [k, ...v] = attr.split("=");
+        const key = k.trim().toLowerCase();
+        const val = v.join("=").trim();
+        if (key === "domain" && val)
+          cookie.domain = "." + val.replace(/^\./, "").toLowerCase();
+        else if (key === "path" && val.startsWith("/"))
+          cookie.path = val;
+        else if (key === "max-age") {
+          const n = Number(val);
+          if (Number.isFinite(n)) {
+            cookie.expires = n <= 0 ? 0 : Math.floor(Date.now() / 1000) + n;
+            maxAgeSeen = true;
+          }
+        } else if (key === "expires" && !maxAgeSeen) {
+          const t = Date.parse(val);
+          if (!Number.isNaN(t))
+            cookie.expires = Math.floor(t / 1000);
+        } else if (key === "httponly")
+          cookie.httpOnly = true;
+        else if (key === "secure")
+          cookie.secure = true;
+        else if (key === "samesite") {
+          const s = val.toLowerCase();
+          cookie.sameSite = s === "strict" ? "Strict" : s === "none" ? "None" : "Lax";
+        }
+      }
+      if (cookie.domain.startsWith(".")) {
+        const bare = cookie.domain.slice(1);
+        if (bare === host)
+          cookie.domain = host === "localhost" || !bare.includes(".") ? host : cookie.domain;
+        else if (!bare.includes(".") || !domainMatches(host, cookie.domain))
+          continue;
+      }
+      out.push(cookie);
+    }
+    return out;
+  }
+  headerFor(url) {
+    const u = new URL(url);
+    const now = Date.now() / 1000;
+    const matching = this.cookies.filter((c) => (c.expires === -1 || c.expires > now) && domainMatches(u.hostname, c.domain) && pathMatches(u.pathname || "/", c.path) && (!c.secure || u.protocol === "https:" || isLocalHost(u.hostname)));
+    if (matching.length === 0)
+      return;
+    matching.sort((a, b) => b.path.length - a.path.length);
+    return matching.map((c) => `${c.name}=${c.value}`).join("; ");
+  }
+  all() {
+    const now = Date.now() / 1000;
+    return this.cookies.filter((c) => c.expires === -1 || c.expires > now).map((c) => ({ ...c }));
+  }
+}
+
+// src/frame.ts
+var FRAME_TREE_JS = `(() => {
+  const frames = [];
+  const walk = (win, parent, path) => {
+    let doc;
+    try { doc = win.document; } catch (_) { return; }
+    if (!doc) return;
+    const owners = Array.from(doc.querySelectorAll('iframe, frame'));
+    owners.forEach((el, i) => {
+      let child = null, url = el.getAttribute('src') || '', title = '';
+      try {
+        if (el.contentWindow && el.contentWindow.document) {
+          child = el.contentWindow;
+          url = child.location.href;
+          title = child.document.title;
+        }
+      } catch (_) { child = null; }
+      const index = frames.length;
+      frames.push({ parent, path: path.concat([i]), name: el.getAttribute('name') || el.id || '', url, title });
+      if (child) walk(child, index, path.concat([i]));
+    });
+  };
+  walk(window, -1, []);
+  return { url: location.href, title: document.title, frames };
+})()`;
+var FRAME_OWNERS = "iframe, frame";
+
+class FrameImpl {
+  snapshot;
+  detached = false;
+  childList = [];
+  tree;
+  parent;
+  frameLocatorRef;
+  constructor(tree, parent, frameLocatorRef, snapshot) {
+    this.tree = tree;
+    this.parent = parent;
+    this.frameLocatorRef = frameLocatorRef;
+    this.snapshot = snapshot;
+  }
+  update(snapshot) {
+    this.snapshot = snapshot;
+  }
+  page() {
+    return this.tree.host.page();
+  }
+  url() {
+    return this.snapshot.url;
+  }
+  name() {
+    return this.snapshot.name;
+  }
+  parentFrame() {
+    return this.parent;
+  }
+  childFrames() {
+    return [...this.childList];
+  }
+  isDetached() {
+    return this.detached;
+  }
+  async title() {
+    if (!this.frameLocatorRef)
+      return this.page().title();
+    await this.tree.refresh();
+    return this.snapshot.title;
+  }
+  scope() {
+    return this.frameLocatorRef ?? this.page();
+  }
+  locator(selector, options) {
+    return this.scope().locator(selector, options);
+  }
+  frameLocator(selector) {
+    return this.scope().frameLocator(selector);
+  }
+  getByRole(role, options) {
+    return this.scope().getByRole(role, options);
+  }
+  getByText(text, options) {
+    return this.scope().getByText(text, options);
+  }
+  getByLabel(text, options) {
+    return this.scope().getByLabel(text, options);
+  }
+  getByPlaceholder(text, options) {
+    return this.scope().getByPlaceholder(text, options);
+  }
+  getByAltText(text, options) {
+    return this.scope().getByAltText(text, options);
+  }
+  getByTitle(text, options) {
+    return this.scope().getByTitle(text, options);
+  }
+  getByTestId(testId) {
+    return this.scope().getByTestId(testId);
+  }
+}
+
+class FrameTree {
+  main;
+  byPath = new Map;
+  pending = null;
+  host;
+  constructor(host) {
+    this.host = host;
+    this.main = new FrameImpl(this, null, null, { url: "", name: "", title: "" });
+  }
+  frames() {
+    this.refresh().catch(() => {});
+    const all = [];
+    const visit = (f) => {
+      all.push(f);
+      f.childList.forEach(visit);
+    };
+    visit(this.main);
+    return all;
+  }
+  frame(selector) {
+    const wanted = typeof selector === "string" ? { name: selector } : selector;
+    for (const f of this.frames()) {
+      if (wanted.name !== undefined && f.name() !== wanted.name)
+        continue;
+      if (wanted.url !== undefined && !this.host.matchesUrl(f.url(), wanted.url))
+        continue;
+      return f;
+    }
+    return null;
+  }
+  refresh() {
+    this.pending ??= (async () => {
+      try {
+        const snap = await this.host.evaluate(FRAME_TREE_JS);
+        this.apply(snap);
+      } finally {
+        this.pending = null;
+      }
+    })();
+    return this.pending;
+  }
+  apply(snap) {
+    this.main.update({ url: snap.url, name: "", title: snap.title });
+    const seen = new Set;
+    const made = [];
+    for (const f of snap.frames) {
+      const key = f.path.join("/");
+      seen.add(key);
+      const parent = f.parent < 0 ? this.main : made[f.parent];
+      let frame = this.byPath.get(key);
+      if (!frame || frame.parentFrame() !== parent) {
+        const owner = parent.frameLocator(FRAME_OWNERS).nth(f.path[f.path.length - 1]);
+        frame = new FrameImpl(this, parent, owner, f);
+        this.byPath.set(key, frame);
+      } else {
+        frame.update(f);
+      }
+      made.push(frame);
+    }
+    for (const [key, frame] of this.byPath) {
+      if (!seen.has(key)) {
+        frame.detached = true;
+        this.byPath.delete(key);
+      }
+    }
+    for (const f of [this.main, ...made])
+      f.childList = [];
+    snap.frames.forEach((f, i) => {
+      const parent = f.parent < 0 ? this.main : made[f.parent];
+      parent.childList.push(made[i]);
+    });
+  }
+}
+
+// src/page.ts
+function headerHelpers(headers) {
+  const array = () => Object.entries(headers()).map(([name, value]) => ({ name, value }));
+  const values = (name) => array().filter((h) => h.name.toLowerCase() === name.toLowerCase()).map((h) => h.value);
+  return {
+    allHeaders: async () => Object.fromEntries(Object.entries(headers()).map(([k, v]) => [k.toLowerCase(), v])),
+    headersArray: async () => array(),
+    headerValue: async (name) => {
+      const found = values(name);
+      return found.length ? found.join(", ") : null;
+    }
+  };
+}
+function headerRecord(raw) {
+  if (!raw || typeof raw !== "object")
+    return {};
+  return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k.toLowerCase(), String(v)]));
+}
+function makeRequest(parts) {
+  return {
+    url: parts.url,
+    method: parts.method,
+    headers: parts.headers,
+    ...headerHelpers(parts.headers),
+    postData: parts.postData,
+    postDataJSON: () => {
+      const data = parts.postData();
+      if (data === null)
+        return null;
+      try {
+        return JSON.parse(data);
+      } catch {
+        return Object.fromEntries(new URLSearchParams(data));
+      }
+    },
+    resourceType: parts.resourceType,
+    response: parts.response ?? (async () => null)
+  };
+}
+var ABORT_REASONS = {
+  aborted: "Aborted",
+  accessdenied: "AccessDenied",
+  addressunreachable: "AddressUnreachable",
+  blockedbyclient: "BlockedByClient",
+  blockedbyresponse: "BlockedByResponse",
+  connectionaborted: "ConnectionAborted",
+  connectionclosed: "ConnectionClosed",
+  connectionfailed: "ConnectionFailed",
+  connectionrefused: "ConnectionRefused",
+  connectionreset: "ConnectionReset",
+  internetdisconnected: "InternetDisconnected",
+  namenotresolved: "NameNotResolved",
+  timedout: "TimedOut",
+  failed: "Failed"
+};
+function abortReason(errorCode) {
+  const reason = ABORT_REASONS[(errorCode ?? "failed").toLowerCase()];
+  if (!reason)
+    throw new Error(`Invalid error code: ${errorCode}`);
+  return reason;
+}
 function globToRegex(glob) {
   let out = "";
   for (let i = 0;i < glob.length; i++) {
@@ -1391,7 +2826,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs2.readFile(path2.resolve(script.path), "utf8");
+      return await fs3.readFile(path3.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -1556,8 +2991,22 @@ class PageImpl {
       }
     };
     this.mouse = {
-      move: async (x, y) => {
-        await this.client.send(this.sessionId, "mouse_move", { x, y });
+      move: async (x, y, opts) => {
+        await this.client.send(this.sessionId, "mouse_move", { x, y, steps: opts?.steps ?? 1 });
+      },
+      down: async (opts) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "mouse_down", {
+          button: opts?.button ?? "left",
+          click_count: opts?.clickCount ?? 1
+        });
+      },
+      up: async (opts) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "mouse_up", {
+          button: opts?.button ?? "left",
+          click_count: opts?.clickCount ?? 1
+        });
       },
       click: async (x, y, opts) => {
         await this.waitDialogReady();
@@ -1582,6 +3031,34 @@ class PageImpl {
   }
   context() {
     return this.browserContext;
+  }
+  get request() {
+    return this.browserContext.request;
+  }
+  get clock() {
+    return this.browserContext.clock;
+  }
+  frameTree = null;
+  frameTreeOf() {
+    this.frameTree ??= new FrameTree({
+      page: () => this,
+      evaluate: (script) => this.evaluate(script),
+      matchesUrl: (url, matcher) => typeof matcher === "function" ? safeUrlPredicate(url, matcher) : matchesUrlPattern(url, matcher)
+    });
+    return this.frameTree;
+  }
+  async refreshFramesAfterNavigation() {
+    const refresh = this.frameTreeOf().refresh().catch(() => {});
+    await Promise.race([refresh, new Promise((r) => setTimeout(r, 300))]);
+  }
+  mainFrame() {
+    return this.frameTreeOf().main;
+  }
+  frames() {
+    return this.frameTreeOf().frames();
+  }
+  frame(selector) {
+    return this.frameTreeOf().frame(selector);
   }
   isClosed() {
     return this.closed;
@@ -1725,6 +3202,23 @@ class PageImpl {
   consolePump = Promise.resolve();
   consoleTimer = null;
   consoleFlushing = false;
+  downloadFeed = null;
+  hasDownloadConsumers() {
+    return (this.listeners.get("download")?.length ?? 0) + (this.onceListeners.get("download")?.length ?? 0) > 0;
+  }
+  ensureDownloadFeed() {
+    if (this.downloadFeed || this.closed)
+      return;
+    this.downloadFeed = new DownloadFeed(this.socketPath, this.sessionId, this, (d) => {
+      this.emit("download", d);
+      if (!this.hasDownloadConsumers())
+        this.stopDownloadFeed();
+    });
+  }
+  stopDownloadFeed() {
+    this.downloadFeed?.stop();
+    this.downloadFeed = null;
+  }
   async readConsole(feed) {
     const resp = await feed.send(this.sessionId, "get_console", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
     const list = resp.data?.payload ?? [];
@@ -1872,6 +3366,7 @@ class PageImpl {
     } else {
       this.currentUrl = resolved;
     }
+    await this.refreshFramesAfterNavigation();
     return this.makeDocumentResponse(cap?.http_status);
   }
   async reload(options) {
@@ -1884,6 +3379,7 @@ class PageImpl {
     const cap = resp.data?.payload;
     if (cap?.url)
       this.currentUrl = cap.url;
+    await this.refreshFramesAfterNavigation();
     return this.makeDocumentResponse(cap?.http_status);
   }
   async goBack(options) {
@@ -1896,6 +3392,7 @@ class PageImpl {
     const cap = resp.data?.payload;
     if (cap?.url)
       this.currentUrl = cap.url;
+    await this.refreshFramesAfterNavigation();
     return null;
   }
   async goForward(options) {
@@ -1908,6 +3405,7 @@ class PageImpl {
     const cap = resp.data?.payload;
     if (cap?.url)
       this.currentUrl = cap.url;
+    await this.refreshFramesAfterNavigation();
     return null;
   }
   url() {
@@ -2033,15 +3531,30 @@ class PageImpl {
       return cached;
     };
     const text = async () => Buffer.from(await body()).toString("utf8");
-    return {
+    const resHeaders = headerRecord(kind.response_headers);
+    const method = String(kind.method ?? "GET");
+    let resObj;
+    const request = makeRequest({
+      url: () => reqUrl,
+      method: () => method,
+      headers: () => headerRecord(kind.request_headers),
+      postData: () => typeof kind.post_data === "string" ? kind.post_data : null,
+      resourceType: () => "fetch",
+      response: async () => resObj
+    });
+    resObj = {
       url: () => reqUrl,
       status: () => status,
+      statusText: () => String(kind.status_text ?? ""),
       ok: () => status === 0 || status >= 200 && status < 300,
-      headers: () => ({}),
+      headers: () => ({ ...resHeaders }),
+      ...headerHelpers(() => resHeaders),
+      request: () => request,
       body,
       text,
       json: async () => JSON.parse(await text())
     };
+    return resObj;
   }
   makeDocumentResponse(reported) {
     const url = this.currentUrl;
@@ -2049,11 +3562,23 @@ class PageImpl {
       return null;
     const status = typeof reported === "number" ? reported : 200;
     const text = () => this.content();
-    return {
+    let docResponse;
+    const request = makeRequest({
+      url: () => url,
+      method: () => "GET",
+      headers: () => ({}),
+      postData: () => null,
+      resourceType: () => "document",
+      response: async () => docResponse
+    });
+    docResponse = {
       url: () => url,
       status: () => status,
+      statusText: () => "",
       ok: () => status >= 200 && status < 300,
       headers: () => ({}),
+      ...headerHelpers(() => ({})),
+      request: () => request,
       body: async () => Buffer.from(await text(), "utf8"),
       text,
       json: async () => {
@@ -2065,6 +3590,7 @@ class PageImpl {
         }
       }
     };
+    return docResponse;
   }
   async waitForResponse(predicate, options) {
     const timeout = options?.timeout ?? 15000;
@@ -2127,14 +3653,15 @@ class PageImpl {
         if (!reqUrl)
           continue;
         const method = String(k.method ?? "GET");
-        const reqObj = {
+        const reqHeaders = headerRecord(k.request_headers);
+        const reqObj = makeRequest({
           url: () => reqUrl,
           method: () => method,
-          headers: () => ({}),
-          postData: () => null,
-          postDataJSON: () => null,
-          resourceType: () => "fetch"
-        };
+          headers: () => reqHeaders,
+          postData: () => typeof k.post_data === "string" ? k.post_data : null,
+          resourceType: () => "fetch",
+          response: async () => k.type === "http_request" && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null
+        });
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {
           this.claimedRequestSeqs.add(seq);
@@ -2156,15 +3683,27 @@ class PageImpl {
     });
     await this.syncFetchPatterns();
   }
-  async unroute(url) {
-    this.routes = this.routes.filter((r) => String(r.matcher) !== String(url));
+  async unroute(url, handler) {
+    this.routes = this.routes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
     await this.syncFetchPatterns();
   }
+  async unrouteAll() {
+    this.routes = [];
+    await this.syncFetchPatterns();
+  }
+  handlerChain(url) {
+    const contextRoutes = this.browserContext ? this.browserContext.routeEntries() : [];
+    return [...this.routes].reverse().concat([...contextRoutes].reverse()).filter((r) => matchesUrlPattern(url, r.matcher));
+  }
   async syncFetchPatterns() {
+    const contextRoutes = this.browserContext ? this.browserContext.routeEntries() : [];
+    const all = [...this.routes, ...contextRoutes];
+    if (all.length === 0 && !this.routeClient)
+      return;
     if (!this.routeClient) {
       this.routeClient = new DaemonSocketClient(this.socketPath);
     }
-    const patterns = Array.from(new Set(this.routes.map((r) => r.cdpPattern)));
+    const patterns = Array.from(new Set(all.map((r) => r.cdpPattern)));
     await this.routeClient.send(this.sessionId, "set_network_routes", { patterns });
     if (patterns.length > 0 && !this.routeLoopActive) {
       this.routeLoopActive = true;
@@ -2184,60 +3723,101 @@ class PageImpl {
         if (!payload)
           continue;
         let resolved = false;
-        const reqObj = {
-          url: () => payload.url,
-          method: () => payload.method,
-          headers: () => payload.headers ?? {},
-          postData: () => payload.post_data ?? null,
-          postDataJSON: () => payload.post_data ? JSON.parse(payload.post_data) : null,
-          resourceType: () => payload.resource_type
+        let overrides = {};
+        let stepDone = false;
+        let settleStep = null;
+        const markHandled = (done) => {
+          if (resolved || stepDone)
+            throw new Error("Route is already handled!");
+          stepDone = true;
+          if (done)
+            resolved = true;
+          settleStep?.(done);
         };
+        const postDataText = () => overrides.postData !== undefined ? typeof overrides.postData === "string" ? overrides.postData : Buffer.from(overrides.postData).toString("utf8") : payload.post_data ?? null;
+        const reqObj = makeRequest({
+          url: () => overrides.url ?? payload.url,
+          method: () => overrides.method ?? payload.method,
+          headers: () => overrides.headers ?? payload.headers ?? {},
+          postData: postDataText,
+          resourceType: () => payload.resource_type
+        });
         const routeObj = {
           request: () => reqObj,
+          fetch: async (opts) => {
+            const contextStore = contextCookieStore(this.browserContext);
+            const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === "cookie");
+            const fetcher = new APIRequestContextImpl({
+              cookies: {
+                headerFor: async (url) => sentCookies || this.browserContext.engineName !== "webkit" ? undefined : contextStore.headerFor(url),
+                store: async (url, setCookies) => {
+                  contextStore.store(url, setCookies).catch(() => {});
+                },
+                storageState: () => contextStore.storageState()
+              }
+            });
+            return fetcher.fetch(opts?.url ?? reqObj.url(), {
+              method: opts?.method ?? reqObj.method(),
+              headers: opts?.headers ?? reqObj.headers(),
+              data: opts?.postData ?? reqObj.postData() ?? undefined,
+              maxRedirects: opts?.maxRedirects,
+              timeout: opts?.timeout
+            });
+          },
+          fallback: async (opts) => {
+            if (resolved || stepDone)
+              throw new Error("Route is already handled!");
+            overrides = { ...overrides, ...opts ?? {} };
+            markHandled(false);
+          },
           fulfill: async (opts) => {
-            if (resolved)
-              return;
-            resolved = true;
-            const headers = { ...opts?.headers ?? {} };
+            markHandled(true);
+            const base = opts?.response;
+            const baseHeaders = {};
+            for (const [k, v] of Object.entries(base?.headers() ?? {})) {
+              if (/^(content-length|content-encoding|transfer-encoding)$/i.test(k))
+                continue;
+              baseHeaders[k.toLowerCase()] = v;
+            }
+            const headers = opts?.headers ? Object.fromEntries(Object.entries(opts.headers).map(([k, v]) => [k.toLowerCase(), String(v)])) : baseHeaders;
+            if (base && opts?.body === undefined && opts?.json === undefined) {
+              opts = { ...opts, body: new Uint8Array(await base.body()) };
+            }
             let bodyBase64 = "";
+            if (opts?.contentType)
+              headers["content-type"] = opts.contentType;
             if (opts?.json !== undefined) {
               const jsonText = JSON.stringify(opts.json);
-              if (!headers["content-type"] && !headers["Content-Type"]) {
+              if (!opts.contentType)
                 headers["content-type"] = "application/json";
-              }
               bodyBase64 = Buffer.from(jsonText, "utf8").toString("base64");
             } else if (opts?.body !== undefined) {
-              if (opts.contentType && !headers["content-type"] && !headers["Content-Type"]) {
-                headers["content-type"] = opts.contentType;
-              }
               bodyBase64 = opts.body instanceof Uint8Array ? Buffer.from(opts.body).toString("base64") : Buffer.from(opts.body, "utf8").toString("base64");
             }
             await routeClient.send(this.sessionId, "resolve_route_intercept", {
               intercept_id: payload.intercept_id,
               resolution: {
                 resolution: "fulfill",
-                status: opts?.status ?? 200,
+                status: opts?.status ?? base?.status() ?? 200,
                 headers,
                 body_base64: bodyBase64
               }
             });
           },
           abort: async (errorCode) => {
-            if (resolved)
-              return;
-            resolved = true;
+            const reason = abortReason(errorCode);
+            markHandled(true);
             await routeClient.send(this.sessionId, "resolve_route_intercept", {
               intercept_id: payload.intercept_id,
               resolution: {
                 resolution: "abort",
-                error_reason: errorCode ?? "Failed"
+                error_reason: reason
               }
             });
           },
           continue: async (opts) => {
-            if (resolved)
-              return;
-            resolved = true;
+            markHandled(true);
+            opts = { ...overrides, ...opts ?? {} };
             const postDataBase64 = opts?.postData !== undefined ? opts.postData instanceof Uint8Array ? Buffer.from(opts.postData).toString("base64") : Buffer.from(opts.postData, "utf8").toString("base64") : undefined;
             await routeClient.send(this.sessionId, "resolve_route_intercept", {
               intercept_id: payload.intercept_id,
@@ -2253,15 +3833,23 @@ class PageImpl {
         };
         (async () => {
           try {
-            const matching = this.routes.filter((r) => matchesUrlPattern(payload.url, r.matcher));
-            const handler = matching.at(-1)?.handler;
-            if (handler) {
-              await handler(routeObj, reqObj);
+            for (const entry of this.handlerChain(payload.url)) {
+              stepDone = false;
+              const handled = new Promise((resolve) => {
+                settleStep = resolve;
+              });
+              await entry.handler(routeObj, reqObj);
+              if (await handled)
+                break;
             }
+            settleStep = null;
+            stepDone = false;
             if (!resolved) {
               await routeObj.continue();
             }
           } catch {
+            settleStep = null;
+            stepDone = false;
             if (!resolved) {
               try {
                 await routeObj.continue();
@@ -2309,6 +3897,7 @@ class PageImpl {
     this.dialogPollClient = null;
     dp?.close();
     this.stopConsoleFeed();
+    this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
@@ -2321,6 +3910,7 @@ class PageImpl {
       return;
     this.closed = true;
     this.stopConsoleFeed();
+    this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit("close");
   }
@@ -2353,8 +3943,8 @@ class PageImpl {
     const res = resp.data?.payload;
     const bytes = new Uint8Array(Buffer.from(res.base64, "base64"));
     if (options?.path) {
-      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
-      await fs2.writeFile(options.path, bytes);
+      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, bytes);
     }
     return bytes;
   }
@@ -2368,6 +3958,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "download") {
+      this.ensureDownloadFeed();
     }
   }
   once(event, listener) {
@@ -2380,6 +3972,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "download") {
+      this.ensureDownloadFeed();
     }
   }
   off(event, listener) {
@@ -2393,6 +3987,9 @@ class PageImpl {
     }
     if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
+    }
+    if (event === "download" && !this.hasDownloadConsumers()) {
+      this.stopDownloadFeed();
     }
     if (event === "dialog" && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
@@ -2517,6 +4114,52 @@ class BrowserContextImpl {
   primaryPage;
   openPages;
   pageWaiters = [];
+  primaryDeferred = false;
+  contextRoutes = [];
+  clockImpl = null;
+  engineName = "chromium";
+  get clock() {
+    if (!this.clockImpl) {
+      this.clockImpl = new ClockImpl({
+        addInitScript: (script) => this.addInitScript(script),
+        pages: () => this.openPages.filter((p) => !p.isClosed()).map((p) => ({ evaluate: (script) => p.evaluate(script) })),
+        browserName: () => this.engineName
+      });
+    }
+    return this.clockImpl;
+  }
+  closeHook = null;
+  closed = false;
+  routeEntries() {
+    return this.contextRoutes;
+  }
+  async route(url, handler) {
+    this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
+    await this.syncPageRoutes();
+  }
+  async unroute(url, handler) {
+    this.contextRoutes = this.contextRoutes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
+    await this.syncPageRoutes();
+  }
+  async unrouteAll() {
+    this.contextRoutes = [];
+    await this.syncPageRoutes();
+  }
+  async syncPageRoutes() {
+    for (const p of this.openPages) {
+      if (!p.isClosed())
+        await p.syncFetchPatterns();
+    }
+  }
+  deferPrimaryPage() {
+    this.primaryDeferred = true;
+  }
+  onClose(hook) {
+    this.closeHook = hook;
+  }
+  isClosed() {
+    return this.closed;
+  }
   constructor(page) {
     this.primaryPage = page;
     this.openPages = [page];
@@ -2543,6 +4186,8 @@ class BrowserContextImpl {
       }
     } catch {}
     this.openPages.push(child);
+    if (this.contextRoutes.length > 0)
+      await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];
     this.pageWaiters = [];
     for (const waiter of waiters) {
@@ -2557,6 +4202,10 @@ class BrowserContextImpl {
     this.openPages = this.openPages.filter((p) => p !== page);
   }
   async newPage() {
+    if (this.primaryDeferred) {
+      this.primaryDeferred = false;
+      return this.primaryPage;
+    }
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_new_page");
     const payload = resp.data?.payload;
     if (!payload?.session_id) {
@@ -2569,7 +4218,7 @@ class BrowserContextImpl {
     return child;
   }
   pages() {
-    return this.openPages.filter((p) => !p.isClosed());
+    return this.openPages.filter((p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage));
   }
   async waitForEvent(event, options) {
     if (event !== "page") {
@@ -2630,6 +4279,15 @@ class BrowserContextImpl {
   async clearCookies() {
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_cookies");
   }
+  async grantPermissions(permissions, options) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_grant_permissions", {
+      permissions,
+      origin: options?.origin ?? null
+    });
+  }
+  async clearPermissions() {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_permissions");
+  }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_add_init_script", {
@@ -2645,12 +4303,15 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
-      await fs2.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
     }
     return state;
   }
   async close() {
+    if (this.closed)
+      return;
+    this.closed = true;
     this.pageWaiters = [];
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
@@ -2658,18 +4319,75 @@ class BrowserContextImpl {
     }
     await this.primaryPage.cleanup();
     this.primaryPage.markClosed();
+    if (this.closeHook) {
+      const hook = this.closeHook;
+      this.closeHook = null;
+      await hook();
+    }
   }
+}
+var REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+function safeUrlPredicate(url, predicate) {
+  try {
+    return predicate(new URL(url));
+  } catch {
+    return false;
+  }
+}
+function removeHeader(headers, name) {
+  for (const k of Object.keys(headers))
+    if (k.toLowerCase() === name.toLowerCase())
+      delete headers[k];
+}
+function setCookieValues(headers) {
+  const h = headers;
+  if (typeof h.getSetCookie === "function")
+    return h.getSetCookie();
+  const single = headers.get("set-cookie");
+  return single ? [single] : [];
+}
+function jarCookieStore(jar) {
+  return {
+    headerFor: async (url) => jar.headerFor(url),
+    store: async (url, setCookies) => jar.storeFromResponse(url, setCookies),
+    storageState: async () => ({ cookies: jar.all(), origins: [] })
+  };
+}
+function contextCookieStore(context) {
+  return {
+    headerFor: async (url) => {
+      const cookies = await context.cookies(url);
+      return cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join("; ") : undefined;
+    },
+    store: async (url, setCookies) => {
+      if (setCookies.length === 0)
+        return;
+      const parsed = CookieJar.parseSetCookies(url, setCookies);
+      if (parsed.length)
+        await context.addCookies(parsed);
+    },
+    storageState: () => context.storageState()
+  };
 }
 
 class APIRequestContextImpl {
   baseURL;
   extraHeaders;
-  constructor(baseURL, extraHeaders) {
-    this.baseURL = baseURL;
-    this.extraHeaders = extraHeaders ?? {};
+  cookieStore;
+  timeout;
+  disposed = null;
+  constructor(baseURLOrInit, extraHeaders) {
+    const init = typeof baseURLOrInit === "object" && baseURLOrInit !== null ? baseURLOrInit : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
+    this.baseURL = init.baseURL;
+    this.extraHeaders = init.extraHTTPHeaders ?? {};
+    this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar);
+    this.timeout = init.timeout ?? 30000;
   }
   async get(url, options) {
     return this.fetch(url, { ...options, method: "GET" });
+  }
+  async head(url, options) {
+    return this.fetch(url, { ...options, method: "HEAD" });
   }
   async post(url, options) {
     return this.fetch(url, { ...options, method: "POST" });
@@ -2683,71 +4401,186 @@ class APIRequestContextImpl {
   async delete(url, options) {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
-  async fetch(url, options) {
+  async storageState(options) {
+    const state = await this.cookieStore.storageState();
+    if (options?.path) {
+      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+    }
+    return state;
+  }
+  async dispose(options) {
+    this.disposed = options?.reason ?? "Request context disposed.";
+  }
+  async fetch(urlOrRequest, options) {
+    if (this.disposed !== null) {
+      throw new Error(`apiRequestContext.fetch: ${this.disposed}`);
+    }
+    let url;
+    let inherited = {};
+    if (typeof urlOrRequest === "string") {
+      url = urlOrRequest;
+    } else {
+      url = urlOrRequest.url();
+      inherited = {
+        method: urlOrRequest.method(),
+        headers: urlOrRequest.headers(),
+        data: urlOrRequest.postData() ?? undefined
+      };
+    }
     const resolved = this.baseURL ? new URL(url, this.baseURL).toString() : url;
     const u = new URL(resolved);
     if (options?.params) {
-      for (const [k, v] of Object.entries(options.params)) {
-        u.searchParams.set(k, String(v));
-      }
+      const params = options.params instanceof URLSearchParams ? [...options.params.entries()] : typeof options.params === "string" ? [...new URLSearchParams(options.params).entries()] : Object.entries(options.params);
+      for (const [k, v] of params)
+        u.searchParams.append(k, String(v));
     }
-    const headers = {
-      ...this.extraHeaders,
-      ...options?.headers ?? {}
+    const headers = {};
+    const setHeader = (name, value) => {
+      removeHeader(headers, name);
+      headers[name] = value;
     };
-    let body;
+    for (const source of [this.extraHeaders, inherited.headers ?? {}, options?.headers ?? {}]) {
+      for (const [k, v] of Object.entries(source))
+        setHeader(k, String(v));
+    }
+    const hasHeader = (name) => Object.keys(headers).some((k) => k.toLowerCase() === name);
+    let body = inherited.data;
     if (options?.data !== undefined) {
       if (typeof options.data === "string") {
         body = options.data;
+      } else if (options.data instanceof Uint8Array) {
+        body = options.data;
       } else {
         body = JSON.stringify(options.data);
-        if (!headers["content-type"] && !headers["Content-Type"]) {
+        if (!hasHeader("content-type"))
           headers["content-type"] = "application/json";
+      }
+    } else if (options?.form !== undefined) {
+      const form = options.form instanceof FormData ? options.form : null;
+      if (form) {
+        body = new URLSearchParams([...form.entries()].map(([k, v]) => [k, String(v)])).toString();
+      } else {
+        body = new URLSearchParams(Object.entries(options.form).map(([k, v]) => [k, String(v)])).toString();
+      }
+      if (!hasHeader("content-type"))
+        headers["content-type"] = "application/x-www-form-urlencoded";
+    } else if (options?.multipart instanceof FormData) {
+      body = options.multipart;
+    } else if (options?.multipart !== undefined) {
+      const fd = new FormData;
+      for (const [k, v] of Object.entries(options.multipart)) {
+        if (v && typeof v === "object" && "buffer" in v) {
+          const file = v;
+          fd.append(k, new Blob([file.buffer], { type: file.mimeType ?? "application/octet-stream" }), file.name);
+        } else {
+          fd.append(k, String(v));
         }
       }
+      body = fd;
     }
-    const limit = options?.maxRedirects;
+    const method = (options?.method ?? inherited.method ?? "GET").toUpperCase();
+    const limit = options?.maxRedirects ?? 20;
+    const timeout = options?.timeout ?? this.timeout;
+    const signal = timeout > 0 ? AbortSignal.timeout(timeout) : undefined;
+    let target = u.toString();
+    let currentMethod = method;
+    let payload = body;
     let res;
-    if (limit === undefined) {
-      res = await globalThis.fetch(u.toString(), { method: options?.method ?? "GET", headers, body });
-    } else {
-      let target = u.toString();
-      let method = options?.method ?? "GET";
-      let payload = body;
-      for (let hops = 0;; hops++) {
-        res = await globalThis.fetch(target, { redirect: "manual", method, headers, body: payload });
-        const location = res.headers.get("location");
-        if (limit === 0 || res.status < 300 || res.status >= 400 || !location)
-          break;
-        if (hops >= limit)
-          throw new Error(`Max redirect count of ${limit} exceeded`);
-        const next = new URL(location, target);
-        if (next.origin !== new URL(target).origin) {
-          for (const name of Object.keys(headers)) {
-            if (/^(authorization|cookie|proxy-authorization)$/i.test(name))
-              delete headers[name];
-          }
-        }
-        target = next.toString();
-        if (res.status === 303 || (res.status === 301 || res.status === 302) && method === "POST") {
-          method = "GET";
-          payload = undefined;
+    for (let hops = 0;; hops++) {
+      const hopHeaders = { ...headers };
+      const cookieHeader = await this.cookieStore.headerFor(target);
+      if (cookieHeader && !Object.keys(hopHeaders).some((k) => k.toLowerCase() === "cookie")) {
+        hopHeaders.cookie = cookieHeader;
+      }
+      try {
+        res = await globalThis.fetch(target, {
+          redirect: "manual",
+          method: currentMethod,
+          headers: hopHeaders,
+          body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
+          signal
+        });
+      } catch (err) {
+        if (signal?.aborted)
+          throw new Error(`Request timed out after ${timeout}ms`);
+        throw err;
+      }
+      await this.cookieStore.store(target, setCookieValues(res.headers));
+      const location = res.headers.get("location");
+      if (limit === 0 || !REDIRECT_STATUSES.includes(res.status) || !location)
+        break;
+      if (hops >= limit) {
+        await res.body?.cancel();
+        throw new Error(`Max redirect count of ${limit} exceeded`);
+      }
+      await res.body?.cancel();
+      const next = new URL(location, target);
+      removeHeader(headers, "cookie");
+      if (next.origin !== new URL(target).origin) {
+        removeHeader(headers, "authorization");
+        removeHeader(headers, "proxy-authorization");
+      }
+      target = next.toString();
+      if ((res.status === 301 || res.status === 302) && currentMethod === "POST" || res.status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD") {
+        currentMethod = "GET";
+        payload = undefined;
+        for (const h of ["content-encoding", "content-language", "content-length", "content-location", "content-type"]) {
+          removeHeader(headers, h);
         }
       }
     }
-    const textBody = await res.text();
+    const bodyBytes = Buffer.from(await res.arrayBuffer());
     const hdrObj = {};
+    const hdrArray = [];
     res.headers.forEach((val, key) => {
+      if (key.toLowerCase() === "set-cookie")
+        return;
       hdrObj[key] = val;
+      hdrArray.push({ name: key, value: val });
     });
-    return {
-      status: () => res.status,
-      ok: () => res.ok,
-      url: () => res.url,
-      headers: () => hdrObj,
-      text: async () => textBody,
-      json: async () => JSON.parse(textBody)
+    const setCookies = setCookieValues(res.headers);
+    if (setCookies.length) {
+      hdrObj["set-cookie"] = setCookies.join(`
+`);
+      for (const v of setCookies)
+        hdrArray.push({ name: "Set-Cookie", value: v });
+    }
+    const finalUrl = target;
+    const status = res.status;
+    const statusText = res.statusText;
+    const response = {
+      ...{ _apiName: "APIResponse" },
+      status: () => status,
+      statusText: () => statusText,
+      ok: () => status >= 200 && status <= 299,
+      url: () => finalUrl,
+      headers: () => ({ ...hdrObj }),
+      headersArray: () => hdrArray.map((h) => ({ ...h })),
+      headerValue: async (name) => {
+        const lower = name.toLowerCase();
+        const values = hdrArray.filter((h) => h.name.toLowerCase() === lower).map((h) => h.value);
+        return values.length ? values.join(lower === "set-cookie" ? `
+` : ", ") : null;
+      },
+      headerValues: async (name) => {
+        const lower = name.toLowerCase();
+        return hdrArray.filter((h) => h.name.toLowerCase() === lower).map((h) => h.value);
+      },
+      body: async () => Buffer.from(bodyBytes),
+      text: async () => bodyBytes.toString("utf8"),
+      json: async () => JSON.parse(bodyBytes.toString("utf8")),
+      dispose: async () => {}
     };
+    if (options?.failOnStatusCode && (status < 200 || status >= 400)) {
+      let text = bodyBytes.toString("utf8");
+      if (text.length > 1000)
+        text = text.substring(0, 997) + "...";
+      throw new Error(`${status} ${statusText}${text ? `
+Response text:
+${text}` : ""}`);
+    }
+    return response;
   }
 }
 
@@ -2828,7 +4661,10 @@ var VIEWPORT_RATIO_FN = `(el) => new Promise((resolve) => {
   }
   setTimeout(() => finish(byRect()), 150);
 })`;
-function recursiveEquals(a, b, seen = new Map) {
+function recursiveEquals(a, b, seen = new Map, strict = false) {
+  const asym = asymmetricResult(a, b);
+  if (asym !== undefined)
+    return asym;
   if (typeof a === "number" && typeof b === "number")
     return Object.is(a, b);
   if (a === b)
@@ -2850,7 +4686,7 @@ function recursiveEquals(a, b, seen = new Map) {
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
       return false;
-    return a.every((item, i) => recursiveEquals(item, b[i], seen));
+    return a.every((item, i) => recursiveEquals(item, b[i], seen, strict));
   }
   if (a instanceof Map || b instanceof Map || a instanceof Set || b instanceof Set) {
     try {
@@ -2867,14 +4703,220 @@ function recursiveEquals(a, b, seen = new Map) {
     const y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
     return x.length === y.length && x.every((v, i) => v === y[i]);
   }
-  const defined = (o) => Object.keys(o).filter((k) => o[k] !== undefined);
+  if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b))
+    return false;
+  const defined = (o) => Object.keys(o).filter((k) => strict || o[k] !== undefined);
   const ka = defined(a);
   const kb = new Set(defined(b));
   if (ka.length !== kb.size)
     return false;
-  return ka.every((k) => kb.has(k) && recursiveEquals(a[k], b[k], seen));
+  return ka.every((k) => kb.has(k) && recursiveEquals(a[k], b[k], seen, strict));
 }
+var ASYMMETRIC_MATCHER = Symbol.for("jest.asymmetricMatcher");
+function isAsymmetric(v) {
+  return !!v && typeof v === "object" && typeof v.asymmetricMatch === "function";
+}
+function asymmetricResult(a, b) {
+  const isA = isAsymmetric(a);
+  const isB = isAsymmetric(b);
+  if (isA && isB)
+    return;
+  if (isA)
+    return a.asymmetricMatch(b);
+  if (isB)
+    return b.asymmetricMatch(a);
+  return;
+}
+function containsAsymmetric(v, seen = new Set) {
+  if (isAsymmetric(v))
+    return true;
+  if (!v || typeof v !== "object" || seen.has(v))
+    return false;
+  seen.add(v);
+  return Object.values(v).some((x) => containsAsymmetric(x, seen));
+}
+function hasProperty(obj, prop) {
+  if (obj === null || obj === undefined)
+    return false;
+  if (Object.prototype.hasOwnProperty.call(obj, prop))
+    return true;
+  return hasProperty(Object.getPrototypeOf(obj), prop);
+}
+
+class AsymmetricMatcher {
+  $$typeof = ASYMMETRIC_MATCHER;
+  sample;
+  inverse;
+  constructor(sample, inverse = false) {
+    this.sample = sample;
+    this.inverse = inverse;
+  }
+  describe() {
+    return `${this.toString()} ${fmtValue(this.sample)}`;
+  }
+}
+
+class AnyMatcher extends AsymmetricMatcher {
+  constructor(sample) {
+    if (typeof sample === "undefined") {
+      throw new TypeError("any() expects to be passed a constructor function. Please pass one or use anything() to match any object.");
+    }
+    super(sample);
+  }
+  asymmetricMatch(other) {
+    const s = this.sample;
+    if (s === String)
+      return typeof other === "string" || other instanceof String;
+    if (s === Number)
+      return typeof other === "number" || other instanceof Number;
+    if (s === Function)
+      return typeof other === "function" || other instanceof Function;
+    if (s === Boolean)
+      return typeof other === "boolean" || other instanceof Boolean;
+    if (s === BigInt)
+      return typeof other === "bigint" || other instanceof BigInt;
+    if (s === Symbol)
+      return typeof other === "symbol" || other instanceof Symbol;
+    if (s === Object)
+      return typeof other === "object";
+    return typeof s === "function" && other instanceof s;
+  }
+  toString() {
+    return "Any";
+  }
+  describe() {
+    return `Any<${this.sample.name || "Function"}>`;
+  }
+}
+
+class AnythingMatcher extends AsymmetricMatcher {
+  constructor() {
+    super(undefined);
+  }
+  asymmetricMatch(other) {
+    return other !== null && other !== undefined;
+  }
+  toString() {
+    return "Anything";
+  }
+  describe() {
+    return "Anything";
+  }
+}
+
+class ObjectContainingMatcher extends AsymmetricMatcher {
+  asymmetricMatch(other) {
+    if (typeof this.sample !== "object" || this.sample === null) {
+      throw new Error(`You must provide an object to ${this.toString()}, not '${typeof this.sample}'.`);
+    }
+    let result = true;
+    for (const prop in this.sample) {
+      if (!hasProperty(other, prop) || !recursiveEquals(this.sample[prop], other[prop])) {
+        result = false;
+        break;
+      }
+    }
+    return this.inverse ? !result : result;
+  }
+  toString() {
+    return `Object${this.inverse ? "Not" : ""}Containing`;
+  }
+}
+
+class ArrayContainingMatcher extends AsymmetricMatcher {
+  asymmetricMatch(other) {
+    if (!Array.isArray(this.sample)) {
+      throw new Error(`You must provide an array to ${this.toString()}, not '${typeof this.sample}'.`);
+    }
+    const result = this.sample.length === 0 || Array.isArray(other) && this.sample.every((item) => other.some((another) => recursiveEquals(item, another)));
+    return this.inverse ? !result : result;
+  }
+  toString() {
+    return `Array${this.inverse ? "Not" : ""}Containing`;
+  }
+}
+
+class StringContainingMatcher extends AsymmetricMatcher {
+  constructor(sample, inverse = false) {
+    if (typeof sample !== "string")
+      throw new Error("Expected is not a string");
+    super(sample, inverse);
+  }
+  asymmetricMatch(other) {
+    const result = typeof other === "string" && other.includes(this.sample);
+    return this.inverse ? !result : result;
+  }
+  toString() {
+    return `String${this.inverse ? "Not" : ""}Containing`;
+  }
+}
+
+class StringMatchingMatcher extends AsymmetricMatcher {
+  constructor(sample, inverse = false) {
+    if (typeof sample !== "string" && !(sample instanceof RegExp)) {
+      throw new Error("Expected is not a String or a RegExp");
+    }
+    super(new RegExp(sample), inverse);
+  }
+  asymmetricMatch(other) {
+    this.sample.lastIndex = 0;
+    const result = typeof other === "string" && this.sample.test(other);
+    return this.inverse ? !result : result;
+  }
+  toString() {
+    return `String${this.inverse ? "Not" : ""}Matching`;
+  }
+}
+
+class CloseToMatcher extends AsymmetricMatcher {
+  precision;
+  constructor(sample, precision = 2, inverse = false) {
+    if (typeof sample !== "number")
+      throw new Error("Expected is not a Number");
+    if (typeof precision !== "number")
+      throw new Error("Precision is not a Number");
+    super(sample, inverse);
+    this.precision = precision;
+  }
+  asymmetricMatch(other) {
+    if (typeof other !== "number")
+      return false;
+    let result;
+    if (other === Infinity && this.sample === Infinity)
+      result = true;
+    else if (other === -Infinity && this.sample === -Infinity)
+      result = true;
+    else
+      result = Math.abs(this.sample - other) < Math.pow(10, -this.precision) / 2;
+    return this.inverse ? !result : result;
+  }
+  toString() {
+    return `Number${this.inverse ? "Not" : ""}CloseTo`;
+  }
+  describe() {
+    return `${this.toString()} ${this.sample} (${this.precision} digit${this.precision === 1 ? "" : "s"})`;
+  }
+}
+var asymmetricFactories = {
+  any: (sample) => new AnyMatcher(sample),
+  anything: () => new AnythingMatcher,
+  objectContaining: (sample) => new ObjectContainingMatcher(sample),
+  arrayContaining: (sample) => new ArrayContainingMatcher(sample),
+  stringContaining: (sample) => new StringContainingMatcher(sample),
+  stringMatching: (sample) => new StringMatchingMatcher(sample),
+  closeTo: (sample, precision) => new CloseToMatcher(sample, precision),
+  not: {
+    objectContaining: (sample) => new ObjectContainingMatcher(sample, true),
+    arrayContaining: (sample) => new ArrayContainingMatcher(sample, true),
+    stringContaining: (sample) => new StringContainingMatcher(sample, true),
+    stringMatching: (sample) => new StringMatchingMatcher(sample, true),
+    closeTo: (sample, precision) => new CloseToMatcher(sample, precision, true)
+  }
+};
 function matchesObjectSubset(actual, expected) {
+  const asym = asymmetricResult(actual, expected);
+  if (asym !== undefined)
+    return asym;
   if (expected instanceof RegExp) {
     return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
   }
@@ -2898,11 +4940,27 @@ function fmtValue(v) {
     return String(v);
   if (v === undefined)
     return "undefined";
+  if (isAsymmetric(v))
+    return describeAsymmetric(v);
   try {
+    if (containsAsymmetric(v)) {
+      const shown = [];
+      const json = JSON.stringify(v, (_k, x) => {
+        if (!isAsymmetric(x))
+          return x;
+        shown.push(describeAsymmetric(x));
+        return `\x01${shown.length - 1}\x01`;
+      });
+      return json.replace(/"\\u0001(\d+)\\u0001"/g, (_m, i) => shown[Number(i)]);
+    }
     return JSON.stringify(v) ?? String(v);
   } catch {
     return String(v);
   }
+}
+function describeAsymmetric(v) {
+  const d = v.describe;
+  return typeof d === "function" ? d.call(v) : v.toString();
 }
 function ariaSnapshotAssertion(expected) {
   if (typeof expected !== "string") {
@@ -3025,6 +5083,21 @@ function makeLocatorAssertions(loc, negate, soft = false) {
       return runAssert({ assert: "to_have_class", expected: matchers, match_all: matchAll }, opts?.timeout);
     },
     toHaveCount: (count, opts) => runAssert({ assert: "to_have_count", count }, opts?.timeout),
+    toBeEmpty: (opts) => runAssert({ assert: "to_be_empty" }, opts?.timeout),
+    toBeAttached: (opts) => runAssert({ assert: "to_be_attached", attached: opts?.attached ?? true }, opts?.timeout),
+    toBeEditable: (opts) => runAssert({ assert: "to_be_editable", editable: opts?.editable ?? true }, opts?.timeout),
+    toHaveId: (id, opts) => runAssert({ assert: "to_have_id", expected: toStringMatcher(id, true) }, opts?.timeout),
+    toHaveValues: (values, opts) => runAssert({ assert: "to_have_values", expected: values.map((v) => toStringMatcher(v, true)) }, opts?.timeout),
+    toHaveAccessibleName: (name, opts) => runAssert({
+      assert: "to_have_accessible_name",
+      expected: toStringMatcher(name, true),
+      ignore_case: !!opts?.ignoreCase
+    }, opts?.timeout),
+    toHaveAccessibleDescription: (description, opts) => runAssert({
+      assert: "to_have_accessible_description",
+      expected: toStringMatcher(description, true),
+      ignore_case: !!opts?.ignoreCase
+    }, opts?.timeout),
     toMatchAriaSnapshot: async (expected, opts) => {
       let assertion;
       try {
@@ -3141,18 +5214,26 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path3.dirname(specFile);
-  const specBase = path3.basename(specFile);
+  const specDir = path4.dirname(specFile);
+  const specBase = path4.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
-  const baselinePath = path3.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
-  const artifactDir = ctx?.testInfo.outputDir ?? path3.join(process.cwd(), "test-results", safeName);
+  const baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+  let playwrightBaselinePath;
+  if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
+    const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
+    const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
+    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
+    playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  }
+  const artifactDir = ctx?.testInfo.outputDir ?? path4.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
       locator: locator?.chain,
       baseline_path: baselinePath,
+      playwright_baseline_path: playwrightBaselinePath,
       artifact_dir: artifactDir,
       update_snapshots: !!ctx?.updateSnapshots,
       threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
@@ -3193,6 +5274,9 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
   const isDeepEqual = (a, b, strict) => {
     if (!strict)
       return recursiveEquals(a, b);
+    if (containsAsymmetric(b) || containsAsymmetric(a)) {
+      return recursiveEquals(a, b, new Map, true);
+    }
     try {
       assert.deepStrictEqual(a, b);
       return true;
@@ -3233,7 +5317,7 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
     },
     toContain(expected) {
       const has = typeof actual === "string" ? actual.includes(String(expected)) : Array.isArray(actual) ? actual.includes(expected) : actual instanceof Set ? actual.has(expected) : false;
-      check(has, `Expected ${JSON.stringify(actual)} to contain ${JSON.stringify(expected)}`);
+      check(has, `Expected ${fmtValue(actual)} to contain ${fmtValue(expected)}`);
     },
     toMatch(expected) {
       const str = String(actual);
@@ -3247,16 +5331,16 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
       check(ok, `Expected ${JSON.stringify(str)} to match ${String(expected)}`);
     },
     toBeTruthy() {
-      check(Boolean(actual), `Expected ${JSON.stringify(actual)} to be truthy`);
+      check(Boolean(actual), `Expected ${fmtValue(actual)} to be truthy`);
     },
     toBeFalsy() {
-      check(!actual, `Expected ${JSON.stringify(actual)} to be falsy`);
+      check(!actual, `Expected ${fmtValue(actual)} to be falsy`);
     },
     toBeNull() {
-      check(actual === null, `Expected ${JSON.stringify(actual)} to be null`);
+      check(actual === null, `Expected ${fmtValue(actual)} to be null`);
     },
     toBeUndefined() {
-      check(actual === undefined, `Expected ${JSON.stringify(actual)} to be undefined`);
+      check(actual === undefined, `Expected ${fmtValue(actual)} to be undefined`);
     },
     toBeDefined() {
       check(actual !== undefined, "Expected value to be defined");
@@ -3320,8 +5404,126 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
       } else if (didThrow && matchesExpected(threw)) {
         handleSoftOrThrow(new Error(`Expected function not to throw matching ${expected ?? "any"}, but threw ${String(threw)}`), soft);
       }
+    },
+    toContainEqual(expected) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(ctx);
+      const head = `expect(received).${negate ? "not." : ""}toContainEqual(expected) // deep equality`;
+      if (actual === null || actual === undefined) {
+        handleSoftOrThrow(new Error(`${head}
+
+Matcher error: received value must not be null nor undefined
+
+Received has value: ${fmtValue(actual)}`), soft);
+        return;
+      }
+      let items;
+      try {
+        items = Array.from(actual);
+      } catch {
+        items = [];
+      }
+      const found = items.some((item) => recursiveEquals(item, expected));
+      if (found !== negate)
+        return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? "not " : ""}${fmtValue(expected)}`;
+        ctx.lastActual = fmtValue(actual);
+      }
+      handleSoftOrThrow(new Error(`${head}
+
+Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
+` + `Received array: ${negate ? "    " : ""}${fmtValue(actual instanceof Set ? [...actual] : actual)}`), soft);
+    },
+    async toBeOK() {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(ctx);
+      const response = actual;
+      if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
+        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        return;
+      }
+      const ok = !!response.ok();
+      if (ok !== negate)
+        return;
+      const status = response.status();
+      const statusText = (typeof response.statusText === "function" ? response.statusText() : "") || HTTP_STATUS_TEXT[status] || "";
+      const url = typeof response.url === "function" ? response.url() : "";
+      let bodyText = null;
+      const contentType = (() => {
+        try {
+          return response.headers?.()?.["content-type"] ?? "";
+        } catch {
+          return "";
+        }
+      })();
+      if (contentType && isTextualMimeType(contentType) && typeof response.text === "function") {
+        try {
+          bodyText = (await response.text()).substring(0, 1000);
+        } catch {
+          bodyText = null;
+        }
+      }
+      const received = `${status}${statusText ? ` ${statusText}` : ""}`;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = negate ? "not OK (status outside 200-299)" : "OK (status 200-299)";
+        ctx.lastActual = received;
+      }
+      handleSoftOrThrow(new Error(`expect(response).${negate ? "not." : ""}toBeOK() failed
+
+` + `Call log:
+→ ${url}
+← ${received}` + (bodyText === null ? "" : `
+
+Response text:
+${bodyText}`)), soft);
+    },
+    async toPass(options) {
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(getActiveExpectContext());
+      if (typeof actual !== "function") {
+        handleSoftOrThrow(new Error("expect(fn).toPass() requires a function"), soft);
+        return;
+      }
+      const defaults = getActiveExpectContext()?.defaultToPass;
+      const timeout = options?.timeout ?? defaults?.timeout ?? 0;
+      const intervals = options?.intervals ?? defaults?.intervals ?? [100, 250, 500, 1000];
+      const deadline = timeout > 0 ? Date.now() + timeout : Number.POSITIVE_INFINITY;
+      let attempt = 0;
+      let lastError;
+      for (;; ) {
+        try {
+          await actual();
+          lastError = undefined;
+          if (!negate)
+            return;
+        } catch (err) {
+          if (isTestAbortedError(err))
+            throw err;
+          lastError = err;
+          if (negate)
+            return;
+        }
+        if (Date.now() >= deadline)
+          break;
+        const wait = intervals[Math.min(attempt++, intervals.length - 1)] ?? 1000;
+        await abortableDelay(Math.max(1, Math.min(wait, deadline - Date.now())));
+      }
+      const timeoutMessage = `Timeout ${timeout}ms exceeded while waiting on the predicate`;
+      const message = lastError !== undefined ? `${lastError instanceof Error ? lastError.message : String(lastError)}
+
+Call Log:
+- ${timeoutMessage}` : timeoutMessage;
+      handleSoftOrThrow(new Error(message), soft);
     }
   };
+}
+var HTTP_STATUS_TEXT = STATUS_CODES;
+function isTextualMimeType(mimeType) {
+  return /^(text\/.*?|application\/(json|(x-)?javascript|xml.*?|ecmascript|graphql|x-www-form-urlencoded)|image\/svg(\+xml)?|application\/.*?(\+json|\+xml))(;\s*charset=.*)?$/.test(mimeType);
 }
 function makePollAssertions(fn, negate, options, soft = false) {
   const pollRun = async (op) => {
@@ -3385,7 +5587,8 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
-    toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected))
+    toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
+    toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
 }
 function withMessage(target, message) {
@@ -3448,7 +5651,8 @@ var softExpect = Object.assign((actual, message) => expectImpl(actual, true, mes
 });
 var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
   soft: softExpect,
-  poll: (fn, options) => makePollAssertions(fn, false, options)
+  poll: (fn, options) => makePollAssertions(fn, false, options),
+  ...asymmetricFactories
 });
 
 // src/runner.ts
@@ -3603,7 +5807,13 @@ function callerLine() {
   return 1;
 }
 function buildTestFn(customFixtures, mode = {}) {
-  const register = (titleOrCond, fnOrReason) => {
+  const register = (titleOrCond, fnOrReasonOrDetails, maybeFn) => {
+    let details;
+    let fnOrReason = fnOrReasonOrDetails;
+    if (typeof titleOrCond === "string" && fnOrReasonOrDetails && typeof fnOrReasonOrDetails === "object") {
+      details = fnOrReasonOrDetails;
+      fnOrReason = maybeFn;
+    }
     const reg = getRegistry();
     const scope = topScope();
     if (typeof titleOrCond === "boolean" || titleOrCond === undefined) {
@@ -3648,11 +5858,22 @@ function buildTestFn(customFixtures, mode = {}) {
       beforeAllHooks: allBeforeAll,
       afterAllHooks: allAfterAll,
       scopes,
-      fn: fnOrReason
+      fn: fnOrReason,
+      serialScopeId: reg.scopeStack.find((s) => s.serial)?.scopeId,
+      retries: [...reg.scopeStack].reverse().find((s) => s.retries !== undefined)?.retries,
+      tags: [
+        ...reg.scopeStack.flatMap((s) => s.tags ?? []),
+        ...detailList(details?.tag),
+        ...titleOrCond.match(/@[\w-]+/g) ?? []
+      ],
+      annotations: [
+        ...reg.scopeStack.flatMap((s) => s.annotations ?? []),
+        ...detailList(details?.annotation)
+      ]
     });
   };
   const fnObj = register;
-  const pushDescribe = (title, body, dMode) => {
+  const pushDescribe = (title, body, dMode, details) => {
     const reg = getRegistry();
     const parent = topScope();
     if (mode.only || dMode.only) {
@@ -3660,7 +5881,7 @@ function buildTestFn(customFixtures, mode = {}) {
     }
     reg.scopeStack.push({
       scopeId: reg.nextScopeId++,
-      titlePath: [...parent.titlePath, title],
+      titlePath: title ? [...parent.titlePath, title] : parent.titlePath,
       useOptions: {},
       beforeEachHooks: [],
       afterEachHooks: [],
@@ -3668,7 +5889,10 @@ function buildTestFn(customFixtures, mode = {}) {
       afterAllHooks: [],
       skip: !!mode.skip || !!dMode.skip,
       only: !!mode.only || !!dMode.only,
-      fixme: !!mode.fixme || !!dMode.fixme
+      fixme: !!mode.fixme || !!dMode.fixme,
+      serial: !!dMode.serial,
+      tags: [...detailList(details?.tag), ...title.match(/@[\w-]+/g) ?? []],
+      annotations: detailList(details?.annotation)
     });
     try {
       body();
@@ -3676,7 +5900,25 @@ function buildTestFn(customFixtures, mode = {}) {
       reg.scopeStack.pop();
     }
   };
-  const describeFn = (title, body) => pushDescribe(title, body, {});
+  const describeWith = (dMode) => (a, b, c) => {
+    if (typeof a === "function")
+      return pushDescribe("", a, dMode);
+    if (typeof b === "function")
+      return pushDescribe(a, b, dMode);
+    return pushDescribe(a, c, dMode, b);
+  };
+  const describeFn = describeWith({});
+  describeFn.serial = describeWith({ serial: true });
+  describeFn.parallel = describeWith({});
+  describeFn.configure = (options) => {
+    const scope = topScope();
+    if (options?.mode === "serial")
+      scope.serial = true;
+    if (options?.retries !== undefined)
+      scope.retries = options.retries;
+    if (options?.timeout !== undefined)
+      scope.timeoutMs = options.timeout;
+  };
   describeFn.skip = (title, body) => pushDescribe(title, body, { skip: true });
   describeFn.only = (title, body) => pushDescribe(title, body, { only: true });
   describeFn.fixme = (title, body) => pushDescribe(title, body, { fixme: true });
@@ -3759,12 +6001,108 @@ function buildTestFn(customFixtures, mode = {}) {
   }
   return fnObj;
 }
+function detailList(value) {
+  if (value === undefined)
+    return [];
+  return Array.isArray(value) ? value : [value];
+}
 var test = buildTestFn({});
 
 // src/worker.ts
 function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
+}
+async function loadStorageState(state, configDir) {
+  if (state === undefined || state === null)
+    return;
+  if (typeof state === "string") {
+    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state), "utf8"));
+  }
+  return state;
+}
+async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
+  const leaseResp = await client.send("default", "lease_test_context", {
+    engine,
+    viewport: useOpts.viewport ? {
+      width: useOpts.viewport.width,
+      height: useOpts.viewport.height,
+      device_scale_factor: useOpts.deviceScaleFactor ?? 1
+    } : undefined,
+    color_scheme: useOpts.colorScheme,
+    locale: useOpts.locale,
+    timezone_id: useOpts.timezoneId,
+    extra_headers: useOpts.extraHTTPHeaders ?? {},
+    as_profile: useOpts.as
+  });
+  const sessionId = (leaseResp.data?.payload).session_id;
+  const page = new PageImpl(client, socketPath, sessionId, {
+    baseURL: useOpts.baseURL,
+    actionTimeout: useOpts.actionTimeout,
+    navigationTimeout: useOpts.navigationTimeout,
+    settleMode: useOpts.settleMode
+  });
+  const context = new BrowserContextImpl(page);
+  context.engineName = engine;
+  context.request = new APIRequestContextImpl({
+    baseURL: useOpts.baseURL,
+    extraHTTPHeaders: useOpts.extraHTTPHeaders,
+    cookies: contextCookieStore(context)
+  });
+  try {
+    const rawState = await loadStorageState(useOpts.storageState, configDir);
+    if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
+      await context.addCookies(rawState.cookies);
+    }
+    if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
+      const origins = rawState.origins.filter((o) => o && typeof o.origin === "string" && Array.isArray(o.localStorage) && o.localStorage.length > 0);
+      if (origins.length > 0) {
+        await client.send(sessionId, "context_seed_storage_origins", { origins });
+      }
+    }
+  } catch (err) {
+    try {
+      await context.close();
+      await client.send(sessionId, "release_test_context", {}, { privileged: true });
+    } catch {}
+    throw err;
+  }
+  return { sessionId, page, context };
+}
+function makeBrowser(args) {
+  const browser = {
+    newContext: async (o = {}) => {
+      const ctxOpts = { ...args.baseUse() };
+      for (const [k, v] of Object.entries(o)) {
+        ctxOpts[k] = v;
+      }
+      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir);
+      extra.context.deferPrimaryPage();
+      extra.context.onClose(async () => {
+        try {
+          await args.client.send(extra.sessionId, "release_test_context", {}, { privileged: true });
+        } catch {}
+      });
+      args.extraContexts.push(extra.context);
+      return extra.context;
+    },
+    newPage: async (o) => (await browser.newContext(o)).newPage(),
+    contexts: () => {
+      const main = args.mainContext();
+      return [...main ? [main] : [], ...args.extraContexts].filter((c) => !c.isClosed());
+    },
+    browserType: () => ({ name: () => args.engine }),
+    version: () => "",
+    isConnected: () => true
+  };
+  return browser;
+}
+async function closeContexts(contexts) {
+  for (const c of contexts) {
+    try {
+      await c.close();
+    } catch {}
+  }
 }
 function slugify(parts) {
   return parts.join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80);
@@ -3786,6 +6124,16 @@ function errorLocationInSpec(err, specFile) {
   }
   return;
 }
+var CONTEXT_OPTION_KEYS = [
+  "baseURL",
+  "storageState",
+  "extraHTTPHeaders",
+  "viewport",
+  "deviceScaleFactor",
+  "locale",
+  "timezoneId",
+  "colorScheme"
+];
 function selectFixtures(t) {
   const defs = t.customFixtures;
   const runnable = Object.keys(defs).filter((k) => !defs[k].isOption);
@@ -3804,14 +6152,16 @@ function selectFixtures(t) {
       wanted.add(k);
   }
   const builtinDeps = {
-    page: ["context", "baseURL"],
-    context: ["baseURL"],
-    request: ["baseURL"]
+    page: ["context", ...CONTEXT_OPTION_KEYS],
+    context: [...CONTEXT_OPTION_KEYS],
+    request: [...CONTEXT_OPTION_KEYS]
   };
   for (const name of [...wanted]) {
     for (const dep of builtinDeps[name] ?? [])
       wanted.add(dep);
   }
+  for (const k of CONTEXT_OPTION_KEYS)
+    wanted.add(k);
   const roots = everything ? runnable : runnable.filter((k) => wanted.has(k));
   const ordered = [];
   const seen = new Set;
@@ -3827,16 +6177,22 @@ function selectFixtures(t) {
     }
     ordered.push(name);
   };
+  for (const k of CONTEXT_OPTION_KEYS)
+    if (roots.includes(k))
+      visit(k);
+  const optionPrefix = ordered.length;
   for (const k of roots)
     visit(k);
-  return ordered;
+  return { ordered, optionPrefix };
 }
 async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions) {
   if (useOptions.javaScriptEnabled === false) {
     throw new Error("`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.");
   }
-  const keys = selectFixtures(t);
+  const { ordered: keys, optionPrefix } = selectFixtures(t);
+  const createBrowserFixtures = builtin.__createBrowserFixtures;
   const resolved = { ...builtin };
+  delete resolved.__createBrowserFixtures;
   for (const [name, def] of Object.entries(t.customFixtures)) {
     if (def.isOption) {
       resolved[name] = name in useOptions ? useOptions[name] : def.optionDefault;
@@ -3880,7 +6236,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
   g.__playrightActiveTestInfo = testInfo;
   armTimer(timeoutMs);
   const steps = [];
-  for (const name of keys) {
+  const pushLayers = (name) => {
     const layers = [];
     for (let layer = t.customFixtures[name];layer; layer = layer.parent) {
       if (layer.fn)
@@ -3888,7 +6244,21 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     }
     for (const def of layers)
       steps.push({ name, def });
+  };
+  keys.slice(0, optionPrefix).forEach(pushLayers);
+  if (createBrowserFixtures) {
+    steps.push({
+      name: "__browser",
+      def: {
+        fn: async (fixtures, use) => {
+          const made = await createBrowserFixtures(fixtures);
+          Object.assign(resolved, made);
+          await use(undefined);
+        }
+      }
+    });
   }
+  keys.slice(optionPrefix).forEach(pushLayers);
   let setupLifted = false;
   const liftAfterInterruptedSetup = () => {
     if (setupLifted)
@@ -3946,6 +6316,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
         else
           endTestAbortScope();
       }
+      testInfo.status = timedOut ? "timedOut" : primaryError === null ? "passed" : primaryError instanceof Error && primaryError.message.startsWith("__PR_SKIP__:") ? "skipped" : "failed";
       for (const hook of t.afterEachHooks) {
         try {
           await hook(resolved, testInfo);
@@ -3987,7 +6358,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
 }
 async function runGlobalHooks(hooks, config) {
   const loadDefault = async (file) => {
-    const mod = await import(pathToFileURL(path4.resolve(file)).href);
+    const mod = await import(pathToFileURL(path5.resolve(file)).href);
     const fn = mod.default ?? mod;
     if (typeof fn !== "function") {
       throw new Error(`${file} must export a default function`);
@@ -4025,6 +6396,8 @@ async function main() {
     throw new Error("PLAYRIGHT_WORKER_JOB not set");
   }
   const job = JSON.parse(rawJob);
+  process.env.TEST_WORKER_INDEX = String(job.workerIndex ?? 0);
+  process.env.TEST_PARALLEL_INDEX = String(job.parallelIndex ?? 0);
   let config = {};
   if (job.configPath) {
     const mod = await import(pathToFileURL(job.configPath).href);
@@ -4048,7 +6421,7 @@ async function main() {
   try {
     const loadedSuites = [];
     for (const file of job.specFiles) {
-      const absFile = path4.resolve(file);
+      const absFile = path5.resolve(file);
       const reg = resetRegistry(absFile);
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
@@ -4071,21 +6444,73 @@ async function main() {
       });
       if (selected.length === 0)
         continue;
-      const baseReq = new APIRequestContextImpl(config.use?.baseURL ?? job.projectUse?.baseURL, config.use?.extraHTTPHeaders);
+      const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
+      const fileConfigDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
+      const hookRequestContexts = [];
+      const newHookRequestContext = async (o = {}) => {
+        const jar = new CookieJar;
+        const state = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
+        jar.add(state?.cookies);
+        const rc = new APIRequestContextImpl({
+          baseURL: "baseURL" in o ? o.baseURL : fileUse.baseURL,
+          extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+          cookies: jarCookieStore(jar),
+          timeout: o.timeout
+        });
+        hookRequestContexts.push(rc);
+        return rc;
+      };
+      const hookContexts = [];
+      const hookBrowser = makeBrowser({
+        client,
+        socketPath: job.socketPath,
+        engine: job.engineOverride ?? fileUse.engine ?? "chromium",
+        configDir: fileConfigDir,
+        baseUse: () => fileUse,
+        mainContext: () => null,
+        extraContexts: hookContexts
+      });
+      let hookRequest = null;
+      const hookFixtures = {
+        browser: hookBrowser,
+        playwright: { request: { newContext: newHookRequestContext } },
+        browserName: job.engineOverride ?? fileUse.engine ?? "chromium",
+        baseURL: fileUse.baseURL,
+        storageState: fileUse.storageState,
+        extraHTTPHeaders: fileUse.extraHTTPHeaders,
+        viewport: fileUse.viewport,
+        locale: fileUse.locale,
+        timezoneId: fileUse.timezoneId,
+        colorScheme: fileUse.colorScheme
+      };
+      const workerInfo = {
+        project: { name: job.projectName ?? "", use: { ...fileUse } },
+        workerIndex: job.workerIndex ?? 0,
+        parallelIndex: job.parallelIndex ?? 0,
+        config
+      };
       const activeScopes = [];
       const failedScopeErrors = new Map;
+      const runHook = async (h) => {
+        const wanted = fixtureParamNames(h);
+        if (!hookRequest && (wanted === null || wanted.includes("request"))) {
+          hookRequest = await newHookRequestContext();
+        }
+        await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+      };
       const closeScopesDownTo = async (targetLen) => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop();
           for (const h of closing.afterAllHooks) {
             try {
-              await h({ request: baseReq });
+              await runHook(h);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
           }
         }
       };
+      const failedSerial = new Set;
       try {
         for (const t of selected) {
           const useOpts = {
@@ -4095,7 +6520,7 @@ async function main() {
           };
           const engine = job.engineOverride ?? useOpts.engine ?? "chromium";
           const projectName = job.projectName ?? engine;
-          if (t.skip) {
+          if (t.skip || t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId)) {
             emitEvent({
               type: "test_result",
               file: absFile,
@@ -4116,6 +6541,7 @@ async function main() {
           }
           await closeScopesDownTo(commonLen);
           let scopeBeforeAllErr = null;
+          let beforeAllFailedHere = false;
           for (let i = 0;i < commonLen; i++) {
             if (failedScopeErrors.has(t.scopes[i].id)) {
               scopeBeforeAllErr = failedScopeErrors.get(t.scopes[i].id);
@@ -4128,9 +6554,10 @@ async function main() {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await h({ request: baseReq });
+                  await runHook(h);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
+                  beforeAllFailedHere = true;
                   failedScopeErrors.set(entering.id, hookErr);
                   break;
                 }
@@ -4139,7 +6566,24 @@ async function main() {
               failedScopeErrors.set(entering.id, scopeBeforeAllErr);
             }
           }
+          if (scopeBeforeAllErr !== null && !beforeAllFailedHere) {
+            emitEvent({
+              type: "test_result",
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: "skipped",
+              durationMs: 0,
+              telemetryEvents: []
+            });
+            continue;
+          }
           if (scopeBeforeAllErr !== null) {
+            if (t.serialScopeId !== undefined)
+              failedSerial.add(t.serialScopeId);
             const errMsg = scopeBeforeAllErr instanceof Error ? scopeBeforeAllErr.message : String(scopeBeforeAllErr);
             emitEvent({
               type: "test_result",
@@ -4156,14 +6600,14 @@ async function main() {
             });
             continue;
           }
-          const maxAttempts = 1 + (job.retries ?? config.retries ?? 0);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
           let finalEvent = null;
           for (let attempt = 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
-            const slugParts = [path4.basename(absFile, ".ts"), ...t.titlePath, projectName];
+            const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
-            const outputDir = path4.join(job.resultsDir, slugify(slugParts));
+            const outputDir = path5.join(job.resultsDir, slugify(slugParts));
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -4171,17 +6615,40 @@ async function main() {
               line: t.line,
               retry: attempt,
               projectName,
-              project: { name: projectName },
+              project: { name: projectName, use: { ...useOpts } },
+              workerIndex: job.workerIndex ?? 0,
+              parallelIndex: job.parallelIndex ?? 0,
               outputDir,
-              snapshotPath: (...segments) => path4.join(path4.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path4.basename(absFile), ...segments),
-              timeout: t.timeoutMs ?? config.timeout ?? 30000
+              snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
+              timeout: t.timeoutMs ?? config.timeout ?? 30000,
+              expectedStatus: "passed",
+              annotations: [...t.annotations],
+              tags: [...t.tags],
+              attachments: [],
+              outputPath: (...segments) => {
+                const target = path5.join(outputDir, ...segments);
+                fsSync.mkdirSync(path5.dirname(target), { recursive: true });
+                return target;
+              },
+              attach: async (name, options) => {
+                const contentType = options.contentType ?? (options.path ? "application/octet-stream" : "text/plain");
+                if (options.path) {
+                  testInfo.attachments.push({ name, contentType, path: path5.resolve(options.path) });
+                  return;
+                }
+                const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
+                await fs4.mkdir(outputDir, { recursive: true });
+                const file2 = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs4.writeFile(file2, body);
+                testInfo.attachments.push({ name, contentType, path: file2, body });
+              }
             };
             beginTestAbortScope();
-            if (engine === "webkit" && (useOpts.locale || useOpts.timezoneId) && !warnedWebkitLocale) {
+            if (engine === "webkit" && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
-              console.error("[playright] warning: `locale` and `timezoneId` are not emulated by the WebKit engine; WebKit tests run with the system locale and time zone.");
+              console.error("[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, Intl, Date); the Accept-Language request header keeps the system value.");
             }
-            const request = new APIRequestContextImpl(useOpts.baseURL, useOpts.extraHTTPHeaders);
+            let cleanupExtras = null;
             const expectCtx = {
               testInfo,
               engine,
@@ -4189,6 +6656,7 @@ async function main() {
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
               defaultVisualOpts: config.expect?.toMatchScreenshot,
+              defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined,
               lastExpected: undefined,
               lastActual: undefined,
@@ -4205,49 +6673,81 @@ async function main() {
             let failureSomPath;
             let telemetryEvents = [];
             try {
-              const leaseResp = await client.send("default", "lease_test_context", {
+              const configDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
+              let effectiveUse = { ...useOpts };
+              let mainContext = null;
+              const extraContexts = [];
+              const requestContexts = [];
+              const newRequestContext = async (o = {}) => {
+                const merged = {
+                  baseURL: "baseURL" in o ? o.baseURL : effectiveUse.baseURL,
+                  extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
+                  storageState: "storageState" in o ? o.storageState : effectiveUse.storageState
+                };
+                const jar = new CookieJar;
+                const state = await loadStorageState(merged.storageState, configDir);
+                jar.add(state?.cookies);
+                const rc = new APIRequestContextImpl({
+                  baseURL: merged.baseURL,
+                  extraHTTPHeaders: merged.extraHTTPHeaders,
+                  cookies: jarCookieStore(jar),
+                  timeout: o.timeout
+                });
+                requestContexts.push(rc);
+                return rc;
+              };
+              const browser = makeBrowser({
+                client,
+                socketPath: job.socketPath,
                 engine,
-                viewport: useOpts.viewport ? {
-                  width: useOpts.viewport.width,
-                  height: useOpts.viewport.height,
-                  device_scale_factor: useOpts.deviceScaleFactor ?? 1
-                } : undefined,
-                color_scheme: useOpts.colorScheme,
-                locale: useOpts.locale,
-                timezone_id: useOpts.timezoneId,
-                extra_headers: useOpts.extraHTTPHeaders ?? {},
-                as_profile: useOpts.as
+                configDir,
+                baseUse: () => effectiveUse,
+                mainContext: () => mainContext,
+                extraContexts
               });
-              sessionId = (leaseResp.data?.payload).session_id;
-              const page = new PageImpl(client, job.socketPath, sessionId, {
-                baseURL: useOpts.baseURL,
-                actionTimeout: useOpts.actionTimeout,
-                navigationTimeout: useOpts.navigationTimeout,
-                settleMode: useOpts.settleMode
-              });
-              context = new BrowserContextImpl(page);
-              if (useOpts.storageState !== undefined) {
-                const configDir = job.configPath ? path4.dirname(job.configPath) : process.cwd();
-                const rawState = typeof useOpts.storageState === "string" ? JSON.parse(await fs3.readFile(path4.resolve(configDir, useOpts.storageState), "utf8")) : useOpts.storageState;
-                if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
-                  await context.addCookies(rawState.cookies);
-                }
-                if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-                  const origins = rawState.origins.filter((o) => o && typeof o.origin === "string" && Array.isArray(o.localStorage) && o.localStorage.length > 0);
-                  if (origins.length > 0) {
-                    await client.send(sessionId, "context_seed_storage_origins", { origins });
-                  }
-                }
-              }
+              cleanupExtras = async () => {
+                await closeContexts(extraContexts);
+                for (const rc of requestContexts)
+                  await rc.dispose();
+              };
               const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
               if (t.slow)
                 testInfo.__slowApplied = true;
-              const liveContext = context;
-              context.request = request;
-              await runWithFixtures(t, { page, context, request, baseURL: useOpts.baseURL }, testInfo, effectiveTimeout, (err) => {
-                const ids = new Set([page.sessionId]);
-                for (const p of liveContext.pages())
-                  ids.add(p.sessionId);
+              const createBrowserFixtures = async (resolvedOpts) => {
+                const ctxUse = { ...useOpts };
+                for (const k of CONTEXT_OPTION_KEYS) {
+                  if (k in resolvedOpts)
+                    ctxUse[k] = resolvedOpts[k];
+                }
+                effectiveUse = ctxUse;
+                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir);
+                sessionId = leased.sessionId;
+                context = leased.context;
+                mainContext = leased.context;
+                const request = await newRequestContext();
+                return { page: leased.page, context: leased.context, request };
+              };
+              await runWithFixtures(t, {
+                __createBrowserFixtures: createBrowserFixtures,
+                baseURL: useOpts.baseURL,
+                browserName: engine,
+                browser,
+                playwright: { request: { newContext: newRequestContext } },
+                storageState: useOpts.storageState,
+                extraHTTPHeaders: useOpts.extraHTTPHeaders,
+                viewport: useOpts.viewport,
+                deviceScaleFactor: useOpts.deviceScaleFactor,
+                locale: useOpts.locale,
+                timezoneId: useOpts.timezoneId,
+                colorScheme: useOpts.colorScheme
+              }, testInfo, effectiveTimeout, (err) => {
+                const ids = new Set;
+                if (sessionId)
+                  ids.add(sessionId);
+                for (const c of [...mainContext ? [mainContext] : [], ...extraContexts]) {
+                  for (const p of c.pages())
+                    ids.add(p.sessionId);
+                }
                 abortRunningTest(err, [...ids]);
               }, useOpts);
             } catch (err) {
@@ -4258,9 +6758,12 @@ async function main() {
               }
             } finally {
               setActiveExpectContext(null);
-              if (context) {
+              if (cleanupExtras)
+                await cleanupExtras();
+              const madeContext = context;
+              if (madeContext) {
                 try {
-                  await context.close();
+                  await madeContext.close();
                 } catch {}
               }
             }
@@ -4278,8 +6781,8 @@ ${softSummary}`);
             if (sessionId) {
               try {
                 if (failedErr && useOpts.screenshot !== "off") {
-                  await fs3.mkdir(outputDir, { recursive: true });
-                  failureSomPath = path4.join(outputDir, "failure-som.webp");
+                  await fs4.mkdir(outputDir, { recursive: true });
+                  failureSomPath = path5.join(outputDir, "failure-som.webp");
                 }
                 const relResp = await client.send(sessionId, "release_test_context", { capture_failure_snap: failureSomPath }, { privileged: true });
                 telemetryEvents = relResp.data?.payload ?? [];
@@ -4343,10 +6846,16 @@ ${softSummary}`);
           }
           if (finalEvent) {
             emitEvent(finalEvent);
+            if (finalEvent.status === "failed" && t.serialScopeId !== undefined) {
+              failedSerial.add(t.serialScopeId);
+            }
           }
         }
       } finally {
         await closeScopesDownTo(0);
+        await closeContexts(hookContexts);
+        for (const rc of hookRequestContexts)
+          await rc.dispose();
       }
     }
     if (hookFailures.length > 0) {
