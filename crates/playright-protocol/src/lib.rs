@@ -355,6 +355,12 @@ pub enum Command {
         #[serde(default = "default_click_count")]
         click_count: u8,
     },
+    /// A wheel event at the pointer's current position (`page.mouse.wheel(deltaX, deltaY)`),
+    /// deltas in CSS pixels. It scrolls what is under the pointer unless the page cancels it.
+    MouseWheel {
+        delta_x: f64,
+        delta_y: f64,
+    },
     MouseClickAt {
         x: f64,
         y: f64,
@@ -436,6 +442,30 @@ pub enum Command {
         reduced_motion: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forced_colors: Option<String>,
+    },
+    /// `browserContext.newCDPSession(page)`: attaches a raw protocol session of its own to the
+    /// page's target (Chromium only). Replies `{ "cdp_session_id": … }`.
+    CdpSessionAttach,
+    /// `cdpSession.send(method, params)` on a session this page attached. Replies the result.
+    CdpSessionSend {
+        cdp_session_id: String,
+        method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
+    },
+    /// Events of a CDP session with a sequence number above `after_seq` (those at or below it
+    /// are acknowledged and dropped), waiting up to `timeout_ms` for one. Replies
+    /// `{ "events": [{ "seq", "method", "params" }], "detached": bool }`.
+    CdpSessionPoll {
+        cdp_session_id: String,
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default)]
+        timeout_ms: u64,
+    },
+    /// `cdpSession.detach()`.
+    CdpSessionDetach {
+        cdp_session_id: String,
     },
     ContextStorageState,
     ExportTest {
@@ -684,6 +714,9 @@ pub enum ResponsePayload {
     },
     LeaseCreated {
         session_id: String,
+        /// The viewport the leased page emulates (absent from older daemons).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewport: Option<ViewportConfig>,
     },
     QueryResult(serde_json::Value),
     RouteIntercepted(Option<InterceptedRequestPayload>),

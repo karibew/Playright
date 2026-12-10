@@ -10,6 +10,10 @@
 //! 5. the codemod leaves no `@playright/test` alias in a project's `node_modules`, the alias
 //!    that made the next `npm install` prune `node_modules/.bin/playright`.
 //!
+//! Later Playwright-parity field reports:
+//!
+//! - issue #11: a selector starting with `..` is XPath, so `locator("..")` selects the parent.
+//!
 //! The page is a local copy of the TodoMVC markup the suite drives (`fixtures/v034_todomvc.html`);
 //! nothing here depends on the public demo site, animation frames or the host's motion setting.
 //!
@@ -27,6 +31,10 @@ static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const TODOMVC: &str = include_str!("fixtures/v034_todomvc.html");
 const BLANK: &str = "<!doctype html><html><head><title>blank</title></head><body></body></html>";
+const PARENT: &str = r#"<!doctype html><html><head><title>parent</title></head><body>
+<div id="wrap"><input type="search" aria-label="Filter"></div>
+<section id="outer"><p id="inner"><span id="leaf">Leaf</span><em>Sibling</em></p></section>
+</body></html>"#;
 
 fn respond(socket: &mut std::net::TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
@@ -55,6 +63,7 @@ fn start_server() -> String {
                 match path {
                     "/todomvc" => respond(&mut socket, "200 OK", html, TODOMVC),
                     "/blank" => respond(&mut socket, "200 OK", html, BLANK),
+                    "/parent" => respond(&mut socket, "200 OK", html, PARENT),
                     "/favicon.ico" => respond(&mut socket, "204 No Content", "image/x-icon", ""),
                     _ => respond(&mut socket, "404 Not Found", html, "<!doctype html><title>404</title>"),
                 }
@@ -475,6 +484,43 @@ fn test_aria_snapshot_matches_playwright() {
             "d4 ariaSnapshot prints the tree as Playwright does",
             "d4 template verdicts match Playwright",
             "d4 a failure shows the template and the received tree",
+        ],
+    );
+}
+
+const PARENT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+const B = '__BASE__';
+
+test('i11 locator("..") selects the parent element', async ({ page }) => {
+  await page.goto(B + '/parent');
+  const parent = page.getByRole('searchbox').locator('..');
+  await expect(parent).toHaveAttribute('id', 'wrap');
+  expect(await parent.boundingBox()).not.toBeNull();
+});
+
+test('i11 a selector starting with ".." is XPath relative to the element', async ({ page }) => {
+  await page.goto(B + '/parent');
+  const leaf = page.locator('#leaf');
+  await expect(leaf.locator('../..')).toHaveAttribute('id', 'outer');
+  await expect(leaf.locator('../em')).toHaveText('Sibling');
+  await expect(leaf.locator('..').locator('..')).toHaveAttribute('id', 'outer');
+  await expect(leaf.locator('xpath=..')).toHaveAttribute('id', 'inner');
+  await expect(page.locator('#inner').locator('..').locator('span')).toHaveText('Leaf');
+});
+"#;
+
+/// Issue #11: `locator("..")` is XPath shorthand for the parent element, as in Playwright.
+#[test]
+fn test_dot_dot_selector_selects_parent() {
+    let base = start_server();
+    let env = RunnerEnv::new("parent");
+    env.write("tests/parent.spec.ts", &PARENT_SPEC.replace("__BASE__", &base));
+    let report = env.test_json(&["tests/parent.spec.ts"]);
+    assert_all_passed(
+        &report,
+        &[
+            "i11 locator(\"..\") selects the parent element",
+            "i11 a selector starting with \"..\" is XPath relative to the element",
         ],
     );
 }

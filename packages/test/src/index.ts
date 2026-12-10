@@ -13,6 +13,7 @@ export type {
   BrowserContext,
   BuiltinFixtures,
   ByRoleOptions,
+  CDPSession,
   ClickOptions,
   HoverOptions,
   PressOptions,
@@ -40,6 +41,7 @@ export type {
   StorageState,
   StorageStateOrigin,
   TestInfo,
+  ViewportSize,
   VisualDiffOptions,
   WorkerInfo,
 } from './types.ts';

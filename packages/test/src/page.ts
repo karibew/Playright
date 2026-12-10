@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
-import { FrameTree } from './frame.ts';
+import { FrameTree, type UrlMatcher } from './frame.ts';
 import { abortableDelay, DaemonSocketClient, onPageUrl, raceTestAbort } from './ipc.ts';
+import { instrumentApi } from './apiCall.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
   AddCookieInput,
@@ -16,6 +18,7 @@ import type {
   AriaRole,
   BrowserContext,
   ByRoleOptions,
+  CDPSession,
   Cookie,
   ConsoleMessage,
   Dialog,
@@ -37,6 +40,7 @@ import type {
   ScreenshotOptions,
   StorageState,
   TimeoutOption,
+  ViewportSize,
 } from './types.ts';
 
 /** Header helpers shared by requests and responses (names are case-insensitive). */
@@ -119,7 +123,7 @@ function abortReason(errorCode: string | undefined): string {
 }
 
 interface RouteEntry {
-  matcher: string | RegExp;
+  matcher: UrlMatcher;
   cdpPattern: string;
   handler: (route: Route, request: Request) => Promise<void> | void;
 }
@@ -158,7 +162,8 @@ function globToRegex(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-function matchesUrlPattern(url: string, pattern: string | RegExp): boolean {
+function matchesUrlPattern(url: string, pattern: UrlMatcher): boolean {
+  if (typeof pattern === 'function') return safeUrlPredicate(url, pattern);
   if (pattern instanceof RegExp) {
     pattern.lastIndex = 0;
     return pattern.test(url);
@@ -179,8 +184,9 @@ function matchesUrlPattern(url: string, pattern: string | RegExp): boolean {
   return false;
 }
 
-function toCdpFetchPattern(pattern: string | RegExp): string {
-  if (pattern instanceof RegExp) return '*';
+/** A RegExp or a predicate intercepts everything; the handler chain filters in JS. */
+function toCdpFetchPattern(pattern: UrlMatcher): string {
+  if (typeof pattern !== 'string') return '*';
   const normalized = pattern.replace(/\*\*\//g, '*');
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
     return normalized;
@@ -189,6 +195,12 @@ function toCdpFetchPattern(pattern: string | RegExp): string {
     return `*://*${normalized}*`;
   }
   return `*${normalized}*`;
+}
+
+/** As Playwright's `unroute`: a RegExp by its source and flags, a glob or predicate by equality. */
+function sameUrlMatcher(a: UrlMatcher, b: UrlMatcher): boolean {
+  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+  return a === b;
 }
 
 function normalizeFnSource(raw: string): string {
@@ -340,6 +352,16 @@ export interface PageInitOptions {
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
+  /** The viewport the daemon reported for the session. */
+  viewport?: ViewportSize | null;
+}
+
+/** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
+export function viewportOf(raw: unknown): ViewportSize | null {
+  const vp = raw as { width?: unknown; height?: unknown } | null | undefined;
+  return typeof vp?.width === 'number' && typeof vp.height === 'number'
+    ? { width: vp.width, height: vp.height }
+    : null;
 }
 
 /**
@@ -398,6 +420,9 @@ export class PageImpl implements Page {
   private claimedResponseSeqs = new Set<number>();
   private claimedRequestSeqs = new Set<number>();
 
+  /** The size the engine emulates, kept in sync by `setViewportSize`. */
+  private viewport: ViewportSize | null = null;
+
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
 
@@ -423,6 +448,7 @@ export class PageImpl implements Page {
     this.settleMode = options.settleMode ?? 'navigation';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.viewport = viewportOf(options.viewport);
     // Like Playwright, `page.url()` follows navigations the page makes on its own (a redirect
     // after an async request, the History API), not only those of our commands.
     onPageUrl(sessionId, {
@@ -481,6 +507,10 @@ export class PageImpl implements Page {
           click_count: opts?.clickCount ?? 1,
         });
       },
+      wheel: async (deltaX: number, deltaY: number) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'mouse_wheel', { delta_x: deltaX, delta_y: deltaY });
+      },
       click: async (
         x: number,
         y: number,
@@ -529,8 +559,7 @@ export class PageImpl implements Page {
     this.frameTree ??= new FrameTree({
       page: () => this,
       evaluate: (script) => this.evaluate(script),
-      matchesUrl: (url, matcher) =>
-        typeof matcher === 'function' ? safeUrlPredicate(url, matcher) : matchesUrlPattern(url, matcher),
+      matchesUrl: matchesUrlPattern,
     });
     return this.frameTree;
   }
@@ -608,9 +637,15 @@ export class PageImpl implements Page {
           timeout_ms: 250,
         });
         if (!this.popupLoopActive || this.closed || this.popupClient !== pollClient) break;
-        const payload = resp.data?.payload as { session_id?: string } | null | undefined;
+        const payload = resp.data?.payload as
+          | { session_id?: string; viewport?: unknown }
+          | null
+          | undefined;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id);
+          const child = await this.browserContext.attachChildSession(
+            payload.session_id,
+            viewportOf(payload.viewport)
+          );
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -1023,6 +1058,12 @@ export class PageImpl implements Page {
       width: size.width,
       height: size.height,
     });
+    // The daemon clamps each side to at least 1 px.
+    this.viewport = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
+  }
+
+  viewportSize(): ViewportSize | null {
+    return viewportOf(this.viewport);
   }
 
   async evaluate<R, Arg = unknown>(
@@ -1326,7 +1367,7 @@ export class PageImpl implements Page {
   }
 
   async route(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.routes.push({
@@ -1338,11 +1379,11 @@ export class PageImpl implements Page {
   }
 
   async unroute(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler?: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.routes = this.routes.filter(
-      (r) => String(r.matcher) !== String(url) || (handler !== undefined && r.handler !== handler)
+      (r) => !sameUrlMatcher(r.matcher, url) || (handler !== undefined && r.handler !== handler)
     );
     await this.syncFetchPatterns();
   }
@@ -1903,7 +1944,7 @@ export class BrowserContextImpl implements BrowserContext {
 
   /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
   async route(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
@@ -1911,11 +1952,11 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async unroute(
-    url: string | RegExp,
+    url: UrlMatcher,
     handler?: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void> {
     this.contextRoutes = this.contextRoutes.filter(
-      (r) => String(r.matcher) !== String(url) || (handler !== undefined && r.handler !== handler)
+      (r) => !sameUrlMatcher(r.matcher, url) || (handler !== undefined && r.handler !== handler)
     );
     await this.syncPageRoutes();
   }
@@ -1950,7 +1991,8 @@ export class BrowserContextImpl implements BrowserContext {
     page.setBrowserContext(this);
   }
 
-  async attachChildSession(sessionId: string): Promise<PageImpl> {
+  /** `viewport` is the one the daemon reported for the child session. */
+  async attachChildSession(sessionId: string, viewport: ViewportSize | null): Promise<PageImpl> {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -1960,6 +2002,7 @@ export class BrowserContextImpl implements BrowserContext {
       ...this.primaryPage.initOptions,
       ownsClient: true,
       isPrimary: false,
+      viewport,
     });
     child.setBrowserContext(this);
     try {
@@ -1999,11 +2042,11 @@ export class BrowserContextImpl implements BrowserContext {
       this.primaryPage.sessionId,
       'context_new_page'
     );
-    const payload = resp.data?.payload as { session_id?: string } | undefined;
+    const payload = resp.data?.payload as { session_id?: string; viewport?: unknown } | undefined;
     if (!payload?.session_id) {
       throw new Error('context_new_page did not return a child session_id');
     }
-    const child = await this.attachChildSession(payload.session_id);
+    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
     }
@@ -2128,6 +2171,20 @@ export class BrowserContextImpl implements BrowserContext {
       await fs.writeFile(options.path, JSON.stringify(state, null, 2));
     }
     return state;
+  }
+
+  async newCDPSession(page: Page): Promise<CDPSession> {
+    if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
+      throw new Error('browserContext.newCDPSession: page must be a page of this context');
+    }
+    if (page.isClosed()) {
+      throw new Error('browserContext.newCDPSession: the page has been closed');
+    }
+    return CDPSessionImpl.attach({
+      client: page.client,
+      socketPath: page.socketPath,
+      sessionId: page.sessionId,
+    });
   }
 
   async close(): Promise<void> {
@@ -2450,3 +2507,22 @@ export class APIRequestContextImpl implements APIRequestContext {
     return response;
   }
 }
+
+// A test timeout names the call it interrupted (`page.goto`, `apiRequestContext.get`…). The
+// background loops a page runs for its listeners are never the step a test waits on.
+instrumentApi(PageImpl.prototype, 'page', undefined, [
+  'refreshFramesAfterNavigation',
+  'runPopupLoop',
+  'ensureDialogLoop',
+  'runDialogLoop',
+  'readConsole',
+  'flushConsole',
+  'deliverConsole',
+  'syncTelemetryWatermark',
+  'runRouteLoop',
+  'syncFetchPatterns',
+  'waitDialogReady',
+  'cleanup',
+]);
+instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, ['attachChildSession', 'syncPageRoutes']);
+instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');

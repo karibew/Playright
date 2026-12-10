@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use playright_cdp::launcher::discover_chrome_binary_for_mode;
+use playright_cdp::launcher::{
+    discover_chrome_binary_for_mode, PINNED_CHROME_HEADLESS_SHELL_VERSION,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -108,9 +110,14 @@ fn cft_platform_key() -> &'static str {
     }
 }
 
+/// Version the mock serves as Chrome for Testing's current "Stable" channel. It
+/// deliberately differs from the build pinned by this PlayRight release.
+const MOCK_CFT_STABLE_VERSION: &str = "139.0.7258.0";
+
 async fn handle_mock_cft_conn(
     mut sock: TcpStream,
-    manifest_json: Vec<u8>,
+    stable_manifest_json: Vec<u8>,
+    pinned_manifest_json: Vec<u8>,
     zip_bytes: Vec<u8>,
 ) {
     let mut buf = [0u8; 4096];
@@ -125,8 +132,12 @@ async fn handle_mock_cft_conn(
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/");
 
+    let pinned_path = format!("/{PINNED_CHROME_HEADLESS_SHELL_VERSION}.json");
     let (status, ctype, body) = match path {
-        "/manifest.json" => ("200 OK", "application/json", manifest_json),
+        "/last-known-good-versions-with-downloads.json" => {
+            ("200 OK", "application/json", stable_manifest_json)
+        }
+        p if p == pinned_path => ("200 OK", "application/json", pinned_manifest_json),
         "/chrome-headless-shell.zip" => ("200 OK", "application/zip", zip_bytes),
         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
     };
@@ -147,21 +158,29 @@ async fn start_mock_cft_server(zip_bytes: Vec<u8>) -> (String, ServerHandle) {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let manifest = serde_json::to_vec(&json!({
+    let downloads = json!({
+        "chrome-headless-shell": [
+            {
+                "platform": cft_platform_key(),
+                "url": format!("http://127.0.0.1:{port}/chrome-headless-shell.zip"),
+                "sha256": zip_sha,
+            }
+        ]
+    });
+    // Shape of last-known-good-versions-with-downloads.json
+    let stable_manifest = serde_json::to_vec(&json!({
         "channels": {
             "Stable": {
-                "version": "139.0.7258.0",
-                "downloads": {
-                    "chrome-headless-shell": [
-                        {
-                            "platform": cft_platform_key(),
-                            "url": format!("http://127.0.0.1:{port}/chrome-headless-shell.zip"),
-                            "sha256": zip_sha,
-                        }
-                    ]
-                }
+                "version": MOCK_CFT_STABLE_VERSION,
+                "downloads": downloads,
             }
         }
+    }))
+    .unwrap();
+    // Shape of the per-version <version>.json endpoint
+    let pinned_manifest = serde_json::to_vec(&json!({
+        "version": PINNED_CHROME_HEADLESS_SHELL_VERSION,
+        "downloads": downloads,
     }))
     .unwrap();
 
@@ -172,10 +191,11 @@ async fn start_mock_cft_server(zip_bytes: Vec<u8>) -> (String, ServerHandle) {
                 _ = &mut rx => break,
                 accepted = listener.accept() => {
                     if let Ok((sock, _)) = accepted {
-                        let m = manifest.clone();
+                        let s = stable_manifest.clone();
+                        let p = pinned_manifest.clone();
                         let z = zip_bytes.clone();
                         tokio::spawn(async move {
-                            handle_mock_cft_conn(sock, m, z).await;
+                            handle_mock_cft_conn(sock, s, p, z).await;
                         });
                     }
                 }
@@ -435,25 +455,59 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
 
     // 4. Serve CfT manifest + ZIP over localhost and run `playright install chrome-headless-shell`
     let (cft_url, _srv) = start_mock_cft_server(zip_bytes).await;
-    let manifest_url = format!("{cft_url}/manifest.json");
-    let inst_raw = env.run_ok_in(
-        &env.project_dir,
-        &["--json", "install", "chrome-headless-shell"],
-        &[("PLAYRIGHT_CFT_MANIFEST_URL", &manifest_url)],
-    );
-    let inst_json: Value = serde_json::from_str(&inst_raw).unwrap();
-    assert_eq!(inst_json["browser"], "chrome-headless-shell");
-    assert_eq!(inst_json["version"], "139.0.7258.0");
-    assert_eq!(inst_json["alreadyInstalled"], false);
-    let installed_bin = PathBuf::from(inst_json["binaryPath"].as_str().unwrap());
-    assert!(installed_bin.is_file(), "binary missing: {installed_bin:?}");
+    let cft_env = [("PLAYRIGHT_CFT_BASE_URL", cft_url.as_str())];
+    let install = |args: &[&str]| -> Value {
+        serde_json::from_str(&env.run_ok_in(&env.project_dir, args, &cft_env)).unwrap()
+    };
+    let discovered = || {
+        std::fs::canonicalize(
+            discover_chrome_binary_for_mode(&env.runtime_dir, "auto", true).unwrap(),
+        )
+        .unwrap()
+    };
 
-    // Verify PlayRight CDP launcher discovers the freshly installed managed binary
-    let discovered = discover_chrome_binary_for_mode(&env.runtime_dir, "auto", true).unwrap();
-    assert_eq!(
-        std::fs::canonicalize(&discovered).unwrap(),
-        std::fs::canonicalize(&installed_bin).unwrap()
+    // 4a. Default install resolves the build pinned by this release, not CfT's moving Stable.
+    let inst_json = install(&["--json", "install", "chrome-headless-shell"]);
+    assert_eq!(inst_json["browser"], "chrome-headless-shell");
+    assert_eq!(inst_json["version"], PINNED_CHROME_HEADLESS_SHELL_VERSION);
+    assert_ne!(inst_json["version"], MOCK_CFT_STABLE_VERSION);
+    assert_eq!(inst_json["alreadyInstalled"], false);
+    let pinned_bin = PathBuf::from(inst_json["binaryPath"].as_str().unwrap());
+    assert!(pinned_bin.is_file(), "binary missing: {pinned_bin:?}");
+    assert_eq!(discovered(), std::fs::canonicalize(&pinned_bin).unwrap());
+
+    // 4b. `--latest` is the explicit opt-in to CfT's current Stable, and the launcher follows it
+    //     even though the pinned build has a higher version number.
+    let latest_json = install(&["--json", "install", "chromium", "--latest"]);
+    assert_eq!(latest_json["version"], MOCK_CFT_STABLE_VERSION);
+    assert_eq!(latest_json["alreadyInstalled"], false);
+    let latest_bin = PathBuf::from(latest_json["binaryPath"].as_str().unwrap());
+    assert_eq!(discovered(), std::fs::canonicalize(&latest_bin).unwrap());
+    // ...and `doctor` points out that the build that will run is not this release's pin.
+    let doctor: Value = serde_json::from_str(&env.run_ok_in(
+        &env.project_dir,
+        &["--json", "doctor"],
+        &[],
+    ))
+    .unwrap();
+    let chromium_detail = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "chromium")
+        .and_then(|c| c["detail"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        chromium_detail.contains(&format!("not the build pinned by this release, {PINNED_CHROME_HEADLESS_SHELL_VERSION}")),
+        "doctor should flag the non-pinned managed build: {chromium_detail}"
     );
+
+    // 4c. Re-running the default install switches back to the pinned build without re-downloading.
+    let again_json = install(&["--json", "install", "chromium"]);
+    assert_eq!(again_json["version"], PINNED_CHROME_HEADLESS_SHELL_VERSION);
+    assert_eq!(again_json["alreadyInstalled"], true);
+    assert_eq!(discovered(), std::fs::canonicalize(&pinned_bin).unwrap());
 
     println!("[PASS P5-1] playright doctor (healthy) + mcp install (preserving siblings) + install (SHA-256 ZIP -> launcher discovery)");
 }
@@ -901,15 +955,18 @@ test('RFC 6265 cookies, multi-tab storageState, and synchronous page.url() on cl
         0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     let (cft_url, _cft_srv) = start_mock_cft_server(empty_zip).await;
-    let manifest_url = format!("{cft_url}/manifest.json");
     let workspace = Phase5Env::workspace_root();
     let dry_raw = env.run_ok_in(
         &workspace,
         &["--json", "install", "all", "--dry-run"],
-        &[("PLAYRIGHT_CFT_MANIFEST_URL", &manifest_url)],
+        &[("PLAYRIGHT_CFT_BASE_URL", &cft_url)],
     );
     let dry_json: Value = serde_json::from_str(&dry_raw).unwrap();
     assert_eq!(dry_json["chromium"]["dryRun"], true);
+    assert_eq!(
+        dry_json["chromium"]["version"],
+        PINNED_CHROME_HEADLESS_SHELL_VERSION
+    );
     if cfg!(target_os = "macos") {
         assert_eq!(dry_json["webkit"]["builtIn"], true);
     }

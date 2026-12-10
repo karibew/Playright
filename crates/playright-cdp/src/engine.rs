@@ -777,6 +777,7 @@ impl EngineContext for ChromiumContext {
             headless: self.headless,
             mouse: std::sync::Mutex::new(MouseState::default()),
             browser_context_id: self.browser_context_id.clone(),
+            raw_sessions: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -1333,6 +1334,72 @@ pub struct ChromiumPage {
     /// moves the pointer (as Playwright's `Mouse` does).
     mouse: std::sync::Mutex<MouseState>,
     browser_context_id: String,
+    /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
+    raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+}
+
+/// Most events a raw CDP session keeps for its reader; older ones are dropped first.
+const RAW_CDP_QUEUE_CAP: usize = 10_000;
+/// Longest a raw CDP session poll waits for an event.
+const RAW_CDP_POLL_MAX: Duration = Duration::from_secs(30);
+/// How often a waiting raw CDP session poll reads the event stream again.
+const RAW_CDP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn raw_cdp_session_detached(method: Option<&str>) -> EngineError {
+    let prefix = method.map(|m| format!("{m}: ")).unwrap_or_default();
+    EngineError::coded(
+        ErrorCode::InvalidRequest,
+        format!("{prefix}CDP session is detached (its page was closed, or it was not attached to this page)"),
+        false,
+    )
+}
+
+/// A raw CDP session (`newCDPSession`): its own receiver on the connection's event stream, read
+/// when the session is polled. The transport publishes an event before it resolves the replies
+/// read after it, so a poll made once a command has returned sees every event that preceded the
+/// reply.
+struct RawCdpSession {
+    rx: broadcast::Receiver<CdpEvent>,
+    /// `(seq, { "seq", "method", "params" })`, oldest first.
+    queue: VecDeque<(u64, Value)>,
+    next_seq: u64,
+    /// The browser detached the session (its target closed) or the connection closed.
+    detached: bool,
+}
+
+impl RawCdpSession {
+    /// Moves the events of session `id` received so far into the queue.
+    fn pull(&mut self, id: &str) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    if ev.session_id.as_deref() == Some(id) {
+                        let seq = self.next_seq;
+                        self.next_seq += 1;
+                        if self.queue.len() >= RAW_CDP_QUEUE_CAP {
+                            self.queue.pop_front();
+                        }
+                        self.queue.push_back((
+                            seq,
+                            json!({ "seq": seq, "method": ev.method, "params": ev.params }),
+                        ));
+                    } else if ev.method == "Target.detachedFromTarget"
+                        && ev.params["sessionId"].as_str() == Some(id)
+                    {
+                        self.detached = true;
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    warn!("raw CDP session {id} lagged by {n} events");
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    self.detached = true;
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+    }
 }
 
 /// CDP modifier bits: Alt 1, Control 2, Meta 4, Shift 8 (canonical names, see
@@ -1413,6 +1480,17 @@ fn is_cdp_call_timeout(err: &EngineError) -> bool {
 }
 
 impl ChromiumPage {
+    /// A raw session this page attached; any other id (the daemon's own session included) is
+    /// refused.
+    async fn raw_session(&self, id: &str) -> Result<Arc<Mutex<RawCdpSession>>, EngineError> {
+        self.raw_sessions
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| raw_cdp_session_detached(None))
+    }
+
     /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
     /// must be able to complete at all), never above 5s.
     fn call_budget(deadline: tokio::time::Instant) -> Duration {
@@ -2259,6 +2337,31 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError> {
+        self.ensure_active_target().await;
+        let (x, y, buttons, modifiers) = {
+            let m = self.mouse.lock().unwrap();
+            (m.x, m.y, m.buttons, m.modifiers)
+        };
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchMouseEvent",
+                Some(json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": delta_x,
+                    "deltaY": delta_y,
+                    "buttons": buttons,
+                    "modifiers": modifiers,
+                    "pointerType": "mouse",
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn mouse_click(
         &self,
         x: f64,
@@ -2905,6 +3008,100 @@ impl EnginePage for ChromiumPage {
                 }
             }
         }
+    }
+
+    async fn cdp_session_attach(&self) -> Result<String, EngineError> {
+        // Subscribed before attaching: no event of the new session can be missed.
+        let rx = self.conn.subscribe_events();
+        let res = self
+            .conn
+            .call(
+                None,
+                "Target.attachToTarget",
+                Some(json!({ "targetId": self.target_id, "flatten": true })),
+            )
+            .await?;
+        let id = res["sessionId"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("Target.attachToTarget returned no sessionId".into()))?
+            .to_string();
+        let session = RawCdpSession {
+            rx,
+            queue: VecDeque::new(),
+            next_seq: 1,
+            detached: false,
+        };
+        self.raw_sessions
+            .lock()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(session)));
+        Ok(id)
+    }
+
+    async fn cdp_session_send(
+        &self,
+        cdp_session_id: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, EngineError> {
+        let session = self.raw_session(cdp_session_id).await?;
+        {
+            let mut guard = session.lock().await;
+            guard.pull(cdp_session_id);
+            if guard.detached {
+                return Err(raw_cdp_session_detached(Some(method)));
+            }
+        }
+        self.conn
+            .call(Some(cdp_session_id), method, params)
+            .await
+            .map_err(|err| match err {
+                EngineError::Coded { code, message, retryable } => EngineError::Coded {
+                    code,
+                    message: format!("Protocol error ({method}): {message}"),
+                    retryable,
+                },
+                EngineError::Internal(message) => {
+                    EngineError::Internal(format!("Protocol error ({method}): {message}"))
+                }
+                other => other,
+            })
+    }
+
+    async fn cdp_session_poll(
+        &self,
+        cdp_session_id: &str,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<(Vec<Value>, bool), EngineError> {
+        let session = self.raw_session(cdp_session_id).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
+        loop {
+            {
+                let mut guard = session.lock().await;
+                guard.pull(cdp_session_id);
+                while guard.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
+                    guard.queue.pop_front();
+                }
+                if !guard.queue.is_empty() || guard.detached || tokio::time::Instant::now() >= deadline {
+                    let events = guard.queue.iter().map(|(_, ev)| ev.clone()).collect();
+                    return Ok((events, guard.detached));
+                }
+            }
+            // The lock is released while waiting: a command's own poll never queues behind this.
+            tokio::time::sleep(RAW_CDP_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
+        if self.raw_sessions.lock().await.remove(cdp_session_id).is_some() {
+            // Already gone when the page closed: nothing left to detach.
+            let _ = self
+                .conn
+                .call(None, "Target.detachFromTarget", Some(json!({ "sessionId": cdp_session_id })))
+                .await;
+        }
+        Ok(())
     }
 
     async fn emulate_media(
@@ -4084,6 +4281,35 @@ async fn cdp_event_router(
                 }
             }
             "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+                // A new document committed in the main frame: the requests of the documents it
+                // replaced (a `fetch` that resolved just before `location.replace`, say) will
+                // never finish, and would keep every settle waiting out its whole timeout.
+                if let Some(loader_id) = ev.params["frame"]["loaderId"].as_str() {
+                    let mut guard = state_arc.lock().await;
+                    let stale: Vec<String> = guard
+                        .in_flight
+                        .iter()
+                        .filter(|(_, req)| req.loader_id != loader_id)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for req_id in stale {
+                        guard.in_flight.remove(&req_id);
+                        guard.early_request_headers.remove(&req_id);
+                        // A failed response still waiting for its body is reported without one.
+                        if let Some((method, url, status, detail)) = guard.pending_error_bodies.remove(&req_id) {
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::HttpFailure {
+                                    method,
+                                    url,
+                                    status,
+                                    body_preview: None,
+                                    request_id: Some(req_id),
+                                    detail,
+                                },
+                            ));
+                        }
+                    }
+                }
                 if let Some(url) = ev.params["frame"]["url"].as_str() {
                     let origin_opt = extract_url_origin(url);
                     let (seeds_arc_opt, _sent) = {

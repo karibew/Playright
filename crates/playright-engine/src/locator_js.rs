@@ -1109,6 +1109,117 @@ function __prIsChecked(el) {
   return el.getAttribute('aria-checked') === 'true';
 }
 
+// Playwright's `:visible` pseudo-class in a CSS selector, which native `querySelectorAll`
+// rejects. Splits the selector list at top-level commas and each complex selector into
+// compounds at top-level combinators, and takes `:visible` out of each compound (at the top
+// level only: `:visible` nested in `:is()` / `:not()` / `:has()` stays unsupported). Returns
+// null when the selector has no top-level `:visible`, or is malformed (a leading or trailing
+// combinator, an empty list entry), so the native path runs and rejects it as before.
+// Known gap: a compound with `:scope` is checked with `el.matches`, where `:scope` is the
+// element itself, so `:scope` combined with `:visible` is not anchored to the locator's root.
+function __prCompileVisibleCss(selector) {
+  const isIdent = (c) => c === '\\' || /[\w\-\u0080-\uffff]/.test(c);
+  const complexes = [];
+  let compounds = [];
+  let combinators = [];
+  let current = '';
+  let visible = false;
+  let sawVisible = false;
+  let malformed = false;
+  let pendingCombinator = null;
+  let depth = 0;
+  let quote = null;
+  const endCompound = () => {
+    const sel = current.trim();
+    if (sel || visible) {
+      if (pendingCombinator !== null && !compounds.length && pendingCombinator !== ' ') malformed = true;
+      if (pendingCombinator !== null && compounds.length) combinators.push(pendingCombinator);
+      compounds.push({ selector: sel || '*', visible });
+    }
+    current = '';
+    visible = false;
+    pendingCombinator = null;
+  };
+  const endComplex = () => {
+    if (!current.trim() && !visible && pendingCombinator !== null && pendingCombinator !== ' ') malformed = true;
+    endCompound();
+    if (!compounds.length) malformed = true;
+    complexes.push({ compounds, combinators });
+    compounds = [];
+    combinators = [];
+  };
+  for (let i = 0; i < selector.length; i++) {
+    const c = selector[i];
+    if (c === '\\') {
+      current += c + (selector[i + 1] ?? '');
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      current += c;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      current += c;
+      continue;
+    }
+    if (c === '(' || c === '[') depth++;
+    if (c === ')' || c === ']') depth--;
+    if (depth > 0 || c === ')' || c === ']') {
+      current += c;
+      continue;
+    }
+    if (c === ',') {
+      endComplex();
+      continue;
+    }
+    if (c === '>' || c === '+' || c === '~' || /\s/.test(c)) {
+      if (current.trim() || visible) endCompound();
+      if (!/\s/.test(c)) pendingCombinator = c;
+      else if (pendingCombinator === null && compounds.length) pendingCombinator = ' ';
+      continue;
+    }
+    if (c === ':' && selector[i - 1] !== ':' && selector[i + 1] !== ':'
+        && selector.slice(i + 1, i + 8).toLowerCase() === 'visible'
+        && !isIdent(selector[i + 8] ?? '') && selector[i + 8] !== '(') {
+      visible = true;
+      sawVisible = true;
+      i += 7;
+      continue;
+    }
+    current += c;
+  }
+  endComplex();
+  if (!sawVisible || malformed) return null;
+  const stripped = complexes.map(cx => cx.compounds.map((cp, k) =>
+    (k > 0 ? ` ${cx.combinators[k - 1]} ` : '') + cp.selector).join('')).join(', ');
+  const matchFrom = (el, cx, k) => {
+    const cp = cx.compounds[k];
+    if (!el.matches(cp.selector)) return false;
+    if (cp.visible && !__prIsVisible(el)) return false;
+    if (k === 0) return true;
+    switch (cx.combinators[k - 1]) {
+      case '>': return !!el.parentElement && matchFrom(el.parentElement, cx, k - 1);
+      case '+': return !!el.previousElementSibling && matchFrom(el.previousElementSibling, cx, k - 1);
+      case '~':
+        for (let s = el.previousElementSibling; s; s = s.previousElementSibling) {
+          if (matchFrom(s, cx, k - 1)) return true;
+        }
+        return false;
+      default:
+        for (let a = el.parentElement; a; a = a.parentElement) {
+          if (matchFrom(a, cx, k - 1)) return true;
+        }
+        return false;
+    }
+  };
+  const matches = (el) => complexes.some(cx =>
+    cx.compounds.length > 0 && matchFrom(el, cx, cx.compounds.length - 1));
+  return { selector: stripped, matches };
+}
+
 function __prEvalStep(roots, step, scopeRoots) {
   const dedup = (arr) => {
     const seen = new Set();
@@ -1130,22 +1241,27 @@ function __prEvalStep(roots, step, scopeRoots) {
 
   switch (step.kind) {
     case 'css': {
+      const visibleCss = __prCompileVisibleCss(step.selector);
+      const selector = visibleCss ? visibleCss.selector : step.selector;
       const out = [];
       for (const r of roots) {
         const doc = r.ownerDocument || document;
         const host = r === doc.documentElement ? doc : r;
         try {
-          host.querySelectorAll(step.selector).forEach(el => out.push(el));
+          host.querySelectorAll(selector).forEach(el => out.push(el));
         } catch (_) {}
         for (const node of __prAllElements(r, true)) {
           if (node.shadowRoot) {
             try {
-              node.shadowRoot.querySelectorAll(step.selector).forEach(el => out.push(el));
+              node.shadowRoot.querySelectorAll(selector).forEach(el => out.push(el));
             } catch (_) {}
           }
         }
       }
-      return dedup(out);
+      if (!visibleCss) return dedup(out);
+      return __prWithCache(() => dedup(out).filter(el => {
+        try { return visibleCss.matches(el); } catch (_) { return false; }
+      }));
     }
     case 'x_path': {
       const out = [];

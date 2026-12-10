@@ -2,7 +2,8 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { setActiveExpectContext } from './expect.ts';
+import { pendingApiCall, runInApiCallScope } from './apiCall.ts';
+import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
 import {
   abortRunningTest,
   beginTestAbortScope,
@@ -21,6 +22,7 @@ import {
   contextCookieStore,
   jarCookieStore,
   PageImpl,
+  viewportOf,
 } from './page.ts';
 import {
   fixtureParamNames,
@@ -59,6 +61,8 @@ interface WorkerJob {
   globalHooks?: { setup?: string | null; teardown?: string | null } | null;
   workerIndex?: number;
   parallelIndex?: number;
+  /** Tests a crashed worker already reported: its replacement must not run them again. */
+  excludeTests?: Array<{ file: string; line: number; titlePath: string[] }>;
 }
 
 interface TestResultEvent {
@@ -83,7 +87,24 @@ interface TestResultEvent {
   telemetryEvents: Array<Record<string, unknown>>;
 }
 
-function emitEvent(ev: TestResultEvent): void {
+/**
+ * Tells the coordinator what is in flight, so that a worker that dies can be replaced: the test
+ * it was running fails with its error, and the files it had not finished go to a new worker.
+ */
+type WorkerProgressEvent =
+  | {
+      type: 'test_begin';
+      file: string;
+      line: number;
+      title: string;
+      titlePath: string[];
+      projectName: string;
+      engine: string;
+    }
+  | { type: 'file_loaded'; file: string }
+  | { type: 'file_done'; file: string };
+
+function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
 }
 
@@ -122,9 +143,12 @@ async function leaseBrowserContext(
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as,
   });
-  const sessionId = (leaseResp.data?.payload as { session_id: string }).session_id;
+  const leased = leaseResp.data?.payload as { session_id: string; viewport?: unknown };
+  const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
+    // The daemon reports the viewport it applied: the configured one or its own default.
+    viewport: viewportOf(leased.viewport),
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,
@@ -308,6 +332,25 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
   return { ordered, optionPrefix };
 }
 
+/**
+ * The error of a test that ran out of time. Names the call it was waiting on, its locator and
+ * the spec line that made it, as Playwright does:
+ * `locator.click: Test timeout of 3000ms exceeded.\nCall log:\n  - waiting for getByRole(…)`.
+ */
+function testTimeoutError(ms: number): TestAbortedError {
+  const text = `Test timeout of ${ms}ms exceeded.`;
+  const call = pendingApiCall();
+  if (!call) return new TestAbortedError(text);
+  const err = new TestAbortedError(
+    `${call.name}: ${text}${call.locator ? `\nCall log:\n  - waiting for ${call.locator}` : ''}`
+  );
+  const frames = call.stack.split('\n').slice(1).join('\n');
+  if (frames) err.stack = `${err.name}: ${err.message}\n${frames}`;
+  const ctx = getActiveExpectContext();
+  if (ctx && call.locator) ctx.lastFailedLocator = call.locator;
+  return err;
+}
+
 async function runWithFixtures(
   t: RegisteredTest,
   builtin: Record<string, unknown>,
@@ -361,7 +404,8 @@ async function runWithFixtures(
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        const err = new TestAbortedError(`Test timeout of ${ms}ms exceeded.`);
+        // Read now, before the abort rejects the call and it stops being pending.
+        const err = testTimeoutError(ms);
         // Stop the body for real: its page refuses further calls and whatever it is waiting
         // on (daemon call, waitForTimeout, poll) rejects now.
         timedOut = true;
@@ -488,7 +532,7 @@ async function runWithFixtures(
   };
 
   // `chain` never rejects: every failure is captured in `primaryError`.
-  const chain = invokeNext();
+  const chain = runInApiCallScope(() => invokeNext());
   try {
     const timeoutFired = timeoutRace.then(
       () => false,
@@ -497,7 +541,7 @@ async function runWithFixtures(
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
       if (primaryError === null) {
-        primaryError = new TestAbortedError(`Test timeout of ${testInfo.timeout}ms exceeded.`);
+        primaryError = testTimeoutError(testInfo.timeout);
       }
       // afterEach hooks and fixture teardowns still run, awaited, on their own bounded
       // budget, so they neither get cut off nor overlap the next test.
@@ -613,21 +657,57 @@ async function main(): Promise<void> {
     for (const file of job.specFiles) {
       const absFile = path.resolve(file);
       const reg = resetRegistry(absFile);
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      } catch (loadErr) {
+        // A file that cannot load fails on its own; the other files still run.
+        const engine =
+          job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? 'chromium';
+        emitEvent({
+          type: 'test_result',
+          file: absFile,
+          line: 0,
+          title: `${path.relative(process.cwd(), absFile)}: failed to load`,
+          titlePath: [],
+          projectName: job.projectName ?? engine,
+          engine,
+          status: 'failed',
+          durationMs: 0,
+          errorMessage:
+            loadErr instanceof Error ? (loadErr.stack ?? loadErr.message) : String(loadErr),
+          telemetryEvents: [],
+        });
+        emitEvent({ type: 'file_done', file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(
           `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
         );
       }
       loadedSuites.push({ absFile, rawFile: file, reg });
+      // Should the worker die before its first test, the coordinator blames the first file
+      // that had not loaded.
+      emitEvent({ type: 'file_loaded', file });
     }
 
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
       const fileLineFilter =
         job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only) return false;
+        if (
+          excluded.some(
+            (e) =>
+              e.line === t.line &&
+              e.titlePath.length === t.titlePath.length &&
+              e.titlePath.every((part, i) => part === t.titlePath[i])
+          )
+        ) {
+          return false;
+        }
         if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
         if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
           return false;
@@ -635,7 +715,10 @@ async function main(): Promise<void> {
         return true;
       });
 
-      if (selected.length === 0) continue;
+      if (selected.length === 0) {
+        emitEvent({ type: 'file_done', file });
+        continue;
+      }
 
       // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
       // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
@@ -743,6 +826,16 @@ async function main(): Promise<void> {
             });
             continue;
           }
+
+          emitEvent({
+            type: 'test_begin',
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine,
+          });
 
           let commonLen = 0;
           while (
@@ -1130,6 +1223,7 @@ async function main(): Promise<void> {
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts) await rc.dispose();
       }
+      emitEvent({ type: 'file_done', file });
     }
     if (hookFailures.length > 0) {
       throw hookFailures[0];

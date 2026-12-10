@@ -11,7 +11,8 @@
 //! 4. `page.clock` (Playwright's injected fake timers), with actions still working while the
 //!    clock is paused;
 //! 5. routing: `route.fetch()` + `fulfill({ response, json })`, `route.fallback()`,
-//!    `unroute(url, handler)`, `context.route()` on pages opened later, abort codes;
+//!    `unroute(url, handler)`, `context.route()` on pages opened later, abort codes, URL
+//!    predicates (`(url: URL) => boolean`) in `route` / `unroute`;
 //! 6. the frame tree: `page.frames()`, `frame()`, `mainFrame()`, `parentFrame()`, `title()`.
 //!
 //! Expected values follow Playwright 1.65.2 semantics (fixtures in its `index.ts`, clock in
@@ -604,6 +605,29 @@ test('context.route covers pages opened later; abort codes', async ({ context, p
   await page.evaluate(() => fetch('/api/other').catch(() => {}));
   await expect.poll(() => error).toContain('Invalid error code');
 });
+
+test('route and unroute accept a URL predicate', async ({ context, page }) => {
+  const seen: string[] = [];
+  const isItems = (url: URL) => { seen.push(url.pathname); return url.pathname === '/api/items'; };
+  await page.route(isItems, (route) => route.fulfill({ json: [4] }));
+  await page.goto('/items-page');
+  await expect(page.locator('#items')).toHaveText('4');
+  expect(seen).toContain('/api/items');
+  // Same predicate source, other closure: unroute matches functions by identity.
+  await page.unroute((url: URL) => { seen.push(url.pathname); return url.pathname === '/api/items'; });
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('4');
+  await page.unroute(isItems);
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('1,2');
+  const endsWithItems = (url: URL) => url.pathname.endsWith('/items');
+  await context.route(endsWithItems, (route) => route.fulfill({ json: [6] }));
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('6');
+  await context.unroute(endsWithItems);
+  await page.reload();
+  await expect(page.locator('#items')).toHaveText('1,2');
+});
 "#;
 
 const FRAMES_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
@@ -622,6 +646,64 @@ test('the frame tree', async ({ page }) => {
   expect(await page.frame({ name: 'outer' })!.title()).toBe('Frame A');
   expect(page.mainFrame().childFrames()).toHaveLength(1);
   await expect(inner.locator('figcaption')).toHaveText('Chart');
+});
+"#;
+
+const VIEWPORT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('page.viewportSize', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 600 });
+  expect(page.viewportSize()).toEqual({ width: 800, height: 600 });
+});
+
+// No `viewport` in the config: the daemon still emulates its 1280x800 default, so that is the
+// size there is to report (Playwright returns `null` only when emulation is off).
+test('without a configured viewport, the emulated size', async ({ page }) => {
+  await page.goto('/');
+  expect(page.viewportSize()).toEqual({ width: 1280, height: 800 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 800]);
+});
+
+test("pages opened later take their opener's viewport", async ({ page, context }) => {
+  await page.goto('/');
+  await page.setViewportSize({ width: 700, height: 500 });
+  const tab = await context.newPage();
+  expect(tab.viewportSize()).toEqual({ width: 700, height: 500 });
+  await tab.goto('/');
+  expect(await tab.evaluate(() => [innerWidth, innerHeight])).toEqual([700, 500]);
+
+  await page.setViewportSize({ width: 600, height: 400 });
+  await page.evaluate(() => {
+    const a = document.createElement('a');
+    a.id = 'pop';
+    a.href = '/';
+    a.target = '_blank';
+    a.textContent = 'pop';
+    document.body.append(a);
+  });
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.locator('#pop').click()]);
+  await popup.waitForLoadState();
+  expect(popup.viewportSize()).toEqual({ width: 600, height: 400 });
+  expect(await popup.evaluate(() => [innerWidth, innerHeight])).toEqual([600, 400]);
+  expect(tab.viewportSize()).toEqual({ width: 700, height: 500 });
+});
+
+test('browser.newContext({ viewport })', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 500, height: 700 } });
+  const page = await context.newPage();
+  expect(page.viewportSize()).toEqual({ width: 500, height: 700 });
+  await page.goto('/');
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([500, 700]);
+  await context.close();
+});
+
+test.describe('configured viewport', () => {
+  test.use({ viewport: { width: 640, height: 480 } });
+  test('is reported before any setViewportSize', async ({ page }) => {
+    await page.goto('/');
+    expect(page.viewportSize()).toEqual({ width: 640, height: 480 });
+    expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([640, 480]);
+  });
 });
 "#;
 
@@ -714,6 +796,7 @@ fn test_v035_routes() {
             "a handler may fulfill after it returns",
             "route.fallback and unroute by handler",
             "context.route covers pages opened later; abort codes",
+            "route and unroute accept a URL predicate",
         ]),
     );
 }
@@ -867,4 +950,123 @@ fn test_v035_reports_hold_no_request_secrets() {
     for secret in ["post-secret-33", "cookie-secret-77", "header-secret-55"] {
         assert!(!haystack.contains(secret), "{secret} leaked into the run output or files");
     }
+}
+
+/// Issue #13: `page.viewportSize()` reports the size the engine emulates.
+#[test]
+fn test_v035_viewport_size() {
+    let base = start_server();
+    let env = RunnerEnv::new("viewport", &base);
+    env.write("tests/viewport.spec.ts", VIEWPORT_SPEC);
+    let report = env.test_json(&["tests/viewport.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "page.viewportSize",
+            "without a configured viewport, the emulated size",
+            "pages opened later take their opener's viewport",
+            "browser.newContext({ viewport })",
+            "is reported before any setViewportSize",
+        ]),
+    );
+}
+
+const DEFAULT_VIEWPORT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('the daemon default viewport', async ({ page }) => {
+  await page.goto('/');
+  expect(page.viewportSize()).toEqual({ width: 1024, height: 640 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1024, 640]);
+});
+"#;
+
+/// Issue #13: with no `viewport` in the config, `page.viewportSize()` reports the daemon's
+/// `default_viewport` from `config.toml`, not a size the SDK assumes.
+#[test]
+fn test_v035_viewport_size_daemon_default() {
+    let base = start_server();
+    let env = RunnerEnv::new("vp-dflt", &base);
+    std::fs::write(
+        env.runtime_dir.join("config.toml"),
+        "[engines.chromium]\ndefault_viewport = { width = 1024, height = 640 }\n",
+    )
+    .unwrap();
+    env.write("tests/default.spec.ts", DEFAULT_VIEWPORT_SPEC);
+    let report = env.test_json(&["tests/default.spec.ts"]);
+    assert_statuses(&report, &passed(&["the daemon default viewport"]));
+}
+
+const ANNOTATIONS_SPEC: &str = r#"import { expect, test } from '@crewkit/playright';
+
+test('b1 passes', async () => {
+  expect(1).toBe(1);
+});
+
+test('b2 fails', async () => {
+  expect(2).toBe(3);
+});
+"#;
+
+/// The `github` reporter prints an `::error` workflow command per failure (as
+/// Playwright's does), on top of the per-test list, with paths relative to `GITHUB_WORKSPACE`.
+#[test]
+fn test_v035_github_reporter_annotations() {
+    let env = RunnerEnv::new("github", "http://127.0.0.1:9");
+    env.write("crash-specs/b.spec.ts", ANNOTATIONS_SPEC);
+    let config = |name: &str, reporter: &str| {
+        env.write(
+            name,
+            &format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\n\
+                 export default defineConfig({{\n  testDir: './crash-specs',\n  testMatch: /b\\.spec\\.ts$/,\n  \
+                 workers: 1,\n  reporter: {reporter},\n  use: {{ engine: 'chromium' }},\n}});\n"
+            ),
+        );
+    };
+    config("annotations.config.ts", "[['github']]");
+    config("annotations-json.config.ts", "[['github'], ['json']]");
+    let run = |args: &[&str]| {
+        env.command(args)
+            .env("CI", "1")
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_WORKSPACE", &env.project_dir)
+            .output()
+            .expect("failed to execute playright")
+    };
+    let expected = "::error file=crash-specs/b.spec.ts,line=8,col=13,\
+                    title=[chromium] › crash-specs/b.spec.ts%3A7 › b2 fails::";
+
+    let out = run(&["test", "--config", "annotations.config.ts"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
+    assert!(stdout.contains("PASS  b1 passes"), "the test list is still printed:\n{}", RunnerEnv::text(&out));
+    let annotations: Vec<&str> = stdout.lines().filter(|l| l.starts_with("::")).collect();
+    assert_eq!(annotations.len(), 1, "one annotation per failure:\n{stdout}");
+    assert!(annotations[0].starts_with(expected), "{}", annotations[0]);
+    assert!(
+        annotations[0].contains("toBe(expected)") && !annotations[0].contains('\x1b'),
+        "{}",
+        annotations[0]
+    );
+
+    // `--reporter github` takes the same path.
+    let out = run(&["test", "--config", "annotations.config.ts", "--reporter", "github"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with(expected)),
+        "{}",
+        RunnerEnv::text(&out)
+    );
+
+    // Next to a JSON report, the annotations go to stderr so stdout stays parseable.
+    let out = run(&["test", "--config", "annotations-json.config.ts"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.lines().any(|l| l.starts_with("::")), "stdout holds the JSON report:\n{stdout}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).lines().any(|l| l.starts_with(expected)),
+        "{}",
+        RunnerEnv::text(&out)
+    );
+    let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");
+    let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
+    assert_eq!(report["stats"]["failed"], 1);
 }

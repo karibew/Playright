@@ -4,6 +4,75 @@ import fs4 from "node:fs/promises";
 import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
+// src/apiCall.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+function state() {
+  const g = globalThis;
+  if (!g.__playrightApiCalls) {
+    g.__playrightApiCalls = {
+      calls: new AsyncLocalStorage,
+      scopes: new AsyncLocalStorage,
+      current: null
+    };
+  }
+  return g.__playrightApiCalls;
+}
+function runInApiCallScope(fn) {
+  const st = state();
+  const scope = { pending: new Set };
+  st.current = scope;
+  return st.scopes.run(scope, fn);
+}
+function isThenable(v) {
+  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+}
+function trackApiCall(name, describeLocator, fn) {
+  const st = state();
+  const scope = st.scopes.getStore();
+  if (!scope || st.calls.getStore())
+    return fn();
+  const call = { name, stack: "" };
+  const out = st.calls.run(call, fn);
+  if (!isThenable(out))
+    return out;
+  call.stack = new Error().stack ?? "";
+  try {
+    call.locator = describeLocator?.();
+  } catch {}
+  scope.pending.add(call);
+  const tracked = (async () => {
+    try {
+      return await out;
+    } finally {
+      scope.pending.delete(call);
+    }
+  })();
+  return tracked;
+}
+function instrumentApi(proto, prefix, describe, skip = []) {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor" || skip.includes(key))
+      continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || typeof desc.value !== "function")
+      continue;
+    const original = desc.value;
+    const name = `${prefix}.${key}`;
+    Object.defineProperty(proto, key, {
+      ...desc,
+      value: function(...args) {
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+      }
+    });
+  }
+}
+function pendingApiCall() {
+  let last;
+  for (const call of state().current?.pending ?? [])
+    last = call;
+  return last;
+}
+
 // src/expect.ts
 import assert from "node:assert/strict";
 import { STATUS_CODES } from "node:http";
@@ -138,6 +207,13 @@ function raceTestAbort(promise) {
     });
   });
 }
+async function runHooks(hooks, phase) {
+  for (const hook of hooks) {
+    try {
+      await hook[phase]();
+    } catch {}
+  }
+}
 var DEADLINE_SLACK_MS = 250;
 
 class DaemonSocketClient {
@@ -253,25 +329,28 @@ class DaemonSocketClient {
     }
   }
   sessionHooks = new Map;
-  setSessionHook(sessionId, hook) {
-    if (hook)
-      this.sessionHooks.set(sessionId, hook);
-    else
-      this.sessionHooks.delete(sessionId);
+  setSessionHook(sessionId, hook, key = "default") {
+    let hooks = this.sessionHooks.get(sessionId);
+    if (hook) {
+      if (!hooks)
+        this.sessionHooks.set(sessionId, hooks = new Map);
+      hooks.set(key, hook);
+    } else if (hooks) {
+      hooks.delete(key);
+      if (hooks.size === 0)
+        this.sessionHooks.delete(sessionId);
+    }
   }
   async send(sessionId, cmdType, args, opts) {
-    const hook = this.sessionHooks.get(sessionId);
-    if (!hook)
+    const hooks = this.sessionHooks.get(sessionId);
+    if (!hooks || hooks.size === 0)
       return this.sendRaw(sessionId, cmdType, args, opts);
-    try {
-      await hook.before();
-    } catch {}
+    const list = [...hooks.values()];
+    await runHooks(list, "before");
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      try {
-        await hook.after();
-      } catch {}
+      await runHooks(list, "after");
     }
   }
   async sendRaw(sessionId, cmdType, args, opts) {
@@ -985,7 +1064,7 @@ class LocatorImpl {
     return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode, this.beforeAction, this.onUrlUpdate);
   }
   locator(selector, options) {
-    let next = selector.startsWith("xpath=") || selector.startsWith("//") ? this.append({
+    let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
       kind: "x_path",
       expression: selector.startsWith("xpath=") ? selector.slice(6) : selector
     }) : this.append({ kind: "css", selector });
@@ -1414,10 +1493,151 @@ function fmtMatcher(m) {
     return `/${m.source}/${m.flags}`;
   return JSON.stringify(m.value);
 }
+instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
+  "runAction",
+  "runQuery",
+  "runEvaluate"
+]);
 
 // src/page.ts
 import fs3 from "node:fs/promises";
 import path3 from "node:path";
+
+// src/cdpSession.ts
+var POLL_WAIT_MS = 500;
+
+class CDPSessionImpl {
+  host;
+  id;
+  hookKey;
+  loopClient;
+  drainClient;
+  listeners = new Map;
+  delivered = 0;
+  detached = false;
+  static async attach(host) {
+    const resp = await host.client.send(host.sessionId, "cdp_session_attach");
+    const id = resp.data?.payload?.cdp_session_id;
+    if (!id)
+      throw new Error("newCDPSession: playrightd returned no CDP session id");
+    return new CDPSessionImpl(host, id);
+  }
+  constructor(host, id) {
+    this.host = host;
+    this.id = id;
+    this.hookKey = `cdp:${id}`;
+    this.loopClient = new DaemonSocketClient(host.socketPath);
+    this.drainClient = new DaemonSocketClient(host.socketPath);
+    host.client.setSessionHook(host.sessionId, { before: async () => {}, after: () => this.read(this.drainClient, 0) }, this.hookKey);
+    this.runLoop();
+  }
+  async send(method, params) {
+    if (this.detached) {
+      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
+    }
+    const resp = await this.host.client.send(this.host.sessionId, "cdp_session_send", {
+      cdp_session_id: this.id,
+      method,
+      params: params ?? {}
+    });
+    return resp.data?.payload ?? {};
+  }
+  on(event, listener) {
+    return this.add(event, listener, false);
+  }
+  addListener(event, listener) {
+    return this.add(event, listener, false);
+  }
+  once(event, listener) {
+    return this.add(event, listener, true);
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return this;
+    const i = list.findIndex((l) => l.fn === listener);
+    if (i >= 0)
+      list.splice(i, 1);
+    if (list.length === 0)
+      this.listeners.delete(event);
+    return this;
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined)
+      this.listeners.clear();
+    else
+      this.listeners.delete(event);
+    return this;
+  }
+  async detach() {
+    if (this.detached)
+      return;
+    this.stop();
+    await this.host.client.send(this.host.sessionId, "cdp_session_detach", {
+      cdp_session_id: this.id
+    });
+  }
+  add(event, fn, once) {
+    let list = this.listeners.get(event);
+    if (!list)
+      this.listeners.set(event, list = []);
+    list.push({ fn, once });
+    return this;
+  }
+  async runLoop() {
+    while (!this.detached) {
+      try {
+        await this.read(this.loopClient, POLL_WAIT_MS);
+      } catch {
+        break;
+      }
+    }
+    this.stop();
+  }
+  async read(client, timeoutMs) {
+    if (this.detached)
+      return;
+    const resp = await client.send(this.host.sessionId, "cdp_session_poll", {
+      cdp_session_id: this.id,
+      after_seq: this.delivered,
+      timeout_ms: timeoutMs
+    });
+    const payload = resp.data?.payload;
+    for (const ev of payload?.events ?? []) {
+      if (this.detached)
+        return;
+      if (ev.seq <= this.delivered)
+        continue;
+      this.delivered = ev.seq;
+      this.emit(ev.method, ev.params);
+    }
+    if (payload?.detached)
+      this.stop();
+  }
+  emit(event, params) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return;
+    for (const l of [...list]) {
+      if (l.once)
+        this.off(event, l.fn);
+      try {
+        l.fn(params);
+      } catch {}
+    }
+  }
+  stop() {
+    if (this.detached)
+      return;
+    this.detached = true;
+    this.host.client.setSessionHook(this.host.sessionId, null, this.hookKey);
+    this.loopClient.close();
+    this.drainClient.close();
+  }
+}
 
 // src/clockSource.ts
 var CLOCK_SOURCE = `var __defProp = Object.defineProperty;
@@ -2280,9 +2500,9 @@ class DownloadImpl {
         for (const ev of events) {
           if (ev.kind.download_id !== this.id)
             continue;
-          const state = ev.kind.state ?? "";
-          if (state === "completed" || state === "canceled" || state === "failed") {
-            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+          const state2 = ev.kind.state ?? "";
+          if (state2 === "completed" || state2 === "canceled" || state2 === "failed") {
+            this.final = { state: state2, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
             return this.final;
           }
         }
@@ -2697,6 +2917,7 @@ class FrameTree {
     });
   }
 }
+instrumentApi(FrameImpl.prototype, "frame");
 
 // src/page.ts
 function headerHelpers(headers) {
@@ -2784,6 +3005,8 @@ function globToRegex(glob) {
   return new RegExp(`^${out}$`);
 }
 function matchesUrlPattern(url, pattern) {
+  if (typeof pattern === "function")
+    return safeUrlPredicate(url, pattern);
   if (pattern instanceof RegExp) {
     pattern.lastIndex = 0;
     return pattern.test(url);
@@ -2805,7 +3028,7 @@ function matchesUrlPattern(url, pattern) {
   return false;
 }
 function toCdpFetchPattern(pattern) {
-  if (pattern instanceof RegExp)
+  if (typeof pattern !== "string")
     return "*";
   const normalized = pattern.replace(/\*\*\//g, "*");
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
@@ -2815,6 +3038,11 @@ function toCdpFetchPattern(pattern) {
     return `*://*${normalized}*`;
   }
   return `*${normalized}*`;
+}
+function sameUrlMatcher(a, b) {
+  if (a instanceof RegExp && b instanceof RegExp)
+    return a.source === b.source && a.flags === b.flags;
+  return a === b;
 }
 function normalizeFnSource(raw) {
   const trimmed = raw.trim();
@@ -2922,6 +3150,10 @@ class DialogImpl {
     await p;
   }
 }
+function viewportOf(raw) {
+  const vp = raw;
+  return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
+}
 function pageErrorFrom(description) {
   const body = description.replace(/^Uncaught (?:\(in promise\) )?/, "");
   const firstLine = body.split(`
@@ -2968,6 +3200,7 @@ class PageImpl {
   lastWaitRequestSeq = 0;
   claimedResponseSeqs = new Set;
   claimedRequestSeqs = new Set;
+  viewport = null;
   keyboard;
   mouse;
   constructor(client, socketPath, sessionId, options) {
@@ -2986,6 +3219,7 @@ class PageImpl {
     this.settleMode = options.settleMode ?? "navigation";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.viewport = viewportOf(options.viewport);
     onPageUrl(sessionId, {
       listener: (url, seq) => {
         if (seq > this.pageUrlSeq) {
@@ -3040,6 +3274,10 @@ class PageImpl {
           click_count: opts?.clickCount ?? 1
         });
       },
+      wheel: async (deltaX, deltaY) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "mouse_wheel", { delta_x: deltaX, delta_y: deltaY });
+      },
       click: async (x, y, opts) => {
         await this.waitDialogReady();
         const resp = await this.client.send(this.sessionId, "mouse_click_at", {
@@ -3075,7 +3313,7 @@ class PageImpl {
     this.frameTree ??= new FrameTree({
       page: () => this,
       evaluate: (script) => this.evaluate(script),
-      matchesUrl: (url, matcher) => typeof matcher === "function" ? safeUrlPredicate(url, matcher) : matchesUrlPattern(url, matcher)
+      matchesUrl: matchesUrlPattern
     });
     return this.frameTree;
   }
@@ -3132,7 +3370,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id);
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport));
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -3466,6 +3704,10 @@ class PageImpl {
       width: size.width,
       height: size.height
     });
+    this.viewport = { width: Math.max(1, size.width), height: Math.max(1, size.height) };
+  }
+  viewportSize() {
+    return viewportOf(this.viewport);
   }
   async evaluate(fn, arg) {
     await this.waitDialogReady();
@@ -3533,10 +3775,10 @@ class PageImpl {
   async waitForTimeout(timeout) {
     await abortableDelay(timeout);
   }
-  async waitForLoadState(state = "load", options) {
+  async waitForLoadState(state2 = "load", options) {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, "wait_for_load_state", {
-      state,
+      state: state2,
       timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
   }
@@ -3722,7 +3964,7 @@ class PageImpl {
     await this.syncFetchPatterns();
   }
   async unroute(url, handler) {
-    this.routes = this.routes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
+    this.routes = this.routes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
     await this.syncFetchPatterns();
   }
   async unrouteAll() {
@@ -4183,7 +4425,7 @@ class BrowserContextImpl {
     await this.syncPageRoutes();
   }
   async unroute(url, handler) {
-    this.contextRoutes = this.contextRoutes.filter((r) => String(r.matcher) !== String(url) || handler !== undefined && r.handler !== handler);
+    this.contextRoutes = this.contextRoutes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
     await this.syncPageRoutes();
   }
   async unrouteAll() {
@@ -4210,7 +4452,7 @@ class BrowserContextImpl {
     this.openPages = [page];
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId) {
+  async attachChildSession(sessionId, viewport) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -4219,7 +4461,8 @@ class BrowserContextImpl {
     const child = new PageImpl(childClient, this.primaryPage.socketPath, sessionId, {
       ...this.primaryPage.initOptions,
       ownsClient: true,
-      isPrimary: false
+      isPrimary: false,
+      viewport
     });
     child.setBrowserContext(this);
     try {
@@ -4256,7 +4499,7 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    const child = await this.attachChildSession(payload.session_id);
+    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
     }
@@ -4343,15 +4586,28 @@ class BrowserContextImpl {
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
     const raw = resp.data?.payload ?? {};
-    const state = {
+    const state2 = {
       cookies: this.normalizeCookies(raw.cookies),
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
     }
-    return state;
+    return state2;
+  }
+  async newCDPSession(page) {
+    if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
+      throw new Error("browserContext.newCDPSession: page must be a page of this context");
+    }
+    if (page.isClosed()) {
+      throw new Error("browserContext.newCDPSession: the page has been closed");
+    }
+    return CDPSessionImpl.attach({
+      client: page.client,
+      socketPath: page.socketPath,
+      sessionId: page.sessionId
+    });
   }
   async close() {
     if (this.closed)
@@ -4447,12 +4703,12 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
-    const state = await this.cookieStore.storageState();
+    const state2 = await this.cookieStore.storageState();
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
     }
-    return state;
+    return state2;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
@@ -4628,6 +4884,22 @@ ${text}` : ""}`);
     return response;
   }
 }
+instrumentApi(PageImpl.prototype, "page", undefined, [
+  "refreshFramesAfterNavigation",
+  "runPopupLoop",
+  "ensureDialogLoop",
+  "runDialogLoop",
+  "readConsole",
+  "flushConsole",
+  "deliverConsole",
+  "syncTelemetryWatermark",
+  "runRouteLoop",
+  "syncFetchPatterns",
+  "waitDialogReady",
+  "cleanup"
+]);
+instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, ["attachChildSession", "syncPageRoutes"]);
+instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
 // src/expect.ts
 function setActiveExpectContext(ctx) {
@@ -4912,6 +5184,14 @@ class StringMatchingMatcher extends AsymmetricMatcher {
     return `String${this.inverse ? "Not" : ""}Matching`;
   }
 }
+function closeTo(expected, received, precision) {
+  if (received === expected && Math.abs(received) === Infinity) {
+    return { pass: true, receivedDiff: 0, expectedDiff: 0 };
+  }
+  const expectedDiff = Math.pow(10, -precision) / 2;
+  const receivedDiff = Math.abs(expected - received);
+  return { pass: receivedDiff < expectedDiff, receivedDiff, expectedDiff };
+}
 
 class CloseToMatcher extends AsymmetricMatcher {
   precision;
@@ -4926,13 +5206,7 @@ class CloseToMatcher extends AsymmetricMatcher {
   asymmetricMatch(other) {
     if (typeof other !== "number")
       return false;
-    let result;
-    if (other === Infinity && this.sample === Infinity)
-      result = true;
-    else if (other === -Infinity && this.sample === -Infinity)
-      result = true;
-    else
-      result = Math.abs(this.sample - other) < Math.pow(10, -this.precision) / 2;
+    const result = closeTo(this.sample, other, this.precision).pass;
     return this.inverse ? !result : result;
   }
   toString() {
@@ -5425,6 +5699,51 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
     toBeLessThanOrEqual(n) {
       check(Number(actual) <= n, `Expected ${actual} <= ${n}`);
     },
+    toBeCloseTo(expected, numDigits) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(ctx);
+      const precision = numDigits ?? 2;
+      const head = `expect(received).${negate ? "not." : ""}toBeCloseTo(expected` + `${numDigits === undefined ? "" : ", precision"})`;
+      const fmtNumber = (n) => Object.is(n, -0) ? "-0" : String(n);
+      for (const [name, value] of [["received", actual], ["expected", expected]]) {
+        if (typeof value === "number")
+          continue;
+        const label = name === "received" ? "Received" : "Expected";
+        const type = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+        handleSoftOrThrow(new Error(`${head}
+
+Matcher error: ${name} value must be a number
+
+` + (value === null || value === undefined ? "" : `${label} has type:  ${type}
+`) + `${label} has value: ${fmtValue(value)}`), soft);
+        return;
+      }
+      const received = actual;
+      const { pass, receivedDiff, expectedDiff } = closeTo(expected, received, precision);
+      if (pass !== negate)
+        return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? "not " : ""}${fmtNumber(expected)}`;
+        ctx.lastActual = fmtNumber(received);
+      }
+      const receivedDiffStr = fmtNumber(receivedDiff);
+      const expectedDiffStr = receivedDiffStr.includes("e") ? expectedDiff.toExponential(0) : precision >= 0 && precision < 20 ? expectedDiff.toFixed(precision + 1) : fmtNumber(expectedDiff);
+      const pad = negate ? "    " : "";
+      const diffs = `Expected precision:  ${pad}  ${precision}
+` + `Expected difference: ${negate ? "not " : ""}< ${expectedDiffStr}
+` + `Received difference: ${pad}  ${receivedDiffStr}`;
+      const body = negate ? `Expected: not ${fmtNumber(expected)}
+` + (receivedDiff === 0 ? "" : `Received:     ${fmtNumber(received)}
+
+${diffs}`) : `Expected: ${fmtNumber(expected)}
+Received: ${fmtNumber(received)}
+
+${diffs}`;
+      handleSoftOrThrow(new Error(`${head}
+
+${body}`), soft);
+    },
     toHaveLength(len) {
       const actualLen = actual?.length;
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
@@ -5655,10 +5974,26 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
+    toBeCloseTo: (expected, numDigits) => pollRun((v) => v.toBeCloseTo(expected, numDigits)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
+}
+function trackAssertions(target, name, locator) {
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof prop !== "string")
+        return value;
+      if (typeof value === "function") {
+        return (...args) => trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () => value.apply(t, args));
+      }
+      if (value && typeof value === "object")
+        return trackAssertions(value, `${name}.${prop}`, locator);
+      return value;
+    }
+  });
 }
 function withMessage(target, message) {
   const text = typeof message === "string" ? message : message?.message;
@@ -5708,19 +6043,19 @@ ${err.message}`;
 }
 function expectImpl(actual, soft = false, message) {
   if (isLocatorLike(actual)) {
-    return withMessage(makeLocatorAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), "expect", actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(makePageAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), "expect"), message);
   }
-  return withMessage(makeValueAssertions(actual, false, soft), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), "expect"), message);
 }
 var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
-  poll: (fn, options) => makePollAssertions(fn, false, options, true)
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true), "expect.poll")
 });
 var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
   soft: softExpect,
-  poll: (fn, options) => makePollAssertions(fn, false, options),
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
   ...asymmetricFactories
 });
 
@@ -6082,13 +6417,13 @@ function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
 }
-async function loadStorageState(state, configDir) {
-  if (state === undefined || state === null)
+async function loadStorageState(state2, configDir) {
+  if (state2 === undefined || state2 === null)
     return;
-  if (typeof state === "string") {
-    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state), "utf8"));
+  if (typeof state2 === "string") {
+    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state2), "utf8"));
   }
-  return state;
+  return state2;
 }
 async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
   const leaseResp = await client.send("default", "lease_test_context", {
@@ -6104,9 +6439,11 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as
   });
-  const sessionId = (leaseResp.data?.payload).session_id;
+  const leased = leaseResp.data?.payload;
+  const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
+    viewport: viewportOf(leased.viewport),
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode
@@ -6254,6 +6591,25 @@ function selectFixtures(t) {
     visit(k);
   return { ordered, optionPrefix };
 }
+function testTimeoutError(ms) {
+  const text = `Test timeout of ${ms}ms exceeded.`;
+  const call = pendingApiCall();
+  if (!call)
+    return new TestAbortedError(text);
+  const err = new TestAbortedError(`${call.name}: ${text}${call.locator ? `
+Call log:
+  - waiting for ${call.locator}` : ""}`);
+  const frames = call.stack.split(`
+`).slice(1).join(`
+`);
+  if (frames)
+    err.stack = `${err.name}: ${err.message}
+${frames}`;
+  const ctx = getActiveExpectContext();
+  if (ctx && call.locator)
+    ctx.lastFailedLocator = call.locator;
+  return err;
+}
 async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions) {
   if (useOptions.javaScriptEnabled === false) {
     throw new Error("`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.");
@@ -6291,7 +6647,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        const err = new TestAbortedError(`Test timeout of ${ms}ms exceeded.`);
+        const err = testTimeoutError(ms);
         timedOut = true;
         onTimeout(err);
         rejectTimeout?.(err);
@@ -6396,13 +6752,13 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       }
     }
   };
-  const chain = invokeNext();
+  const chain = runInApiCallScope(() => invokeNext());
   try {
     const timeoutFired = timeoutRace.then(() => false, () => true);
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
       if (primaryError === null) {
-        primaryError = new TestAbortedError(`Test timeout of ${testInfo.timeout}ms exceeded.`);
+        primaryError = testTimeoutError(testInfo.timeout);
       }
       const teardownBudget = Math.min(Math.max(testInfo.timeout, 1000), 1e4);
       const finished = await Promise.race([
@@ -6492,18 +6848,42 @@ async function main() {
     for (const file of job.specFiles) {
       const absFile = path5.resolve(file);
       const reg = resetRegistry(absFile);
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      } catch (loadErr) {
+        const engine = job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? "chromium";
+        emitEvent({
+          type: "test_result",
+          file: absFile,
+          line: 0,
+          title: `${path5.relative(process.cwd(), absFile)}: failed to load`,
+          titlePath: [],
+          projectName: job.projectName ?? engine,
+          engine,
+          status: "failed",
+          durationMs: 0,
+          errorMessage: loadErr instanceof Error ? loadErr.stack ?? loadErr.message : String(loadErr),
+          telemetryEvents: []
+        });
+        emitEvent({ type: "file_done", file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(`forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`);
       }
       loadedSuites.push({ absFile, rawFile: file, reg });
+      emitEvent({ type: "file_loaded", file });
     }
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
       const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
       const hasOnly = reg.tests.some((t) => t.only);
+      const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
       const selected = reg.tests.filter((t) => {
         if (hasOnly && !t.only)
           return false;
+        if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
+          return false;
+        }
         if (grepRe && !grepRe.test(t.titlePath.join(" ")))
           return false;
         if (typeof fileLineFilter === "number" && Math.abs(t.line - fileLineFilter) > 3) {
@@ -6511,15 +6891,17 @@ async function main() {
         }
         return true;
       });
-      if (selected.length === 0)
+      if (selected.length === 0) {
+        emitEvent({ type: "file_done", file });
         continue;
+      }
       const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
       const fileConfigDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
         const jar = new CookieJar;
-        const state = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
-        jar.add(state?.cookies);
+        const state2 = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
+        jar.add(state2?.cookies);
         const rc = new APIRequestContextImpl({
           baseURL: "baseURL" in o ? o.baseURL : fileUse.baseURL,
           extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
@@ -6604,6 +6986,15 @@ async function main() {
             });
             continue;
           }
+          emitEvent({
+            type: "test_begin",
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine
+          });
           let commonLen = 0;
           while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
             commonLen++;
@@ -6754,8 +7145,8 @@ async function main() {
                   storageState: "storageState" in o ? o.storageState : effectiveUse.storageState
                 };
                 const jar = new CookieJar;
-                const state = await loadStorageState(merged.storageState, configDir);
-                jar.add(state?.cookies);
+                const state2 = await loadStorageState(merged.storageState, configDir);
+                jar.add(state2?.cookies);
                 const rc = new APIRequestContextImpl({
                   baseURL: merged.baseURL,
                   extraHTTPHeaders: merged.extraHTTPHeaders,
@@ -6926,6 +7317,7 @@ ${softSummary}`);
         for (const rc of hookRequestContexts)
           await rc.dispose();
       }
+      emitEvent({ type: "file_done", file });
     }
     if (hookFailures.length > 0) {
       throw hookFailures[0];

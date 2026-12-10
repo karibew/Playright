@@ -239,6 +239,17 @@ export function raceTestAbort<T>(promise: Promise<T>): Promise<T> {
   });
 }
 
+/** Runs one phase of a session's hooks, one after the other. A failed hook never fails the command. */
+async function runHooks(hooks: SessionHook[], phase: 'before' | 'after'): Promise<void> {
+  for (const hook of hooks) {
+    try {
+      await hook[phase]();
+    } catch {
+      // Ignored, see above.
+    }
+  }
+}
+
 /** Slack left to the test timer so it, not a capped daemon wait, reports the timeout. */
 const DEADLINE_SLACK_MS = 250;
 
@@ -371,11 +382,18 @@ export class DaemonSocketClient {
    * is written, `after` once its reply is in (page event listeners use it to collect what the
    * command produced before the caller's next line runs).
    */
-  private sessionHooks = new Map<string, SessionHook>();
+  private sessionHooks = new Map<string, Map<string, SessionHook>>();
 
-  setSessionHook(sessionId: string, hook: SessionHook | null): void {
-    if (hook) this.sessionHooks.set(sessionId, hook);
-    else this.sessionHooks.delete(sessionId);
+  /** Sets (or with `null`, removes) the hook `key` of a session; a session may have several. */
+  setSessionHook(sessionId: string, hook: SessionHook | null, key = 'default'): void {
+    let hooks = this.sessionHooks.get(sessionId);
+    if (hook) {
+      if (!hooks) this.sessionHooks.set(sessionId, (hooks = new Map()));
+      hooks.set(key, hook);
+    } else if (hooks) {
+      hooks.delete(key);
+      if (hooks.size === 0) this.sessionHooks.delete(sessionId);
+    }
   }
 
   /**
@@ -388,21 +406,14 @@ export class DaemonSocketClient {
     args?: unknown,
     opts?: { privileged?: boolean }
   ): Promise<RpcResponseEnvelope> {
-    const hook = this.sessionHooks.get(sessionId);
-    if (!hook) return this.sendRaw(sessionId, cmdType, args, opts);
-    try {
-      await hook.before();
-    } catch {
-      // A failed hook must never fail the command.
-    }
+    const hooks = this.sessionHooks.get(sessionId);
+    if (!hooks || hooks.size === 0) return this.sendRaw(sessionId, cmdType, args, opts);
+    const list = [...hooks.values()];
+    await runHooks(list, 'before');
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      try {
-        await hook.after();
-      } catch {
-        // Same as above.
-      }
+      await runHooks(list, 'after');
     }
   }
 
