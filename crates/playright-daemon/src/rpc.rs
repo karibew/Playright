@@ -487,7 +487,6 @@ async fn dispatch_command(
     match req.command {
         Command::Ping => (Ok(ResponsePayload::Pong), None),
         Command::Status => {
-            state.wait_for_disposals(std::time::Duration::from_secs(3)).await;
             let st = state.daemon_status().await;
             (Ok(ResponsePayload::Status(st)), None)
         }
@@ -1890,7 +1889,7 @@ async fn dispatch_command(
                     Vec::new()
                 }
             };
-            state.release_test_session(&session_id).await;
+            state.close_session(&session_id).await;
             (Ok(ResponsePayload::TelemetryList(recent_events)), None)
         }
         Command::LocatorAction {
