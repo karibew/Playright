@@ -6,6 +6,7 @@ import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
 import { FrameTree, type UrlMatcher } from './frame.ts';
 import { abortableDelay, DaemonSocketClient, raceTestAbort } from './ipc.ts';
+import { instrumentApi } from './apiCall.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
   AddCookieInput,
@@ -2465,3 +2466,22 @@ export class APIRequestContextImpl implements APIRequestContext {
     return response;
   }
 }
+
+// A test timeout names the call it interrupted (`page.goto`, `apiRequestContext.get`…). The
+// background loops a page runs for its listeners are never the step a test waits on.
+instrumentApi(PageImpl.prototype, 'page', undefined, [
+  'refreshFramesAfterNavigation',
+  'runPopupLoop',
+  'ensureDialogLoop',
+  'runDialogLoop',
+  'readConsole',
+  'flushConsole',
+  'deliverConsole',
+  'syncTelemetryWatermark',
+  'runRouteLoop',
+  'syncFetchPatterns',
+  'waitDialogReady',
+  'cleanup',
+]);
+instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, ['attachChildSession', 'syncPageRoutes']);
+instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');

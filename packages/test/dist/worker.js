@@ -4,6 +4,75 @@ import fs4 from "node:fs/promises";
 import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
+// src/apiCall.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+function state() {
+  const g = globalThis;
+  if (!g.__playrightApiCalls) {
+    g.__playrightApiCalls = {
+      calls: new AsyncLocalStorage,
+      scopes: new AsyncLocalStorage,
+      current: null
+    };
+  }
+  return g.__playrightApiCalls;
+}
+function runInApiCallScope(fn) {
+  const st = state();
+  const scope = { pending: new Set };
+  st.current = scope;
+  return st.scopes.run(scope, fn);
+}
+function isThenable(v) {
+  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+}
+function trackApiCall(name, describeLocator, fn) {
+  const st = state();
+  const scope = st.scopes.getStore();
+  if (!scope || st.calls.getStore())
+    return fn();
+  const call = { name, stack: "" };
+  const out = st.calls.run(call, fn);
+  if (!isThenable(out))
+    return out;
+  call.stack = new Error().stack ?? "";
+  try {
+    call.locator = describeLocator?.();
+  } catch {}
+  scope.pending.add(call);
+  const tracked = (async () => {
+    try {
+      return await out;
+    } finally {
+      scope.pending.delete(call);
+    }
+  })();
+  return tracked;
+}
+function instrumentApi(proto, prefix, describe, skip = []) {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor" || skip.includes(key))
+      continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || typeof desc.value !== "function")
+      continue;
+    const original = desc.value;
+    const name = `${prefix}.${key}`;
+    Object.defineProperty(proto, key, {
+      ...desc,
+      value: function(...args) {
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+      }
+    });
+  }
+}
+function pendingApiCall() {
+  let last;
+  for (const call of state().current?.pending ?? [])
+    last = call;
+  return last;
+}
+
 // src/expect.ts
 import assert from "node:assert/strict";
 import { STATUS_CODES } from "node:http";
@@ -1404,6 +1473,11 @@ function fmtMatcher(m) {
     return `/${m.source}/${m.flags}`;
   return JSON.stringify(m.value);
 }
+instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
+  "runAction",
+  "runQuery",
+  "runEvaluate"
+]);
 
 // src/page.ts
 import fs3 from "node:fs/promises";
@@ -2823,6 +2897,7 @@ class FrameTree {
     });
   }
 }
+instrumentApi(FrameImpl.prototype, "frame");
 
 // src/page.ts
 function headerHelpers(headers) {
@@ -4764,6 +4839,22 @@ ${text}` : ""}`);
     return response;
   }
 }
+instrumentApi(PageImpl.prototype, "page", undefined, [
+  "refreshFramesAfterNavigation",
+  "runPopupLoop",
+  "ensureDialogLoop",
+  "runDialogLoop",
+  "readConsole",
+  "flushConsole",
+  "deliverConsole",
+  "syncTelemetryWatermark",
+  "runRouteLoop",
+  "syncFetchPatterns",
+  "waitDialogReady",
+  "cleanup"
+]);
+instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, ["attachChildSession", "syncPageRoutes"]);
+instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
 // src/expect.ts
 function setActiveExpectContext(ctx) {
@@ -5820,6 +5911,21 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
 }
+function trackAssertions(target, name, locator) {
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      const value = Reflect.get(t, prop, receiver);
+      if (typeof prop !== "string")
+        return value;
+      if (typeof value === "function") {
+        return (...args) => trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () => value.apply(t, args));
+      }
+      if (value && typeof value === "object")
+        return trackAssertions(value, `${name}.${prop}`, locator);
+      return value;
+    }
+  });
+}
 function withMessage(target, message) {
   const text = typeof message === "string" ? message : message?.message;
   if (!text)
@@ -5868,19 +5974,19 @@ ${err.message}`;
 }
 function expectImpl(actual, soft = false, message) {
   if (isLocatorLike(actual)) {
-    return withMessage(makeLocatorAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), "expect", actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(makePageAssertions(actual, false, soft), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), "expect"), message);
   }
-  return withMessage(makeValueAssertions(actual, false, soft), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), "expect"), message);
 }
 var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
-  poll: (fn, options) => makePollAssertions(fn, false, options, true)
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true), "expect.poll")
 });
 var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
   soft: softExpect,
-  poll: (fn, options) => makePollAssertions(fn, false, options),
+  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
   ...asymmetricFactories
 });
 
@@ -6416,6 +6522,25 @@ function selectFixtures(t) {
     visit(k);
   return { ordered, optionPrefix };
 }
+function testTimeoutError(ms) {
+  const text = `Test timeout of ${ms}ms exceeded.`;
+  const call = pendingApiCall();
+  if (!call)
+    return new TestAbortedError(text);
+  const err = new TestAbortedError(`${call.name}: ${text}${call.locator ? `
+Call log:
+  - waiting for ${call.locator}` : ""}`);
+  const frames = call.stack.split(`
+`).slice(1).join(`
+`);
+  if (frames)
+    err.stack = `${err.name}: ${err.message}
+${frames}`;
+  const ctx = getActiveExpectContext();
+  if (ctx && call.locator)
+    ctx.lastFailedLocator = call.locator;
+  return err;
+}
 async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions) {
   if (useOptions.javaScriptEnabled === false) {
     throw new Error("`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.");
@@ -6453,7 +6578,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        const err = new TestAbortedError(`Test timeout of ${ms}ms exceeded.`);
+        const err = testTimeoutError(ms);
         timedOut = true;
         onTimeout(err);
         rejectTimeout?.(err);
@@ -6558,13 +6683,13 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       }
     }
   };
-  const chain = invokeNext();
+  const chain = runInApiCallScope(() => invokeNext());
   try {
     const timeoutFired = timeoutRace.then(() => false, () => true);
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
       if (primaryError === null) {
-        primaryError = new TestAbortedError(`Test timeout of ${testInfo.timeout}ms exceeded.`);
+        primaryError = testTimeoutError(testInfo.timeout);
       }
       const teardownBudget = Math.min(Math.max(testInfo.timeout, 1000), 1e4);
       const finished = await Promise.race([

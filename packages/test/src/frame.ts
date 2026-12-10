@@ -1,4 +1,5 @@
 import type { AriaRole, ByRoleOptions, Frame, FrameLocator, Locator, LocatorFilterOptions, Page } from './types.ts';
+import { instrumentApi } from './apiCall.ts';
 
 /** What a frame tree needs from its page. */
 export interface FrameHost {
@@ -232,3 +233,6 @@ export class FrameTree {
     });
   }
 }
+
+// A test timeout names the call it interrupted (`frame.waitForSelector`…).
+instrumentApi(FrameImpl.prototype, 'frame');
