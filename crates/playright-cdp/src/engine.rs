@@ -484,16 +484,33 @@ async fn create_slot_standalone(
         .ok_or_else(|| EngineError::Internal("missing browserContextId".into()))?
         .to_string();
 
-    let target_res = conn
-        .call(
+    // Downloads are stored (named by guid) in a directory private to this context. The
+    // browser handles its commands one at a time, and under parallel test workers each waits
+    // its turn: commands that do not depend on each other are sent together, as Playwright does.
+    let dir = download_dir(&browser_context_id);
+    let _ = std::fs::create_dir_all(&dir);
+    let (target_res, download_res) = tokio::join!(
+        conn.call(
             None,
             "Target.createTarget",
             Some(json!({
                 "url": "about:blank",
                 "browserContextId": browser_context_id,
             })),
-        )
-        .await?;
+        ),
+        conn.call(
+            None,
+            "Browser.setDownloadBehavior",
+            Some(json!({
+                "behavior": "allowAndName",
+                "browserContextId": browser_context_id,
+                "downloadPath": dir.to_string_lossy(),
+                "eventsEnabled": true,
+            })),
+        ),
+    );
+    let target_res = target_res?;
+    download_res?;
     let target_id = target_res["targetId"]
         .as_str()
         .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
@@ -524,30 +541,24 @@ async fn create_slot_standalone(
         .await
         .insert(cdp_session_id.clone(), telemetry.clone());
 
-    // Downloads are stored (named by guid) in a directory private to this context.
-    let dir = download_dir(&browser_context_id);
-    let _ = std::fs::create_dir_all(&dir);
-    conn.call(
-        None,
-        "Browser.setDownloadBehavior",
-        Some(json!({
-            "behavior": "allowAndName",
-            "browserContextId": browser_context_id,
-            "downloadPath": dir.to_string_lossy(),
-            "eventsEnabled": true,
-        })),
-    )
-    .await?;
-    for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
-        conn.call(Some(&cdp_session_id), domain, None).await?;
-    }
-    conn.call(
-        Some(&cdp_session_id),
-        "Page.addScriptToEvaluateOnNewDocument",
-        Some(json!({ "source": INIT_BOOTSTRAP_JS })),
-    )
-    .await?;
-    prime_target_activity(conn, &cdp_session_id).await;
+    let sid = Some(cdp_session_id.as_str());
+    let (page, runtime, network, dom, bootstrap, ()) = tokio::join!(
+        conn.call(sid, "Page.enable", None),
+        conn.call(sid, "Runtime.enable", None),
+        conn.call(sid, "Network.enable", None),
+        conn.call(sid, "DOM.enable", None),
+        conn.call(
+            sid,
+            "Page.addScriptToEvaluateOnNewDocument",
+            Some(json!({ "source": INIT_BOOTSTRAP_JS })),
+        ),
+        prime_target_activity(conn, &cdp_session_id),
+    );
+    page?;
+    runtime?;
+    network?;
+    dom?;
+    bootstrap?;
 
     Ok(PrewarmedSlot {
         browser_context_id,
@@ -1381,22 +1392,20 @@ type MediaEmulation = (Option<String>, Option<String>, Option<String>, Option<St
 /// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
 async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) {
     let short = Duration::from_millis(1500);
-    let _ = conn
-        .call_with_timeout(
+    let _ = tokio::join!(
+        conn.call_with_timeout(
             Some(cdp_session_id),
             "Emulation.setFocusEmulationEnabled",
             Some(json!({ "enabled": true })),
             short,
-        )
-        .await;
-    let _ = conn
-        .call_with_timeout(
+        ),
+        conn.call_with_timeout(
             Some(cdp_session_id),
             "Page.setWebLifecycleState",
             Some(json!({ "state": "active" })),
             short,
-        )
-        .await;
+        ),
+    );
 }
 
 fn is_cdp_call_timeout(err: &EngineError) -> bool {

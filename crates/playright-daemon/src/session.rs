@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -378,6 +378,11 @@ pub struct DaemonState {
     pub route_contexts: Arc<RwLock<HashMap<String, Arc<dyn EngineContext>>>>,
     pub next_lease_id: AtomicU64,
     pub capacity_lock: Mutex<()>,
+    /// Sessions that passed the capacity check and are getting their context, outside
+    /// `capacity_lock`: counted as hot by the next checks.
+    pub hot_reservations: Arc<AtomicUsize>,
+    /// Released test contexts the browser is still disposing of (see `release_test_session`).
+    pub pending_disposals: Arc<(AtomicUsize, Notify)>,
     pub start_time: Instant,
     pub last_activity: Arc<Mutex<Instant>>,
     pub shutdown_notify: Arc<Notify>,
@@ -453,6 +458,22 @@ impl CodedAppError {
     }
 }
 
+/// One session between its capacity check and its context (see `hot_reservations`).
+struct HotReservation(Arc<AtomicUsize>);
+
+impl HotReservation {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for HotReservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl DaemonState {
     pub fn new(paths: RuntimePaths, config: PlayRightConfig) -> Self {
         let mut initial_sessions = HashMap::new();
@@ -505,6 +526,8 @@ impl DaemonState {
             route_contexts: Arc::new(RwLock::new(HashMap::new())),
             next_lease_id: AtomicU64::new(1),
             capacity_lock: Mutex::new(()),
+            hot_reservations: Arc::new(AtomicUsize::new(0)),
+            pending_disposals: Arc::new((AtomicUsize::new(0), Notify::new())),
             start_time: Instant::now(),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             shutdown_notify: Arc::new(Notify::new()),
@@ -784,7 +807,8 @@ impl DaemonState {
                 }
             }
 
-            if (busy_active_count + live_meta.len()) < cap {
+            let reserved = self.hot_reservations.load(Ordering::Acquire);
+            if (busy_active_count + live_meta.len() + reserved) < cap {
                 return Ok(());
             }
 
@@ -1127,6 +1151,11 @@ impl DaemonState {
         self.ensure_hot_capacity(&entry.session_id).await?;
         let engine = self.ensure_engine_for(entry.engine_kind).await?;
         let engine_epoch = self.engine_epoch_for(entry.engine_kind);
+        // The context is made outside the lock: making one keeps the browser busy for tens of
+        // milliseconds, and parallel test workers would wait for each other's. The session
+        // counts as hot meanwhile.
+        let _reservation = HotReservation::new(&self.hot_reservations);
+        drop(cap_guard);
 
         let ctx = engine
             .claim_context(ContextOptions {
@@ -1189,7 +1218,7 @@ impl DaemonState {
         entry.live = Some(live);
         entry.sync_meta();
         let _ = std::fs::remove_file(&entry.hibernated_file);
-        drop(cap_guard);
+        drop(_reservation);
 
         if !skip_saved_url_navigation {
             if let Some(ref state) = saved_state {
@@ -1346,9 +1375,14 @@ impl DaemonState {
             .next_ref_reason
             .take()
             .unwrap_or_else(|| "a later command".to_string());
-        let refs = self
-            .refresh_refs_for_entry_with_reason(entry, full_page, &ref_reason)
-            .await?;
+        // A test's navigations need no refs: the runner reads the URL and status only. A frame
+        // (a failure capture) still gets them, for its marks.
+        let refs = if capture_frame || !entry.session_id.starts_with("test-") {
+            self.refresh_refs_for_entry_with_reason(entry, full_page, &ref_reason)
+                .await?
+        } else {
+            Vec::new()
+        };
 
         if capture_frame {
             let live = entry.live.as_ref().unwrap();
@@ -2186,6 +2220,39 @@ impl DaemonState {
         &'a self,
         target_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.close_session_with(target_id, false)
+    }
+
+    /// Waits (up to `max`) until the browser disposed of every released test context, so that
+    /// the memory read next is the daemon's own and not contexts on their way out.
+    pub async fn wait_for_disposals(&self, max: Duration) {
+        let (count, notify) = &*self.pending_disposals;
+        let _ = tokio::time::timeout(max, async {
+            loop {
+                let notified = notify.notified();
+                if count.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    /// Closes a test's session as `close_session` does, but the browser disposes of its context
+    /// after the answer: the worker can lease the next one meanwhile.
+    pub fn release_test_session<'a>(
+        &'a self,
+        target_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.close_session_with(target_id, true)
+    }
+
+    fn close_session_with<'a>(
+        &'a self,
+        target_id: &'a str,
+        detach_dispose: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let children: Vec<String> = {
                 let opt = { self.sessions.lock().await.get(target_id).cloned() };
@@ -2197,7 +2264,7 @@ impl DaemonState {
                 }
             };
             for child_sid in children {
-                let _ = self.close_session(&child_sid).await;
+                let _ = self.close_session_with(&child_sid, detach_dispose).await;
             }
 
             self.route_pages.write().await.remove(target_id);
@@ -2209,7 +2276,18 @@ impl DaemonState {
                 let parent_opt = entry.parent_session_id.take();
                 if let Some(live) = entry.live.take() {
                     live._event_task.abort();
-                    let _ = live.context.dispose().await;
+                    if detach_dispose {
+                        let context = live.context.clone();
+                        let pending = Arc::clone(&self.pending_disposals);
+                        pending.0.fetch_add(1, Ordering::AcqRel);
+                        tokio::spawn(async move {
+                            let _ = context.dispose().await;
+                            pending.0.fetch_sub(1, Ordering::AcqRel);
+                            pending.1.notify_waiters();
+                        });
+                    } else {
+                        let _ = live.context.dispose().await;
+                    }
                 }
                 let _ = std::fs::remove_file(&entry.hibernated_file);
                 let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(target_id));
