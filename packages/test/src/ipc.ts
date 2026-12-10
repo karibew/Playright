@@ -37,6 +37,39 @@ export interface RpcResponseEnvelope {
   data?: { kind: string; payload?: unknown };
   telemetry_delta?: { events: TelemetryEventPayload[]; total_dropped: number };
   error?: RpcErrorPayload;
+  /** The session's main-frame URL after its latest navigation, numbered (see `onPageUrl`). */
+  page_url?: { url: string; seq: number };
+}
+
+type PageUrlListener = (url: string, seq: number) => void;
+interface PageUrlWatch {
+  listener: PageUrlListener;
+  /** One cheap command for the session, whose reply carries its current stamp. */
+  refresh: () => Promise<unknown>;
+}
+
+/**
+ * Per-session listeners for the `page_url` stamp of replies. Shared through `globalThis`: the
+ * runner and the spec files may load this module from two bundles, and a reply read by any
+ * connection (the page's, its route loop's) must reach the page.
+ */
+function pageUrlListeners(): Map<string, PageUrlWatch> {
+  const g = globalThis as { __playrightPageUrlListeners?: Map<string, PageUrlWatch> };
+  return (g.__playrightPageUrlListeners ??= new Map());
+}
+
+/** Calls `listener` with every new main-frame URL the daemon reports for `sessionId`. */
+export function onPageUrl(sessionId: string, watch: PageUrlWatch | null): void {
+  if (watch) pageUrlListeners().set(sessionId, watch);
+  else pageUrlListeners().delete(sessionId);
+}
+
+/**
+ * Brings `page.url()` of every open page up to date. For loops that only read it (as
+ * `expect.poll(() => page.url())`): no other command would bring the daemon's stamp back.
+ */
+export async function refreshPageUrls(): Promise<void> {
+  await Promise.all([...pageUrlListeners().values()].map((w) => w.refresh().catch(() => undefined)));
 }
 
 export class PlayRightRpcError extends Error {
@@ -308,6 +341,14 @@ export class DaemonSocketClient {
           item?.reject(parseErr);
         }
         continue;
+      }
+      if (resp.page_url) {
+        // Before the caller resumes: `page.url()` right after this command sees the new URL.
+        try {
+          pageUrlListeners().get(resp.session_id)?.listener(resp.page_url.url, resp.page_url.seq);
+        } catch {
+          // A listener must never break the connection.
+        }
       }
       if (this.abandoned.delete(resp.request_id)) continue;
       const item = this.pending.get(resp.request_id);

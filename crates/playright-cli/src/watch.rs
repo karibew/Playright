@@ -1301,6 +1301,7 @@ async fn dispatch_watch_action(
             snap: true,
             strict_settle: false,
             timeout_ms: None,
+            settle_mode: None,
         }),
         "do" => {
             let raw_steps = act.steps.unwrap_or_default();

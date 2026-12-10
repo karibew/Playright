@@ -58,11 +58,59 @@ struct CdpOutgoing<'a> {
 
 pub type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>;
 
+/// Per CDP session: the main frame's id and its URL after the latest navigation, with its
+/// `next_url_seq` number. Kept by the reader before any later reply resolves.
+#[derive(Default)]
+struct MainFrameUrl {
+    frame_id: Option<String>,
+    url: Option<(String, u64)>,
+}
+
+type UrlMap = Arc<std::sync::Mutex<HashMap<String, MainFrameUrl>>>;
+
+fn record_main_frame_url(urls: &UrlMap, session_id: Option<&str>, method: &str, params: &Value) {
+    let Some(sid) = session_id else {
+        if method == "Target.detachedFromTarget" {
+            if let Some(gone) = params["sessionId"].as_str() {
+                urls.lock().unwrap_or_else(|e| e.into_inner()).remove(gone);
+            }
+        }
+        return;
+    };
+    let set = |entry: &mut MainFrameUrl, url: String| {
+        if entry.url.as_ref().map(|(u, _)| u.as_str()) != Some(url.as_str()) {
+            entry.url = Some((url, playright_engine::next_url_seq()));
+        }
+    };
+    match method {
+        "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
+            let url = params["frame"]["url"].as_str().unwrap_or_default();
+            let fragment = params["frame"]["urlFragment"].as_str().unwrap_or_default();
+            let mut map = urls.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(sid.to_string()).or_default();
+            entry.frame_id = params["frame"]["id"].as_str().map(ToString::to_string);
+            set(entry, format!("{url}{fragment}"));
+        }
+        "Page.navigatedWithinDocument" => {
+            let mut map = urls.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(sid) {
+                if entry.frame_id.is_some() && entry.frame_id.as_deref() == params["frameId"].as_str() {
+                    if let Some(url) = params["url"].as_str() {
+                        set(entry, url.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub struct CdpConnection {
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
+    main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
     child_pid: u32,
     child: Mutex<Option<Child>>,
@@ -166,6 +214,7 @@ impl CdpConnection {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (events_tx, _) = broadcast::channel::<CdpEvent>(2048);
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
 
         let conn = Arc::new(Self {
@@ -173,6 +222,7 @@ impl CdpConnection {
             write_tx,
             pending: pending.clone(),
             events_tx: events_tx.clone(),
+            main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
             child_pid,
             child: Mutex::new(Some(child)),
@@ -184,7 +234,7 @@ impl CdpConnection {
             pending.clone(),
             alive.clone(),
         ));
-        tokio::spawn(reader_loop(read_async, pending, events_tx, alive));
+        tokio::spawn(reader_loop(read_async, pending, events_tx, main_frame_urls, alive));
 
         Ok(conn)
     }
@@ -195,6 +245,15 @@ impl CdpConnection {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Main-frame URL of the page attached as `session_id`, after its latest navigation.
+    pub fn main_frame_url(&self, session_id: &str) -> Option<(String, u64)> {
+        self.main_frame_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .and_then(|e| e.url.clone())
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
@@ -331,6 +390,7 @@ async fn reader_loop(
     read_fd: AsyncFd<OwnedFd>,
     pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
+    main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
 ) {
     let mut buf = Vec::with_capacity(64 * 1024);
@@ -356,7 +416,7 @@ async fn reader_loop(
                     let frame: Vec<u8> = buf.drain(..=nul_pos).collect();
                     let json_slice = &frame[..frame.len() - 1];
                     if !json_slice.is_empty() {
-                        dispatch_incoming(json_slice, &pending, &events_tx).await;
+                        dispatch_incoming(json_slice, &pending, &events_tx, &main_frame_urls).await;
                     }
                 }
             } else if n == 0 {
@@ -397,6 +457,7 @@ async fn dispatch_incoming(
     slice: &[u8],
     pending: &PendingMap,
     events_tx: &broadcast::Sender<CdpEvent>,
+    main_frame_urls: &UrlMap,
 ) {
     let Ok(msg) = serde_json::from_slice::<CdpIncoming>(slice) else {
         return;
@@ -413,10 +474,12 @@ async fn dispatch_incoming(
             let _ = tx.send(res);
         }
     } else if let Some(method) = msg.method {
+        let params = msg.params.unwrap_or(Value::Null);
+        record_main_frame_url(main_frame_urls, msg.session_id.as_deref(), &method, &params);
         let _ = events_tx.send(CdpEvent {
             session_id: msg.session_id,
             method,
-            params: msg.params.unwrap_or(Value::Null),
+            params,
         });
     }
 }

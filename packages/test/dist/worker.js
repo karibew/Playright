@@ -12,6 +12,21 @@ import path4 from "node:path";
 // src/ipc.ts
 import net from "node:net";
 var PROTOCOL_VERSION = 1;
+function pageUrlListeners() {
+  const g = globalThis;
+  return g.__playrightPageUrlListeners ??= new Map;
+}
+function onPageUrl(sessionId, watch) {
+  if (watch)
+    pageUrlListeners().set(sessionId, watch);
+  else
+    pageUrlListeners().delete(sessionId);
+}
+async function refreshPageUrls() {
+  await Promise.all([...pageUrlListeners().values()].map((w) => w.refresh().catch(() => {
+    return;
+  })));
+}
 
 class PlayRightRpcError extends Error {
   code;
@@ -215,6 +230,11 @@ class DaemonSocketClient {
           item2?.reject(parseErr);
         }
         continue;
+      }
+      if (resp.page_url) {
+        try {
+          pageUrlListeners().get(resp.session_id)?.listener(resp.page_url.url, resp.page_url.seq);
+        } catch {}
       }
       if (this.abandoned.delete(resp.request_id))
         continue;
@@ -952,7 +972,7 @@ class LocatorImpl {
   settleMode;
   beforeAction;
   onUrlUpdate;
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "smart", beforeAction, onUrlUpdate) {
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
@@ -1090,7 +1110,7 @@ class LocatorImpl {
     }
     throw err;
   }
-  async runAction(action, timeout) {
+  async runAction(action, timeout, noWaitAfter) {
     if (this.beforeAction) {
       await this.beforeAction();
     }
@@ -1098,7 +1118,7 @@ class LocatorImpl {
       locator: this.chain,
       action,
       timeout_ms: timeout ?? this.defaultTimeout,
-      settle_mode: this.settleMode
+      settle_mode: noWaitAfter ? "none" : this.settleMode
     }).catch((err) => this.noteFailure(err));
     const payload = resp.data?.payload;
     if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
@@ -1142,7 +1162,7 @@ class LocatorImpl {
       click_count: options?.clickCount ?? 1,
       force: !!options?.force,
       modifiers: options?.modifiers ?? []
-    }, options?.timeout);
+    }, options?.timeout, options?.noWaitAfter);
   }
   async dblclick(options) {
     await this.runAction({
@@ -1160,7 +1180,7 @@ class LocatorImpl {
     await this.runAction({ action: "clear" }, options?.timeout);
   }
   async press(key, options) {
-    await this.runAction({ action: "press", key }, options?.timeout);
+    await this.runAction({ action: "press", key }, options?.timeout, options?.noWaitAfter);
   }
   async pressSequentially(text, options) {
     await this.runAction({ action: "press_sequentially", text, delay_ms: options?.delay ?? 0 }, options?.timeout);
@@ -2927,6 +2947,7 @@ class PageImpl {
   ownsClient;
   isPrimary;
   currentUrl = "about:blank";
+  pageUrlSeq = 0;
   closed = false;
   browserContext;
   routes = [];
@@ -2961,9 +2982,18 @@ class PageImpl {
     this.baseURL = options.baseURL;
     this.defaultTimeout = options.actionTimeout ?? 5000;
     this.navigationTimeout = options.navigationTimeout ?? 15000;
-    this.settleMode = options.settleMode ?? "smart";
+    this.settleMode = options.settleMode ?? "navigation";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    onPageUrl(sessionId, {
+      listener: (url, seq) => {
+        if (seq > this.pageUrlSeq) {
+          this.pageUrlSeq = seq;
+          this.currentUrl = url;
+        }
+      },
+      refresh: () => this.client.send(this.sessionId, "ping")
+    });
     this.keyboard = {
       press: async (key) => {
         await this.waitDialogReady();
@@ -2971,7 +3001,8 @@ class PageImpl {
           key,
           snap: false,
           strict_settle: false,
-          timeout_ms: this.defaultTimeout
+          timeout_ms: this.defaultTimeout,
+          ...this.settleMode === "navigation" ? { settle_mode: "navigation" } : {}
         });
         const cap = resp.data?.payload;
         if (cap?.url) {
@@ -3348,17 +3379,20 @@ class PageImpl {
   async fill(selector, value, options) {
     await this.locator(selector).fill(value, options);
   }
+  navigationWaitUntil(waitUntil) {
+    const effective = waitUntil ?? (this.settleMode === "navigation" ? "load" : "smart");
+    return effective === "load" || effective === "domcontentloaded" || effective === "commit" ? { wait_until: effective } : {};
+  }
   async goto(url, options) {
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
-    const waitUntil = options?.waitUntil;
     const resp = await this.client.send(this.sessionId, "open", {
       url: resolved,
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
-      ...waitUntil === "load" || waitUntil === "domcontentloaded" || waitUntil === "commit" ? { wait_until: waitUntil } : {}
+      ...this.navigationWaitUntil(options?.waitUntil)
     });
     const cap = resp.data?.payload;
     if (cap?.url) {
@@ -3374,7 +3408,8 @@ class PageImpl {
       direction: "reload",
       snap: false,
       strict_settle: false,
-      timeout_ms: this.resolveNavTimeout(options?.timeout)
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(options?.waitUntil)
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -3387,7 +3422,8 @@ class PageImpl {
       direction: "back",
       snap: false,
       strict_settle: false,
-      timeout_ms: this.resolveNavTimeout(options?.timeout)
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil()
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -3400,7 +3436,8 @@ class PageImpl {
       direction: "forward",
       snap: false,
       strict_settle: false,
-      timeout_ms: this.resolveNavTimeout(options?.timeout)
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil()
     });
     const cap = resp.data?.payload;
     if (cap?.url)
@@ -3704,7 +3741,7 @@ class PageImpl {
       this.routeClient = new DaemonSocketClient(this.socketPath);
     }
     const patterns = Array.from(new Set(all.map((r) => r.cdpPattern)));
-    await this.routeClient.send(this.sessionId, "set_network_routes", { patterns });
+    await this.client.send(this.sessionId, "set_network_routes", { patterns });
     if (patterns.length > 0 && !this.routeLoopActive) {
       this.routeLoopActive = true;
       this.runRouteLoop();
@@ -3863,6 +3900,7 @@ class PageImpl {
     }
   }
   async cleanup() {
+    onPageUrl(this.sessionId, null);
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
     this.popupLoopActive = false;
@@ -3872,14 +3910,13 @@ class PageImpl {
     const rc = this.routeClient;
     this.routeClient = null;
     if (rc) {
+      rc.close();
       try {
         await Promise.race([
-          rc.send(this.sessionId, "set_network_routes", { patterns: [] }),
+          this.client.send(this.sessionId, "set_network_routes", { patterns: [] }, { privileged: true }),
           new Promise((resolve) => setTimeout(resolve, 500))
         ]);
-      } catch {} finally {
-        rc.close();
-      }
+      } catch {}
     }
     const dc = this.dialogControlClient;
     this.dialogControlClient = null;
@@ -3909,6 +3946,7 @@ class PageImpl {
     if (this.closed)
       return;
     this.closed = true;
+    onPageUrl(this.sessionId, null);
     this.stopConsoleFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
@@ -3918,6 +3956,7 @@ class PageImpl {
     if (this.closed)
       return;
     this.closed = true;
+    onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
     await this.cleanup();
     if (!this.isPrimary) {
@@ -5134,6 +5173,7 @@ function makePageAssertions(page, negate, soft = false) {
         negate,
         timeout_ms: timeout ?? defaultTimeout
       });
+      return true;
     } catch (err) {
       if (isTestAbortedError(err))
         throw err;
@@ -5142,6 +5182,19 @@ function makePageAssertions(page, negate, soft = false) {
       } catch (recorded) {
         handleSoftOrThrow(recorded, soft);
       }
+      return false;
+    }
+  };
+  const syncPageUrl = async () => {
+    try {
+      const resp = await page.client.send(page.sessionId, "locator_query", {
+        query: { query: "page_url" }
+      });
+      if (resp.data?.payload)
+        page.setKnownUrl(String(resp.data.payload));
+    } catch (err) {
+      if (isTestAbortedError(err))
+        throw err;
     }
   };
   return {
@@ -5170,8 +5223,11 @@ function makePageAssertions(page, negate, soft = false) {
                 throw err;
               ok = false;
             }
-            if (ok !== negate)
+            if (ok !== negate) {
+              if (ok)
+                page.setKnownUrl(last);
               return;
+            }
             if (Date.now() >= deadline)
               break;
             await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
@@ -5187,12 +5243,18 @@ Received: ${last}`), soft);
         })();
       }
       const resolved = typeof urlOrRegExp === "string" && page.baseURL && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlOrRegExp) ? new URL(urlOrRegExp, page.baseURL).toString() : urlOrRegExp;
-      return runAssert({ assert: "to_have_url", expected: toStringMatcher(resolved, true) }, opts?.timeout);
+      return (async () => {
+        const passed = await runAssert({ assert: "to_have_url", expected: toStringMatcher(resolved, true) }, opts?.timeout);
+        if (passed && !negate)
+          await syncPageUrl();
+      })();
     },
-    toHaveTitle: (titleOrRegExp, opts) => runAssert({
-      assert: "to_have_title",
-      expected: toStringMatcher(titleOrRegExp, true)
-    }, opts?.timeout),
+    toHaveTitle: async (titleOrRegExp, opts) => {
+      await runAssert({
+        assert: "to_have_title",
+        expected: toStringMatcher(titleOrRegExp, true)
+      }, opts?.timeout);
+    },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft)
   };
@@ -5539,6 +5601,7 @@ function makePollAssertions(fn, negate, options, soft = false) {
     let lastVal;
     while (true) {
       try {
+        await refreshPageUrls();
         const val = await fn();
         lastVal = val;
         const assertions = makeValueAssertions(val, negate, false, true);

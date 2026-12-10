@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use playright_engine::{EngineError, EnginePage};
+use playright_engine::{EngineError, EnginePage, NavigationSignals};
 use playright_protocol::ErrorCode;
 
 /// Non-strict settles wait at most this long for short entrance animations to finish.
@@ -8,6 +8,44 @@ const ENTRANCE_ANIMATION_BUDGET_MS: u64 = 450;
 /// Non-strict settles stop waiting on a DOM that never goes quiet (60fps tickers, WebGL
 /// attribute loops) after this long, instead of consuming the whole command timeout.
 const CONTINUOUS_MUTATION_CAP_MS: u64 = 1_500;
+
+/// Polls `document.readyState` until `complete` (the load event); false when `timeout_ms`
+/// passed first. Fast pages answer on the first probes; slow ones are not hammered with an
+/// evaluation every 5ms.
+pub async fn wait_for_load_event(page: &dyn EnginePage, timeout_ms: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut poll_ms = 5u64;
+    loop {
+        let ready = page.eval_internal_json("document.readyState", false).await.ok();
+        if ready.as_ref().and_then(|v| v.as_str()) == Some("complete") {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(50);
+    }
+}
+
+/// The SDK's Playwright-like wait after an input action (`settle_mode: "navigation"`).
+pub fn is_navigation_mode(settle_mode: Option<&str>) -> bool {
+    settle_mode == Some("navigation")
+}
+
+/// Awaits an input action's barrier, when there is one: `None` without a barrier, else the URL
+/// a navigation committed meanwhile, if any. `deadline` is the action's own (Playwright counts
+/// one timeout for the whole action). Taking the barrier by value ends its borrow of the page
+/// on every path.
+pub async fn wait_for_navigation_signals(
+    signals: Option<Box<dyn NavigationSignals + '_>>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<Option<String>>, EngineError> {
+    match signals {
+        None => Ok(None),
+        Some(signals) => signals.wait(deadline).await.map(Some),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SettleOutcome {

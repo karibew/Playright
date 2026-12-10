@@ -15,6 +15,7 @@ export type {
   ByRoleOptions,
   ClickOptions,
   HoverOptions,
+  PressOptions,
   KeyModifier,
   Clock,
   Cookie,

@@ -6,6 +6,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+
+static URL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number for a new main-frame URL (see `EnginePage::committed_url`). Shared by every page
+/// and engine of the daemon, so it keeps growing when a session gets a new page.
+pub fn next_url_seq() -> u64 {
+    URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
     LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
@@ -217,6 +225,82 @@ pub enum EngineRawEvent {
     Telemetry(TelemetryEventKind),
     FrameNavigated { url: String },
     TargetCrashed { reason: String },
+    /// The main frame was asked to load a new document (a link, a form, `location.assign`).
+    /// Reported by engines whose events reach [`EnginePage::subscribe_events`] in order with
+    /// their RPC replies (WebKit); Chromium's [`NavigationSignals`] reads its CDP stream directly.
+    MainFrameNavigationRequested,
+    /// The main frame committed the requested document.
+    MainFrameNavigationCommitted { url: String },
+    /// The requested navigation ended without a new document (failed, became a download).
+    MainFrameNavigationEnded,
+}
+
+/// Playwright's signal barrier around one input action (`waitForSignalsCreatedBy`): created
+/// before the action, awaited after it.
+#[async_trait]
+pub trait NavigationSignals: Send {
+    /// One round-trip to the page (Playwright's `inputActionEpilogue`); then, if the main frame
+    /// requested a navigation since the barrier was created, wait until it commits, ends without
+    /// a new document, or the page goes away. Returns the URL committed meanwhile, if any.
+    ///
+    /// Fails with `NavigationTimeout` when the navigation is still pending at `deadline`, as
+    /// Playwright fails the action ("waiting for scheduled navigations to finish").
+    async fn wait(self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError>;
+}
+
+/// What one engine event means for the main-frame navigation an input action requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationSignal {
+    Requested,
+    Committed(String),
+    /// No new document after all (failed, aborted, a download), or the page went away.
+    Ended,
+}
+
+/// The waiting half of [`NavigationSignals::wait`], once the epilogue round-trip is back: reads
+/// the events that came in meanwhile, then, while a requested navigation is pending, waits
+/// for it to commit or end. Like Playwright's barrier, the first commit or end releases every
+/// navigation requested so far.
+pub async fn await_requested_navigation<E: Clone>(
+    rx: &mut broadcast::Receiver<E>,
+    deadline: tokio::time::Instant,
+    mut classify: impl FnMut(&E) -> Option<NavigationSignal> + Send,
+) -> Result<Option<String>, EngineError> {
+    let mut pending = false;
+    let mut committed = None;
+    let mut apply = |signal: Option<NavigationSignal>, pending: &mut bool| match signal {
+        Some(NavigationSignal::Requested) => *pending = true,
+        Some(NavigationSignal::Committed(url)) => {
+            *pending = false;
+            committed = Some(url);
+        }
+        Some(NavigationSignal::Ended) => *pending = false,
+        None => {}
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => apply(classify(&ev), &mut pending),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    while pending {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(ev)) => apply(classify(&ev), &mut pending),
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            // The page is gone: nothing left to wait for.
+            Ok(Err(broadcast::error::RecvError::Closed)) => break,
+            Err(_) => {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    "waiting for scheduled navigations to finish: the action ran, then the \
+                     navigation it started did not commit in time",
+                    false,
+                ))
+            }
+        }
+    }
+    Ok(committed)
 }
 
 #[derive(Debug, Error)]
@@ -419,6 +503,15 @@ pub trait EnginePage: Send + Sync {
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
     async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
+    /// URL of the main frame after its latest navigation (a new document, or a History API /
+    /// fragment change), numbered by `next_url_seq`. Engines record it where they read events
+    /// in order with command replies, so it already holds every navigation that happened
+    /// before a reply that just came in. `None` before the first navigation.
+    async fn committed_url(&self) -> Option<(String, u64)> {
+        None
+    }
+    /// Start watching for main-frame navigations requested by the input action about to run.
+    fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_>;
 
     /// HTTP status of the current main document; `None` for non-HTTP documents or when the
     /// engine cannot tell.

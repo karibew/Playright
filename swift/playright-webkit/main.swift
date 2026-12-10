@@ -196,6 +196,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// Secret that every call into the bridge, and every message out of it, carries.
     /// The live main-frame document's token. Every document gets a fresh one (`nextToken` is
     /// what the next document is injected with); a token from a document that is gone is refused.
+    /// Follows `webView.url` for same-document changes (History API, fragments).
+    var urlObservation: NSKeyValueObservation?
     var bridgeToken: String = WebKitPageHost.newToken()
     var nextToken: String = ""
     var issuedTokens: [String] = []
@@ -349,6 +351,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.controller.addScriptMessageHandler(self, contentWorld: .page, name: "prRoute")
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
+        // Same-document changes (History API, fragments) never reach the navigation delegate:
+        // `page.url()` follows them through the web view's URL. While a document loads, its URL
+        // is reported at commit instead (the web view shows a provisional URL until then).
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
+            MainActor.assumeIsolated {
+                guard let self = self, !webView.isLoading, let url = webView.url?.absoluteString else { return }
+                self.server?.emitEvent(event: "url_changed", pageId: self.pageId, payload: ["url": url])
+            }
+        }
         nextToken = bridgeToken
         issuedTokens = [bridgeToken]
         rebuildUserScripts()
@@ -452,6 +463,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         registerDownload(download, fallbackURL: navigationResponse.response.url)
+        if navigationResponse.isForMainFrame {
+            server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
+        }
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor (URL?) -> Void) {
@@ -490,6 +504,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func dispose() {
+        urlObservation?.invalidate()
+        urlObservation = nil
         isDisposed = true
         // Downloads still running are cancelled before their directory goes.
         for (_, d) in downloadsById { d.cancel { _ in } }
@@ -1499,6 +1515,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         resetInFlight()
         abortPendingRoutes(reason: "navigation committed")
+        // Before failing the evaluations: an input action's epilogue waits on one of them.
+        server?.emitEvent(event: "navigation_committed", pageId: pageId, payload: ["url": webView.url?.absoluteString ?? "about:blank"])
         failPendingEvals(reason: "navigation committed during JS evaluation")
     }
 
@@ -1528,6 +1546,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         sawNavigationActivity = true
+        server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
         completePendingNavigation(.failure(error))
     }
 
@@ -1548,6 +1567,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     self?.registerDownload(download, fallbackURL: mutated.url)
                 }
             } else {
+                server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
                 webView.load(mutated)
             }
             return
@@ -1568,6 +1588,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             decisionHandler(.cancel)
             return
+        }
+        // Playwright's signal barrier waits for a main-frame navigation an input action started.
+        // A fragment-only change stays in the document: WebKit never reports it as a commit.
+        if navigationAction.targetFrame?.isMainFrame ?? false,
+           !Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url) {
+            server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
         }
         decisionHandler(.allow)
     }
@@ -1631,6 +1657,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webViewDidClose(_ webView: WKWebView) {
+        // `window.close()`: an input action waiting for this page's navigation stops waiting.
+        server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
         server?.disposeContextRecursive(contextId: contextId)
     }
 
@@ -2439,6 +2467,26 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         ) {
             webView.keyUp(with: up)
         }
+    }
+
+    /// Runs `done` once WebKit handed every queued mouse and key event to the page: it sends
+    /// them one at a time, each after the page acknowledged the previous one, so a reply to an
+    /// evaluation can otherwise overtake the end of a click. Older WebKit without these
+    /// testing hooks: at once.
+    func afterPendingInputEvents(_ done: @escaping @MainActor () -> Void) {
+        runAfterPendingEvents("_doAfterProcessingAllPendingMouseEvents:") { [weak self] in
+            guard let self = self else { done(); return }
+            self.runAfterPendingEvents("_doAfterProcessingAllPendingKeyEvents:", done)
+        }
+    }
+
+    private func runAfterPendingEvents(_ selectorName: String, _ next: @escaping @MainActor () -> Void) {
+        let sel = NSSelectorFromString(selectorName)
+        guard webView.responds(to: sel) else { next(); return }
+        let block: @convention(block) () -> Void = {
+            MainActor.assumeIsolated { next() }
+        }
+        webView.perform(sel, with: unsafeBitCast(block, to: AnyObject.self))
     }
 
     func flushIPC(_ completion: @escaping @MainActor () -> Void) {
@@ -3360,6 +3408,20 @@ final class WebKitServer {
             let key = params["key_chord"] as? String ?? ""
             page.keyPress(key)
             page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "input_epilogue":
+            // An input action's barrier (see `NavigationSignals`): every event delivered, then a
+            // zero-delay timer of the page's own, armed after the one WebKit uses to start the
+            // navigation of a form submission or `location.assign()`. Navigation signals the
+            // action caused are written before this reply. A page blocked by a dialog never
+            // answers: the 250 ms bound matches the daemon's, which stops waiting then.
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            page.afterPendingInputEvents {
+                page.evalScript("new Promise((r) => setTimeout(r, 0))", awaitPromise: true, worldName: "playright", timeoutMs: 250) { _ in
+                    // A navigation committing meanwhile fails the evaluation: that is an answer too.
+                    self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
+                }
+            }
 
         case "set_allow_popups":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }

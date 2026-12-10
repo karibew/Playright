@@ -981,6 +981,7 @@ async fn real_main() -> anyhow::Result<()> {
             snap,
             strict_settle,
             timeout_ms: timeout,
+            settle_mode: None,
         }),
         Subcommands::Select {
             target,
@@ -1055,18 +1056,21 @@ async fn real_main() -> anyhow::Result<()> {
             snap,
             strict_settle,
             timeout_ms: timeout,
+            wait_until: None,
         },
         Subcommands::Forward { snap } => Command::NavigateHistory {
             direction: HistoryDirection::Forward,
             snap,
             strict_settle,
             timeout_ms: timeout,
+            wait_until: None,
         },
         Subcommands::Reload { snap } => Command::NavigateHistory {
             direction: HistoryDirection::Reload,
             snap,
             strict_settle,
             timeout_ms: timeout,
+            wait_until: None,
         },
         Subcommands::Do { steps, snap } => {
             let mut parsed = Vec::with_capacity(steps.len());

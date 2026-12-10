@@ -22,6 +22,9 @@ pub struct PageRouteSink {
     pub intercept_notify: Arc<Notify>,
     pub dialog_queue: VecDeque<InterceptedDialogPayload>,
     pub dialog_notify: Arc<Notify>,
+    /// Main-frame URL after the latest navigation, numbered (`EnginePage::committed_url`).
+    /// Set by the reader before any later reply resolves.
+    pub committed_url: Option<(String, u64)>,
 }
 
 impl PageRouteSink {
@@ -31,6 +34,7 @@ impl PageRouteSink {
             intercept_notify: Arc::new(Notify::new()),
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
+            committed_url: None,
         }
     }
 }
@@ -356,13 +360,32 @@ impl Drop for WebKitTransport {
 }
 
 async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Value) {
+    if matches!(event, "frame_navigated" | "url_changed" | "navigation_committed") {
+        if let Some(url) = payload["url"].as_str().filter(|u| !u.is_empty()) {
+            let mut guard = sink.routes.lock().await;
+            if guard.committed_url.as_ref().map(|(u, _)| u.as_str()) != Some(url) {
+                guard.committed_url = Some((url.to_string(), playright_engine::next_url_seq()));
+            }
+        }
+    }
     match event {
-        "frame_navigated" => {
+        // `url_changed`: a same-document change (History API, fragment) of the main frame.
+        "frame_navigated" | "url_changed" => {
             if let Some(url) = payload["url"].as_str() {
                 let _ = sink.events_tx.send(EngineRawEvent::FrameNavigated {
                     url: url.to_string(),
                 });
             }
+        }
+        "navigation_requested" => {
+            let _ = sink.events_tx.send(EngineRawEvent::MainFrameNavigationRequested);
+        }
+        "navigation_committed" => {
+            let url = payload["url"].as_str().unwrap_or_default().to_string();
+            let _ = sink.events_tx.send(EngineRawEvent::MainFrameNavigationCommitted { url });
+        }
+        "navigation_ended" => {
+            let _ = sink.events_tx.send(EngineRawEvent::MainFrameNavigationEnded);
         }
         "telemetry" => {
             if let Ok(kind) = serde_json::from_value::<TelemetryEventKind>(payload["kind"].clone()) {

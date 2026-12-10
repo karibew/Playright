@@ -18,7 +18,8 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    LifecycleState, NavigationOutcome, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
+    SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
@@ -408,6 +409,41 @@ impl EngineContext for WebKitContext {
             )
             .await;
         Ok(())
+    }
+}
+
+/// The helper writes its events and replies on one ordered stream, and the transport dispatches
+/// events inline: after the epilogue's reply, every signal the action caused is in `rx`.
+struct WebKitNavigationSignals<'a> {
+    page: &'a WebKitPage,
+    rx: broadcast::Receiver<EngineRawEvent>,
+}
+
+/// Longest wait for the epilogue's reply. It comes back in a few milliseconds unless the page is
+/// blocked, as by an `alert()` or `confirm()` the action opened: then the action returns
+/// without waiting (as `flushIPC` does), and the test can answer the dialog.
+const EPILOGUE_BUDGET: Duration = Duration::from_millis(250);
+
+#[async_trait]
+impl NavigationSignals for WebKitNavigationSignals<'_> {
+    async fn wait(mut self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError> {
+        let budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(EPILOGUE_BUDGET);
+        let _ = self
+            .page
+            .transport
+            .call_with_timeout("input_epilogue", json!({ "page_id": self.page.page_id }), budget)
+            .await;
+        playright_engine::await_requested_navigation(&mut self.rx, deadline, |ev| match ev {
+            EngineRawEvent::MainFrameNavigationRequested => Some(NavigationSignal::Requested),
+            EngineRawEvent::MainFrameNavigationCommitted { url } => Some(NavigationSignal::Committed(url.clone())),
+            EngineRawEvent::MainFrameNavigationEnded | EngineRawEvent::TargetCrashed { .. } => {
+                Some(NavigationSignal::Ended)
+            }
+            _ => None,
+        })
+        .await
     }
 }
 
@@ -1422,6 +1458,17 @@ impl EnginePage for WebKitPage {
 
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent> {
         self.events_tx.subscribe()
+    }
+
+    async fn committed_url(&self) -> Option<(String, u64)> {
+        self.route_sink.lock().await.committed_url.clone()
+    }
+
+    fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {
+        Box::new(WebKitNavigationSignals {
+            page: self,
+            rx: self.events_tx.subscribe(),
+        })
     }
 
     async fn apply_emulation(

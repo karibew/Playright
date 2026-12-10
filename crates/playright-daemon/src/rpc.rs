@@ -12,7 +12,7 @@ use playright_protocol::framing::{
 };
 use playright_protocol::{
     Command, ContextCapsule, CookieInputSpec, ElementRefSummary, ErrorCode, LocatorActionKind,
-    MouseButton, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
+    MouseButton, PageUrlStamp, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
     TabLifecycleState, TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
 };
 use playright_vision::{diff_webp_images, prepare_screenshot_webp_frame, CropRect};
@@ -52,6 +52,7 @@ async fn send_rpc_decode_error(
         telemetry_delta: None,
         error: Some(CodedAppError::simple(code, message, false).into_rpc()),
         telemetry_total_recorded: None,
+        page_url: None,
     };
     let _ = write_frame(writer, fmt, &resp).await;
 }
@@ -178,6 +179,12 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             _ => None,
         };
         let (result, telemetry_delta) = dispatch_command(&state, req, started).await;
+        // A released or closed session has no page left to report.
+        let page_url = if closed_target.is_none() && !is_shutdown {
+            session_page_url(&state, &session_id).await
+        } else {
+            None
+        };
 
         if is_lease {
             if let Ok(ResponsePayload::LeaseCreated {
@@ -201,6 +208,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 telemetry_delta,
                 error: None,
                 telemetry_total_recorded,
+                page_url,
             },
             Err(err) => RpcResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -212,6 +220,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 telemetry_delta,
                 error: Some(err.into_rpc()),
                 telemetry_total_recorded: None,
+                page_url,
             },
         };
 
@@ -290,6 +299,30 @@ async fn count_recorded_telemetry(
         ),
     };
     Some(in_buffer + dropped as usize)
+}
+
+/// URL of the page after an action. After the smart settle (`settled`), the page's own answer,
+/// as before. Otherwise a navigation may be pending: the engine's record of the latest commit
+/// answers at once, where a question to the page would wait for the new document (Chromium
+/// holds page commands meanwhile) or name the pending one (WebKit).
+async fn displayed_url(page: &dyn playright_engine::EnginePage, settled: bool) -> Option<String> {
+    if !settled {
+        if let Some((url, _)) = page.committed_url().await {
+            return Some(url);
+        }
+    }
+    page.current_url().await.ok()
+}
+
+/// The main-frame URL after the session's latest navigation, if it navigated at all. The
+/// engine records it as it reads events, in order with replies: no round-trip to the browser.
+async fn session_page_url(state: &DaemonState, session_id: &str) -> Option<PageUrlStamp> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let page = state.route_pages.read().await.get(session_id).cloned()?;
+    let (url, seq) = page.committed_url().await?;
+    Some(PageUrlStamp { url, seq })
 }
 
 async fn drain_session_telemetry(state: &DaemonState, session_id: &str) -> Option<TelemetryDelta> {
@@ -559,33 +592,17 @@ async fn dispatch_command(
                     let settle = if load_only && !opts.strict_settle {
                         // `navigate` returns once the document is interactive; `load` also
                         // waits for subresources.
-                        if opts.wait_until.as_deref() == Some("load") {
-                            let deadline = Instant::now() + std::time::Duration::from_millis(timeout);
-                            let mut poll_ms = 5u64;
-                            loop {
-                                let ready = live
-                                    .page
-                                    .eval_internal_json("document.readyState", false)
-                                    .await
-                                    .ok();
-                                if ready.as_ref().and_then(|v| v.as_str()) == Some("complete") {
-                                    break;
-                                }
-                                if Instant::now() >= deadline {
-                                    return Err(CodedAppError::simple(
-                                        ErrorCode::NavigationTimeout,
-                                        format!(
-                                            "navigation to {} did not reach the load event within {timeout}ms",
-                                            opts.url
-                                        ),
-                                        true,
-                                    ));
-                                }
-                                // Fast pages answer on the first probes; slow ones are not
-                                // hammered with an evaluation every 5ms.
-                                tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
-                                poll_ms = (poll_ms * 2).min(50);
-                            }
+                        if opts.wait_until.as_deref() == Some("load")
+                            && !crate::settle::wait_for_load_event(live.page.as_ref(), timeout).await
+                        {
+                            return Err(CodedAppError::simple(
+                                ErrorCode::NavigationTimeout,
+                                format!(
+                                    "navigation to {} did not reach the load event within {timeout}ms",
+                                    opts.url
+                                ),
+                                true,
+                            ));
                         }
                         crate::settle::SettleOutcome { settled: true, warning: None }
                     } else {
@@ -1028,20 +1045,23 @@ async fn dispatch_command(
                     .key_press(&opts.key)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let settle = wait_for_smart_settle(
-                    live.page.as_ref(),
-                    &state.config.settle.ignore_url_patterns,
-                    state.config.settle.quiet_window_ms,
-                    timeout,
-                    opts.strict_settle,
-                )
-                .await
-                .map_err(CodedAppError::from_engine)?;
-                let url_after = live
-                    .page
-                    .current_url()
+                // `page.keyboard.press()` in Playwright waits for nothing after the key.
+                let navigation_mode = crate::settle::is_navigation_mode(opts.settle_mode.as_deref());
+                let settle = match navigation_mode {
+                    true => crate::settle::SettleOutcome { settled: true, warning: None },
+                    false => wait_for_smart_settle(
+                        live.page.as_ref(),
+                        &state.config.settle.ignore_url_patterns,
+                        state.config.settle.quiet_window_ms,
+                        timeout,
+                        opts.strict_settle,
+                    )
                     .await
-                    .unwrap_or_else(|_| url_before.clone());
+                    .map_err(CodedAppError::from_engine)?,
+                };
+                let url_after = displayed_url(live.page.as_ref(), !navigation_mode)
+                    .await
+                    .unwrap_or_else(|| url_before.clone());
                 entry.record_action(
                     if secret_key {
                         // A character typed into a credential field: never keep the key.
@@ -1422,6 +1442,7 @@ async fn dispatch_command(
             snap,
             strict_settle,
             timeout_ms,
+            wait_until,
         } => {
             let arc = match state.get_or_create_session_checked(&session_id).await {
                 Ok(a) => a,
@@ -1433,7 +1454,7 @@ async fn dispatch_command(
                 let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
                 let url_before = entry.url.clone();
                 let (settled, warning) = state
-                    .navigate_history(&mut entry, direction, timeout, strict_settle)
+                    .navigate_history(&mut entry, direction, timeout, strict_settle, wait_until.as_deref())
                     .await?;
                 let url_after = if let Some(ref live) = entry.live {
                     live.page.current_url().await.unwrap_or_else(|_| url_before.clone())
@@ -1765,6 +1786,9 @@ async fn dispatch_command(
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
             let res = async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                // One timeout for the whole action, its navigation wait included (Playwright's
+                // progress).
+                let action_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
                 let live = entry.live.as_ref().unwrap();
                 let force = matches!(
                     action,
@@ -1832,6 +1856,15 @@ async fn dispatch_command(
                     }
                 };
 
+                let navigation_mode = crate::settle::is_navigation_mode(settle_mode.as_deref());
+                // Playwright waits after a click and a press only (`waitForSignalsCreatedBy`); not
+                // after a dblclick (`click_count: 2`), a tap, a hover or a check.
+                let signals = (navigation_mode
+                    && matches!(
+                        action,
+                        LocatorActionKind::Click { click_count: 1, .. } | LocatorActionKind::Press { .. }
+                    ))
+                .then(|| live.page.navigation_signals());
                 let mut should_settle = false;
                 match action {
                     LocatorActionKind::Click {
@@ -2199,7 +2232,16 @@ async fn dispatch_command(
                     }
                 }
 
-                if should_settle && settle_mode.as_deref() != Some("none") {
+                // Right after a commit, `current_url` could still read the old document.
+                let barrier = crate::settle::wait_for_navigation_signals(signals, action_deadline)
+                    .await
+                    .map_err(|e| {
+                        let mut err = CodedAppError::from_engine(e);
+                        err.message = format!("Timeout {timeout}ms exceeded: {}", err.message);
+                        err
+                    })?;
+                let committed_url = barrier.clone().flatten();
+                if barrier.is_none() && should_settle && !navigation_mode && settle_mode.as_deref() != Some("none") {
                     let _ = wait_for_smart_settle(
                         live.page.as_ref(),
                         &state.config.settle.ignore_url_patterns,
@@ -2209,8 +2251,11 @@ async fn dispatch_command(
                     )
                     .await;
                 }
-                if let Ok(cur_url) = live.page.current_url().await {
-                    entry.url = cur_url;
+                let waited = !navigation_mode && settle_mode.as_deref() != Some("none");
+                if let Some(url) = committed_url {
+                    entry.url = url;
+                } else if let Some(url) = displayed_url(live.page.as_ref(), waited).await {
+                    entry.url = url;
                 }
                 Ok(ResponsePayload::Ack {
                     message: entry.url.clone(),

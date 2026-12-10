@@ -4,7 +4,7 @@ import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
 import { FrameTree } from './frame.ts';
-import { abortableDelay, DaemonSocketClient, raceTestAbort } from './ipc.ts';
+import { abortableDelay, DaemonSocketClient, onPageUrl, raceTestAbort } from './ipc.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
   AddCookieInput,
@@ -370,6 +370,8 @@ export class PageImpl implements Page {
   private readonly ownsClient: boolean;
   readonly isPrimary: boolean;
   private currentUrl = 'about:blank';
+  /** Sequence of the latest `page_url` stamp applied (see `onPageUrl`). */
+  private pageUrlSeq = 0;
   private closed = false;
   private browserContext!: BrowserContextImpl;
   private routes: RouteEntry[] = [];
@@ -411,9 +413,21 @@ export class PageImpl implements Page {
     this.baseURL = options.baseURL;
     this.defaultTimeout = options.actionTimeout ?? 5000;
     this.navigationTimeout = options.navigationTimeout ?? 15000;
-    this.settleMode = options.settleMode ?? 'smart';
+    // Unset: wait like Playwright (see `PlayRightUseOptions.settleMode`).
+    this.settleMode = options.settleMode ?? 'navigation';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    // Like Playwright, `page.url()` follows navigations the page makes on its own (a redirect
+    // after an async request, the History API), not only those of our commands.
+    onPageUrl(sessionId, {
+      listener: (url, seq) => {
+        if (seq > this.pageUrlSeq) {
+          this.pageUrlSeq = seq;
+          this.currentUrl = url;
+        }
+      },
+      refresh: () => this.client.send(this.sessionId, 'ping'),
+    });
 
     this.keyboard = {
       press: async (key: string) => {
@@ -423,6 +437,7 @@ export class PageImpl implements Page {
           snap: false,
           strict_settle: false,
           timeout_ms: this.defaultTimeout,
+          ...(this.settleMode === 'navigation' ? { settle_mode: 'navigation' } : {}),
         });
         const cap = resp.data?.payload as { url?: string } | undefined;
         if (cap?.url) {
@@ -892,6 +907,21 @@ export class PageImpl implements Page {
     await this.locator(selector).fill(value, options);
   }
 
+  /**
+   * The daemon's `wait_until` for a navigation: 'load' / 'domcontentloaded' / 'commit' return at
+   * the load event, as Playwright does; 'smart' and 'networkidle' wait for the network and the
+   * DOM to go quiet (nothing sent). Unset: 'load', unless `use.settleMode` is set, which keeps
+   * the smart settle.
+   */
+  private navigationWaitUntil(
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle'
+  ): { wait_until?: string } {
+    const effective = waitUntil ?? (this.settleMode === 'navigation' ? 'load' : 'smart');
+    return effective === 'load' || effective === 'domcontentloaded' || effective === 'commit'
+      ? { wait_until: effective }
+      : {};
+  }
+
   async goto(
     url: string,
     options?: {
@@ -902,17 +932,12 @@ export class PageImpl implements Page {
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
-    // Default ('smart', also used for 'networkidle'): wait for the network and the DOM to go
-    // quiet. 'load' / 'domcontentloaded' / 'commit' return at the load event, as Playwright does.
-    const waitUntil = options?.waitUntil;
     const resp = await this.client.send(this.sessionId, 'open', {
       url: resolved,
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
-      ...(waitUntil === 'load' || waitUntil === 'domcontentloaded' || waitUntil === 'commit'
-        ? { wait_until: waitUntil }
-        : {}),
+      ...this.navigationWaitUntil(options?.waitUntil),
     });
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) {
@@ -933,6 +958,7 @@ export class PageImpl implements Page {
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(options?.waitUntil),
     });
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -946,6 +972,7 @@ export class PageImpl implements Page {
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -959,6 +986,7 @@ export class PageImpl implements Page {
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -1333,7 +1361,9 @@ export class PageImpl implements Page {
       this.routeClient = new DaemonSocketClient(this.socketPath);
     }
     const patterns = Array.from(new Set(all.map((r) => r.cdpPattern)));
-    await this.routeClient.send(this.sessionId, 'set_network_routes', { patterns });
+    // On the page's own connection: the daemon answers one request at a time per connection,
+    // and the route loop's connection is held by a poll for up to its 200 ms.
+    await this.client.send(this.sessionId, 'set_network_routes', { patterns });
 
     if (patterns.length > 0 && !this.routeLoopActive) {
       this.routeLoopActive = true;
@@ -1523,6 +1553,7 @@ export class PageImpl implements Page {
   }
 
   async cleanup(): Promise<void> {
+    onPageUrl(this.sessionId, null);
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
     this.popupLoopActive = false;
@@ -1532,15 +1563,16 @@ export class PageImpl implements Page {
     const rc = this.routeClient;
     this.routeClient = null;
     if (rc) {
+      // The route loop's connection may be held by a poll: stop it now, clear the patterns on
+      // the page's own connection.
+      rc.close();
       try {
         await Promise.race([
-          rc.send(this.sessionId, 'set_network_routes', { patterns: [] }),
+          this.client.send(this.sessionId, 'set_network_routes', { patterns: [] }, { privileged: true }),
           new Promise<void>((resolve) => setTimeout(resolve, 500)),
         ]);
       } catch {
         // Ignore cleanup failure when session is ending
-      } finally {
-        rc.close();
       }
     }
     const dc = this.dialogControlClient;
@@ -1573,6 +1605,7 @@ export class PageImpl implements Page {
   markClosed(): void {
     if (this.closed) return;
     this.closed = true;
+    onPageUrl(this.sessionId, null);
     this.stopConsoleFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
@@ -1582,6 +1615,7 @@ export class PageImpl implements Page {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
     await this.cleanup();
     if (!this.isPrimary) {

@@ -93,7 +93,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 - After a session was hibernated (idle) or the daemon restarted, a ref without a name, or one sharing its role and name with another control, fails with `STALE_REF`: run `snap` and use the new refs.
 - A bare `role=button` that matches several controls fails with `STRICT_MODE_VIOLATION`: add `[name="…"]` or use an `@N` ref.
 - **First screenshot run fails by design.** A missing `toMatchScreenshot` / `toHaveScreenshot` baseline is written and the test fails; review the image, then re-run or pass `-u` to accept baselines.
-- **`page.goto()` returns the real HTTP status** (`null` for `data:` / `about:` documents) and waits for the smart settle; pass `{ waitUntil: 'load' }` for Playwright's faster load-only wait.
+- **`page.goto()` returns the real HTTP status** (`null` for `data:` / `about:` documents) and waits for the `load` event, as Playwright does; a click waits only for the navigation it started to commit. `use: { settleMode: 'smart' }` (or `{ waitUntil: 'smart' }` on one `goto`) also waits for the network and the DOM to go quiet.
 - **A test timeout stops the test body**: pending calls reject and later commands for that test are refused.
 - **WebKit limits**: `locale` / `timezoneId` are emulated for page JavaScript only (not the `Accept-Language` header, not workers); `emulateMedia` supports `colorScheme` only; `page.route` and `extraHTTPHeaders` cover `fetch` / XHR and main-frame navigations, not images, scripts, forms, WebSockets or workers.
 

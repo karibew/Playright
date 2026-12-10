@@ -933,6 +933,12 @@ impl DaemonState {
                             frame_origin: None,
                         });
                     }
+                    // Navigation signals serve input actions' barriers only.
+                    Ok(
+                        EngineRawEvent::MainFrameNavigationRequested
+                        | EngineRawEvent::MainFrameNavigationCommitted { .. }
+                        | EngineRawEvent::MainFrameNavigationEnded,
+                    ) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -2249,6 +2255,7 @@ impl DaemonState {
         direction: HistoryDirection,
         timeout_ms: u64,
         strict_settle: bool,
+        wait_until: Option<&str>,
     ) -> Result<(bool, Option<String>), CodedAppError> {
         let live = entry.live.as_ref().unwrap();
         match direction {
@@ -2267,6 +2274,20 @@ impl DaemonState {
                 .reload(timeout_ms)
                 .await
                 .map_err(CodedAppError::from_engine)?,
+        }
+        if !strict_settle && matches!(wait_until, Some("load" | "domcontentloaded" | "commit")) {
+            // The engine returns once the document is interactive; `load` also waits for
+            // subresources, as after `open`.
+            if wait_until == Some("load")
+                && !crate::settle::wait_for_load_event(live.page.as_ref(), timeout_ms).await
+            {
+                return Err(CodedAppError::simple(
+                    ErrorCode::NavigationTimeout,
+                    format!("history navigation did not reach the load event within {timeout_ms}ms"),
+                    true,
+                ));
+            }
+            return Ok((true, None));
         }
         let settle = wait_for_smart_settle(
             live.page.as_ref(),

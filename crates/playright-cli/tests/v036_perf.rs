@@ -3,6 +3,12 @@
 //! 1. A click whose page sends a `fetch` and then navigates away without reading the response
 //!    (a sign-in form) returns as soon as the new page settled. Chromium never reports the end
 //!    of such a request, and 0.3.5 waited for it until the action timeout (5 s per sign-in).
+//! 2. The runner waits like Playwright: a click returns once the navigation it started has
+//!    committed, never for a navigation the page starts later, and `goto` / `reload` return at
+//!    the load event. `use.settleMode: 'smart'` brings back the smart settle.
+//! 3. The edges of that wait: no new document (a 204, a download), a fragment, a navigation
+//!    that never commits (a timeout error), the actions that do not wait, a dialog, a reload
+//!    against a slow server.
 //!
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 
@@ -30,7 +36,63 @@ document.getElementById('bad').addEventListener('click', async () => {
 });
 </script></body></html>"#;
 
+const FETCH_THEN_NAV_PAGE: &str = r#"<!doctype html><html><head><title>later</title></head><body>
+<button id="go">Save</button>
+<script>
+document.getElementById('go').addEventListener('click', async () => {
+  await fetch('/api/slower');
+  location.assign('/home');
+});
+</script></body></html>"#;
+
+/// A single-page app: the click saves, then changes the URL with the History API, then the
+/// fragment.
+const SPA_PAGE: &str = r#"<!doctype html><html><head><title>spa</title></head><body>
+<button id="save">Save draft</button><h2 id="state">editing</h2>
+<script>
+document.getElementById('save').addEventListener('click', async () => {
+  await fetch('/api/slow');
+  history.pushState({}, '', '/spa/42');
+  document.getElementById('state').textContent = 'saved';
+  setTimeout(() => { location.hash = 'done'; document.getElementById('state').textContent = 'done'; }, 50);
+});
+</script></body></html>"#;
+
+const LINKS_PAGE: &str = r#"<!doctype html><html><head><title>links</title></head><body>
+<a href="/home">Home link</a>
+<a href="/slow-home">Slow link</a>
+<form action="/slow-home" method="get"><button type="submit">Submit form</button></form>
+<form action="/home" method="get"><input name="q" aria-label="Search"></form>
+</body></html>"#;
+
+/// The DOM never goes quiet, and a request started at load answers 600 ms later.
+const TICKING_PAGE: &str = r#"<!doctype html><html><head><title>ticking</title></head><body>
+<div id="t">0</div>
+<script>
+let n = 0;
+setInterval(() => { document.getElementById('t').textContent = String(++n); }, 10);
+window.addEventListener('load', () => {
+  fetch('/api/slow').then((r) => r.text()).then(() => { document.body.dataset.fetched = '1'; });
+});
+</script></body></html>"#;
+
 const HOME_PAGE: &str = r#"<!doctype html><html><head><title>home</title></head><body><h1>Home</h1></body></html>"#;
+
+/// Links whose navigation ends without a new document, or takes long, or never commits.
+const EDGES_PAGE: &str = r##"<!doctype html><html><head><title>edges</title></head><body>
+<a href="/no-content">Empty link</a>
+<a href="/download">Download link</a>
+<a href="#section">Section link</a>
+<a href="/very-slow-home">Very slow link</a>
+<a href="/hang">Hanging link</a>
+<form action="/very-slow-home" method="get"><input name="q" aria-label="Query"></form>
+<button id="del" onclick="if (confirm('Sure?')) document.getElementById('r').textContent = 'deleted'">Delete</button>
+<div id="r"></div>
+<h2 id="section">Section</h2>
+</body></html>"##;
+
+/// Answers 2.2 s late, past the 2 s Chromium's history waits used to give a new document.
+const SLOW_RELOAD_PAGE: &str = r#"<!doctype html><html><head><title>slow reload</title></head><body><h1>Slow</h1></body></html>"#;
 
 fn respond(socket: &mut std::net::TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
@@ -58,6 +120,46 @@ fn start_server() -> String {
                 match path.as_str() {
                     "/sign-in" => respond(&mut socket, "200 OK", html, SIGN_IN_PAGE),
                     "/home" => respond(&mut socket, "200 OK", html, HOME_PAGE),
+                    "/later" => respond(&mut socket, "200 OK", html, FETCH_THEN_NAV_PAGE),
+                    "/spa" => respond(&mut socket, "200 OK", html, SPA_PAGE),
+                    "/links" => respond(&mut socket, "200 OK", html, LINKS_PAGE),
+                    "/ticking" => respond(&mut socket, "200 OK", html, TICKING_PAGE),
+                    "/slow-home" => {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        respond(&mut socket, "200 OK", html, HOME_PAGE)
+                    }
+                    "/very-slow-home" => {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        respond(&mut socket, "200 OK", html, HOME_PAGE)
+                    }
+                    "/edges" => respond(&mut socket, "200 OK", html, EDGES_PAGE),
+                    "/no-content" => {
+                        let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    }
+                    "/download" => {
+                        let body = "a,b\n1,2\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"report.csv\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes());
+                    }
+                    "/hang" => {
+                        std::thread::sleep(std::time::Duration::from_millis(4000));
+                        respond(&mut socket, "200 OK", html, HOME_PAGE)
+                    }
+                    "/slow-reload" => {
+                        std::thread::sleep(std::time::Duration::from_millis(2200));
+                        respond(&mut socket, "200 OK", html, SLOW_RELOAD_PAGE)
+                    }
+                    "/api/slow" => {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        respond(&mut socket, "200 OK", "application/json", r#"{"ok":true}"#)
+                    }
+                    "/api/slower" => {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        respond(&mut socket, "200 OK", "application/json", r#"{"ok":true}"#)
+                    }
                     "/api/login" => respond(&mut socket, "200 OK", "application/json", r#"{"ok":true}"#),
                     "/api/refused" => respond(&mut socket, "400 Bad Request", "application/json", r#"{"error":"no"}"#),
                     _ => respond(&mut socket, "404 Not Found", "text/plain", "not found"),
@@ -197,6 +299,20 @@ test('a refused request followed by a navigation does not hold the click either'
   await expect(page).toHaveURL(B + '/home');
   expect(took).toBeLessThan(1500);
 });
+
+// The smart settle waits for requests: it must forget those of a document that is gone.
+test.describe('with settleMode smart', () => {
+  test.use({ settleMode: 'smart' });
+
+  test('the smart settle does not wait for the fetch of a page that navigated away', async ({ page }) => {
+    await page.goto(B + '/sign-in');
+    const t0 = Date.now();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    const took = Date.now() - t0;
+    expect(page.url()).toBe(B + '/home');
+    expect(took).toBeLessThan(1500);
+  });
+});
 "#;
 
 #[test]
@@ -210,6 +326,276 @@ fn test_v036_click_that_navigates_after_a_fetch() {
         &[
             "a click that fetches then navigates away returns at once",
             "a refused request followed by a navigation does not hold the click either",
+            "the smart settle does not wait for the fetch of a page that navigated away",
+        ],
+    );
+}
+
+const LATER_NAV_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+const B = '__BASE__';
+
+// The fetch answers 1.5 s later.
+test('a click does not wait for a navigation the page starts after a fetch', async ({ page }) => {
+  await page.goto(B + '/later');
+  const t0 = Date.now();
+  await page.getByRole('button', { name: 'Save' }).click();
+  const took = Date.now() - t0;
+  await expect(page).toHaveURL(B + '/home');
+  expect(page.url()).toBe(B + '/home');
+  expect(took).toBeLessThan(1000);
+});
+
+test.describe('with settleMode smart', () => {
+  test.use({ settleMode: 'smart' });
+
+  test('a click waits for the page to settle, its later navigation included', async ({ page }) => {
+    await page.goto(B + '/later');
+    const t0 = Date.now();
+    await page.getByRole('button', { name: 'Save' }).click();
+    const took = Date.now() - t0;
+    expect(page.url()).toBe(B + '/home');
+    expect(took).toBeGreaterThan(1000);
+  });
+});
+
+test('page.url() follows a later navigation once a locator assertion saw the new page', async ({ page }) => {
+  await page.goto(B + '/later');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
+  expect(page.url()).toBe(B + '/home');
+});
+
+test('expect.poll on page.url() sees a later navigation', async ({ page }) => {
+  await page.goto(B + '/later');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect.poll(() => page.url()).toBe(B + '/home');
+});
+
+test('page.url() follows History API and fragment changes the page makes later', async ({ page }) => {
+  await page.goto(B + '/spa');
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page.locator('#state')).toHaveText('saved');
+  expect(page.url()).toBe(B + '/spa/42');
+  await expect(page.locator('#state')).toHaveText('done');
+  expect(page.url()).toBe(B + '/spa/42#done');
+});
+"#;
+
+#[test]
+fn test_v036_click_does_not_wait_for_a_later_navigation() {
+    let base = start_server();
+    let env = RunnerEnv::new("later");
+    env.write("tests/later.spec.ts", &LATER_NAV_SPEC.replace("__BASE__", &base));
+    let report = env.test_json(&["tests/later.spec.ts"]);
+    assert_passed_everywhere(
+        &report,
+        &[
+            "a click does not wait for a navigation the page starts after a fetch",
+            "a click waits for the page to settle, its later navigation included",
+            "page.url() follows a later navigation once a locator assertion saw the new page",
+            "expect.poll on page.url() sees a later navigation",
+            "page.url() follows History API and fragment changes the page makes later",
+        ],
+    );
+}
+
+const CLICK_NAV_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+const B = '__BASE__';
+
+test('a click on a link returns once the new page committed', async ({ page }) => {
+  await page.goto(B + '/links');
+  const t0 = Date.now();
+  await page.getByRole('link', { name: 'Home link' }).click();
+  const took = Date.now() - t0;
+  expect(page.url()).toBe(B + '/home');
+  expect(took).toBeLessThan(1000);
+});
+
+test('a click on a link to a slow page waits for its commit', async ({ page }) => {
+  await page.goto(B + '/links');
+  await page.getByRole('link', { name: 'Slow link' }).click();
+  expect(page.url()).toBe(B + '/slow-home');
+});
+
+test('a click that submits a form waits for the commit', async ({ page }) => {
+  await page.goto(B + '/links');
+  await page.getByRole('button', { name: 'Submit form' }).click();
+  expect(page.url()).toBe(B + '/slow-home?');
+});
+
+test('pressing Enter in a form field waits for the commit', async ({ page }) => {
+  await page.goto(B + '/links');
+  await page.getByRole('textbox', { name: 'Search' }).fill('x');
+  await page.getByRole('textbox', { name: 'Search' }).press('Enter');
+  expect(page.url()).toBe(B + '/home?q=x');
+});
+"#;
+
+#[test]
+fn test_v036_click_waits_for_the_navigation_it_started() {
+    let base = start_server();
+    let env = RunnerEnv::new("clicknav");
+    env.write("tests/clicknav.spec.ts", &CLICK_NAV_SPEC.replace("__BASE__", &base));
+    let report = env.test_json(&["tests/clicknav.spec.ts"]);
+    assert_passed_everywhere(
+        &report,
+        &[
+            "a click on a link returns once the new page committed",
+            "a click on a link to a slow page waits for its commit",
+            "a click that submits a form waits for the commit",
+            "pressing Enter in a form field waits for the commit",
+        ],
+    );
+}
+
+/// `fetched` is set 600 ms after the load event; the DOM never goes quiet.
+const LOAD_WAIT_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+const B = '__BASE__';
+const fetched = (page) => page.evaluate(() => document.body.dataset.fetched ?? null);
+
+test('goto returns at the load event', async ({ page }) => {
+  await page.goto(B + '/ticking');
+  expect(await fetched(page)).toBeNull();
+});
+
+test('reload returns at the load event', async ({ page }) => {
+  await page.goto(B + '/ticking');
+  await page.reload();
+  expect(await fetched(page)).toBeNull();
+});
+
+test.describe('with settleMode smart', () => {
+  test.use({ settleMode: 'smart' });
+
+  test('goto waits for the page to settle', async ({ page }) => {
+    await page.goto(B + '/ticking');
+    expect(await fetched(page)).toBe('1');
+  });
+
+  test('reload waits for the page to settle', async ({ page }) => {
+    await page.goto(B + '/ticking', { waitUntil: 'load' });
+    await page.reload();
+    expect(await fetched(page)).toBe('1');
+  });
+});
+"#;
+
+#[test]
+fn test_v036_goto_and_reload_wait_for_the_load_event() {
+    let base = start_server();
+    let env = RunnerEnv::new("load");
+    env.write("tests/load.spec.ts", &LOAD_WAIT_SPEC.replace("__BASE__", &base));
+    let report = env.test_json(&["tests/load.spec.ts"]);
+    assert_passed_everywhere(
+        &report,
+        &[
+            "goto returns at the load event",
+            "reload returns at the load event",
+            "goto waits for the page to settle",
+            "reload waits for the page to settle",
+        ],
+    );
+}
+
+const EDGES_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+const B = '__BASE__';
+
+test('a click on a link answered with a 204 returns and stays on the page', async ({ page }) => {
+  await page.goto(B + '/edges');
+  const t0 = Date.now();
+  await page.getByRole('link', { name: 'Empty link' }).click();
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(page.url()).toBe(B + '/edges');
+});
+
+test('a click on a download link returns and stays on the page', async ({ page }) => {
+  await page.goto(B + '/edges');
+  const t0 = Date.now();
+  await page.getByRole('link', { name: 'Download link' }).click();
+  expect(Date.now() - t0).toBeLessThan(2000);
+  expect(page.url()).toBe(B + '/edges');
+});
+
+test('a click on a fragment link returns with the fragment in page.url()', async ({ page }) => {
+  await page.goto(B + '/edges');
+  await page.getByRole('link', { name: 'Section link' }).click();
+  expect(page.url()).toBe(B + '/edges#section');
+});
+
+test('a click whose navigation never commits fails once the action timeout is spent', async ({ page }) => {
+  await page.goto(B + '/edges');
+  const t0 = Date.now();
+  let message = '';
+  try {
+    await page.getByRole('link', { name: 'Hanging link' }).click({ timeout: 1000 });
+  } catch (err) {
+    message = String(err);
+  }
+  expect(message).toContain('Timeout 1000ms exceeded');
+  expect(Date.now() - t0).toBeLessThan(2500);
+});
+
+// The page answers 1.5 s later: an action that waited would take that long.
+test('dblclick does not wait for the navigation it starts', async ({ page }) => {
+  await page.goto(B + '/edges');
+  const t0 = Date.now();
+  await page.getByRole('link', { name: 'Very slow link' }).dblclick();
+  expect(Date.now() - t0).toBeLessThan(1000);
+  await expect(page).toHaveURL(B + '/very-slow-home');
+});
+
+test('page.keyboard.press does not wait for the navigation it starts', async ({ page }) => {
+  await page.goto(B + '/edges');
+  await page.getByRole('textbox', { name: 'Query' }).fill('x');
+  const t0 = Date.now();
+  await page.keyboard.press('Enter');
+  expect(Date.now() - t0).toBeLessThan(1000);
+  await expect(page).toHaveURL(B + '/very-slow-home?q=x');
+});
+
+test('noWaitAfter returns right after the click', async ({ page }) => {
+  await page.goto(B + '/edges');
+  const t0 = Date.now();
+  await page.getByRole('link', { name: 'Very slow link' }).click({ noWaitAfter: true });
+  expect(Date.now() - t0).toBeLessThan(1000);
+  await expect(page).toHaveURL(B + '/very-slow-home');
+});
+
+test('a click that opens a confirm dialog returns, and the dialog is answered', async ({ page }) => {
+  await page.goto(B + '/edges');
+  page.on('dialog', (dialog) => dialog.accept());
+  const t0 = Date.now();
+  await page.getByRole('button', { name: 'Delete' }).click();
+  expect(Date.now() - t0).toBeLessThan(2000);
+  await expect(page.locator('#r')).toHaveText('deleted');
+});
+
+test('reload against a slow server returns on the new document', async ({ page }) => {
+  await page.goto(B + '/slow-reload', { timeout: 15000 });
+  await page.evaluate(() => { (window as any).__old = true; });
+  await page.reload({ timeout: 15000 });
+  expect(await page.evaluate(() => (window as any).__old ?? null)).toBeNull();
+});
+"#;
+
+#[test]
+fn test_v036_navigation_wait_edges() {
+    let base = start_server();
+    let env = RunnerEnv::new("edges");
+    env.write("tests/edges.spec.ts", &EDGES_SPEC.replace("__BASE__", &base));
+    let report = env.test_json(&["tests/edges.spec.ts"]);
+    assert_passed_everywhere(
+        &report,
+        &[
+            "a click on a link answered with a 204 returns and stays on the page",
+            "a click on a download link returns and stays on the page",
+            "a click on a fragment link returns with the fragment in page.url()",
+            "a click whose navigation never commits fails once the action timeout is spent",
+            "dblclick does not wait for the navigation it starts",
+            "page.keyboard.press does not wait for the navigation it starts",
+            "noWaitAfter returns right after the click",
+            "a click that opens a confirm dialog returns, and the dialog is answered",
+            "reload against a slow server returns on the new document",
         ],
     );
 }
