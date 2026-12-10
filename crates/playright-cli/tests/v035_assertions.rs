@@ -434,6 +434,36 @@ test('toContainEqual', async () => {
   await expect.poll(() => [1, 2], { timeout: 500 }).toContainEqual(2);
 });
 
+test('toBeCloseTo', async () => {
+  expect(0.1 + 0.2).toBeCloseTo(0.3);
+  expect(0.31).toBeCloseTo(0.3, 1);
+  expect(0.31).not.toBeCloseTo(0.3);
+  expect(Infinity).toBeCloseTo(Infinity);
+  expect(-Infinity).toBeCloseTo(-Infinity);
+  expect(Infinity).not.toBeCloseTo(-Infinity);
+  // Messages recorded from Playwright 1.65.2.
+  expect(await fails(() => expect(0.31).toBeCloseTo(0.3))).toBe(
+    'expect(received).toBeCloseTo(expected)\n\nExpected: 0.3\nReceived: 0.31\n\n' +
+    'Expected precision:    2\nExpected difference: < 0.005\nReceived difference:   0.010000000000000009');
+  expect(await fails(() => expect(0.31).toBeCloseTo(0.3, 3))).toContain(
+    'expect(received).toBeCloseTo(expected, precision)\n\nExpected: 0.3\nReceived: 0.31\n\n' +
+    'Expected precision:    3\nExpected difference: < 0.0005\n');
+  expect(await fails(() => expect(0.301).not.toBeCloseTo(0.3))).toBe(
+    'expect(received).not.toBeCloseTo(expected)\n\nExpected: not 0.3\nReceived:     0.301\n\n' +
+    'Expected precision:        2\nExpected difference: not < 0.005\nReceived difference:       0.0010000000000000009');
+  expect(await fails(() => expect(Infinity).not.toBeCloseTo(Infinity))).toBe(
+    'expect(received).not.toBeCloseTo(expected)\n\nExpected: not Infinity\n');
+  expect(await fails(() => expect(1.23e-20).not.toBeCloseTo(0, 2))).toContain(
+    'Expected difference: not < 5e-3\nReceived difference:       1.23e-20');
+  expect(await fails(() => expect('x').toBeCloseTo(1))).toBe(
+    'expect(received).toBeCloseTo(expected)\n\nMatcher error: received value must be a number\n\n' +
+    'Received has type:  string\nReceived has value: "x"');
+  expect(await fails(() => expect(1).toBeCloseTo('1' as any))).toContain(
+    'Matcher error: expected value must be a number\n\nExpected has type:  string\nExpected has value: "1"');
+  let v = 0;
+  await expect.poll(() => (v += 0.25), { timeout: 2000, intervals: [10] }).toBeCloseTo(1);
+});
+
 test('asymmetric matchers', async () => {
   class Foo {}
   expect({ n: 1, s: 'x', f: () => 1, d: new Date(), o: null, foo: new Foo(), b: true, i: 1n })
@@ -571,6 +601,7 @@ fn test_v035_generic_expect() {
         &report,
         &[
             "toContainEqual",
+            "toBeCloseTo",
             "asymmetric matchers",
             "toPass reads its defaults from the config",
             "toPass",

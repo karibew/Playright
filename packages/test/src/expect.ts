@@ -586,6 +586,11 @@ export interface ValueAssertions {
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
+  /**
+   * Compares floats: passes when `|expected - received| < 10^-numDigits / 2`. `numDigits`
+   * defaults to 2. `Infinity` is close to `Infinity`, `-Infinity` to `-Infinity`.
+   */
+  toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
@@ -621,6 +626,7 @@ export interface PollValueAssertions {
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
+  toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
@@ -1193,6 +1199,62 @@ function makeValueAssertions(
     toBeLessThanOrEqual(n) {
       check(Number(actual) <= n, `Expected ${actual} <= ${n}`);
     },
+    toBeCloseTo(expected, numDigits) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      const precision = numDigits ?? 2;
+      const head =
+        `expect(received).${negate ? 'not.' : ''}toBeCloseTo(expected` +
+        `${numDigits === undefined ? '' : ', precision'})`;
+      // Jest prints -0 as `-0`, other numbers as JavaScript does.
+      const num = (n: number) => (Object.is(n, -0) ? '-0' : String(n));
+      for (const [name, value] of [['received', actual], ['expected', expected]] as const) {
+        if (typeof value === 'number') continue;
+        const label = name === 'received' ? 'Received' : 'Expected';
+        const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+        handleSoftOrThrow(
+          new Error(
+            `${head}\n\nMatcher error: ${name} value must be a number\n\n` +
+              (value === null || value === undefined ? '' : `${label} has type:  ${type}\n`) +
+              `${label} has value: ${fmtValue(value)}`
+          ),
+          soft
+        );
+        return;
+      }
+      const received = actual as number;
+      let pass: boolean;
+      let receivedDiff = 0;
+      let expectedDiff = 0;
+      if (received === Infinity && expected === Infinity) pass = true;
+      else if (received === -Infinity && expected === -Infinity) pass = true;
+      else {
+        expectedDiff = Math.pow(10, -precision) / 2;
+        receivedDiff = Math.abs(expected - received);
+        pass = receivedDiff < expectedDiff;
+      }
+      if (pass !== negate) return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? 'not ' : ''}${num(expected)}`;
+        ctx.lastActual = num(received);
+      }
+      const receivedDiffStr = num(receivedDiff);
+      const expectedDiffStr = receivedDiffStr.includes('e')
+        ? expectedDiff.toExponential(0)
+        : precision >= 0 && precision < 20
+          ? expectedDiff.toFixed(precision + 1)
+          : num(expectedDiff);
+      const pad = negate ? '    ' : '';
+      const diffs =
+        `Expected precision:  ${pad}  ${precision}\n` +
+        `Expected difference: ${negate ? 'not ' : ''}< ${expectedDiffStr}\n` +
+        `Received difference: ${pad}  ${receivedDiffStr}`;
+      const body = negate
+        ? `Expected: not ${num(expected)}\n` +
+          (receivedDiff === 0 ? '' : `Received:     ${num(received)}\n\n${diffs}`)
+        : `Expected: ${num(expected)}\nReceived: ${num(received)}\n\n${diffs}`;
+      handleSoftOrThrow(new Error(`${head}\n\n${body}`), soft);
+    },
     toHaveLength(len) {
       const actualLen = (actual as { length?: number })?.length;
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
@@ -1510,6 +1572,7 @@ function makePollAssertions<T>(
     toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
+    toBeCloseTo: (expected, numDigits) => pollRun((v) => v.toBeCloseTo(expected, numDigits)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected)),
