@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use playright_cdp::discover_chrome_binary_for_mode;
-use playright_cdp::launcher::{ACTIVE_MANAGED_BROWSER_FILE, PINNED_CHROME_HEADLESS_SHELL_VERSION};
+use playright_cdp::launcher::{
+    managed_browser_dir, ACTIVE_MANAGED_BROWSER_FILE, MANAGED_BROWSER_BIN,
+    PINNED_CHROME_HEADLESS_SHELL_VERSION,
+};
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
 use serde::Serialize;
@@ -93,6 +96,7 @@ fn set_active_managed_browser(browsers_root: &Path, target_dir: &Path) -> anyhow
         "{ACTIVE_MANAGED_BROWSER_FILE}.tmp-{}",
         std::process::id()
     ));
+    let _tmp_guard = RemoveOnDrop(tmp.clone());
     std::fs::write(&tmp, format!("{name}\n"))?;
     std::fs::rename(&tmp, &marker)?;
     Ok(())
@@ -292,6 +296,11 @@ fn install_chromium_shell(
     dry_run: bool,
 ) -> anyhow::Result<InstallReport> {
     let platform = resolve_cft_platform()?;
+    if std::env::var_os("PLAYRIGHT_CFT_MANIFEST_URL").is_some() {
+        anyhow::bail!(
+            "PLAYRIGHT_CFT_MANIFEST_URL is no longer supported; set PLAYRIGHT_CFT_BASE_URL to the Chrome for Testing JSON base URL instead"
+        );
+    }
     let env_base = std::env::var("PLAYRIGHT_CFT_BASE_URL").ok();
     let allow_local_http = env_base.as_deref().is_some_and(is_local_http_url);
     let base_url = env_base.unwrap_or_else(|| DEFAULT_CFT_BASE_URL.to_string());
@@ -350,8 +359,8 @@ fn install_chromium_shell(
 
     let browsers_root = paths.runtime_dir.join("browsers");
     std::fs::create_dir_all(&browsers_root)?;
-    let target_dir = browsers_root.join(format!("chrome-headless-shell-{version}"));
-    let target_bin = target_dir.join("chrome-headless-shell");
+    let target_dir = managed_browser_dir(&browsers_root, &version);
+    let target_bin = target_dir.join(MANAGED_BROWSER_BIN);
 
     if dry_run {
         return Ok(InstallReport {
@@ -454,6 +463,20 @@ fn install_chromium_shell(
         already_installed: false,
         dry_run: false,
     })
+}
+
+/// Doctor detail for the resolved Chromium binary; notes when a managed build other
+/// than the one pinned by this release is the one that will run.
+fn chromium_doctor_detail(runtime_dir: &Path, binary: &Path) -> String {
+    let shown = binary.to_string_lossy().to_string();
+    let browsers_dir = runtime_dir.join("browsers");
+    let pinned_dir = managed_browser_dir(&browsers_dir, PINNED_CHROME_HEADLESS_SHELL_VERSION);
+    match binary.parent() {
+        Some(dir) if dir.parent() == Some(browsers_dir.as_path()) && dir != pinned_dir => format!(
+            "{shown} (not the build pinned by this release, {PINNED_CHROME_HEADLESS_SHELL_VERSION}; run `playright install chromium` to switch)"
+        ),
+        _ => shown,
+    }
 }
 
 pub async fn run_doctor(
@@ -615,7 +638,7 @@ pub async fn run_doctor(
             name: "chromium",
             ok: true,
             required: true,
-            detail: p.to_string_lossy().to_string(),
+            detail: chromium_doctor_detail(&paths.runtime_dir, &p),
         },
         Err(e) => DoctorCheck {
             name: "chromium",
