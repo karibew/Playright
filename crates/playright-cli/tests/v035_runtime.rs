@@ -985,7 +985,7 @@ test('the daemon default viewport', async ({ page }) => {
 #[test]
 fn test_v035_viewport_size_daemon_default() {
     let base = start_server();
-    let env = RunnerEnv::new("viewport-default", &base);
+    let env = RunnerEnv::new("vp-dflt", &base);
     std::fs::write(
         env.runtime_dir.join("config.toml"),
         "[engines.chromium]\ndefault_viewport = { width = 1024, height = 640 }\n",
