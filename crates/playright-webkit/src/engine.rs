@@ -1087,6 +1087,9 @@ impl EnginePage for WebKitPage {
         checked: bool,
     ) -> Result<(), EngineError> {
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        // The element is resolved once and kept: the state is then read from that same element,
+        // as Playwright reads it from the handle it clicked, even if the page replaced it since
+        // (a list re-rendered by the change handler).
         let js = format!(
             r#"(() => {{
   const css = {css_json};
@@ -1094,11 +1097,18 @@ impl EnginePage for WebKitPage {
   const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
     ? locEl
     : ((css ? document.querySelector(css) : null) || locEl);
+  window.__pr_check_target = el || null;
   if (!el) return null;
   if (typeof el.checked === 'boolean') return el.checked;
   return el.getAttribute('aria-checked') === 'true';
 }})()"#
         );
+        const READ_KEPT: &str = r#"(() => {
+  const el = window.__pr_check_target;
+  if (!el) return null;
+  const v = (typeof el.checked === 'boolean') ? el.checked : el.getAttribute('aria-checked') === 'true';
+  return { checked: v, connected: !!el.isConnected };
+})()"#;
         let cur = self.eval_in_world("playright", &js, false).await?;
         if cur.is_null() {
             return Err(EngineError::coded(
@@ -1111,16 +1121,22 @@ impl EnginePage for WebKitPage {
             return Ok(());
         }
         // As Playwright: the click must change the state. The synthesized click is delivered
-        // asynchronously, so the state is polled for a while; one more click is tried if it never
-        // changed (a first event can be swallowed by window activation).
-        for _attempt in 0..2 {
+        // asynchronously, so the state is polled for a while. One more click is tried only if
+        // the element is still in the page with its state unchanged (a first event can be
+        // swallowed by window activation); a replaced element is never clicked again.
+        for attempt in 0..2 {
             self.mouse_click(x, y, MouseButton::Left, 1).await?;
+            let mut still_there = true;
             for _ in 0..20 {
-                let now = self.eval_in_world("playright", &js, false).await?;
-                if now.as_bool() == Some(checked) {
+                let now = self.eval_in_world("playright", READ_KEPT, false).await?;
+                if now.get("checked").and_then(|v| v.as_bool()) == Some(checked) {
                     return Ok(());
                 }
+                still_there = now.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if attempt == 0 && !still_there {
+                break;
             }
         }
         Err(EngineError::coded(

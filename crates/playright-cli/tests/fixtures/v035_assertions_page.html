@@ -16,6 +16,27 @@
 <button id="b-both" aria-describedby="nope" title="T">W</button>
 <input id="named" aria-label="  Full   Name ">
 <input type="checkbox" id="cb">
+<ul id="rerender"></ul>
+<script>
+  // A list re-rendered after an async save, as apps do: the clicked checkbox is replaced.
+  (() => {
+    const items = [{ id: 1, title: 'one', done: false }, { id: 2, title: 'two', done: true }];
+    function render() {
+      document.getElementById('rerender').replaceChildren(...items.map((t) => {
+        const li = document.createElement('li');
+        li.innerHTML = '<input type="checkbox" id="rr-' + t.id + '"><label for="rr-' + t.id + '"></label>';
+        li.querySelector('input').checked = t.done;
+        li.querySelector('label').textContent = t.title;
+        li.querySelector('input').addEventListener('change', (e) => {
+          const v = e.target.checked;
+          setTimeout(() => { t.done = v; render(); }, 30);
+        });
+        return li;
+      }));
+    }
+    render();
+  })();
+</script>
 <div role="checkbox" id="rcb" aria-checked="false" tabindex="0" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')">rc</div>
 <input id="hasid">
 <input type="file" id="files" multiple><input type="file" id="file1">
