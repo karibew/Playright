@@ -868,3 +868,78 @@ fn test_v035_reports_hold_no_request_secrets() {
         assert!(!haystack.contains(secret), "{secret} leaked into the run output or files");
     }
 }
+
+const ANNOTATIONS_SPEC: &str = r#"import { expect, test } from '@crewkit/playright';
+
+test('b1 passes', async () => {
+  expect(1).toBe(1);
+});
+
+test('b2 fails', async () => {
+  expect(2).toBe(3);
+});
+"#;
+
+/// Issue #9: the `github` reporter prints an `::error` workflow command per failure (as
+/// Playwright's does), on top of the per-test list, with paths relative to `GITHUB_WORKSPACE`.
+#[test]
+fn test_v035_github_reporter_annotations() {
+    let env = RunnerEnv::new("github", "http://127.0.0.1:9");
+    env.write("crash-specs/b.spec.ts", ANNOTATIONS_SPEC);
+    let config = |name: &str, reporter: &str| {
+        env.write(
+            name,
+            &format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\n\
+                 export default defineConfig({{\n  testDir: './crash-specs',\n  testMatch: /b\\.spec\\.ts$/,\n  \
+                 workers: 1,\n  reporter: {reporter},\n  use: {{ engine: 'chromium' }},\n}});\n"
+            ),
+        );
+    };
+    config("annotations.config.ts", "[['github']]");
+    config("annotations-json.config.ts", "[['github'], ['json']]");
+    let run = |args: &[&str]| {
+        env.command(args)
+            .env("CI", "1")
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_WORKSPACE", &env.project_dir)
+            .output()
+            .expect("failed to execute playright")
+    };
+    let expected = "::error file=crash-specs/b.spec.ts,line=8,col=13,\
+                    title=[chromium] › crash-specs/b.spec.ts%3A7 › b2 fails::";
+
+    let out = run(&["test", "--config", "annotations.config.ts"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
+    assert!(stdout.contains("PASS  b1 passes"), "the test list is still printed:\n{}", RunnerEnv::text(&out));
+    let annotations: Vec<&str> = stdout.lines().filter(|l| l.starts_with("::")).collect();
+    assert_eq!(annotations.len(), 1, "one annotation per failure:\n{stdout}");
+    assert!(annotations[0].starts_with(expected), "{}", annotations[0]);
+    assert!(
+        annotations[0].contains("toBe(expected)") && !annotations[0].contains('\x1b'),
+        "{}",
+        annotations[0]
+    );
+
+    // `--reporter github` takes the same path.
+    let out = run(&["test", "--config", "annotations.config.ts", "--reporter", "github"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with(expected)),
+        "{}",
+        RunnerEnv::text(&out)
+    );
+
+    // Next to a JSON report, the annotations go to stderr so stdout stays parseable.
+    let out = run(&["test", "--config", "annotations-json.config.ts"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.lines().any(|l| l.starts_with("::")), "stdout holds the JSON report:\n{stdout}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).lines().any(|l| l.starts_with(expected)),
+        "{}",
+        RunnerEnv::text(&out)
+    );
+    let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");
+    let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
+    assert_eq!(report["stats"]["failed"], 1);
+}

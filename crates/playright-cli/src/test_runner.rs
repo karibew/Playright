@@ -829,7 +829,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
 
     for reporter_kind in &reporters {
-        render_report(reporter_kind, &all_results, elapsed_ms, total_rss_mb, &results_dir)?;
+        render_report(
+            reporter_kind,
+            &all_results,
+            elapsed_ms,
+            total_rss_mb,
+            &results_dir,
+            machine_stdout,
+        )?;
     }
 
     let any_failed = worker_crashed
@@ -1564,7 +1571,7 @@ fn is_spec_file(name: &str) -> bool {
 fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         // Playwright reporters without an equivalent here fall back to the terminal reporter.
-        "html" | "list" | "line" | "dot" | "github" => "terminal".to_string(),
+        "html" | "list" | "line" | "dot" => "terminal".to_string(),
         "blob" => {
             eprintln!("Warning: the 'blob' reporter is not supported; using the terminal reporter (no blob report is written).");
             "terminal".to_string()
@@ -1574,35 +1581,114 @@ fn normalize_reporter_name(raw: &str) -> String {
 }
 
 fn choose_reporters(cli_arg: Option<&str>, cfg_val: Option<&serde_json::Value>) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
     if let Some(r) = cli_arg {
-        return vec![normalize_reporter_name(r)];
-    }
-    if let Some(v) = cfg_val {
-        if let Some(s) = v.as_str() {
-            return vec![normalize_reporter_name(s)];
-        }
-        if let Some(arr) = v.as_array() {
-            let mut list: Vec<String> = Vec::new();
-            for x in arr {
-                let raw = x.as_str().map(str::to_string).or_else(|| {
-                    x.as_array()
-                        .and_then(|pair| pair.first())
-                        .and_then(|n| n.as_str())
-                        .map(str::to_string)
-                });
-                if let Some(name) = raw {
-                    let norm = normalize_reporter_name(&name);
-                    if !list.contains(&norm) {
-                        list.push(norm);
-                    }
+        list.push(normalize_reporter_name(r));
+    } else if let Some(s) = cfg_val.and_then(|v| v.as_str()) {
+        list.push(normalize_reporter_name(s));
+    } else if let Some(arr) = cfg_val.and_then(|v| v.as_array()) {
+        for x in arr {
+            let raw = x.as_str().map(str::to_string).or_else(|| {
+                x.as_array()
+                    .and_then(|pair| pair.first())
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+            });
+            if let Some(name) = raw {
+                let norm = normalize_reporter_name(&name);
+                if !list.contains(&norm) {
+                    list.push(norm);
                 }
             }
-            if !list.is_empty() {
-                return list;
+        }
+    }
+    // `github` only adds the workflow-command annotations. Like Playwright's, it also lists
+    // every test, which is the terminal reporter's job here.
+    if let Some(pos) = list.iter().position(|r| r == "github") {
+        if !list.iter().any(|r| r == "terminal") {
+            list.insert(pos, "terminal".to_string());
+        }
+    }
+    if list.is_empty() {
+        list.push("terminal".to_string());
+    }
+    list
+}
+
+/// Escapes the message of a GitHub Actions workflow command.
+fn github_escape_data(s: &str) -> String {
+    strip_ansi(s)
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// Escapes a property value (`file=`, `title=`…) of a GitHub Actions workflow command.
+fn github_escape_property(s: &str) -> String {
+    github_escape_data(s).replace(':', "%3A").replace(',', "%2C")
+}
+
+/// Splits `file:line[:col]`. Paths may themselves contain `:` (`C:\…`), so parse from the right.
+fn parse_error_location(at: &str) -> Option<(String, u32, Option<u32>)> {
+    let (rest, last) = at.rsplit_once(':')?;
+    let last: u32 = last.parse().ok()?;
+    if let Some((file, line)) = rest.rsplit_once(':') {
+        if let (false, Ok(line)) = (file.is_empty(), line.parse::<u32>()) {
+            return Some((file.to_string(), line, Some(last)));
+        }
+    }
+    Some((rest.to_string(), last, None))
+}
+
+/// The `::error` workflow command GitHub turns into an annotation for a failed test, as
+/// Playwright's `github` reporter prints it. Paths are made relative to `base` (the workspace).
+fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
+    if r.status != "failed" {
+        return None;
+    }
+    let rel = |file: &str| -> String {
+        let p = Path::new(file);
+        p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    };
+    let (file, line, col) = r
+        .error_location
+        .as_deref()
+        .and_then(parse_error_location)
+        .unwrap_or_else(|| (r.file.clone(), r.line, None));
+
+    let test_file = rel(&r.file);
+    let mut title_parts: Vec<String> = Vec::new();
+    if !r.project_name.is_empty() {
+        title_parts.push(format!("[{}]", r.project_name));
+    }
+    title_parts.push(if r.line > 0 { format!("{test_file}:{}", r.line) } else { test_file });
+    if r.title_path.is_empty() {
+        title_parts.push(r.title.clone());
+    } else {
+        title_parts.extend(r.title_path.iter().cloned());
+    }
+    let title = title_parts.join(" › ");
+
+    let mut message = r.error_message.clone().unwrap_or_else(|| "failed".to_string());
+    for (label, value) in [("Locator", &r.locator), ("Expected", &r.expected), ("Received", &r.actual)] {
+        if let Some(v) = value {
+            let detail = format!("{label}: {v}");
+            if !strip_ansi(&message).contains(&detail) {
+                message.push('\n');
+                message.push_str(&detail);
             }
         }
     }
-    vec!["terminal".to_string()]
+
+    let mut props = vec![format!("file={}", github_escape_property(&rel(&file)))];
+    if line > 0 {
+        props.push(format!("line={line}"));
+    }
+    if let Some(col) = col {
+        props.push(format!("col={col}"));
+    }
+    props.push(format!("title={}", github_escape_property(&title)));
+    Some(format!("::error {}::{}", props.join(","), github_escape_data(&message)))
 }
 
 fn render_report(
@@ -1611,6 +1697,7 @@ fn render_report(
     elapsed_ms: u64,
     total_rss_mb: Option<f64>,
     results_dir: &Path,
+    machine_stdout: bool,
 ) -> anyhow::Result<()> {
     let passed = results.iter().filter(|r| r.status == "passed").count();
     let failed = results.iter().filter(|r| r.status == "failed").count();
@@ -1619,6 +1706,19 @@ fn render_report(
     match reporter {
         // Playwright's `null` reporter prints nothing.
         "null" => {}
+        "github" => {
+            // GitHub resolves annotation paths against the repository checkout.
+            let base = std::env::var_os("GITHUB_WORKSPACE")
+                .filter(|w| !w.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            for line in results.iter().filter_map(|r| github_annotation(r, &base)) {
+                // The runner reads workflow commands from stderr too, so a JSON / JUnit
+                // report sharing stdout stays parseable.
+                forward_line(machine_stdout, &line);
+            }
+        }
         "json" => {
             let payload = serde_json::json!({
                 "stats": {
@@ -1985,6 +2085,75 @@ mod tests {
         // Selecting one project keeps what it needs, transitively, and nothing else.
         assert_eq!(names(&order_projects(&all, Some("app")).unwrap()), ["seed", "setup", "app"]);
         assert_eq!(names(&order_projects(&all, Some("other")).unwrap()), ["other"]);
+    }
+
+    fn failed_result(file: &str, line: u32, at: Option<&str>, msg: &str) -> TestResultEvent {
+        TestResultEvent {
+            event_type: "test_result".to_string(),
+            file: file.to_string(),
+            line,
+            title: "b2 fails".to_string(),
+            title_path: vec!["b2 fails".to_string()],
+            project_name: "chromium".to_string(),
+            engine: "chromium".to_string(),
+            status: "failed".to_string(),
+            duration_ms: 5,
+            error_message: Some(msg.to_string()),
+            error_location: at.map(str::to_string),
+            locator: None,
+            expected: None,
+            actual: None,
+            near_matches: None,
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn github_annotation_points_at_the_failing_statement() {
+        let r = failed_result(
+            "/repo/crash-specs/b.spec.ts",
+            7,
+            Some("/repo/crash-specs/b.spec.ts:8:13"),
+            "\x1b[31mexpect(received).toBe(expected)\x1b[39m\n\nExpected: 3\nReceived: 2",
+        );
+        assert_eq!(
+            github_annotation(&r, Path::new("/repo")).unwrap(),
+            "::error file=crash-specs/b.spec.ts,line=8,col=13,title=[chromium] › crash-specs/b.spec.ts%3A7 › b2 fails\
+             ::expect(received).toBe(expected)%0A%0AExpected: 3%0AReceived: 2"
+        );
+    }
+
+    #[test]
+    fn github_annotation_falls_back_to_the_test_line_and_escapes_properties() {
+        let mut r = failed_result("/repo/a, b.spec.ts", 4, None, "100% broken\r\n");
+        r.title_path = vec!["suite: x".to_string(), "t, y".to_string()];
+        assert_eq!(
+            github_annotation(&r, Path::new("/repo")).unwrap(),
+            "::error file=a%2C b.spec.ts,line=4,title=[chromium] › a%2C b.spec.ts%3A4 › suite%3A x › t%2C y\
+             ::100%25 broken%0D%0A"
+        );
+    }
+
+    #[test]
+    fn github_annotation_only_for_failures() {
+        let mut r = failed_result("/repo/a.spec.ts", 1, None, "x");
+        r.status = "passed".to_string();
+        assert!(github_annotation(&r, Path::new("/repo")).is_none());
+        r.status = "skipped".to_string();
+        assert!(github_annotation(&r, Path::new("/repo")).is_none());
+    }
+
+    #[test]
+    fn github_reporter_keeps_the_terminal_output() {
+        let cfg = serde_json::json!([["github"]]);
+        assert_eq!(choose_reporters(None, Some(&cfg)), ["terminal", "github"]);
+        assert_eq!(choose_reporters(Some("github"), None), ["terminal", "github"]);
+        let both = serde_json::json!([["list"], ["github"]]);
+        assert_eq!(choose_reporters(None, Some(&both)), ["terminal", "github"]);
+        let with_json = serde_json::json!([["github"], ["json"]]);
+        assert_eq!(choose_reporters(None, Some(&with_json)), ["terminal", "github", "json"]);
     }
 
     #[test]
