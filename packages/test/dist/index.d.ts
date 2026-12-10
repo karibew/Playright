@@ -919,6 +919,11 @@ export interface ValueAssertions {
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
   toBeLessThanOrEqual(n: number): void;
+  /**
+   * Compares floats: passes when `|expected - received| < 10^-numDigits / 2`. `numDigits`
+   * defaults to 2. `Infinity` is close to `Infinity`, `-Infinity` to `-Infinity`.
+   */
+  toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
@@ -954,6 +959,7 @@ export interface PollValueAssertions {
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
+  toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
