@@ -318,7 +318,7 @@ async fn cdp_session_page(
     state.route_pages.read().await.get(session_id).cloned().ok_or_else(|| {
         CodedAppError::simple(
             ErrorCode::InvalidRequest,
-            "CDP session is detached (the page was closed)",
+            "CDP session is detached (its page was closed)",
             false,
         )
     })
@@ -2765,14 +2765,14 @@ async fn dispatch_command(
             method,
             params,
         } => {
-            let res = match cdp_session_page(state, &session_id).await {
-                Ok(page) => page
-                    .cdp_session_send(&cdp_session_id, &method, params)
+            let res = async {
+                let page = cdp_session_page(state, &session_id).await?;
+                page.cdp_session_send(&cdp_session_id, &method, params)
                     .await
                     .map(ResponsePayload::QueryResult)
-                    .map_err(CodedAppError::from_engine),
-                Err(e) => Err(e),
-            };
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
             (res, None)
         }
         Command::CdpSessionPoll {
@@ -2780,19 +2780,18 @@ async fn dispatch_command(
             after_seq,
             timeout_ms,
         } => {
-            let res = match cdp_session_page(state, &session_id).await {
-                Ok(page) => page
+            let res = async {
+                let page = cdp_session_page(state, &session_id).await?;
+                let (events, detached) = page
                     .cdp_session_poll(&cdp_session_id, after_seq, timeout_ms)
                     .await
-                    .map(|(events, detached)| {
-                        ResponsePayload::QueryResult(serde_json::json!({
-                            "events": events,
-                            "detached": detached,
-                        }))
-                    })
-                    .map_err(CodedAppError::from_engine),
-                Err(e) => Err(e),
-            };
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "events": events,
+                    "detached": detached,
+                })))
+            }
+            .await;
             (res, None)
         }
         Command::CdpSessionDetach { cdp_session_id } => {

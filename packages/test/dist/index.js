@@ -82,6 +82,13 @@ function raceTestAbort(promise) {
     });
   });
 }
+async function runHooks(hooks, phase) {
+  for (const hook of hooks) {
+    try {
+      await hook[phase]();
+    } catch {}
+  }
+}
 var DEADLINE_SLACK_MS = 250;
 
 class DaemonSocketClient {
@@ -209,15 +216,11 @@ class DaemonSocketClient {
     if (!hooks || hooks.size === 0)
       return this.sendRaw(sessionId, cmdType, args, opts);
     const list = [...hooks.values()];
-    await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.before()).catch(() => {
-      return;
-    })));
+    await runHooks(list, "before");
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.after()).catch(() => {
-        return;
-      })));
+      await runHooks(list, "after");
     }
   }
   async sendRaw(sessionId, cmdType, args, opts) {

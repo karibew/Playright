@@ -206,6 +206,17 @@ export function raceTestAbort<T>(promise: Promise<T>): Promise<T> {
   });
 }
 
+/** Runs one phase of a session's hooks, one after the other. A failed hook never fails the command. */
+async function runHooks(hooks: SessionHook[], phase: 'before' | 'after'): Promise<void> {
+  for (const hook of hooks) {
+    try {
+      await hook[phase]();
+    } catch {
+      // Ignored, see above.
+    }
+  }
+}
+
 /** Slack left to the test timer so it, not a capped daemon wait, reports the timeout. */
 const DEADLINE_SLACK_MS = 250;
 
@@ -357,12 +368,11 @@ export class DaemonSocketClient {
     const hooks = this.sessionHooks.get(sessionId);
     if (!hooks || hooks.size === 0) return this.sendRaw(sessionId, cmdType, args, opts);
     const list = [...hooks.values()];
-    // A failed hook must never fail the command.
-    await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.before()).catch(() => undefined)));
+    await runHooks(list, 'before');
     try {
       return await this.sendRaw(sessionId, cmdType, args, opts);
     } finally {
-      await Promise.all(list.map((hook) => Promise.resolve().then(() => hook.after()).catch(() => undefined)));
+      await runHooks(list, 'after');
     }
   }
 

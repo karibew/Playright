@@ -144,6 +144,8 @@ export class CDPSessionImpl implements CDPSession {
     });
     const payload = resp.data?.payload as { events?: CdpEventWire[]; detached?: boolean } | undefined;
     for (const ev of payload?.events ?? []) {
+      // `detach()` may have run while this read was in flight: nothing is emitted after it.
+      if (this.detached) return;
       // The other read may already have delivered it.
       if (ev.seq <= this.delivered) continue;
       this.delivered = ev.seq;

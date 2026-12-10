@@ -1144,6 +1144,19 @@ pub struct ChromiumPage {
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
 const RAW_CDP_QUEUE_CAP: usize = 10_000;
+/// Longest a raw CDP session poll waits for an event.
+const RAW_CDP_POLL_MAX: Duration = Duration::from_secs(30);
+/// How often a waiting raw CDP session poll reads the event stream again.
+const RAW_CDP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn raw_cdp_session_detached(method: Option<&str>) -> EngineError {
+    let prefix = method.map(|m| format!("{m}: ")).unwrap_or_default();
+    EngineError::coded(
+        ErrorCode::InvalidRequest,
+        format!("{prefix}CDP session is detached (its page was closed, or it was not attached to this page)"),
+        false,
+    )
+}
 
 /// A raw CDP session (`newCDPSession`): its own receiver on the connection's event stream, read
 /// when the session is polled. The transport publishes an event before it resolves the replies
@@ -1276,13 +1289,12 @@ impl ChromiumPage {
     /// A raw session this page attached; any other id (the daemon's own session included) is
     /// refused.
     async fn raw_session(&self, id: &str) -> Result<Arc<Mutex<RawCdpSession>>, EngineError> {
-        self.raw_sessions.lock().await.get(id).cloned().ok_or_else(|| {
-            EngineError::coded(
-                ErrorCode::InvalidRequest,
-                "CDP session is detached (or was not attached to this page)".to_string(),
-                false,
-            )
-        })
+        self.raw_sessions
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| raw_cdp_session_detached(None))
     }
 
     /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
@@ -2756,11 +2768,7 @@ impl EnginePage for ChromiumPage {
             let mut guard = session.lock().await;
             guard.pull(cdp_session_id);
             if guard.detached {
-                return Err(EngineError::coded(
-                    ErrorCode::InvalidRequest,
-                    format!("{method}: CDP session is detached (the page was closed)"),
-                    false,
-                ));
+                return Err(raw_cdp_session_detached(Some(method)));
             }
         }
         self.conn
@@ -2786,7 +2794,7 @@ impl EnginePage for ChromiumPage {
         timeout_ms: u64,
     ) -> Result<(Vec<Value>, bool), EngineError> {
         let session = self.raw_session(cdp_session_id).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(30_000));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
         loop {
             {
                 let mut guard = session.lock().await;
@@ -2800,7 +2808,7 @@ impl EnginePage for ChromiumPage {
                 }
             }
             // The lock is released while waiting: a command's own poll never queues behind this.
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(RAW_CDP_POLL_INTERVAL).await;
         }
     }
 
