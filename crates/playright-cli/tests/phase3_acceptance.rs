@@ -639,9 +639,27 @@ test('10 visual baseline per engine matches', async ({{ page }}) => {{
     let parsed: Value = serde_json::from_str(&matrix_json).unwrap();
     assert_eq!(parsed["stats"]["passed"], 20, "{matrix_json}");
     assert_eq!(parsed["stats"]["failed"], 0, "{matrix_json}");
-    let total_ram = parsed["stats"]["daemonTotalRssMb"].as_f64().unwrap();
+    let end_of_suite_ram = parsed["stats"]["daemonTotalRssMb"].as_f64().unwrap();
+    // The end-of-suite figure is a snapshot taken while both engines still tear down the
+    // processes of the contexts just closed. The RAM reported is the stable figure once that
+    // is over: two `status` readings 200 ms apart within 2 MB of each other (at most ~5 s,
+    // outside the timed suite).
+    let read_total_mb = || {
+        let st: Value = serde_json::from_str(&env.run_ok(&["status", "--json"])).unwrap();
+        st["data"]["payload"]["total_rss_bytes"].as_f64().unwrap() / (1024.0 * 1024.0)
+    };
+    let mut previous = read_total_mb();
+    let mut total_ram = previous;
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        total_ram = read_total_mb();
+        if (total_ram - previous).abs() <= 2.0 {
+            break;
+        }
+        previous = total_ram;
+    }
     println!(
-        "[PASS P3-5A] 20-test Chromium + WebKit matrix passed (20/20, total dual-engine RSS = {total_ram:.1} MB)"
+        "[PASS P3-5A] 20-test Chromium + WebKit matrix passed (20/20, total dual-engine RSS = {total_ram:.1} MB once stable; {end_of_suite_ram:.1} MB at the end of the suite)"
     );
 
     // Criterion 5B: Cross-Engine Visual Diff (diff-engines & --engine both)

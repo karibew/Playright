@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" role="img" aria-labelledby="de-title de-desc">
-  <title id="de-title">PlayRight Dual-Engine Parity — Chromium vs Native macOS WKWebView/Metal YIQ Diff</title>
-  <desc id="de-desc">Three-panel visual comparison showing Chromium layout on the left, macOS WKWebView plus Metal capture with a 60px Subscribe button shift in the center, and PlayRight's native Rust YIQ perceptual pixel diff and bounding-box layout drift report on the right.</desc>
+  <title id="de-title">PlayRight Dual-Engine Parity — Chromium vs Native macOS WKWebView YIQ Diff</title>
+  <desc id="de-desc">Three-panel visual comparison showing Chromium layout on the left, macOS WKWebView capture with a 60px Subscribe button shift in the center, and PlayRight's native Rust YIQ perceptual pixel diff and bounding-box layout drift report on the right.</desc>
   <defs>
     <clipPath id="de-clip">
       <rect x="0" y="0" width="1200" height="390" rx="16"/>
@@ -23,7 +23,7 @@
 
     <!-- Header Bar -->
     <text x="28" y="34" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#8B5CF6" letter-spacing="1.1">DUAL-ENGINE VISUAL &amp; SEMANTIC PARITY</text>
-    <text x="316" y="34" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="600" fill="#CBD5E1">Chromium vs Native macOS WKWebView + Metal</text>
+    <text x="316" y="34" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="600" fill="#CBD5E1">Chromium vs Native macOS WKWebView</text>
     <g transform="translate(836, 15)">
       <rect x="0" y="0" width="336" height="28" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
       <text x="16" y="18" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#E2E8F0"><tspan fill="#10B981">$</tspan> playright diff-engines --session pricing</text>
@@ -65,8 +65,8 @@
       <rect x="0" y="22" width="346" height="12" fill="#130D24"/>
       <line x1="0" y1="34" x2="346" y2="34" stroke="#2E1B59" stroke-width="1"/>
       <circle cx="16" cy="17" r="4" fill="#8B5CF6"/>
-      <text x="28" y="21" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#C4B5FD">Engine B · WebKit (Metal SHM)</text>
-      <text x="330" y="21" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#A78BFA">241 KB</text>
+      <text x="28" y="21" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#C4B5FD">Engine B · WebKit (POSIX SHM)</text>
+      <text x="330" y="21" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#A78BFA">336 KB</text>
 
       <!-- Pricing Card Inside WebKit showing +60px Flex Shift -->
       <rect x="24" y="54" width="298" height="224" rx="10" fill="#060911" stroke="#1E293B" stroke-width="1.25"/>
@@ -118,7 +118,7 @@
       <text x="28" y="168" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#FCA5A5">within_threshold: false (max: 0.15%)</text>
       <text x="28" y="189" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#FDE68A">layout_shifts[0]: [button "Subscribe"]</text>
       <text x="28" y="209" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#FECACA">  dx = 0.0px · dy = +60.0px (WebKit)</text>
-      <text x="28" y="229" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">Metal SHM capture + WebP: 12 ms median</text>
+      <text x="28" y="229" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">SHM capture + WebP: 12 ms median</text>
 
       <!-- Artifacts Bar -->
       <rect x="16" y="254" width="352" height="34" rx="7" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-labelledby="bench-title bench-desc">
   <title id="bench-title">PlayRight vs Playwright Measured Memory &amp; Speed Benchmarks</title>
-  <desc id="bench-desc">Measured Apple Silicon benchmarks showing 550.1 MB total RSS for 15 PlayRight sessions vs ~7,800 MB with Playwright, 201.3 MB for 4 live WKWebView contexts, and 1,648 ms full 20-test suite execution vs ~3,800 ms cold boot alone.</desc>
+  <desc id="bench-desc">Measured Apple Silicon benchmarks showing 348.3 MB total RSS for 15 PlayRight sessions vs ~7,800 MB with Playwright, 201.3 MB for 4 live WKWebView contexts, and 1,562 ms full 20-test suite execution vs ~3,800 ms cold boot alone.</desc>
   <defs>
     <clipPath id="bench-clip">
       <rect x="0" y="0" width="1200" height="370" rx="16"/>
@@ -57,14 +57,14 @@
       <text x="14" y="40" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#FEE2E2">15x Node drivers + 15x full Chromium Browser / GPU / Renderer trees</text>
     </g>
 
-    <!-- BAR 2: PlayRight 15 Sessions (550.1 MB -> 49 px) -->
+    <!-- BAR 2: PlayRight 15 Sessions (348.3 MB -> 31 px) -->
     <g transform="translate(36, 168)">
       <text x="0" y="14" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">PlayRight (1 playrightd + 4 Hot + 11 Cold sessions)</text>
-      <text x="712" y="14" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15.5" font-weight="800" fill="#10B981">550.1 MB</text>
+      <text x="712" y="14" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15.5" font-weight="800" fill="#10B981">348.3 MB</text>
       <rect x="0" y="23" width="712" height="26" rx="6" fill="#0B1120" stroke="#1E293B" stroke-width="1"/>
-      <rect x="0" y="23" width="49" height="26" rx="6" fill="url(#emerald-bar)"/>
-      <rect x="61" y="26" width="168" height="20" rx="5" fill="#06281E" stroke="#10B981" stroke-width="1"/>
-      <text x="145" y="40" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#34D399">14× LIGHTER · −93% RAM</text>
+      <rect x="0" y="23" width="31" height="26" rx="6" fill="url(#emerald-bar)"/>
+      <rect x="43" y="26" width="168" height="20" rx="5" fill="#06281E" stroke="#10B981" stroke-width="1"/>
+      <text x="127" y="40" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#34D399">22× LIGHTER · −95% RAM</text>
       <text x="0" y="64" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#94A3B8">phase1_acceptance verified · macOS MemoryPressure adaptive eviction</text>
     </g>
 
@@ -75,8 +75,8 @@
       <rect x="0" y="23" width="712" height="26" rx="6" fill="#0B1120" stroke="#1E293B" stroke-width="1"/>
       <rect x="0" y="23" width="18" height="26" rx="5" fill="url(#violet-bar)"/>
       <rect x="30" y="26" width="234" height="20" rx="5" fill="#17102B" stroke="#8B5CF6" stroke-width="1"/>
-      <text x="147" y="40" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#C4B5FD">241 KB HELPER · 0 MB DOWNLOAD</text>
-      <text x="0" y="64" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#94A3B8">System WebKit.framework + JavaScriptCore + Metal · 594.0 MB for 20-test dual-engine matrix</text>
+      <text x="147" y="40" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#C4B5FD">336 KB HELPER · 0 MB DOWNLOAD</text>
+      <text x="0" y="64" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#94A3B8">System WebKit.framework + JavaScriptCore · 591.0 MB for 20-test dual-engine matrix</text>
     </g>
 
     <!-- RIGHT PANEL: SPEED & TOKEN EFFICIENCY -->
@@ -101,11 +101,11 @@
       <g transform="translate(20, 156)">
         <rect x="0" y="0" width="348" height="82" rx="8" fill="#071B17" stroke="#10B981" stroke-width="1" stroke-opacity="0.55"/>
         <text x="14" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#F8FAFC">playright test --workers=4</text>
-        <text x="334" y="23" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="800" fill="#10B981">1,648 ms</text>
+        <text x="334" y="23" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="800" fill="#10B981">1,562 ms</text>
         <rect x="14" y="34" width="320" height="10" rx="4" fill="#0F172A"/>
-        <rect x="14" y="34" width="139" height="10" rx="4" fill="url(#emerald-bar)"/>
+        <rect x="14" y="34" width="132" height="10" rx="4" fill="url(#emerald-bar)"/>
         <text x="163" y="42.5" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#34D399">20-test suite finished!</text>
-        <text x="14" y="64" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11" fill="#94A3B8">442.0 MB RAM · UDS standby leases · MutationObserver waits</text>
+        <text x="14" y="64" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11" fill="#94A3B8">239.8 MB RAM · UDS standby leases · MutationObserver waits</text>
       </g>
 
       <!-- Bottom Token + Warm Open Split Strip -->
