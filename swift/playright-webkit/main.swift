@@ -3304,6 +3304,10 @@ final class WebKitServer {
             if page.heldModifiers.contains(.shift) { names.append("Shift") }
             sendOk(id: reqId, result: ["modifiers": names], to: clientFd)
 
+        case "mouse_position":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            sendOk(id: reqId, result: ["x": page.mouseX, "y": page.mouseY], to: clientFd)
+
         case "mouse_down", "mouse_up":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let btn = params["button"] as? String ?? "left"

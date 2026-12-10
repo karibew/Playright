@@ -335,6 +335,12 @@ pub enum Command {
         #[serde(default = "default_click_count")]
         click_count: u8,
     },
+    /// A wheel event at the pointer's current position (`page.mouse.wheel(deltaX, deltaY)`),
+    /// deltas in CSS pixels. It scrolls what is under the pointer unless the page cancels it.
+    MouseWheel {
+        delta_x: f64,
+        delta_y: f64,
+    },
     MouseClickAt {
         x: f64,
         y: f64,

@@ -1,7 +1,8 @@
 //! v0.3.5 engine parity, on Chromium and WebKit:
 //!
 //! 1. `page.mouse.down()` / `up()` / `move(x, y, { steps })` with held-button state (a move while
-//!    a button is down is a drag);
+//!    a button is down is a drag), and `page.mouse.wheel()` (native on Chromium, a page-world
+//!    shim on WebKit; issue #12);
 //! 2. `locale` / `timezoneId` emulation (native on Chromium, a page-world shim on WebKit),
 //!    including composition with the fake clock;
 //! 3. `context.grantPermissions()` / `clearPermissions()` (Chromium; a clear error on WebKit).
@@ -70,6 +71,21 @@ for (const t of ['mousedown', 'mouseup', 'mousemove']) {
     window.log.push(t + ':' + e.button + ':' + e.buttons + ':' + e.clientX + ',' + e.clientY);
   });
 }
+</script></body></html>"#;
+
+const SCROLL_PAGE: &str = r#"<!doctype html><html><head><title>scroll</title>
+<style>body{margin:0;height:3000px}</style></head><body>
+<div id="box" style="position:absolute;left:20px;top:20px;width:200px;height:100px;overflow:auto"><div style="height:2000px">tall</div></div>
+<div id="trap" style="position:absolute;left:300px;top:20px;width:200px;height:100px;overflow:auto"><div style="height:2000px">tall</div></div>
+<script>
+window.log = [];
+document.getElementById('box').addEventListener('wheel', (e) => {
+  window.log.push('wheel:' + e.deltaX + ',' + e.deltaY + ':' + e.clientX + ',' + e.clientY + ':' + e.deltaMode);
+});
+document.getElementById('trap').addEventListener('wheel', (e) => {
+  e.preventDefault();
+  window.log.push('trapped');
+}, { passive: false });
 </script></body></html>"#;
 
 const DOWNLOADS_PAGE: &str = r#"<!doctype html><html><head><title>downloads</title></head><body>
@@ -267,6 +283,7 @@ fn start_server() -> String {
                 let html = "text/html; charset=utf-8";
                 match path {
                     "/menu" => respond(&mut socket, "200 OK", html, MENU_PAGE),
+                    "/scroll" => respond(&mut socket, "200 OK", html, SCROLL_PAGE),
                     "/blank" => respond(&mut socket, "200 OK", html, BLANK),
                     "/list" => respond(&mut socket, "200 OK", html, MODIFIERS_PAGE),
                     "/echo" => respond_echo(&mut socket, &req),
@@ -571,6 +588,51 @@ fn test_v035_mouse_down_up_move_steps() {
             "m1 a menu closing on an outside mousedown closes after move, down, up",
             "m2 a move while the button is down is a drag with steps",
             "m3 the right button reports its button and buttons",
+        ],
+    );
+}
+
+const WHEEL_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+const B = '__BASE__';
+
+test('w1 a wheel over a scroll container scrolls it, not the page', async ({ page }) => {
+  await page.goto(B + '/scroll');
+  await page.locator('#box').hover();
+  await page.mouse.wheel(0, 300);
+  await expect.poll(() => page.locator('#box').evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
+
+test('w2 the wheel event fires at the pointer with the deltas in pixels', async ({ page }) => {
+  await page.goto(B + '/scroll');
+  await page.mouse.move(120, 70);
+  await page.mouse.wheel(10, 100);
+  await expect.poll(() => page.evaluate(() => (window as any).log)).toEqual(['wheel:10,100:120,70:0']);
+});
+
+test('w3 a cancelled wheel does not scroll', async ({ page }) => {
+  await page.goto(B + '/scroll');
+  await page.mouse.move(400, 70);
+  await page.mouse.wheel(0, 300);
+  await expect.poll(() => page.evaluate(() => (window as any).log)).toEqual(['trapped']);
+  await page.waitForTimeout(200);
+  expect(await page.locator('#trap').evaluate((el) => el.scrollTop)).toBe(0);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
+"#;
+
+#[test]
+fn test_mouse_wheel() {
+    let base = start_server();
+    let env = RunnerEnv::new("wheel");
+    env.write("tests/wheel.spec.ts", &with_base(WHEEL_SPEC, &base));
+    let report = env.test_json(&["tests/wheel.spec.ts"]);
+    assert_passed_on_both_engines(
+        &report,
+        &[
+            "w1 a wheel over a scroll container scrolls it, not the page",
+            "w2 the wheel event fires at the pointer with the deltas in pixels",
+            "w3 a cancelled wheel does not scroll",
         ],
     );
 }

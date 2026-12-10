@@ -551,6 +551,11 @@ export interface Mouse {
   /** Press at the pointer's last position and keep the button held until `up()`. */
   down(options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
   up(options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  /**
+   * A wheel event at the pointer's last position, deltas in CSS pixels. It scrolls what is under
+   * the pointer unless the page cancels it; the scroll may land after this resolves, so poll for it.
+   */
+  wheel(deltaX: number, deltaY: number): Promise<void>;
   click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
 }
 
