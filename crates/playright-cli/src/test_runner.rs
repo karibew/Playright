@@ -159,6 +159,9 @@ struct WorkerJobPayload {
     /// Tests a crashed worker already reported: its replacement does not run them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_tests: Vec<TestKey>,
+    /// Load the spec files and report what the filters select, without running anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collect_only: bool,
 }
 
 /// Identifies a test of a spec file across worker processes.
@@ -710,31 +713,6 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             })
             .collect()
     };
-    if narrowed && has_dependencies {
-        // Everything a project with something to run depends on, transitively.
-        let deps_of: HashMap<String, Vec<String>> = project_runs
-            .iter()
-            .filter_map(|p| p.name.clone().map(|n| (n, p.dependencies.clone())))
-            .collect();
-        let mut needed: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = project_runs
-            .iter()
-            .filter(|p| !p.files.is_empty())
-            .flat_map(|p| p.dependencies.clone())
-            .collect();
-        while let Some(name) = queue.pop() {
-            if needed.insert(name.clone()) {
-                queue.extend(deps_of.get(&name).cloned().unwrap_or_default());
-            }
-        }
-        for run in &mut project_runs {
-            if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
-                run.files = std::mem::take(&mut run.all_files);
-                run.unfiltered = true;
-            }
-        }
-    }
-
     if project_runs.iter().all(|p| p.files.is_empty()) {
         if project_files.is_some() {
             for name in project_runs.iter().filter_map(|p| p.name.as_deref()) {
@@ -772,6 +750,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         worker_index: 0,
         parallel_index: 0,
         exclude_tests: Vec::new(),
+        collect_only: false,
     };
     // Shared with the worker slots: a crashed worker's replacement takes the next index.
     let next_worker_index = Arc::new(AtomicUsize::new(0));
@@ -801,6 +780,39 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 eprintln!("{err}");
                 shutdown_servers(managed_servers).await;
                 return Ok(1);
+            }
+        }
+    }
+
+    if narrowed && has_dependencies {
+        // As in Playwright, a project brings in its dependencies only when the filters leave
+        // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
+        // need the files loaded (after globalSetup, whose env they may read at import).
+        let selected_files = if opts.grep.is_some() || !line_filters.is_empty() {
+            let files: Vec<String> = project_runs
+                .iter()
+                .filter(|p| !p.dependencies.is_empty())
+                .flat_map(|p| p.files.iter().cloned())
+                .collect::<HashSet<String>>()
+                .into_iter()
+                .collect();
+            let job = WorkerJobPayload { spec_files: files, collect_only: true, ..job_template.clone() };
+            collect_selected_files(&launcher, &worker_script, &job).await
+        } else {
+            None
+        };
+        let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+            let name = p.name.as_deref()?;
+            let selects = match &selected_files {
+                Some(selected) => p.files.iter().any(|f| selected.contains(f)),
+                None => !p.files.is_empty(),
+            };
+            Some((name, p.dependencies.as_slice(), selects))
+        }));
+        for run in &mut project_runs {
+            if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
+                run.files = std::mem::take(&mut run.all_files);
+                run.unfiltered = true;
             }
         }
     }
@@ -1038,6 +1050,59 @@ fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
     )
+}
+
+/// The projects that run whole, unfiltered, as Playwright's project closure has it: everything
+/// a project with selected tests depends on, transitively. Takes each project's name, its
+/// dependencies, and whether the filters leave it a test to run.
+fn dependencies_to_run_whole<'a>(
+    projects: impl IntoIterator<Item = (&'a str, &'a [String], bool)>,
+) -> HashSet<String> {
+    let mut deps_of: HashMap<&str, &[String]> = HashMap::new();
+    let mut queue: Vec<&str> = Vec::new();
+    for (name, deps, selects) in projects {
+        deps_of.insert(name, deps);
+        if selects {
+            queue.extend(deps.iter().map(String::as_str));
+        }
+    }
+    let mut needed: HashSet<String> = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if needed.insert(name.to_string()) {
+            queue.extend(deps_of.get(name).copied().unwrap_or_default().iter().map(String::as_str));
+        }
+    }
+    needed
+}
+
+/// The spec files of `job` holding at least one test its filters (`.only`, `--grep`,
+/// `file:line`) select, found by a worker that loads them and runs nothing. `None` when that
+/// worker fails: the caller then takes every file as selected.
+async fn collect_selected_files(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+) -> Option<HashSet<String>> {
+    if job.spec_files.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut cmd = launcher.command();
+    cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job).ok()?);
+    cmd.arg(worker_script);
+    // What the specs print while loading shows once, when they run.
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.kill_on_drop(true);
+    let out = cmd.output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let counts: HashMap<String, usize> = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("__PR_COLLECT__:"))
+        .and_then(|json| serde_json::from_str(json).ok())?;
+    Some(counts.into_iter().filter(|(_, n)| *n > 0).map(|(f, _)| f).collect())
 }
 
 /// Runs one worker slot's files. When the worker dies, the test it was running fails with the
@@ -2370,6 +2435,30 @@ mod tests {
         // Selecting one project keeps what it needs, transitively, and nothing else.
         assert_eq!(names(&order_projects(&all, Some("app")).unwrap()), ["seed", "setup", "app"]);
         assert_eq!(names(&order_projects(&all, Some("other")).unwrap()), ["other"]);
+    }
+
+    #[test]
+    fn only_projects_with_selected_tests_bring_in_their_dependencies() {
+        // seed <- setup <- app <- extra
+        let deps = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (seed, setup, app, extra) = (deps(&[]), deps(&["seed"]), deps(&["setup"]), deps(&["app"]));
+        let whole = |selects: [bool; 4]| {
+            let mut v: Vec<String> = dependencies_to_run_whole([
+                ("seed", seed.as_slice(), selects[0]),
+                ("setup", setup.as_slice(), selects[1]),
+                ("app", app.as_slice(), selects[2]),
+                ("extra", extra.as_slice(), selects[3]),
+            ])
+            .into_iter()
+            .collect();
+            v.sort();
+            v
+        };
+        assert!(whole([true, false, false, false]).is_empty());
+        assert!(whole([false; 4]).is_empty());
+        assert_eq!(whole([false, false, true, false]), ["seed", "setup"]);
+        assert_eq!(whole([false, false, false, true]), ["app", "seed", "setup"]);
+        assert_eq!(whole([false, true, false, false]), ["seed"]);
     }
 
     fn failed_result(file: &str, line: u32, at: Option<&str>, msg: &str) -> TestResultEvent {

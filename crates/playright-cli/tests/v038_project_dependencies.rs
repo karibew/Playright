@@ -1,0 +1,170 @@
+//! `--grep` and line filters with project `dependencies` (issue #24), as in Playwright
+//! (`createRootSuite` / `buildProjectsClosure`): every project is filtered first; a project
+//! left with tests pulls in, whole and once, every project it depends on; a project left with
+//! none pulls in nothing.
+//!
+//! Run with `--test-threads=1` (as CI does): every test starts its own daemon.
+
+use std::path::PathBuf;
+use std::process::{Command as StdCommand, Output};
+
+use serde_json::Value;
+
+struct RunnerEnv {
+    runtime_dir: PathBuf,
+    project_dir: PathBuf,
+}
+
+impl RunnerEnv {
+    fn new(name: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("pr-v038-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let runtime_dir = base.join("runtime");
+        let project_dir = base.join("project");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        Self { runtime_dir, project_dir }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.project_dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> StdCommand {
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_playright"));
+        cmd.args(args)
+            .current_dir(&self.project_dir)
+            .env("PLAYRIGHT_RUNTIME_DIR", &self.runtime_dir)
+            .env("PLAYRIGHT_TEST_PKG_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"))
+            .env_remove("PLAYRIGHT_SESSION")
+            .env_remove("AGENT_SESSION_ID")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("PLAYRIGHT_HEADED");
+        if let Ok(runtime) = std::env::var("PLAYRIGHT_TEST_JS_RUNTIME") {
+            cmd.env("PLAYRIGHT_JS_RUNTIME", runtime);
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("failed to execute playright")
+    }
+
+    fn text(out: &Output) -> String {
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    /// Runs `playright test … --json` and returns the `[project] title` of every test that ran
+    /// (sorted), with the run's output for assertion messages.
+    fn ran(&self, args: &[&str]) -> (Vec<String>, String) {
+        let mut full = vec!["test"];
+        full.extend_from_slice(args);
+        full.push("--json");
+        let out = self.run(&full);
+        let text = Self::text(&out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Some(start) = stdout.find("{\n  \"stats\"") else {
+            return (Vec::new(), text);
+        };
+        let report: Value = serde_json::from_str(&stdout[start..])
+            .unwrap_or_else(|e| panic!("bad JSON report for {args:?}: {e}\n{text}"));
+        let mut ran: Vec<String> = report["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                assert_eq!(t["status"], "passed", "{args:?}: {t:#}");
+                format!("[{}] {}", t["projectName"].as_str().unwrap(), t["title"].as_str().unwrap())
+            })
+            .collect();
+        ran.sort();
+        (ran, text)
+    }
+}
+
+impl Drop for RunnerEnv {
+    fn drop(&mut self) {
+        let _ = self.run(&["daemon", "stop"]);
+        if let Some(parent) = self.runtime_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+fn spec(titles: &[&str]) -> String {
+    // Line 1 sits away from the first test (line 11), out of reach of a `file:line` target.
+    let mut s = String::from("import { test, expect } from '@crewkit/playright';\n");
+    s.push_str(&"// filler\n".repeat(8));
+    for t in titles {
+        s.push_str(&format!("\ntest('{t}', async () => {{\n  expect(1).toBe(1);\n}});\n"));
+    }
+    s
+}
+
+#[test]
+fn test_grep_runs_a_dependency_only_for_projects_with_selected_tests() {
+    let env = RunnerEnv::new("deps");
+    // A chain: `c` depends on `b`, which depends on `a`.
+    env.write(
+        "playright.config.ts",
+        r#"import { defineConfig } from '@crewkit/playright';
+export default defineConfig({
+  testDir: './specs',
+  workers: 1,
+  projects: [
+    { name: 'a', testMatch: /a\.spec\.ts$/ },
+    { name: 'b', testMatch: /b\.spec\.ts$/, dependencies: ['a'] },
+    { name: 'c', testMatch: /c\.spec\.ts$/, dependencies: ['b'] },
+  ],
+});
+"#,
+    );
+    env.write("specs/a.spec.ts", &spec(&["alpha one", "alpha two", "alpha parent"]));
+    env.write("specs/b.spec.ts", &spec(&["beta one", "beta two"]));
+    env.write("specs/c.spec.ts", &spec(&["gamma one", "gamma two"]));
+    let all_a = ["[a] alpha one", "[a] alpha parent", "[a] alpha two"];
+
+    // The issue: only a test of `a` matches. Nothing depends on it being run whole.
+    let (ran, text) = env.ran(&["--grep", "alpha parent"]);
+    assert_eq!(ran, ["[a] alpha parent"], "{text}");
+
+    // A match in the middle of the chain: what it depends on runs whole, its dependent not at all.
+    let (ran, text) = env.ran(&["--grep", "beta one"]);
+    assert_eq!(ran, [&all_a[..], &["[b] beta one"]].concat(), "{text}");
+
+    // A match at the end: the whole chain before it runs whole.
+    let (ran, text) = env.ran(&["--grep", "gamma two"]);
+    assert_eq!(
+        ran,
+        [&all_a[..], &["[b] beta one", "[b] beta two", "[c] gamma two"]].concat(),
+        "{text}"
+    );
+
+    // A project matched directly and needed by a selected project runs whole, once.
+    let (ran, text) = env.ran(&["--grep", "one"]);
+    assert_eq!(
+        ran,
+        [&all_a[..], &["[b] beta one", "[b] beta two", "[c] gamma one"]].concat(),
+        "{text}"
+    );
+
+    // No match anywhere: nothing runs, the dependencies included.
+    let (ran, text) = env.ran(&["--grep", "nothing matches this"]);
+    assert!(ran.is_empty(), "{ran:?}\n{text}");
+
+    // `--project` keeps its dependencies as candidates, each filtered like any other project.
+    let (ran, text) = env.ran(&["--project", "b", "--grep", "alpha parent"]);
+    assert_eq!(ran, ["[a] alpha parent"], "{text}");
+    let (ran, text) = env.ran(&["--project", "b", "--grep", "beta two"]);
+    assert_eq!(ran, [&all_a[..], &["[b] beta two"]].concat(), "{text}");
+
+    // A line that holds no test of the file selects nothing: its dependency does not run.
+    let (ran, text) = env.ran(&["specs/b.spec.ts:1"]);
+    assert!(ran.is_empty(), "{ran:?}\n{text}");
+    // A line that does pulls the dependency in, whole.
+    let (ran, text) = env.ran(&["specs/b.spec.ts:15"]);
+    assert_eq!(ran, [&all_a[..], &["[b] beta two"]].concat(), "{text}");
+}
