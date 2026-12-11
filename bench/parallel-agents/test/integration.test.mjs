@@ -73,7 +73,9 @@ test('with-server.mjs starts the server, runs the agent, and leaves nothing behi
       name: 'served',
       cwd: d,
       command: [process.execPath, `${BENCH}/agents/with-server.mjs`, 'http://127.0.0.1:{port}/', process.execPath, '-e', TINY_SERVER,
-        '--', 'sh', '-c', 'curl -fsS http://127.0.0.1:$PORT/ > answer.txt'],
+        '--', 'sh', '-c', 'curl -fsS http://127.0.0.1:$PORT/ > answer.txt; sleep 1'],
+      // The sleep keeps the server up across several samples: on a fast machine the whole
+      // agent otherwise fits between two samples, and the server is never seen.
     }],
   }));
   assert.equal(status, 0, fs.readFileSync(path.join(out, 'logs', 'served-0.log'), 'utf8'));
