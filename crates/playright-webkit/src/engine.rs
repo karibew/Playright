@@ -1344,9 +1344,11 @@ impl EnginePage for WebKitPage {
                 .await;
         }
 
-        // Wait briefly for WebKit's open panel handler + change event to apply FileList
-        let mut applied_len = 0u64;
-        for _ in 0..25 {
+        // Wait for WebKit's open panel handler + change event to apply the FileList. Polled
+        // against a deadline, not a count: on a loaded machine (CI, parallel workers) the open
+        // panel can take well over the half second a fixed count of polls allowed.
+        let upload_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let applied_len = loop {
             let len_val = self
                 .eval_in_world(
                     "playright",
@@ -1355,12 +1357,12 @@ impl EnginePage for WebKitPage {
                 )
                 .await
                 .unwrap_or(Value::from(0));
-            applied_len = len_val.as_u64().unwrap_or(0);
-            if applied_len >= expected_len as u64 {
-                break;
+            let applied = len_val.as_u64().unwrap_or(0);
+            if applied >= expected_len as u64 || tokio::time::Instant::now() >= upload_deadline {
+                break applied;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        };
         if expected_len > 0 && applied_len == 0 {
             let _ = self
                 .transport
