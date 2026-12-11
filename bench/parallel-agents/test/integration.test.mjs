@@ -102,6 +102,7 @@ test('with-server.mjs on SIGTERM stops the agent and every process of the server
     badExits: [{ agent: 'served-0', afterMs: 2500, signal: 'SIGTERM' }],
   }));
   assert.equal(report.agents[0].badExit.signal, 'SIGTERM');
+  assert.equal(report.valid, true, report.problems.join('; '));
   assert.deepEqual(report.leftovers.afterRun, [], JSON.stringify(report.leftovers.afterRun));
 });
 

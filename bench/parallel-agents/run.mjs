@@ -9,6 +9,7 @@
 // the run was interrupted or timed out), 2 on a usage error.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -28,6 +29,11 @@ function snapshot() {
       if (attempt >= 3) throw err;
     }
   }
+}
+
+/** The agent ended because of `signal`: killed by it, or it caught it and exited with 128 + n. */
+function diedOf(exit, signal) {
+  return exit.signal === signal || exit.code === 128 + os.constants.signals[signal];
 }
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -247,7 +253,7 @@ for (const record of running.values()) {
     problems.push(`${record.id} could not start: ${record.exit.error}`);
   } else if (record.badExit?.missed) {
     problems.push(`${record.id} exited at ${(record.badExit.exitedAtMs / 1000).toFixed(1)} s, before its bad exit at ${(record.badExit.plannedAtMs / 1000).toFixed(1)} s: the bad exit did not happen`);
-  } else if (record.badExit?.signal && !record.badExit.group && record.exit && record.exit.signal !== record.badExit.signal) {
+  } else if (record.badExit?.signal && !record.badExit.group && record.exit && !diedOf(record.exit, record.badExit.signal)) {
     // The agent exited on its own just as the signal went out (it was a zombie not yet reaped).
     problems.push(`${record.id} exited on its own (${record.exit.signal ?? `exit ${record.exit.code}`}) as its bad exit was sent: the bad exit did not happen`);
   } else if (record.badExit?.error) {
