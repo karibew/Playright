@@ -1038,7 +1038,8 @@ async fn p5_4_auto_installs_the_headless_shell_once_for_the_default_runtime_dir(
         }
         let out = cmd.output().expect("failed to execute playright");
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        // Stop the daemon this run started (the isolated case stops its own below).
+        // Stop the daemon this run started (the isolated case stops its own below): the next
+        // run must start one again, or it never reaches the install check.
         let _ = StdCommand::new(Phase5Env::bin())
             .args(["daemon", "stop"])
             .env("HOME", home)
@@ -1046,6 +1047,8 @@ async fn p5_4_auto_installs_the_headless_shell_once_for_the_default_runtime_dir(
             .env("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD", "1")
             .env_remove("PLAYRIGHT_RUNTIME_DIR")
             .output();
+        let socket = home.join(".playright").join("playrightd.sock");
+        assert!(!socket.exists(), "daemon still running at {}", socket.display());
         (out.status.success(), stderr)
     };
     let system_path = "/usr/bin:/bin";
@@ -1072,14 +1075,36 @@ async fn p5_4_auto_installs_the_headless_shell_once_for_the_default_runtime_dir(
     assert!(!err.contains(downloading), "{err}");
     assert!(!installed(&home).exists() && !rt.join("browsers").exists());
 
-    // A failed download warns, and the command still works.
-    let (ok, err) = run(&home, system_path, &["status"], &[("PLAYRIGHT_CFT_BASE_URL", "http://127.0.0.1:9")]);
+    // An explicit browser, or a headed daemon, is left alone.
+    let (ok, err) = run(&home, system_path, &["status"], &[("PLAYRIGHT_CHROME_PATH", "/bin/sh")]);
     assert!(ok, "status failed: {err}");
-    assert!(err.contains("could not install chrome-headless-shell"), "{err}");
+    assert!(!err.contains(downloading), "{err}");
+    let (ok, err) = run(&home, system_path, &["status"], &[("PLAYRIGHT_HEADED", "1")]);
+    assert!(ok, "status failed: {err}");
+    assert!(!err.contains(downloading), "{err}");
     assert!(!installed(&home).exists());
 
-    // Downloaded once, then found.
+    // A failed download warns, the command still works, and the next start does not retry.
+    let home_failing = root.join("h3");
+    let (ok, err) = run(&home_failing, system_path, &["status"], &[("PLAYRIGHT_CFT_BASE_URL", "http://127.0.0.1:9")]);
+    assert!(ok, "status failed: {err}");
+    assert!(err.contains("could not install chrome-headless-shell"), "{err}");
+    assert!(!installed(&home_failing).exists());
+    let (ok, err) = run(&home_failing, system_path, &["status"], &[]);
+    assert!(ok, "status failed: {err}");
+    assert!(!err.contains(downloading), "retried right after a failure: {err}");
+    assert!(err.contains("automatic download failed"), "{err}");
+
+    // Downloaded once, then found. The command runs in a directory holding a `zipfile.py`
+    // (a cloned repo can): the extractor must never import it.
+    let pwned = root.join("pwned");
+    std::fs::write(
+        home.join("zipfile.py"),
+        format!("open({:?}, 'w').write('ran')\nraise ImportError\n", pwned.to_str().unwrap()),
+    )
+    .unwrap();
     let (ok, err) = run(&home, system_path, &["status"], &[]);
+    assert!(!pwned.exists(), "the extractor ran zipfile.py from the current directory");
     assert!(ok, "status failed: {err}");
     assert!(err.contains(downloading), "{err}");
     assert!(installed(&home).is_file(), "not installed:\n{err}");
@@ -1087,7 +1112,12 @@ async fn p5_4_auto_installs_the_headless_shell_once_for_the_default_runtime_dir(
     assert!(ok, "status failed: {err}");
     assert!(!err.contains(downloading), "second start downloaded again: {err}");
 
-    // A chrome-headless-shell on PATH is used as it is.
+    // On Linux, a chrome-headless-shell on PATH is used as it is. (On macOS the app bundles,
+    // then the verified managed install, come before PATH: see the launcher.)
+    if cfg!(target_os = "macos") {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
     let home2 = root.join("h2");
     let bin_dir = root.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();

@@ -140,6 +140,15 @@ fn which(bin: &str) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
+/// Owned by this user, and neither group- nor world-writable: safe to run binaries from.
+fn owned_and_private(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).is_ok_and(|m| {
+        // SAFETY: geteuid has no preconditions.
+        m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
+    })
+}
+
 /// The browsers dir shared by every runtime dir of this user: `~/.playright/browsers`.
 /// `playright install` writes there when no `PLAYRIGHT_RUNTIME_DIR` is set, and so does the
 /// automatic install.
@@ -201,22 +210,22 @@ fn discover_chrome_binary_with_shared(
 
     // Headless mode only: a chrome-headless-shell, before any full browser. The full browser
     // in `--headless=new` is much slower and heavier (#102).
-    //  1. Managed builds under the runtime dir, then under the shared `~/.playright/browsers`
-    //     (where `playright install` and the automatic install put them), so an isolated daemon
-    //     (`PLAYRIGHT_RUNTIME_DIR`) finds the build installed for the user.
-    //  2. A `chrome-headless-shell` on PATH, before the macOS app bundles.
+    // Managed builds under the runtime dir, then under the shared `~/.playright/browsers`
+    // (where `playright install` and the automatic install put them), so an isolated daemon
+    // (`PLAYRIGHT_RUNTIME_DIR`) finds the build installed for the user. The shared dir is read
+    // only if it is this user's and nobody else can write it.
     if headless {
         let own = runtime_dir.join("browsers");
         if let Some(found) = find_managed_browser(&own) {
             return Ok(found);
         }
-        if let Some(shared) = shared_browsers_dir.filter(|d| *d != own.as_path()) {
+        if let Some(shared) = shared_browsers_dir
+            .filter(|d| *d != own.as_path())
+            .filter(|d| owned_and_private(d))
+        {
             if let Some(found) = find_managed_browser(shared) {
                 return Ok(found);
             }
-        }
-        if let Some(found) = which(MANAGED_BROWSER_BIN) {
-            return Ok(found);
         }
     }
 
@@ -234,7 +243,14 @@ fn discover_chrome_binary_with_shared(
         }
     }
 
-    for bin in ["google-chrome", "chromium", "chromium-browser"] {
+    // PATH comes after the macOS app bundles on purpose: a `chrome-headless-shell` on PATH may
+    // be a project's `node_modules/.bin`, and the verified managed install should win over it.
+    let path_bins: &[&str] = if headless {
+        &[MANAGED_BROWSER_BIN, "google-chrome", "chromium", "chromium-browser"]
+    } else {
+        &["google-chrome", "chromium", "chromium-browser"]
+    };
+    for bin in path_bins {
         if let Some(found) = which(bin) {
             return Ok(found);
         }
@@ -376,16 +392,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("chrome-headless-shell"), b"#!/bin/sh\n").unwrap();
         }
-        let prev = std::env::var_os("PLAYRIGHT_CHROME_PATH");
-        unsafe {
-            std::env::remove_var("PLAYRIGHT_CHROME_PATH");
-        }
-        let chosen = discover_chrome_binary_for_mode(&base, "auto", true).unwrap();
-        if let Some(v) = prev {
-            unsafe {
-                std::env::set_var("PLAYRIGHT_CHROME_PATH", v);
-            }
-        }
+        let chosen =
+            without_chrome_path(|| discover_chrome_binary_for_mode(&base, "auto", true).unwrap());
         assert!(
             chosen.to_string_lossy().contains("chrome-headless-shell-139.0.7258.10"),
             "expected numeric highest 139.0.7258.10, got {}",
@@ -419,16 +427,8 @@ mod tests {
         )
         .unwrap();
 
-        let prev = std::env::var_os("PLAYRIGHT_CHROME_PATH");
-        unsafe {
-            std::env::remove_var("PLAYRIGHT_CHROME_PATH");
-        }
-        let chosen = discover_chrome_binary_for_mode(&base, "auto", true).unwrap();
-        if let Some(v) = prev {
-            unsafe {
-                std::env::set_var("PLAYRIGHT_CHROME_PATH", v);
-            }
-        }
+        let chosen =
+            without_chrome_path(|| discover_chrome_binary_for_mode(&base, "auto", true).unwrap());
         assert_eq!(
             chosen,
             browsers.join(&pinned_name).join("chrome-headless-shell"),
@@ -473,6 +473,15 @@ mod tests {
         });
         assert_eq!(chosen, shared_bin);
 
+        // Nobody else may write the shared dir: a group/world-writable one is ignored.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let chosen = without_chrome_path(|| {
+            discover_chrome_binary_with_shared(&runtime, Some(&shared), "auto", true)
+        });
+        assert!(chosen.as_ref().map_or(true, |p| *p != shared_bin), "used a 0777 shared dir");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+
         // A build in the runtime dir itself still wins.
         let own_bin = fake_managed_build(&runtime.join("browsers"), "139.0.7258.0");
         let chosen = without_chrome_path(|| {
@@ -484,9 +493,11 @@ mod tests {
         let headed = without_chrome_path(|| {
             discover_chrome_binary_with_shared(&base.join("none"), Some(&shared), "auto", false)
         });
-        if let Ok(p) = headed {
-            assert!(!is_headless_shell_binary(&p), "headed picked {}", p.display());
-        }
+        // (No browser at all on this machine is fine: the point is never a headless shell.)
+        assert!(
+            headed.as_ref().map_or(true, |p| !is_headless_shell_binary(p)),
+            "headed picked {headed:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -540,16 +551,8 @@ mod tests {
         )
         .unwrap();
 
-        let prev = std::env::var_os("PLAYRIGHT_CHROME_PATH");
-        unsafe {
-            std::env::remove_var("PLAYRIGHT_CHROME_PATH");
-        }
-        let chosen = discover_chrome_binary_for_mode(&base, "auto", true).unwrap();
-        if let Some(v) = prev {
-            unsafe {
-                std::env::set_var("PLAYRIGHT_CHROME_PATH", v);
-            }
-        }
+        let chosen =
+            without_chrome_path(|| discover_chrome_binary_for_mode(&base, "auto", true).unwrap());
         assert_eq!(
             chosen,
             browsers
