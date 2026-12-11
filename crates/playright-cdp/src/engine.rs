@@ -236,6 +236,12 @@ impl PageTelemetryState {
         }
     }
 
+    /// The rewrite settled for `req_id` before Chrome reported it, now that it does. A redirect
+    /// hop has its own URL: the rewrite (of the previous hop) is dropped.
+    fn take_early_rewrite(&mut self, req_id: &str, redirect: bool) -> Option<String> {
+        self.early_rewrites.remove(req_id).filter(|_| !redirect)
+    }
+
     /// Keeps the headers of a request not seen yet. Bounded: when full, the oldest arrival goes
     /// (its request never showed up).
     fn stash_early_headers(&mut self, req_id: String, headers: BTreeMap<String, String>) {
@@ -4027,8 +4033,8 @@ async fn cdp_event_router(
                     if let Some(extra) = guard.early_request_headers.remove(&req_id) {
                         request_headers.extend(extra);
                     }
-                    let early_rewrite = guard.early_rewrites.remove(&req_id);
-                    let rewritten_url = early_rewrite.filter(|_| ev.params["redirectResponse"].is_null());
+                    let rewritten_url =
+                        guard.take_early_rewrite(&req_id, !ev.params["redirectResponse"].is_null());
                     // A redirect re-uses the request id: the new hop replaces the old one.
                     guard.in_flight.insert(
                         req_id,
@@ -4566,7 +4572,14 @@ mod router_tests {
         st.settle_intercept("I3", Some("http://x/later"));
 
         assert!(st.in_flight.is_empty());
-        assert_eq!(st.early_rewrites.get("N3").map(String::as_str), Some("http://x/later"));
+        assert_eq!(st.take_early_rewrite("N3", false).as_deref(), Some("http://x/later"));
+        assert!(st.early_rewrites.is_empty());
+
+        // Reported first as a redirect hop: the rewrite is dropped, not applied.
+        st.intercept_network_ids.insert("I4".into(), "N4".into());
+        st.settle_intercept("I4", Some("http://x/other"));
+        assert_eq!(st.take_early_rewrite("N4", true), None);
+        assert!(st.early_rewrites.is_empty());
     }
 
     fn in_flight_ids(st: &PageTelemetryState) -> Vec<String> {
