@@ -1,0 +1,142 @@
+// Runs the harness on fake agents: sh, sleep, curl and a tiny Node server. No browser.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BENCH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const RUN = path.join(BENCH, 'run.mjs');
+const TINY_SERVER = "require('http').createServer((q, s) => s.end('ok')).listen(process.env.PORT)";
+
+/** Writes the scenario in a fresh temp dir, runs the harness on it, returns status and report. */
+function runHarness(scenario, extraArgs = [], env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-bench-test-'));
+  const file = path.join(dir, 'scenario.json');
+  fs.writeFileSync(file, JSON.stringify(typeof scenario === 'function' ? scenario(dir) : scenario));
+  const out = path.join(dir, 'out');
+  const res = spawnSync(process.execPath, [RUN, '--scenario', file, '--out', out,
+    '--interval-ms', '150', '--grace-ms', '500', ...extraArgs], { encoding: 'utf8', env: { ...process.env, ...env } });
+  const reportFile = path.join(out, 'report.json');
+  const report = fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null;
+  return { dir, out, status: res.status, stdout: res.stdout, stderr: res.stderr, report };
+}
+
+const alivePids = () => spawnSync('ps', ['-A', '-o', 'pid='], { encoding: 'utf8' }).stdout.split('\n').map(Number);
+const port = () => 4900 + Math.floor(Math.random() * 900);
+
+test('reports orphans, survives a SIGKILLed agent, and reaps only what it attributed', () => {
+  const { status, report, out } = runHarness((dir) => ({
+    name: 'fake agents',
+    tool: 'fake',
+    agents: [
+      // Leaves a child behind: `sleep 61` is orphaned when the shell exits after 1.5 s.
+      { name: 'leaky', cwd: dir, command: ['sh', '-c', 'sleep 61 & sleep 1.5'] },
+      { name: 'clean', cwd: dir, command: ['sh', '-c', 'sleep 1'] },
+      // Killed with SIGKILL while its child runs: the child is orphaned.
+      { name: 'killed', cwd: dir, command: ['sh', '-c', 'sleep 62 & wait'] },
+    ],
+    badExits: [{ agent: 'killed-0', afterMs: 800, signal: 'SIGKILL' }],
+    categories: [{ name: 'sleep', pattern: '^sleep ' }],
+  }), ['--reap']);
+  assert.equal(status, 0);
+  assert.equal(report.valid, true, report.problems.join('; '));
+  assert.deepEqual(report.leftovers.afterRun.map((p) => p.command).sort(), ['sleep 61', 'sleep 62']);
+  assert.equal(report.agents.find((a) => a.id === 'killed-0').badExit.signal, 'SIGKILL');
+  assert.ok(report.peak.rssKb > 0);
+  assert.ok(fs.readFileSync(path.join(out, 'report.md'), 'utf8').includes('sleep 61'));
+  const alive = alivePids();
+  for (const p of report.leftovers.afterRun) assert.ok(!alive.includes(p.pid), `pid ${p.pid} should have been reaped`);
+});
+
+test('stop commands run, and leftovers are checked again after them', () => {
+  const { status, report } = runHarness((dir) => ({
+    name: 'stop',
+    tool: 'fake',
+    agents: [{ name: 'daemonish', cwd: dir, command: ['sh', '-c', `sleep 63 & echo $! > ${dir}/child.pid; sleep 1`] }],
+    stop: [['sh', '-c', `kill $(cat ${dir}/child.pid)`]],
+  }));
+  assert.equal(status, 0);
+  assert.deepEqual(report.leftovers.afterRun.map((p) => p.command), ['sleep 63']);
+  assert.deepEqual(report.leftovers.afterStop, []);
+  assert.equal(report.stop[0].ok, true);
+});
+
+test('with-server.mjs starts the server, runs the agent, and leaves nothing behind', () => {
+  const { status, report, dir, out } = runHarness((d) => ({
+    name: 'server agent',
+    tool: 'fake',
+    portBase: port(),
+    agents: [{
+      name: 'served',
+      cwd: d,
+      command: [process.execPath, `${BENCH}/agents/with-server.mjs`, 'http://127.0.0.1:{port}/', process.execPath, '-e', TINY_SERVER,
+        '--', 'sh', '-c', 'curl -fsS http://127.0.0.1:$PORT/ > answer.txt; sleep 1'],
+      // The sleep keeps the server up across several samples: on a fast machine the whole
+      // agent otherwise fits between two samples, and the server is never seen.
+    }],
+  }));
+  assert.equal(status, 0, fs.readFileSync(path.join(out, 'logs', 'served-0.log'), 'utf8'));
+  assert.equal(fs.readFileSync(path.join(dir, 'answer.txt'), 'utf8'), 'ok');
+  assert.ok(report.processesSeen >= 2, 'the server was attributed to the agent');
+  assert.deepEqual(report.leftovers.afterRun, []);
+});
+
+test('with-server.mjs on SIGTERM stops the agent and every process of the server group', () => {
+  // The server is a shell that keeps a grandchild in its group, like next dev's workers. That
+  // grandchild ignores SIGTERM, so only waiting for the whole group (then SIGKILL) stops it.
+  // The agent is a shell with its own child: both must go when the wrapper gets SIGTERM.
+  const { report } = runHarness((d) => ({
+    name: 'server agent, terminated',
+    tool: 'fake',
+    portBase: port(),
+    agents: [{
+      name: 'served',
+      cwd: d,
+      command: [process.execPath, `${BENCH}/agents/with-server.mjs`, 'http://127.0.0.1:{port}/',
+        'sh', '-c', `sh -c 'trap "" TERM; sleep 64' & exec ${process.execPath} -e "${TINY_SERVER}"`,
+        '--', 'sh', '-c', 'sleep 65; true'],
+    }],
+    badExits: [{ agent: 'served-0', afterMs: 2500, signal: 'SIGTERM' }],
+  }));
+  assert.equal(report.agents[0].badExit.signal, 'SIGTERM');
+  assert.deepEqual(report.leftovers.afterRun, [], JSON.stringify(report.leftovers.afterRun));
+});
+
+test('a failing agent makes the run invalid and the harness exit 1', () => {
+  const { status, report, stdout } = runHarness((dir) => ({
+    name: 'failing',
+    tool: 'fake',
+    agents: [{ name: 'bad', cwd: dir, command: ['sh', '-c', 'sleep 0.5; exit 3'] }],
+  }));
+  assert.equal(status, 1);
+  assert.equal(report.valid, false);
+  assert.match(report.problems.join('\n'), /bad-0 failed \(exit 3\)/);
+  assert.match(stdout, /NOT A VALID RUN/);
+});
+
+test('--dry-run prints the scenario variables, never the inherited environment', () => {
+  const { status, stdout } = runHarness((dir) => ({
+    name: 'dry',
+    tool: 'fake',
+    env: { VISIBLE: 'yes' },
+    agents: [{ name: 'a', cwd: dir, command: ['true'] }],
+  }), ['--dry-run'], { BENCH_SECRET_PROBE: 'must-not-appear' });
+  assert.equal(status, 0);
+  assert.match(stdout, /"VISIBLE": "yes"/);
+  assert.doesNotMatch(stdout, /must-not-appear/);
+});
+
+test('an unknown agent in badExits is refused before anything starts', () => {
+  const { status, stderr, report } = runHarness((dir) => ({
+    name: 'typo',
+    tool: 'fake',
+    agents: [{ name: 'a', cwd: dir, command: ['sleep', '30'] }],
+    badExits: [{ agent: 'nope-0' }],
+  }));
+  assert.equal(status, 2);
+  assert.match(stderr, /no agent named nope-0/);
+  assert.equal(report, null);
+});
