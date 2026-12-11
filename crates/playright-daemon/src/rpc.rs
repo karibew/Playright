@@ -321,6 +321,9 @@ where
     // Playwright's pauses between retries (`retryWithProgressAndTimeouts`).
     const BACKOFF_MS: [u64; 5] = [0, 20, 100, 100, 500];
     let mut retries = 0usize;
+    // A click split by the page moving its element between its events is retried once: a page
+    // that keeps doing it gets the click as Playwright gives it (judged on its first event).
+    let mut split_retried = false;
     loop {
         let guard = if force {
             None
@@ -334,6 +337,14 @@ where
         };
         let HitTarget::Missed(other) = hit else {
             return outcome.map_err(CodedAppError::from_engine);
+        };
+        let other = match other.strip_prefix("split ") {
+            Some(_) if split_retried => return outcome.map_err(CodedAppError::from_engine),
+            Some(rest) => {
+                split_retried = true;
+                rest.to_string()
+            }
+            None => other,
         };
         let pause = std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
         retries += 1;
