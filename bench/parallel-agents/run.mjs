@@ -12,11 +12,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { snapshot, procKey } from './lib/ps.mjs';
+import { snapshot as psSnapshot, procKey } from './lib/ps.mjs';
 import { Tracker } from './lib/tracker.mjs';
 import { expand, loadScenario, planAgents } from './lib/scenario.mjs';
 import { renderMarkdown } from './lib/report.mjs';
 import { reap } from './lib/reap.mjs';
+
+// Ctrl+C reaches the harness's whole process group, `ps` included: a `ps` killed that way makes
+// execFileSync throw. Retry, so an interrupt never costs the report.
+function snapshot() {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return psSnapshot();
+    } catch (err) {
+      if (attempt >= 3) throw err;
+    }
+  }
+}
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = path.resolve(BENCH_DIR, '..', '..');

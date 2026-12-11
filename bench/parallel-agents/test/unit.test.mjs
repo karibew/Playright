@@ -79,6 +79,17 @@ test('tracker attributes a group member whose parent died between samples, but n
   assert.deepEqual(t.alive(procs).map((e) => e.pid), [12]);
 });
 
+test('tracker ignores a later group with the id of an attributed group that emptied', () => {
+  const t = new Tracker();
+  t.addRoot(10);
+  t.observe([P(10, 1, 'agent', { pgid: 10 })]);
+  t.observe([]); // group 10 is gone: its id may be handed out again
+  // pid 10 reused by an unrelated process that led a new group 10 and already exited.
+  const procs = [P(30, 1, 'stranger', { pgid: 10, lstart: 'later' })];
+  t.observe(procs);
+  assert.equal(t.alive(procs).length, 0);
+});
+
 test('tracker reports agents it never saw', () => {
   const t = new Tracker();
   t.addRoot(10);

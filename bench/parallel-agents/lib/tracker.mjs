@@ -22,6 +22,9 @@ export class Tracker {
     this.commandPrefixes = commandPrefixes.filter(Boolean);
     this.excludePgids = new Set(excludePgids);
     this.trackedPids = new Map(); // pid -> key, to resolve a process group leader
+    // Groups of attributed leaders seen with no member left: such a group cannot get members
+    // again, so a later group with that id belongs to someone else (the pid was reused).
+    this.emptiedGroups = new Set();
     this.categories = categories; // [{ name, pattern: RegExp }], first match wins
     this.pendingRoots = new Set();
     this.tracked = new Map(); // key -> { pid, lstart, command, category, cpuSeconds, peakRssKb }
@@ -80,6 +83,9 @@ export class Tracker {
       }
     }
 
+    const livePgids = new Set(procs.map((p) => p.pgid));
+    for (const pid of this.trackedPids.keys()) if (!livePgids.has(pid)) this.emptiedGroups.add(pid);
+
     const live = procs.filter((p) => this.tracked.has(procKey(p)));
     let total = 0;
     const byCategory = {};
@@ -104,7 +110,7 @@ export class Tracker {
   #inAttributedGroup(proc, byPid) {
     if (this.baselineKeys.has(procKey(proc)) || this.excludePgids.has(proc.pgid)) return false;
     const trackedLeaderKey = this.trackedPids.get(proc.pgid);
-    if (!trackedLeaderKey) return false;
+    if (!trackedLeaderKey || this.emptiedGroups.has(proc.pgid)) return false;
     const leader = byPid.get(proc.pgid);
     return !leader || procKey(leader) === trackedLeaderKey;
   }

@@ -83,7 +83,9 @@ test('with-server.mjs starts the server, runs the agent, and leaves nothing behi
 });
 
 test('with-server.mjs on SIGTERM stops the agent and every process of the server group', () => {
-  // The server is a shell that keeps a grandchild (sleep 64) in its group, like next dev's workers.
+  // The server is a shell that keeps a grandchild in its group, like next dev's workers. That
+  // grandchild ignores SIGTERM, so only waiting for the whole group (then SIGKILL) stops it.
+  // The agent is a shell with its own child: both must go when the wrapper gets SIGTERM.
   const { report } = runHarness((d) => ({
     name: 'server agent, terminated',
     tool: 'fake',
@@ -92,8 +94,8 @@ test('with-server.mjs on SIGTERM stops the agent and every process of the server
       name: 'served',
       cwd: d,
       command: [process.execPath, `${BENCH}/agents/with-server.mjs`, 'http://127.0.0.1:{port}/',
-        'sh', '-c', `sleep 64 & exec ${process.execPath} -e "${TINY_SERVER}"`,
-        '--', 'sleep', '65'],
+        'sh', '-c', `sh -c 'trap "" TERM; sleep 64' & exec ${process.execPath} -e "${TINY_SERVER}"`,
+        '--', 'sh', '-c', 'sleep 65; true'],
     }],
     badExits: [{ agent: 'served-0', afterMs: 2500, signal: 'SIGTERM' }],
   }));

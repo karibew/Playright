@@ -5,8 +5,9 @@
 //   with-server.mjs <health url> <server command...> -- <agent command...>
 //
 // The server runs in its own process group, and stopping it waits for the whole group to be
-// gone (next dev starts workers). SIGINT / SIGTERM to this wrapper are passed to the agent and
-// stop the server, so the wrapper itself never leaves anything behind.
+// gone (next dev starts workers). The agent runs in its own process group too. SIGINT / SIGTERM
+// to this wrapper are passed to the agent's whole group and stop the server, so the wrapper
+// itself never leaves anything behind.
 import { spawn } from 'node:child_process';
 
 const [url, ...rest] = process.argv.slice(2);
@@ -46,10 +47,14 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     if (stopping) return;
     stopping = true;
-    if (agent && agent.exitCode === null && agent.signalCode === null) {
-      agent.kill(signal);
-      for (let i = 0; i < 30 && agent.exitCode === null && agent.signalCode === null; i += 1) await sleep(100);
-      if (agent.exitCode === null && agent.signalCode === null) agent.kill('SIGKILL');
+    if (agent) {
+      // The agent has its own group: signal all of it, so its children (a browser, a CLI call in
+      // flight) are not orphaned by the wrapper.
+      for (const s of [signal, 'SIGKILL']) {
+        if (!groupAlive(agent.pid)) break;
+        try { process.kill(-agent.pid, s); } catch { break; }
+        for (let i = 0; i < 30 && groupAlive(agent.pid); i += 1) await sleep(100);
+      }
     }
     await stopServer();
     process.exit(128 + (signal === 'SIGINT' ? 2 : 15));
@@ -72,7 +77,7 @@ if (!ready) {
   process.exit(1);
 }
 
-agent = spawn(agentCmd[0], agentCmd.slice(1), { stdio: 'inherit' });
+agent = spawn(agentCmd[0], agentCmd.slice(1), { stdio: 'inherit', detached: true });
 const code = await new Promise((resolve) => {
   agent.on('exit', (c, s) => resolve(c ?? (s ? 128 : 1)));
   agent.on('error', (err) => { console.error(err.message); resolve(1); });
