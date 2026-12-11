@@ -338,7 +338,7 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@crewkit/playright` workspace link |
 | `codemod` | `[transform] [path] [--dir <path>] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
 | `migrate` | `[--dir <path>] [--dry-run] [--keep-playwright]` | Alias for `playright codemod playwright-to-playright` |
-| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
+| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [--repeat-each <n>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
