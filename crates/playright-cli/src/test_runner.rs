@@ -277,6 +277,11 @@ impl GlobalHooksProcess {
         let mut child = cmd.spawn()?;
         #[cfg(unix)]
         let pgid = child.id().unwrap_or(0) as libc::pid_t;
+        // Until `finish`, whatever the setup started (servers, watchers) lives in this group.
+        #[cfg(unix)]
+        if pgid > 0 {
+            crate::reaper::track(crate::reaper::Target::TeardownGroup(pgid));
+        }
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let mut lines = BufReader::new(stdout).lines();
@@ -375,9 +380,14 @@ impl GlobalHooksProcess {
             let _ = stdin.shutdown().await;
         }
         let waited = tokio::time::timeout(std::time::Duration::from_secs(120), self.child.wait()).await;
-        if waited.is_err() {
-            #[cfg(unix)]
+        // The teardown is over: what the setup started and left running goes with it, as it
+        // would if this command were killed (#92).
+        #[cfg(unix)]
+        {
             kill_process_group(self.pgid);
+            if self.pgid > 0 {
+                crate::reaper::untrack(crate::reaper::Target::TeardownGroup(self.pgid));
+            }
         }
         // Let the teardown's last lines out before the report is printed.
         if let Some(forwarder) = self.forwarder.take() {
@@ -415,6 +425,7 @@ impl ManagedWebServer {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
+            crate::reaper::untrack(crate::reaper::Target::Group(self.pgid));
         }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
@@ -428,6 +439,7 @@ impl Drop for ManagedWebServer {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
+            crate::reaper::untrack(crate::reaper::Target::Group(self.pgid));
         }
         let _ = self.child.start_kill();
     }
@@ -553,6 +565,9 @@ struct DiffPathsMeta {
 }
 
 pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow::Result<i32> {
+    // Web servers, the globalSetup process and the workers die with this command, even if it
+    // is killed with SIGKILL (#92).
+    crate::reaper::start();
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
 
@@ -598,6 +613,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             let child = ws_cmd.spawn()?;
             #[cfg(unix)]
             let pgid = child.id().unwrap_or(0) as libc::pid_t;
+            #[cfg(unix)]
+            if pgid > 0 {
+                crate::reaper::track(crate::reaper::Target::Group(pgid));
+            }
             managed_servers.push(ManagedWebServer {
                 #[cfg(unix)]
                 pgid,
@@ -1318,6 +1337,10 @@ async fn run_single_worker(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let worker_pid = child.id().map(|p| p as i32);
+    if let Some(pid) = worker_pid {
+        crate::reaper::track(crate::reaper::Target::Process(pid));
+    }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
@@ -1363,7 +1386,12 @@ async fn run_single_worker(
         }
     }
 
-    let status = child.wait().await?;
+    let status = child.wait().await;
+    // Reaped: its pid may be reused from now on, so the reaper must forget it.
+    if let Some(pid) = worker_pid {
+        crate::reaper::untrack(crate::reaper::Target::Process(pid));
+    }
+    let status = status?;
     let err_out = stderr_task.await.unwrap_or_default();
     if !status.success() {
         run.crash = Some(if err_out.trim().is_empty() {

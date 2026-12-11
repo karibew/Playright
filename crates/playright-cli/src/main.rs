@@ -3,6 +3,7 @@ mod format;
 mod headful;
 mod init_cmd;
 mod mcp;
+mod reaper;
 mod session_id;
 mod setup_cmd;
 mod test_runner;
@@ -660,6 +661,9 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == reaper::SUBCOMMAND) {
+        reaper::serve();
+    }
     if let Err(e) = real_main().await {
         eprintln!("{e}");
         std::process::exit(1);
@@ -1262,6 +1266,15 @@ async fn handle_daemon_cmd(
                 )
                 .with_ansi(false)
                 .init();
+            // A daemon started by the CLI leads its own session (`setsid`), so its process
+            // group holds exactly what it started: Chromium, the WebKit helper. If it is
+            // killed, its reaper kills that group (#92). A daemon run from a shell job is
+            // not a session leader and leaves its group alone.
+            let pid = std::process::id() as i32;
+            if unsafe { libc::getsid(0) } == pid {
+                reaper::start();
+                reaper::track(reaper::Target::Group(pid));
+            }
             playright_daemon::run_daemon().await
         }
         DaemonSubcommand::Start => {
