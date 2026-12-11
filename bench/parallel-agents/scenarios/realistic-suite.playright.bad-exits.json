@@ -2,7 +2,7 @@
   "extends": "realistic-suite.playright.json",
   "name": "realistic-suite with bad exits: kill -9 a test run, Ctrl+C a browsing agent",
   "badExits": [
-    { "agent": "tests-0", "afterMs": 20000, "signal": "SIGKILL" },
+    { "agent": "tests-0", "afterMs": 5000, "signal": "SIGKILL" },
     { "agent": "browse-0", "afterMs": 45000, "signal": "SIGINT", "group": true }
   ]
 }

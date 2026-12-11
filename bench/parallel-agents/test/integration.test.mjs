@@ -117,6 +117,21 @@ test('a failing agent makes the run invalid and the harness exit 1', () => {
   assert.match(stdout, /NOT A VALID RUN/);
 });
 
+test('a bad exit that comes after the agent finished makes the run invalid', () => {
+  const { status, report } = runHarness((dir) => ({
+    name: 'missed bad exit',
+    tool: 'fake',
+    agents: [
+      { name: 'quick', cwd: dir, command: ['sh', '-c', 'sleep 0.5'] },
+      { name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 2'] },
+    ],
+    badExits: [{ agent: 'quick-0', afterMs: 1500, signal: 'SIGKILL' }],
+  }));
+  assert.equal(status, 1);
+  assert.equal(report.valid, false);
+  assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 1\.5 s/);
+});
+
 test('--dry-run prints the scenario variables, never the inherited environment', () => {
   const { status, stdout } = runHarness((dir) => ({
     name: 'dry',

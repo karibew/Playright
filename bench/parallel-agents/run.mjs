@@ -155,7 +155,11 @@ for (const bad of scenario.badExits ?? []) {
   if (!target) continue; // not started (interrupted)
   const delay = Math.max(0, (bad.afterMs ?? 0) - (Date.now() - startedAt));
   const timer = setTimeout(() => {
-    if (target.exit) return;
+    if (target.exit) {
+      // The agent finished before its bad exit: the scenario did not test what it says.
+      target.badExit = { missed: true, plannedAtMs: bad.afterMs ?? 0, exitedAtMs: target.exit.afterMs };
+      return;
+    }
     try {
       process.kill(bad.group ? -target.pid : target.pid, bad.signal ?? 'SIGKILL');
       target.badExit = { signal: bad.signal ?? 'SIGKILL', group: !!bad.group, afterMs: Date.now() - startedAt };
@@ -229,6 +233,11 @@ if (stoppedByHarness.length) problems.push(`stopped by the harness: ${stoppedByH
 const unobservedPids = new Set(tracker.unobservedRoots());
 for (const record of running.values()) {
   if (unobservedPids.has(record.pid)) problems.push(`${record.id} exited before the first sample: its processes are not counted`);
+  if (record.badExit?.missed) {
+    problems.push(`${record.id} exited at ${(record.badExit.exitedAtMs / 1000).toFixed(1)} s, before its bad exit at ${(record.badExit.plannedAtMs / 1000).toFixed(1)} s: the bad exit did not happen`);
+  } else if (record.badExit?.error) {
+    problems.push(`${record.id}: the bad exit could not be sent (${record.badExit.error})`);
+  }
   if (badExitIds.has(record.id) || !record.exit) continue;
   if (record.exit.error) problems.push(`${record.id} could not start: ${record.exit.error}`);
   else if (record.exit.code !== 0) problems.push(`${record.id} failed (${record.exit.signal ?? `exit ${record.exit.code}`}), see logs/${record.id}.log`);

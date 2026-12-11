@@ -12,7 +12,7 @@
       "name": "tests",
       "count": 2,
       "copyWorkload": true,
-      "command": ["npx", "playwright", "test", "--project=chromium", "--workers=2", "--reporter=line"]
+      "command": ["node", "node_modules/@playwright/test/cli.js", "test", "--project=chromium", "--workers=2", "--reporter=line"]
     },
     {
       "name": "browse",
