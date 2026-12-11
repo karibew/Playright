@@ -321,6 +321,9 @@ where
     // Playwright's pauses between retries (`retryWithProgressAndTimeouts`).
     const BACKOFF_MS: [u64; 5] = [0, 20, 100, 100, 500];
     let mut retries = 0usize;
+    // A click split by the page moving its element between its events is retried once: a page
+    // that keeps doing it gets the click as Playwright gives it (judged on its first event).
+    let mut split_retried = false;
     loop {
         let guard = if force {
             None
@@ -335,9 +338,16 @@ where
         let HitTarget::Missed(other) = hit else {
             return outcome.map_err(CodedAppError::from_engine);
         };
+        let split = other.starts_with("split ");
         let pause = std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
-        retries += 1;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // A split click reached its element first: without a retry (already spent, or no time
+        // left for one) it stands, as in Playwright, rather than failing the action.
+        if split && (split_retried || left <= pause) {
+            return outcome.map_err(CodedAppError::from_engine);
+        }
+        split_retried |= split;
+        retries += 1;
         if left <= pause {
             return Err(CodedAppError::simple(
                 ErrorCode::ElementObscured,

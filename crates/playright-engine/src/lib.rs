@@ -254,6 +254,13 @@ pub trait NavigationSignals: Send {
 /// in it), or on the ancestor the actionability check found taking the click for it
 /// (`window.__pr_loc_hit`). Otherwise the page moved something under the point between the
 /// check and the click, and every event of the click is blocked, so that it can be retried.
+///
+/// Beyond Playwright, which judges the first event only: when a later event of the click (the
+/// `mouseup` of a `mousedown` that reached the element) lands elsewhere because the page moved
+/// the element in between, the click never happened on it. Its events go through as in
+/// Playwright, and the answer is `split <element>`, so the click is retried (once, see
+/// `act_on_hit_target`).
+/// An element the page replaced, or one still in place, is not a split: the click reached it.
 /// Answers `installed`, or `notconnected` when the element is gone.
 pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
   const previous = window.__pr_hit_guard;
@@ -275,13 +282,28 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
     if (cls) s += ' class="' + cls.slice(0, 60) + '"';
     return s + '>';
   };
+  const before = el.getBoundingClientRect();
+  // Moved, not hidden: an element hidden by its own press (a menu item acting on mousedown)
+  // has no box, and was clicked.
+  const moved = () => {
+    const now = el.getBoundingClientRect();
+    if (now.width === 0 && now.height === 0) return false;
+    return Math.abs(now.left - before.left) > 0.5 || Math.abs(now.top - before.top) > 0.5;
+  };
   let result;
+  let split;
+  // Once a click reached the element (the first of a double click), the click happened.
+  let clicked = false;
   const onEvent = (e) => {
     if (!e.isTrusted) return;
+    const path = e.composedPath();
+    const onTarget = path.includes(el) || (alt && path.includes(alt));
     if (result === undefined) {
-      const path = e.composedPath();
-      result = path.includes(el) || (alt && path.includes(alt)) ? 'done' : describe(path[0]);
+      result = onTarget ? 'done' : describe(path[0]);
+    } else if (result === 'done' && !onTarget && !clicked && el.isConnected && moved()) {
+      split = 'split ' + describe(path[0]);
     }
+    if (onTarget && (e.type === 'click' || e.type === 'auxclick' || e.type === 'contextmenu')) clicked = true;
     if (result !== 'done') {
       e.preventDefault();
       e.stopPropagation();
@@ -293,14 +315,16 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
     stop() {
       for (const t of types) win.removeEventListener(t, onEvent, { capture: true });
       if (window.__pr_hit_guard === guard) window.__pr_hit_guard = null;
-      return result === undefined ? 'done' : result;
+      if (result === undefined) return 'done';
+      return result === 'done' && split ? split : result;
     },
   };
   window.__pr_hit_guard = guard;
   return 'installed';
 })()"#;
 
-/// Removes the hit target guard: `done`, or a description of the element the click landed on.
+/// Removes the hit target guard: `done`, a description of the element the click landed on, or
+/// `split ` and the element the rest of a click the page moved its element under landed on.
 pub const HIT_GUARD_STOP_JS: &str =
     "(() => { const g = window.__pr_hit_guard; return g ? g.stop() : 'done'; })()";
 

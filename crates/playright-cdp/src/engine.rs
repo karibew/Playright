@@ -96,6 +96,10 @@ struct TrackedRequest {
     /// or its frame removed, Chrome may never report the end of the request.
     frame_id: String,
     loader_id: String,
+    /// The URL a `route.continue({ url })` sent the request to. Chrome keeps reporting the
+    /// original one in `responseReceived`; Playwright reports this one. A redirect, which
+    /// replaces the entry, drops it: the next hop has its own URL.
+    rewritten_url: Option<String>,
 }
 
 const MAX_HEADERS: usize = 100;
@@ -139,6 +143,12 @@ struct PageTelemetryState {
     events_tx: broadcast::Sender<EngineRawEvent>,
     intercept_queue: VecDeque<InterceptedRequestPayload>,
     intercept_notify: Arc<Notify>,
+    /// `Network` request id of each paused request (by its `Fetch` request id) not yet
+    /// resolved, to tie a `route.continue({ url })` to the request reported later.
+    intercept_network_ids: HashMap<String, String>,
+    /// `route.continue({ url })` rewrites of requests Chrome has not reported yet, by
+    /// `Network` request id.
+    early_rewrites: HashMap<String, String>,
     intercept_dialogs: bool,
     next_dialog_id: u64,
     active_dialog_id: Option<String>,
@@ -212,6 +222,26 @@ impl PageTelemetryState {
         }
     }
 
+    /// Settles the paused request `intercept_id`: when it continues to another `url`, the
+    /// request is reported under that URL from now on, as in Playwright.
+    /// Chrome may report the request (`requestWillBeSent`) only after the handler is done: the
+    /// rewrite then waits for it. Bounded like `early_request_headers`.
+    fn settle_intercept(&mut self, intercept_id: &str, url: Option<&str>) {
+        let network_id = self.intercept_network_ids.remove(intercept_id);
+        let (Some(network_id), Some(url)) = (network_id, url) else { return };
+        if let Some(req) = self.in_flight.get_mut(&network_id) {
+            req.rewritten_url = Some(url.to_string());
+        } else if self.early_rewrites.len() < EARLY_HEADERS_MAX {
+            self.early_rewrites.insert(network_id, url.to_string());
+        }
+    }
+
+    /// The rewrite settled for `req_id` before Chrome reported it, now that it does. A redirect
+    /// hop has its own URL: the rewrite (of the previous hop) is dropped.
+    fn take_early_rewrite(&mut self, req_id: &str, redirect: bool) -> Option<String> {
+        self.early_rewrites.remove(req_id).filter(|_| !redirect)
+    }
+
     /// Keeps the headers of a request not seen yet. Bounded: when full, the oldest arrival goes
     /// (its request never showed up).
     fn stash_early_headers(&mut self, req_id: String, headers: BTreeMap<String, String>) {
@@ -243,6 +273,8 @@ impl PageTelemetryState {
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
+            intercept_network_ids: HashMap::new(),
+            early_rewrites: HashMap::new(),
             intercept_dialogs: false,
             next_dialog_id: 1,
             active_dialog_id: None,
@@ -3515,9 +3547,13 @@ impl EnginePage for ChromiumPage {
 
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
         if patterns.is_empty() {
-            let drained: Vec<InterceptedRequestPayload> = {
+            let drained = {
                 let mut guard = self.telemetry.lock().await;
-                guard.intercept_queue.drain(..).collect()
+                let drained: Vec<InterceptedRequestPayload> = guard.intercept_queue.drain(..).collect();
+                for item in &drained {
+                    guard.settle_intercept(&item.intercept_id, None);
+                }
+                drained
             };
             for item in drained {
                 let _ = self
@@ -3571,6 +3607,12 @@ impl EnginePage for ChromiumPage {
         intercept_id: &str,
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
+        // Before the request goes on: its response may be reported as soon as it does.
+        let rewritten_url = match &resolution {
+            RouteResolution::Continue { url, .. } => url.as_deref(),
+            _ => None,
+        };
+        self.telemetry.lock().await.settle_intercept(intercept_id, rewritten_url);
         match resolution {
             RouteResolution::Fulfill {
                 status,
@@ -3991,6 +4033,8 @@ async fn cdp_event_router(
                     if let Some(extra) = guard.early_request_headers.remove(&req_id) {
                         request_headers.extend(extra);
                     }
+                    let rewritten_url =
+                        guard.take_early_rewrite(&req_id, !ev.params["redirectResponse"].is_null());
                     // A redirect re-uses the request id: the new hop replaces the old one.
                     guard.in_flight.insert(
                         req_id,
@@ -4004,6 +4048,7 @@ async fn cdp_event_router(
                             has_post_data,
                             frame_id,
                             loader_id,
+                            rewritten_url,
                         },
                     );
                 }
@@ -4025,17 +4070,18 @@ async fn cdp_event_router(
             "Network.responseReceived" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let status = ev.params["response"]["status"].as_u64().unwrap_or(0) as u16;
-                let url = ev.params["response"]["url"].as_str().unwrap_or_default().to_string();
                 let response_headers = cap_headers(&ev.params["response"]["headers"]);
                 let status_text = ev.params["response"]["statusText"].as_str().map(ToString::to_string);
                 // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
                 // off the router loop (it would otherwise stall every other event for up to the
                 // timeout): errors fetch it when they finish, the others in a task.
                 let mut guard = state_arc.lock().await;
-                let (method, request_headers, post_data, has_post_data) = match guard.in_flight.get_mut(&req_id) {
-                    Some(r) => (r.method.clone(), r.request_headers.clone(), r.post_data.clone(), r.has_post_data),
-                    None => ("GET".to_string(), BTreeMap::new(), None, false),
+                let (method, request_headers, post_data, has_post_data, rewritten_url) = match guard.in_flight.get(&req_id) {
+                    Some(r) => (r.method.clone(), r.request_headers.clone(), r.post_data.clone(), r.has_post_data, r.rewritten_url.clone()),
+                    None => ("GET".to_string(), BTreeMap::new(), None, false, None),
                 };
+                let url = rewritten_url
+                    .unwrap_or_else(|| ev.params["response"]["url"].as_str().unwrap_or_default().to_string());
                 // Only a request that carries a body (not a GET/OPTIONS ...) has one to fetch.
                 let needs_post_data = post_data.is_none() && has_post_data;
                 let detail = NetworkDetail {
@@ -4088,6 +4134,7 @@ async fn cdp_event_router(
                     fetch_post = err_info.is_some()
                         && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
                     guard.early_request_headers.remove(&req_id);
+                    guard.early_rewrites.remove(&req_id);
                     if err_info.is_none() {
                         guard.in_flight.remove(&req_id);
                     }
@@ -4156,6 +4203,7 @@ async fn cdp_event_router(
                 let mut guard = state_arc.lock().await;
                 let removed = guard.in_flight.remove(&req_id);
                 guard.early_request_headers.remove(&req_id);
+                guard.early_rewrites.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
                 if let Some((method, url, status, detail)) = maybe_err {
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
@@ -4173,7 +4221,7 @@ async fn cdp_event_router(
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestFailed {
                                 method: req.method,
-                                url: req.url,
+                                url: req.rewritten_url.unwrap_or(req.url),
                                 error_text,
                                 detail: NetworkDetail {
                                     request_headers: req.request_headers,
@@ -4358,6 +4406,11 @@ async fn cdp_event_router(
                         frame_origin: None,
                     };
                     let mut guard = state_arc.lock().await;
+                    if let Some(network_id) = ev.params["networkId"].as_str() {
+                        guard
+                            .intercept_network_ids
+                            .insert(payload.intercept_id.clone(), network_id.to_string());
+                    }
                     guard.intercept_queue.push_back(payload);
                     guard.intercept_notify.notify_one();
                 }
@@ -4383,7 +4436,12 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
         "End" => ("End".into(), "End".into(), 35, None),
         "PageUp" => ("PageUp".into(), "PageUp".into(), 33, None),
         "PageDown" => ("PageDown".into(), "PageDown".into(), 34, None),
+        // Blink opens the keyboard context menu on VK_APPS, or VK_F10 with Shift.
+        "ContextMenu" => ("ContextMenu".into(), "ContextMenu".into(), 93, None),
         other => {
+            if let Some(vk) = function_key_vk(other) {
+                return (other.to_string(), other.to_string(), vk, None);
+            }
             if other.len() == 1 {
                 let ch = other.chars().next().unwrap();
                 let vk = ch.to_ascii_uppercase() as u32;
@@ -4392,6 +4450,15 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
                 (other.to_string(), other.to_string(), 0, None)
             }
         }
+    }
+}
+
+/// The virtual key code of `F1`…`F24` (VK_F1 = 112), as in Playwright's US layout.
+fn function_key_vk(token: &str) -> Option<u32> {
+    let digits = token.strip_prefix('F').filter(|d| !d.starts_with('0'))?;
+    match digits.parse::<u32>() {
+        Ok(n @ 1..=24) => Some(111 + n),
+        _ => None,
     }
 }
 
@@ -4490,8 +4557,43 @@ mod router_tests {
                 has_post_data: false,
                 frame_id: frame.into(),
                 loader_id: loader.into(),
+                rewritten_url: None,
             },
         );
+    }
+
+    #[test]
+    fn a_continue_to_another_url_is_kept_for_its_request_only() {
+        let mut st = PageTelemetryState::new();
+        track(&mut st, "N1", "MAIN", "L1");
+        track(&mut st, "N2", "MAIN", "L1");
+        st.intercept_network_ids.insert("I1".into(), "N1".into());
+        st.intercept_network_ids.insert("I2".into(), "N2".into());
+
+        st.settle_intercept("I1", Some("http://x/rewritten"));
+        st.settle_intercept("I2", None);
+
+        assert_eq!(st.in_flight["N1"].rewritten_url.as_deref(), Some("http://x/rewritten"));
+        assert_eq!(st.in_flight["N2"].rewritten_url, None);
+        assert!(st.intercept_network_ids.is_empty(), "a settled intercept is forgotten");
+    }
+
+    #[test]
+    fn a_rewrite_settled_before_chrome_reports_the_request_waits_for_it() {
+        let mut st = PageTelemetryState::new();
+        st.intercept_network_ids.insert("I3".into(), "N3".into());
+
+        st.settle_intercept("I3", Some("http://x/later"));
+
+        assert!(st.in_flight.is_empty());
+        assert_eq!(st.take_early_rewrite("N3", false).as_deref(), Some("http://x/later"));
+        assert!(st.early_rewrites.is_empty());
+
+        // Reported first as a redirect hop: the rewrite is dropped, not applied.
+        st.intercept_network_ids.insert("I4".into(), "N4".into());
+        st.settle_intercept("I4", Some("http://x/other"));
+        assert_eq!(st.take_early_rewrite("N4", true), None);
+        assert!(st.early_rewrites.is_empty());
     }
 
     fn in_flight_ids(st: &PageTelemetryState) -> Vec<String> {

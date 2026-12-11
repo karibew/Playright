@@ -707,6 +707,13 @@ const test = base.extend<{{ res: string; slow: string; seeded: string; slower: s
   res: async ({{}}, use) => {{ log('res:up'); await use('r'); log('res:down'); }},
   slow: async ({{}}, use) => {{ await new Promise((r) => setTimeout(r, 1500)); log('slow:up'); await use('s'); log('slow:down'); }},
 }});
+// The browser starts (and the page loads once) before the cases below: their timeouts are
+// short, and on a slow runner a cold start alone can outlast them.
+test.describe('warm up', () => {{
+  test('loads the page once', async ({{ page }}) => {{
+    await page.goto(B + '/page');
+  }});
+}});
 test.describe('first', () => {{
   test.afterEach(async ({{ page }}) => {{ log('afterEach:' + (await page.title())); }});
   test('times out in its body', async ({{ page, res }}) => {{
