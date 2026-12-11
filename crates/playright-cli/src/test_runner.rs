@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use playright_daemon::config::RuntimePaths;
@@ -25,6 +25,8 @@ pub struct TestCmdOpts {
     pub json: bool,
     pub update_snapshots: bool,
     pub retries: Option<usize>,
+    /// `--repeat-each`: runs each test of the projects the run is about this many times.
+    pub repeat_each: Option<usize>,
     pub forbid_only: bool,
     pub engine_override: Option<EngineKind>,
 }
@@ -42,6 +44,7 @@ struct LoadedConfigMeta {
     test_dir: Option<String>,
     workers: Option<usize>,
     retries: Option<usize>,
+    repeat_each: Option<usize>,
     reporter: Option<serde_json::Value>,
     projects: Option<Vec<LoadedProjectMeta>>,
     web_server: Option<LoadedWebServerField>,
@@ -60,6 +63,8 @@ struct LoadedProjectMeta {
     r#use: serde_json::Value,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(rename = "repeatEach", default)]
+    repeat_each: Option<usize>,
 }
 
 /// Orders `projects` so that every project comes after its dependencies, keeping only the
@@ -159,6 +164,9 @@ struct WorkerJobPayload {
     /// Tests a crashed worker already reported: its replacement does not run them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_tests: Vec<TestKey>,
+    /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
+    #[serde(default)]
+    repeat_each_index: usize,
 }
 
 /// Identifies a test of a spec file across worker processes.
@@ -447,6 +455,14 @@ struct TestResultEvent {
     diff_paths: Option<DiffPathsMeta>,
     #[serde(default)]
     telemetry_events: Vec<serde_json::Value>,
+    /// Which repetition this is under `--repeat-each` / `repeatEach`; left out when 0, as in
+    /// Playwright's reports.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    repeat_each_index: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl TestResultEvent {
@@ -475,6 +491,7 @@ impl TestResultEvent {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            repeat_each_index: 0,
         }
     }
 }
@@ -513,6 +530,7 @@ impl TestBegin {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            repeat_each_index: 0,
         }
     }
 }
@@ -746,10 +764,29 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         return Ok(1);
     }
 
+    // How many times each project runs its tests: its `repeatEach`, else the config's, else 1.
+    // As in Playwright, `--repeat-each` replaces that for the projects the run is about, not
+    // for those that only run because another one depends on them.
+    let depended_on: HashSet<&str> = project_runs
+        .iter()
+        .filter(|p| !p.files.is_empty())
+        .flat_map(|p| p.dependencies.iter().map(String::as_str))
+        .collect();
+    let repeat_each_of = |name: Option<&str>| -> usize {
+        let configured = name
+            .and_then(|n| cfg_meta.projects.as_deref()?.iter().find(|p| p.name == n)?.repeat_each)
+            .or(cfg_meta.repeat_each);
+        let cli = if name.is_some_and(|n| depended_on.contains(n)) { None } else { opts.repeat_each };
+        // 0 runs each test once, as in Playwright.
+        cli.or(configured).unwrap_or(1).max(1)
+    };
+    let project_repeats: Vec<usize> = project_runs.iter().map(|p| repeat_each_of(p.name.as_deref())).collect();
+    let max_repeat = project_repeats.iter().copied().max().unwrap_or(1);
+
     let worker_count = opts
         .workers
         .or(cfg_meta.workers)
-        .unwrap_or_else(|| spec_files.len().clamp(1, 4));
+        .unwrap_or_else(|| (spec_files.len() * max_repeat).clamp(1, 4));
 
     let mut all_results: Vec<TestResultEvent> = Vec::new();
     let mut worker_crashed = false;
@@ -772,6 +809,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         worker_index: 0,
         parallel_index: 0,
         exclude_tests: Vec::new(),
+        repeat_each_index: 0,
     };
     // Shared with the worker slots: a crashed worker's replacement takes the next index.
     let next_worker_index = Arc::new(AtomicUsize::new(0));
@@ -806,7 +844,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
 
     let mut failed_projects: HashSet<String> = HashSet::new();
-    for run in project_runs {
+    for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
         if run.files.is_empty() {
             if let (Some(name), true) = (run.name.as_deref(), project_files.is_some()) {
                 eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
@@ -836,55 +874,49 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             chunks[idx % chunk_count].push(file.clone());
         }
 
-        let mut join_handles = Vec::new();
-        for (parallel_index, chunk) in chunks.into_iter().enumerate() {
-            if chunk.is_empty() {
-                continue;
+        // One job per chunk and repetition: as in Playwright, a worker runs one repetition.
+        let mut jobs = Vec::new();
+        for repeat_each_index in 0..repeat_each {
+            for chunk in chunks.iter().filter(|c| !c.is_empty()) {
+                let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
+                    line_filters.get(&chunk[0]).copied()
+                } else {
+                    None
+                };
+                let mut job = WorkerJobPayload {
+                    spec_files: chunk.clone(),
+                    line_filter: single_line,
+                    project_name: run.name.clone(),
+                    project_use: run.r#use.clone(),
+                    repeat_each_index,
+                    ..job_template.clone()
+                };
+                if run.unfiltered {
+                    job.grep = None;
+                    job.line_filter = None;
+                    job.line_filters = HashMap::new();
+                }
+                jobs.push(job);
             }
-            let worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
-            let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
-                line_filters.get(&chunk[0]).copied()
-            } else {
-                None
-            };
-            let mut job = WorkerJobPayload {
-                spec_files: chunk,
-                line_filter: single_line,
-                project_name: run.name.clone(),
-                project_use: run.r#use.clone(),
-                worker_index,
-                parallel_index,
-                ..job_template.clone()
-            };
-            if run.unfiltered {
-                job.grep = None;
-                job.line_filter = None;
-                job.line_filters = HashMap::new();
-            }
-            let launcher = launcher.clone();
-            let ws_path = worker_script.clone();
-            let next_worker_index = next_worker_index.clone();
-            let cwd = cwd.clone();
-
-            join_handles.push(tokio::spawn(async move {
-                run_worker_slot(&launcher, &ws_path, &cwd, job, machine_stdout, &next_worker_index).await
-            }));
         }
 
-        let mut project_failed = false;
-        for h in join_handles {
-            // Never bail out here: globalTeardown still has to run.
-            let (chunk_res, crash_msgs) = match h.await {
-                Ok(v) => v,
-                Err(err) => (Vec::new(), vec![format!("worker task failed: {err}")]),
-            };
-            project_failed |= chunk_res.iter().any(|r| r.status == "failed");
-            all_results.extend(chunk_res);
-            for msg in crash_msgs {
-                worker_crashed = true;
-                project_failed = true;
-                eprintln!("{msg}");
-            }
+        // Never bail out here: globalTeardown still has to run.
+        let (project_results, crash_msgs) = run_jobs_on_worker_slots(
+            &launcher,
+            &worker_script,
+            &cwd,
+            jobs,
+            worker_count,
+            machine_stdout,
+            &next_worker_index,
+        )
+        .await;
+        let mut project_failed = project_results.iter().any(|r| r.status == "failed");
+        all_results.extend(project_results);
+        for msg in crash_msgs {
+            worker_crashed = true;
+            project_failed = true;
+            eprintln!("{msg}");
         }
         if project_failed {
             if let Some(name) = run.name {
@@ -1038,6 +1070,69 @@ fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
     )
+}
+
+/// Runs `jobs` on at most `slots` workers at a time: each slot (its `parallelIndex`) takes the
+/// next job when its worker is done. Returns every result, stamped with its job's repetition
+/// and in job order, and the message of each crash.
+async fn run_jobs_on_worker_slots(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    cwd: &Path,
+    jobs: Vec<WorkerJobPayload>,
+    slots: usize,
+    machine_stdout: bool,
+    next_worker_index: &Arc<AtomicUsize>,
+) -> (Vec<TestResultEvent>, Vec<String>) {
+    type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
+    type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
+    /// The next job (and its rank in `jobs`), given to a new worker in slot `parallel_index`.
+    fn take(queue: &JobQueue, next_worker_index: &AtomicUsize, parallel_index: usize) -> Option<(usize, WorkerJobPayload)> {
+        let (seq, mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()?;
+        job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+        job.parallel_index = parallel_index;
+        Some((seq, job))
+    }
+    let queue: Arc<JobQueue> = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect()));
+    let mut join_handles = Vec::new();
+    for parallel_index in 0..slots.max(1) {
+        // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
+        let Some(first) = take(&queue, next_worker_index, parallel_index) else { break };
+        let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
+        let (queue, next_worker_index) = (queue.clone(), next_worker_index.clone());
+        join_handles.push(tokio::spawn(async move {
+            let mut outcomes: Vec<JobOutcome> = Vec::new();
+            let mut next = Some(first);
+            while let Some((seq, job)) = next {
+                let repeat_each_index = job.repeat_each_index;
+                let (mut results, crashes) =
+                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index).await;
+                for r in &mut results {
+                    r.repeat_each_index = repeat_each_index;
+                }
+                outcomes.push((seq, results, crashes));
+                next = take(&queue, &next_worker_index, parallel_index);
+            }
+            outcomes
+        }));
+    }
+    let mut outcomes: Vec<JobOutcome> = Vec::new();
+    let mut task_failures = Vec::new();
+    for h in join_handles {
+        match h.await {
+            Ok(v) => outcomes.extend(v),
+            Err(err) => task_failures.push(format!("worker task failed: {err}")),
+        }
+    }
+    outcomes.sort_by_key(|(seq, _, _)| *seq);
+    let mut results = Vec::new();
+    let mut crash_msgs = Vec::new();
+    for (_, r, c) in outcomes {
+        results.extend(r);
+        crash_msgs.extend(c);
+    }
+    crash_msgs.extend(task_failures);
+    (results, crash_msgs)
 }
 
 /// Runs one worker slot's files. When the worker dies, the test it was running fails with the
@@ -2055,21 +2150,23 @@ fn render_report(
             for r in results {
                 if r.status == "passed" {
                     println!(
-                        "PASS  {}:{} > {} [{}] ({}ms)",
+                        "PASS  {}:{} > {}{} [{}] ({}ms)",
                         r.file,
                         r.line,
                         r.titlePath_str(),
+                        r.repeat_suffix(),
                         r.project_name,
                         r.duration_ms
                     );
                 } else if r.status == "skipped" {
-                    println!("SKIP  {}:{} > {}", r.file, r.line, r.titlePath_str());
+                    println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else {
                     println!(
-                        "FAIL  {}:{} > {} [{}] ({}ms)",
+                        "FAIL  {}:{} > {}{} [{}] ({}ms)",
                         r.file,
                         r.line,
                         r.titlePath_str(),
+                        r.repeat_suffix(),
                         r.project_name,
                         r.duration_ms
                     );
@@ -2153,8 +2250,9 @@ fn render_report(
                     _ => "FAIL",
                 };
                 println!(
-                    "  {tag}  {} [{}] ({}ms)",
+                    "  {tag}  {}{} [{}] ({}ms)",
                     r.titlePath_str(),
+                    r.repeat_suffix(),
                     r.project_name,
                     r.duration_ms
                 );
@@ -2215,6 +2313,14 @@ impl TestResultEvent {
             self.title.clone()
         } else {
             self.title_path.join(" > ")
+        }
+    }
+
+    /// ` (repeat #N)` for every repetition but the first, so the terminal reports tell them apart.
+    fn repeat_suffix(&self) -> String {
+        match self.repeat_each_index {
+            0 => String::new(),
+            n => format!(" (repeat #{n})"),
         }
     }
 }
@@ -2353,6 +2459,7 @@ mod tests {
             name: name.to_string(),
             r#use: serde_json::Value::Null,
             dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            repeat_each: None,
         }
     }
 
@@ -2392,6 +2499,7 @@ mod tests {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            repeat_each_index: 0,
         }
     }
 

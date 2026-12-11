@@ -230,9 +230,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -508,55 +508,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
+      const c = text[i];
       if (c === '"') {
-        i2++;
+        i++;
         break;
       }
       if (c === "\\") {
-        const n = text[i2 + 1];
+        const n = text[i + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
+          const hex = text.slice(i + 2, i + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
+          i += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i2 += 2;
+        i += 2;
         continue;
       }
       out += c;
-      i2++;
+      i++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "'") {
     let out = "";
-    let i2 = pos + 1;
+    let i = pos + 1;
     for (;; ) {
-      if (i2 >= text.length)
+      if (i >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
+      if (text[i] === "'") {
+        if (text[i + 1] === "'") {
           out += "'";
-          i2 += 2;
+          i += 2;
           continue;
         }
-        i2++;
+        i++;
         break;
       }
-      out += text[i2++];
+      out += text[i++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -2508,9 +2508,9 @@ class DownloadImpl {
         for (const ev of events) {
           if (ev.kind.download_id !== this.id)
             continue;
-          const state2 = ev.kind.state ?? "";
-          if (state2 === "completed" || state2 === "canceled" || state2 === "failed") {
-            this.final = { state: state2, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+          const state = ev.kind.state ?? "";
+          if (state === "completed" || state === "canceled" || state === "failed") {
+            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
             return this.final;
           }
         }
@@ -2647,12 +2647,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -2661,7 +2661,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -3754,10 +3754,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp2 = await this.client.send(this.sessionId, "locator_query", {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp2.data?.payload ?? "");
+        const cur = String(resp.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -3783,10 +3783,10 @@ class PageImpl {
   async waitForTimeout(timeout) {
     await abortableDelay(timeout);
   }
-  async waitForLoadState(state2 = "load", options) {
+  async waitForLoadState(state = "load", options) {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, "wait_for_load_state", {
-      state: state2,
+      state,
       timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
   }
@@ -4594,15 +4594,15 @@ class BrowserContextImpl {
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
     const raw = resp.data?.payload ?? {};
-    const state2 = {
+    const state = {
       cookies: this.normalizeCookies(raw.cookies),
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
     }
-    return state2;
+    return state;
   }
   async newCDPSession(page) {
     if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
@@ -4711,12 +4711,12 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
-    const state2 = await this.cookieStore.storageState();
+    const state = await this.cookieStore.storageState();
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
     }
-    return state2;
+    return state;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
@@ -5837,8 +5837,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -6425,13 +6425,13 @@ function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
 }
-async function loadStorageState(state2, configDir) {
-  if (state2 === undefined || state2 === null)
+async function loadStorageState(state, configDir) {
+  if (state === undefined || state === null)
     return;
-  if (typeof state2 === "string") {
-    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state2), "utf8"));
+  if (typeof state === "string") {
+    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state), "utf8"));
   }
-  return state2;
+  return state;
 }
 async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
   const leaseResp = await client.send("default", "lease_test_context", {
@@ -6913,8 +6913,8 @@ async function main() {
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
         const jar = new CookieJar;
-        const state2 = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
-        jar.add(state2?.cookies);
+        const state = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
+        jar.add(state?.cookies);
         const rc = new APIRequestContextImpl({
           baseURL: "baseURL" in o ? o.baseURL : fileUse.baseURL,
           extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
@@ -7080,7 +7080,8 @@ async function main() {
             const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
-            const outputDir = path5.join(job.resultsDir, slugify(slugParts));
+            const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
+            const outputDir = path5.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -7091,6 +7092,7 @@ async function main() {
               project: { name: projectName, use: { ...useOpts } },
               workerIndex: job.workerIndex ?? 0,
               parallelIndex: job.parallelIndex ?? 0,
+              repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? config.timeout ?? 30000,
@@ -7111,9 +7113,9 @@ async function main() {
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs4.mkdir(outputDir, { recursive: true });
-                const file2 = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs4.writeFile(file2, body);
-                testInfo.attachments.push({ name, contentType, path: file2, body });
+                const file = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs4.writeFile(file, body);
+                testInfo.attachments.push({ name, contentType, path: file, body });
               }
             };
             beginTestAbortScope();
@@ -7158,8 +7160,8 @@ async function main() {
                   storageState: "storageState" in o ? o.storageState : effectiveUse.storageState
                 };
                 const jar = new CookieJar;
-                const state2 = await loadStorageState(merged.storageState, configDir);
-                jar.add(state2?.cookies);
+                const state = await loadStorageState(merged.storageState, configDir);
+                jar.add(state?.cookies);
                 const rc = new APIRequestContextImpl({
                   baseURL: merged.baseURL,
                   extraHTTPHeaders: merged.extraHTTPHeaders,
