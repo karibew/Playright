@@ -1014,6 +1014,13 @@ test('n5 a route.continue URL rewrite is the URL of the response and its request
   ]);
   expect(failed.status()).toBe(404);
   expect(failed.request().url()).toBe(B + '/api/gone');
+  // A request that never gets a response (nothing listens on port 9) is reported rewritten too.
+  await page.route((url) => url.pathname === '/api/three', (route) => route.continue({ url: 'http://127.0.0.1:9/refused' }));
+  const [refused] = await Promise.all([
+    page.waitForRequest('**/refused', { timeout: 5000 }),
+    page.evaluate(() => fetch('/api/three').then(() => 'ok', () => 'failed')),
+  ]);
+  expect(refused.url()).toBe('http://127.0.0.1:9/refused');
 });
 "#;
 
