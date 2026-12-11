@@ -96,6 +96,10 @@ struct TrackedRequest {
     /// or its frame removed, Chrome may never report the end of the request.
     frame_id: String,
     loader_id: String,
+    /// The URL a `route.continue({ url })` sent the request to. Chrome keeps reporting the
+    /// original one in `responseReceived`; Playwright reports this one. A redirect, which
+    /// replaces the entry, drops it: the next hop has its own URL.
+    rewritten_url: Option<String>,
 }
 
 const MAX_HEADERS: usize = 100;
@@ -139,6 +143,9 @@ struct PageTelemetryState {
     events_tx: broadcast::Sender<EngineRawEvent>,
     intercept_queue: VecDeque<InterceptedRequestPayload>,
     intercept_notify: Arc<Notify>,
+    /// `Network` request id of each paused request (by its `Fetch` request id) not yet
+    /// resolved, to tie a `route.continue({ url })` to the request reported later.
+    intercept_network_ids: HashMap<String, String>,
     intercept_dialogs: bool,
     next_dialog_id: u64,
     active_dialog_id: Option<String>,
@@ -212,6 +219,17 @@ impl PageTelemetryState {
         }
     }
 
+    /// Settles the paused request `intercept_id`: when it continues to another `url`, the
+    /// request is reported under that URL from now on, as in Playwright.
+    fn settle_intercept(&mut self, intercept_id: &str, url: Option<&str>) {
+        let network_id = self.intercept_network_ids.remove(intercept_id);
+        if let (Some(network_id), Some(url)) = (network_id, url) {
+            if let Some(req) = self.in_flight.get_mut(&network_id) {
+                req.rewritten_url = Some(url.to_string());
+            }
+        }
+    }
+
     /// Keeps the headers of a request not seen yet. Bounded: when full, the oldest arrival goes
     /// (its request never showed up).
     fn stash_early_headers(&mut self, req_id: String, headers: BTreeMap<String, String>) {
@@ -243,6 +261,7 @@ impl PageTelemetryState {
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
+            intercept_network_ids: HashMap::new(),
             intercept_dialogs: false,
             next_dialog_id: 1,
             active_dialog_id: None,
@@ -3517,7 +3536,11 @@ impl EnginePage for ChromiumPage {
         if patterns.is_empty() {
             let drained: Vec<InterceptedRequestPayload> = {
                 let mut guard = self.telemetry.lock().await;
-                guard.intercept_queue.drain(..).collect()
+                let drained: Vec<InterceptedRequestPayload> = guard.intercept_queue.drain(..).collect();
+                for item in &drained {
+                    guard.settle_intercept(&item.intercept_id, None);
+                }
+                drained
             };
             for item in drained {
                 let _ = self
@@ -3571,6 +3594,12 @@ impl EnginePage for ChromiumPage {
         intercept_id: &str,
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
+        // Before the request goes on: its response may be reported as soon as it does.
+        let rewritten_url = match &resolution {
+            RouteResolution::Continue { url, .. } => url.as_deref(),
+            _ => None,
+        };
+        self.telemetry.lock().await.settle_intercept(intercept_id, rewritten_url);
         match resolution {
             RouteResolution::Fulfill {
                 status,
@@ -4004,6 +4033,7 @@ async fn cdp_event_router(
                             has_post_data,
                             frame_id,
                             loader_id,
+                            rewritten_url: None,
                         },
                     );
                 }
@@ -4025,13 +4055,17 @@ async fn cdp_event_router(
             "Network.responseReceived" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let status = ev.params["response"]["status"].as_u64().unwrap_or(0) as u16;
-                let url = ev.params["response"]["url"].as_str().unwrap_or_default().to_string();
                 let response_headers = cap_headers(&ev.params["response"]["headers"]);
                 let status_text = ev.params["response"]["statusText"].as_str().map(ToString::to_string);
                 // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
                 // off the router loop (it would otherwise stall every other event for up to the
                 // timeout): errors fetch it when they finish, the others in a task.
                 let mut guard = state_arc.lock().await;
+                let url = guard
+                    .in_flight
+                    .get(&req_id)
+                    .and_then(|r| r.rewritten_url.clone())
+                    .unwrap_or_else(|| ev.params["response"]["url"].as_str().unwrap_or_default().to_string());
                 let (method, request_headers, post_data, has_post_data) = match guard.in_flight.get_mut(&req_id) {
                     Some(r) => (r.method.clone(), r.request_headers.clone(), r.post_data.clone(), r.has_post_data),
                     None => ("GET".to_string(), BTreeMap::new(), None, false),
@@ -4173,7 +4207,7 @@ async fn cdp_event_router(
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestFailed {
                                 method: req.method,
-                                url: req.url,
+                                url: req.rewritten_url.unwrap_or(req.url),
                                 error_text,
                                 detail: NetworkDetail {
                                     request_headers: req.request_headers,
@@ -4358,6 +4392,11 @@ async fn cdp_event_router(
                         frame_origin: None,
                     };
                     let mut guard = state_arc.lock().await;
+                    if let Some(network_id) = ev.params["networkId"].as_str() {
+                        guard
+                            .intercept_network_ids
+                            .insert(payload.intercept_id.clone(), network_id.to_string());
+                    }
                     guard.intercept_queue.push_back(payload);
                     guard.intercept_notify.notify_one();
                 }
@@ -4490,8 +4529,25 @@ mod router_tests {
                 has_post_data: false,
                 frame_id: frame.into(),
                 loader_id: loader.into(),
+                rewritten_url: None,
             },
         );
+    }
+
+    #[test]
+    fn a_continue_to_another_url_is_kept_for_its_request_only() {
+        let mut st = PageTelemetryState::new();
+        track(&mut st, "N1", "MAIN", "L1");
+        track(&mut st, "N2", "MAIN", "L1");
+        st.intercept_network_ids.insert("I1".into(), "N1".into());
+        st.intercept_network_ids.insert("I2".into(), "N2".into());
+
+        st.settle_intercept("I1", Some("http://x/rewritten"));
+        st.settle_intercept("I2", None);
+
+        assert_eq!(st.in_flight["N1"].rewritten_url.as_deref(), Some("http://x/rewritten"));
+        assert_eq!(st.in_flight["N2"].rewritten_url, None);
+        assert!(st.intercept_network_ids.is_empty(), "a settled intercept is forgotten");
     }
 
     fn in_flight_ids(st: &PageTelemetryState) -> Vec<String> {

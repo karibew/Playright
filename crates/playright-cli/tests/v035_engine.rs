@@ -986,6 +986,35 @@ test('n4 a route.continue on XHR is observed too', async ({ page }) => {
   ]);
   expect(res.headers()['x-echo-custom']).toBe('xhr-added');
 });
+
+test('n5 a route.continue URL rewrite is the URL of the response and its request', async ({ page }) => {
+  await page.goto(B + '/blank');
+  // `/api/one` and `/api/two` answer 404, `/nocontent` 204, `/api/gone` 404.
+  await page.route((url) => url.pathname === '/api/one', (route) => route.continue({ url: B + '/nocontent' }));
+  await page.route((url) => url.pathname === '/api/two', (route) => route.continue({ url: B + '/api/gone' }));
+  const [res, req] = await Promise.all([
+    page.waitForResponse((r) => r.request().method() === 'DELETE', { timeout: 5000 }),
+    page.waitForRequest('**/nocontent', { timeout: 5000 }),
+    page.evaluate(() => fetch('/api/one', { method: 'DELETE' }).then((r) => r.status)),
+  ]);
+  expect(res.status()).toBe(204);
+  expect(res.url()).toBe(B + '/nocontent');
+  expect(res.request().url()).toBe(B + '/nocontent');
+  expect(req.url()).toBe(B + '/nocontent');
+  // Waiting on the rewritten URL resolves (a response is claimed once: a request of its own).
+  const [byGlob] = await Promise.all([
+    page.waitForResponse('**/nocontent', { timeout: 5000 }),
+    page.evaluate(() => fetch('/api/one', { method: 'DELETE' }).then((r) => r.status)),
+  ]);
+  expect(byGlob.url()).toBe(B + '/nocontent');
+  // An error response is reported through another path: it carries the rewrite too.
+  const [failed] = await Promise.all([
+    page.waitForResponse('**/api/gone', { timeout: 5000 }),
+    page.evaluate(() => fetch('/api/two').then((r) => r.status)),
+  ]);
+  expect(failed.status()).toBe(404);
+  expect(failed.request().url()).toBe(B + '/api/gone');
+});
 "#;
 
 #[test]
@@ -1001,6 +1030,7 @@ fn test_v035_network_request_and_response_details() {
             "n2 route.continue with an added header reaches the server and the response is observed",
             "n3 XHR: request body and response headers and body",
             "n4 a route.continue on XHR is observed too",
+            "n5 a route.continue URL rewrite is the URL of the response and its request",
         ],
     );
 }
