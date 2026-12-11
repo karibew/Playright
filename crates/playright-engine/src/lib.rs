@@ -283,21 +283,27 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
     return s + '>';
   };
   const before = el.getBoundingClientRect();
+  // Moved, not hidden: an element hidden by its own press (a menu item acting on mousedown)
+  // has no box, and was clicked.
   const moved = () => {
     const now = el.getBoundingClientRect();
+    if (now.width === 0 && now.height === 0) return false;
     return Math.abs(now.left - before.left) > 0.5 || Math.abs(now.top - before.top) > 0.5;
   };
   let result;
   let split;
+  // Once a click reached the element (the first of a double click), the click happened.
+  let clicked = false;
   const onEvent = (e) => {
     if (!e.isTrusted) return;
     const path = e.composedPath();
     const onTarget = path.includes(el) || (alt && path.includes(alt));
     if (result === undefined) {
       result = onTarget ? 'done' : describe(path[0]);
-    } else if (result === 'done' && !onTarget && el.isConnected && moved()) {
+    } else if (result === 'done' && !onTarget && !clicked && el.isConnected && moved()) {
       split = 'split ' + describe(path[0]);
     }
+    if (onTarget && (e.type === 'click' || e.type === 'auxclick' || e.type === 'contextmenu')) clicked = true;
     if (result !== 'done') {
       e.preventDefault();
       e.stopPropagation();
