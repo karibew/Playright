@@ -5,8 +5,15 @@ Rust workspace (`crates/`), TypeScript SDK `@crewkit/playright` (`packages/test`
 
 ## Two people, one repo
 Antoine and Loïc work on PlayRight at the same time, each with their own agents. GitHub issues say who does what.
-- Ideas not yet decided live in GitHub Discussions (category Ideas), not in issues: one comment per idea. Once an idea is settled, it becomes its own issue ("Create issue from discussion").
-  `gh` has no discussion commands: read with `gh api graphql -f query='{ repository(owner: "karibew", name: "Playright") { discussions(first: 20, categoryId: "DIC_kwDOWLqvFM4DNPMB") { nodes { number title url } } } }'` (the Ideas category). Comment with the `addDiscussionComment` mutation.
+- Ideas not yet decided live in GitHub Discussions, category Ideas, not in issues.
+  - The brainstorm discussion ("Product brainstorm") holds one comment per idea, and the debate about an idea goes in replies to that comment.
+  - Once an idea is settled, create its issue the usual way (below) and put the discussion comment's URL in the body.
+  - `gh` has no discussion commands, so use GraphQL.
+    List the Ideas discussions, with their comments:
+    `gh api graphql -f query='{ repository(owner: "karibew", name: "Playright") { discussions(first: 20, categoryId: "DIC_kwDOWLqvFM4DNPMB") { nodes { id number title url comments(first: 100) { nodes { id url body author { login } } } } } } }'`
+  - Add an idea, with the discussion's `id` from that query:
+    `gh api graphql -f query='mutation($d: ID!, $b: String!) { addDiscussionComment(input: { discussionId: $d, body: $b }) { comment { url } } }' -f d=<discussion id> -f b='<idea>'`
+  - Reply to an idea: same mutation with `replyToId: <comment id>` in the input.
 - Every piece of work has an issue. If there is none yet, create it already claimed and labelled: `gh issue create --assignee @me --label area:<x>`.
 - The assignee owns the issue. Before starting, check it: `gh issue view <n> --json assignees`.
   - No assignee: assign yourself first, with `gh issue edit <n> --add-assignee @me`.
