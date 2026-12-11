@@ -15,10 +15,10 @@ pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "160.0.8195.19";
 
 /// SHA-256 of the Chrome for Testing archive of the pinned build, per platform. The CfT
 /// manifest publishes no checksum, so these pin the bytes the installer accepts (#102).
-/// Bump them with `PINNED_CHROME_HEADLESS_SHELL_VERSION`: download each
-/// `chrome-for-testing-public/<version>/<platform>/chrome-headless-shell-<platform>.zip` and
-/// `shasum -a 256` it. `PINNED_CHROME_HEADLESS_SHELL_SHA256_VERSION` must then match, which a
-/// unit test checks.
+/// To bump the pinned build, run `scripts/chrome-headless-shell-pins.py --update <version>`: it
+/// downloads the four archives and rewrites both versions and these hashes. A unit test checks
+/// the two versions agree; the release workflow re-downloads the archives and checks the hashes
+/// (`--check`) before publishing.
 pub const PINNED_CHROME_HEADLESS_SHELL_SHA256_VERSION: &str = "160.0.8195.19";
 pub const PINNED_CHROME_HEADLESS_SHELL_SHA256: &[(&str, &str)] = &[
     ("mac-arm64", "b3d3f679305164de15141ae6d47ee77684aeaf27df18385e0e511601e38ca3da"),

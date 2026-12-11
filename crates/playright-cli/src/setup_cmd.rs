@@ -344,6 +344,11 @@ pub fn ensure_headless_shell_before_daemon_start(paths: &RuntimePaths) {
             browsers_dir.display()
         );
     }
+    // Marked as failed until it succeeds (the install removes the marker): a download that is
+    // interrupted (Ctrl+C on a stalled link) then counts as a failure too.
+    if std::fs::create_dir_all(&browsers_dir).is_ok() {
+        let _ = std::fs::write(&failed_marker, "interrupted\n");
+    }
     match install_chromium_shell(paths, ChromiumChannel::Pinned, false, false) {
         Ok(report) => {
             if !quiet {
@@ -486,6 +491,13 @@ fn install_chromium_shell(
 
     let browsers_root = paths.runtime_dir.join("browsers");
     std::fs::create_dir_all(&browsers_root)?;
+    // 0700 whatever the umask: daemons isolated with PLAYRIGHT_RUNTIME_DIR use this dir only if
+    // nobody else can write it (launcher `owned_and_private`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&browsers_root, std::fs::Permissions::from_mode(0o700));
+    }
     let target_dir = managed_browser_dir(&browsers_root, &version);
     let target_bin = target_dir.join(MANAGED_BROWSER_BIN);
 
@@ -503,9 +515,10 @@ fn install_chromium_shell(
     }
 
     // One install at a time per browsers dir, held until this function returns. Agents that
-    // start at once each try the automatic install: the next one must find the build already
-    // there (checked below, under the lock), not download it again or replace the directory
-    // a first daemon is already launching.
+    // start at once each try the automatic install: the next one finds the build already there
+    // (checked below, under the lock) instead of downloading it again. A daemon does not take
+    // this lock: a reinstall (`--force`, or a build with no matching `.verified-sha256`) still
+    // replaces the directory under a daemon that is running it.
     let _install_lock = lock_browsers_dir(&browsers_root)?;
     // Every install holds this lock, so a staging dir left now is from an install that was
     // killed (Ctrl+C during a download): reclaim its space.
@@ -603,6 +616,8 @@ fn install_chromium_shell(
             .stdout(std::process::Stdio::null())
             .status();
     }
+    // Only this process writes the marker: an archive could carry its own.
+    let _ = std::fs::remove_file(&verified_file);
     if let Some(exp) = &expected_sha {
         std::fs::write(&verified_file, format!("{exp}\n"))?;
     }
