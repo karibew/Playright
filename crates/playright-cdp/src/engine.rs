@@ -4383,6 +4383,12 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
         "End" => ("End".into(), "End".into(), 35, None),
         "PageUp" => ("PageUp".into(), "PageUp".into(), 33, None),
         "PageDown" => ("PageDown".into(), "PageDown".into(), 34, None),
+        // Blink opens the keyboard context menu on VK_APPS, or VK_F10 with Shift.
+        "ContextMenu" => ("ContextMenu".into(), "ContextMenu".into(), 93, None),
+        f if f.len() > 1 && f.starts_with('F') && matches!(f[1..].parse::<u32>(), Ok(1..=12)) => {
+            let n: u32 = f[1..].parse().unwrap();
+            (f.to_string(), f.to_string(), 111 + n, None)
+        }
         other => {
             if other.len() == 1 {
                 let ch = other.chars().next().unwrap();
