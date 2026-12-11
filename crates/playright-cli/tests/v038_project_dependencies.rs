@@ -66,8 +66,9 @@ impl RunnerEnv {
         let out = self.run(&full);
         let text = Self::text(&out);
         let stdout = String::from_utf8_lossy(&out.stdout);
+        // A run always ends with its report: an empty list must never stand for a crash.
         let Some(start) = stdout.find("{\n  \"stats\"") else {
-            return (Vec::new(), text);
+            panic!("no JSON report for {args:?} (exit {:?}):\n{text}", out.status.code());
         };
         let report: Value = serde_json::from_str(&stdout[start..])
             .unwrap_or_else(|e| panic!("bad JSON report for {args:?}: {e}\n{text}"));

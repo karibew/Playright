@@ -249,6 +249,11 @@ export default defineConfig({
     assert!(ok, "{report:#}");
     assert_eq!(per_project(&report), "setup=4", "{report:#}");
 
+    // Under `--grep`, a selected project still brings its dependency in whole, at its own count.
+    let (ok, report) = env.test_json(&["--repeat-each", "4", "--grep", "main case"]);
+    assert!(ok, "{report:#}");
+    assert_eq!(per_project(&report), "main=4 setup=2", "{report:#}");
+
     // Same when `--grep` selects only `setup`'s test (#24): `main` has nothing selected, so it
     // brings nothing in, and `setup` runs as a project the run is about.
     let (ok, report) = env.test_json(&["--repeat-each", "4", "--grep", "prepare"]);

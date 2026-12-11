@@ -799,6 +799,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
 
     let mut run_whole: Option<HashSet<String>> = None;
+    // Projects whose files hold no test the filters select: nothing to run or report.
+    let mut emptied_by_filters: HashSet<String> = HashSet::new();
     if narrowed && has_dependencies {
         // As in Playwright, a project brings in its dependencies only when the filters leave
         // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
@@ -828,6 +830,16 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
                 run.files = std::mem::take(&mut run.all_files);
                 run.unfiltered = true;
+            } else if let (Some(selected), false) = (&selected_files, run.dependencies.is_empty()) {
+                // The collect pass loaded these files: a file the filters leave no test in
+                // would only start workers (once per repetition) that run nothing.
+                let before = run.files.len();
+                run.files.retain(|f| selected.contains(f));
+                if before > 0 && run.files.is_empty() {
+                    if let Some(name) = &run.name {
+                        emptied_by_filters.insert(name.clone());
+                    }
+                }
             }
         }
         run_whole = Some(needed);
@@ -838,14 +850,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     // for those that only run because another one depends on them.
     // When the filters narrowed the run, the projects run whole for another one's sake are
     // exactly the dependencies of projects with selected tests, worked out above.
-    let depended_on: HashSet<&str> = match &run_whole {
-        Some(needed) => needed.iter().map(String::as_str).collect(),
-        None => project_runs
-            .iter()
-            .filter(|p| !p.files.is_empty())
-            .flat_map(|p| p.dependencies.iter().map(String::as_str))
-            .collect(),
-    };
+    // Otherwise every project with files brings in its dependencies, transitively.
+    let depended_on: HashSet<String> = run_whole.unwrap_or_else(|| {
+        dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+            Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
+        }))
+    });
     let repeat_each_of = |name: Option<&str>| -> usize {
         let configured = name
             .and_then(|n| cfg_meta.projects.as_deref()?.iter().find(|p| p.name == n)?.repeat_each)
@@ -866,7 +876,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut failed_projects: HashSet<String> = HashSet::new();
     for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
         if run.files.is_empty() {
-            if let (Some(name), true) = (run.name.as_deref(), project_files.is_some()) {
+            let filtered_out = run.name.as_ref().is_some_and(|n| emptied_by_filters.contains(n));
+            if let (Some(name), true, false) = (run.name.as_deref(), project_files.is_some(), filtered_out) {
                 eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
             }
             continue;
