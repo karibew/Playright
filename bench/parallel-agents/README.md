@@ -184,7 +184,7 @@ real Next app, and change the server command in a copy of the scenario.
 ## Tests
 
 ```sh
-node --test bench/parallel-agents/test/
+node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
 ```
 
 CI runs these tests on Linux and macOS. They use fake agents only: `sh`, `sleep`, `curl` and a tiny
