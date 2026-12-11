@@ -304,6 +304,9 @@ enum Subcommands {
         update_snapshots: bool,
         #[arg(long)]
         retries: Option<usize>,
+        /// Run each test N times (default: 1)
+        #[arg(long, value_name = "N")]
+        repeat_each: Option<usize>,
         #[arg(long)]
         forbid_only: bool,
     },
@@ -844,6 +847,7 @@ async fn real_main() -> anyhow::Result<()> {
         reporter,
         update_snapshots,
         retries,
+        repeat_each,
         forbid_only,
     } = cli.command
     {
@@ -864,6 +868,7 @@ async fn real_main() -> anyhow::Result<()> {
                 json: cli.json,
                 update_snapshots,
                 retries,
+                repeat_each,
                 forbid_only,
                 engine_override,
             },

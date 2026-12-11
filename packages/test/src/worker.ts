@@ -68,6 +68,8 @@ interface WorkerJob {
    * running any: the coordinator needs it to tell which projects bring in their dependencies.
    */
   collectOnly?: boolean;
+  /** Which repetition of its tests this worker runs (`--repeat-each`). */
+  repeatEachIndex?: number;
 }
 
 interface TestResultEvent {
@@ -964,7 +966,9 @@ async function main(): Promise<void> {
             const started = Date.now();
             const slugParts = [path.basename(absFile, '.ts'), ...t.titlePath, projectName];
             if (attempt > 0) slugParts.push(`retry${attempt}`);
-            const outputDir = path.join(job.resultsDir, slugify(slugParts));
+            // As in Playwright, each repetition has its own directory (the suffix is never cut).
+            const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : '';
+            const outputDir = path.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const testInfo: TestInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -975,6 +979,7 @@ async function main(): Promise<void> {
               project: { name: projectName, use: { ...useOpts } },
               workerIndex: job.workerIndex ?? 0,
               parallelIndex: job.parallelIndex ?? 0,
+              repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments: string[]) =>
                 path.join(

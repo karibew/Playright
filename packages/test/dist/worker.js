@@ -7104,7 +7104,8 @@ async function main() {
             const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
-            const outputDir = path5.join(job.resultsDir, slugify(slugParts));
+            const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
+            const outputDir = path5.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -7115,6 +7116,7 @@ async function main() {
               project: { name: projectName, use: { ...useOpts } },
               workerIndex: job.workerIndex ?? 0,
               parallelIndex: job.parallelIndex ?? 0,
+              repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? config.timeout ?? 30000,
