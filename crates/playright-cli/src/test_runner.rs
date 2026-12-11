@@ -2047,7 +2047,7 @@ fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
     } else {
         title_parts.extend(r.title_path.iter().cloned());
     }
-    let title = title_parts.join(" › ");
+    let title = title_parts.join(" › ") + &r.repeat_suffix();
 
     let mut message = r.error_message.clone().unwrap_or_else(|| "failed".to_string());
     for (label, value) in [("Locator", &r.locator), ("Expected", &r.expected), ("Received", &r.actual)] {
@@ -2126,7 +2126,7 @@ fn render_report(
                 elapsed_ms as f64 / 1000.0
             );
             for r in results {
-                let name = xml_escape(&r.titlePath_str());
+                let name = xml_escape(&(r.titlePath_str() + &r.repeat_suffix()));
                 let cls = xml_escape(&r.file);
                 let sec = r.duration_ms as f64 / 1000.0;
                 xml.push_str(&format!(
@@ -2316,7 +2316,7 @@ impl TestResultEvent {
         }
     }
 
-    /// ` (repeat #N)` for every repetition but the first, so the terminal reports tell them apart.
+    /// ` (repeat #N)` for every repetition but the first, so that the reports tell them apart.
     fn repeat_suffix(&self) -> String {
         match self.repeat_each_index {
             0 => String::new(),

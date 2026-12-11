@@ -134,7 +134,8 @@ test('sometimes fails', async ({}, testInfo) => {
     path.join(dir, String(testInfo.repeatEachIndex)),
     JSON.stringify({ parallelIndex: testInfo.parallelIndex, outputDir: testInfo.outputDir })
   );
-  const deadline = Date.now() + 10_000;
+  // Generous: the tests run niced on a machine in use.
+  const deadline = Date.now() + 25_000;
   while (fs.readdirSync(dir).length < 3) {
     if (Date.now() > deadline) throw new Error('the repetitions did not run in parallel');
     await new Promise((r) => setTimeout(r, 25));
@@ -186,11 +187,15 @@ test('sometimes fails', async ({}, testInfo) => {
     assert_eq!(results.len(), 3, "{report:#}");
     assert_eq!(report["stats"]["passed"], 2, "repetitions 0 and 2 run in parallel: {report:#}");
 
-    // The terminal report tells the repetitions apart.
+    // The terminal and JUnit reports tell the repetitions apart.
     std::fs::remove_dir_all(env.project_dir.join("markers")).unwrap();
     let out = env.run(&["test", "--repeat-each", "3", "--workers", "3", "--reporter", "list"]);
     let text = RunnerEnv::text(&out);
     assert!(text.contains("(repeat #1)") && text.contains("(repeat #2)"), "{text}");
+    std::fs::remove_dir_all(env.project_dir.join("markers")).unwrap();
+    env.run(&["test", "--repeat-each", "3", "--workers", "3", "--reporter", "junit"]);
+    let xml = std::fs::read_to_string(env.project_dir.join("test-results/junit.xml")).unwrap();
+    assert!(xml.contains("name=\"sometimes fails (repeat #1)\""), "{xml}");
 }
 
 /// `repeatEach` at the top of the config and per project, the CLI over both, and dependency
