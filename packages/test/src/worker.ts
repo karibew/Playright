@@ -658,6 +658,8 @@ function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFil
  * that cannot load counts as selected: running it is what reports the error.
  */
 async function collectTests(job: WorkerJob): Promise<void> {
+  // A spec that rejects at import fails when it runs; it must not discard the other files.
+  process.on('unhandledRejection', () => {});
   const counts: Record<string, number> = {};
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
@@ -693,6 +695,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (job.collectOnly) {
+    await collectTests(job);
+    return;
+  }
+
   // A timed-out test body cannot be cancelled; whatever it throws later must not take the
   // rest of the file down with it.
   process.on('unhandledRejection', (reason) => {
@@ -701,11 +708,6 @@ async function main(): Promise<void> {
     console.error(reason);
     process.exit(1);
   });
-
-  if (job.collectOnly) {
-    await collectTests(job);
-    return;
-  }
 
   let warnedWebkitLocale = false;
 

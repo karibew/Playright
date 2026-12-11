@@ -6848,6 +6848,7 @@ function selectTests(job, reg, absFile, rawFile) {
   });
 }
 async function collectTests(job) {
+  process.on("unhandledRejection", () => {});
   const counts = {};
   for (const file of job.specFiles) {
     const absFile = path5.resolve(file);
@@ -6880,16 +6881,16 @@ async function main() {
     await runGlobalHooks(job.globalHooks, config);
     return;
   }
+  if (job.collectOnly) {
+    await collectTests(job);
+    return;
+  }
   process.on("unhandledRejection", (reason) => {
     if (isTestAbortedError(reason))
       return;
     console.error(reason);
     process.exit(1);
   });
-  if (job.collectOnly) {
-    await collectTests(job);
-    return;
-  }
   let warnedWebkitLocale = false;
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();

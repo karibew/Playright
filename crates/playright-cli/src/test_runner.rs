@@ -1086,24 +1086,44 @@ async fn collect_selected_files(
     if job.spec_files.is_empty() {
         return Some(HashSet::new());
     }
+    let fallback = |why: String| {
+        eprintln!(
+            "Warning: could not list the tests the filters select ({why}); \
+             every project with a matching file brings in its dependencies."
+        );
+        None
+    };
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job).ok()?);
     cmd.arg(worker_script);
     // What the specs print while loading shows once, when they run.
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.kill_on_drop(true);
-    let out = cmd.output().await.ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let out = match tokio::time::timeout(COLLECT_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return fallback(err.to_string()),
+        Err(_) => return fallback(format!("loading the spec files took over {}s", COLLECT_TIMEOUT.as_secs())),
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let counts: HashMap<String, usize> = stdout
+    let counts = stdout
         .lines()
         .rev()
         .find_map(|l| l.strip_prefix("__PR_COLLECT__:"))
-        .and_then(|json| serde_json::from_str(json).ok())?;
-    Some(counts.into_iter().filter(|(_, n)| *n > 0).map(|(f, _)| f).collect())
+        .and_then(|json| serde_json::from_str::<HashMap<String, usize>>(json).ok());
+    match counts {
+        Some(counts) if out.status.success() => {
+            Some(counts.into_iter().filter(|(_, n)| *n > 0).map(|(f, _)| f).collect())
+        }
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.trim().lines().last().unwrap_or_default().to_string();
+            fallback(format!("{}{}", out.status, if detail.is_empty() { String::new() } else { format!(": {detail}") }))
+        }
+    }
 }
+
+/// How long loading the spec files to see what the filters select may take.
+const COLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Runs one worker slot's files. When the worker dies, the test it was running fails with the
 /// worker's error and the files it had not finished go to a new worker, as in Playwright. A
