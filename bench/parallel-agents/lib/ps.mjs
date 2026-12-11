@@ -1,8 +1,10 @@
 // Process table snapshots from `ps`, on macOS and Linux.
 import { execFileSync } from 'node:child_process';
 
-// `lstart` is five tokens ("Thu Dec 11 17:32:50 2026") on both macOS and Linux.
-const PS_ARGS = ['-axww', '-o', 'pid=,ppid=,pgid=,rss=,time=,lstart=,command='];
+// One -o per column: procps (Linux) and BSD ps (macOS) both accept this form.
+// `lstart` is five tokens ("Thu Dec 11 17:32:50 2026") on both.
+const PS_ARGS = ['-A', '-ww', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'rss=', '-o', 'time=',
+  '-o', 'lstart=', '-o', 'command='];
 
 /** CPU time as printed by `ps -o time` ("1:02.33", "01:02:03", "1-02:03:04") to seconds. */
 export function parseCpuTime(text) {

@@ -6,14 +6,22 @@ import { procKey } from './ps.mjs';
  * - it is an agent the harness started (a root), or
  * - its parent belongs to the run (parent pid and parent start time both match), or
  * - it did not exist before the run and its command starts with one of `commandPrefixes`
- *   (for a daemon that detaches with setsid, whose parent may exit before the first sample).
+ *   (for a daemon that detaches with setsid, whose parent may exit before the first sample), or
+ * - it did not exist before the run and its process group is led by an attributed process
+ *   (a child whose parent died between two samples, as in a double fork, usually stays in its
+ *   group). `excludePgids` keeps the harness's own group out.
  * Once attributed, a process stays attributed under its pid + start time, even when it is
  * reparented to pid 1: that is how orphans are found after the run.
+ *
+ * Not caught: a process that leaves its group (setsid) after its parent died between two
+ * samples, without a matching command prefix.
  */
 export class Tracker {
-  constructor({ baselineKeys = new Set(), commandPrefixes = [], categories = [] } = {}) {
+  constructor({ baselineKeys = new Set(), commandPrefixes = [], categories = [], excludePgids = [] } = {}) {
     this.baselineKeys = baselineKeys;
     this.commandPrefixes = commandPrefixes.filter(Boolean);
+    this.excludePgids = new Set(excludePgids);
+    this.trackedPids = new Map(); // pid -> key, to resolve a process group leader
     this.categories = categories; // [{ name, pattern: RegExp }], first match wins
     this.pendingRoots = new Set();
     this.tracked = new Map(); // key -> { pid, lstart, command, category, cpuSeconds, peakRssKb }
@@ -33,6 +41,7 @@ export class Tracker {
   #track(proc) {
     const key = procKey(proc);
     if (this.tracked.has(key)) return false;
+    this.trackedPids.set(proc.pid, key);
     this.tracked.set(key, {
       pid: proc.pid,
       lstart: proc.lstart,
@@ -59,13 +68,15 @@ export class Tracker {
         this.#track(proc);
       }
     }
-    // Children of attributed processes, to a fixed point (a parent may be listed after its child).
+    // Children and group members of attributed processes, to a fixed point (a parent may be
+    // listed after its child).
     let changed = true;
     while (changed) {
       changed = false;
       for (const proc of procs) {
         const parent = byPid.get(proc.ppid);
         if (parent && this.tracked.has(procKey(parent)) && this.#track(proc)) changed = true;
+        else if (this.#inAttributedGroup(proc, byPid) && this.#track(proc)) changed = true;
       }
     }
 
@@ -82,6 +93,25 @@ export class Tracker {
     if (total > this.peak.rssKb) this.peak = { rssKb: total, at: now, byCategory };
     this.samples += 1;
     return { rssKb: total, byCategory, live: live.length };
+  }
+
+  /**
+   * A new process whose group leader was attributed. If the leader is alive, it must be the
+   * attributed process itself (same start time): a reused pid leads a new group with the same
+   * id. If the leader is gone, the group is still the old one, since a pid is not handed out
+   * again while a process group with that id exists.
+   */
+  #inAttributedGroup(proc, byPid) {
+    if (this.baselineKeys.has(procKey(proc)) || this.excludePgids.has(proc.pgid)) return false;
+    const trackedLeaderKey = this.trackedPids.get(proc.pgid);
+    if (!trackedLeaderKey) return false;
+    const leader = byPid.get(proc.pgid);
+    return !leader || procKey(leader) === trackedLeaderKey;
+  }
+
+  /** Agents the harness started but never saw (they exited before the first sample). */
+  unobservedRoots() {
+    return [...this.pendingRoots];
   }
 
   /** Attributed processes still alive in `procs` (same pid and same start time). */

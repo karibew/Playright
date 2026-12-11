@@ -30,6 +30,8 @@ jobs:
           node packages/test/scripts/build.mjs
       - name: Typecheck @crewkit/playright dist/index.d.ts
         run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+      - name: Benchmark harness tests (fake agents, no browser)
+        run: node --test bench/parallel-agents/test/
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Install the pinned chrome-headless-shell
@@ -69,6 +71,8 @@ jobs:
           node packages/test/scripts/build.mjs
       - name: Typecheck @crewkit/playright dist/index.d.ts
         run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+      - name: Benchmark harness tests (fake agents, no browser)
+        run: node --test bench/parallel-agents/test/
       - name: Clippy (including Swift playright-webkit)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Ensure Chromium is available

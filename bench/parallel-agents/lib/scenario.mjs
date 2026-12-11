@@ -10,8 +10,19 @@ export function expand(text, vars) {
   });
 }
 
+/** Reads a scenario; `"extends": "<file>"` starts from another scenario and replaces its top-level keys. */
+function readScenario(file, seen = new Set()) {
+  if (seen.has(file)) throw new Error(`${file}: "extends" loops`);
+  seen.add(file);
+  const own = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!own.extends) return own;
+  const base = readScenario(path.resolve(path.dirname(file), own.extends), seen);
+  const { extends: _ignored, ...rest } = own;
+  return { ...base, ...rest };
+}
+
 export function loadScenario(file, { workload } = {}) {
-  const scenario = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const scenario = readScenario(file);
   if (!scenario.name || !Array.isArray(scenario.agents) || scenario.agents.length === 0) {
     throw new Error(`${file}: a scenario needs a name and at least one agent group`);
   }

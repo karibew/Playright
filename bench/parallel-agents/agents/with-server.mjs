@@ -3,6 +3,10 @@
 // Mirrors an agent that starts its own dev server for its worktree.
 //
 //   with-server.mjs <health url> <server command...> -- <agent command...>
+//
+// The server runs in its own process group, and stopping it waits for the whole group to be
+// gone (next dev starts workers). SIGINT / SIGTERM to this wrapper are passed to the agent and
+// stop the server, so the wrapper itself never leaves anything behind.
 import { spawn } from 'node:child_process';
 
 const [url, ...rest] = process.argv.slice(2);
@@ -15,42 +19,64 @@ const serverCmd = rest.slice(0, sep);
 const agentCmd = rest.slice(sep + 1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Its own process group, so stopping it also stops what it spawned (next dev starts workers).
 const server = spawn(serverCmd[0], serverCmd.slice(1), { stdio: 'inherit', detached: true });
 let serverExited = false;
 server.on('exit', () => { serverExited = true; });
+let agent = null;
 
-async function stopServer() {
-  if (serverExited) return;
-  for (const signal of ['SIGTERM', 'SIGKILL']) {
-    try { process.kill(-server.pid, signal); } catch { return; }
-    for (let i = 0; i < 30 && !serverExited; i += 1) await sleep(100);
-    if (serverExited) return;
+function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
   }
 }
 
+async function stopServer() {
+  for (const signal of ['SIGTERM', 'SIGKILL']) {
+    if (!groupAlive(server.pid)) return;
+    try { process.kill(-server.pid, signal); } catch { return; }
+    for (let i = 0; i < 30 && groupAlive(server.pid); i += 1) await sleep(100);
+  }
+}
+
+let stopping = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, async () => { await stopServer(); process.exit(128 + (signal === 'SIGINT' ? 2 : 15)); });
+  process.on(signal, async () => {
+    if (stopping) return;
+    stopping = true;
+    if (agent && agent.exitCode === null && agent.signalCode === null) {
+      agent.kill(signal);
+      for (let i = 0; i < 30 && agent.exitCode === null && agent.signalCode === null; i += 1) await sleep(100);
+      if (agent.exitCode === null && agent.signalCode === null) agent.kill('SIGKILL');
+    }
+    await stopServer();
+    process.exit(128 + (signal === 'SIGINT' ? 2 : 15));
+  });
 }
 
 let ready = false;
-for (let i = 0; i < 240 && !serverExited; i += 1) {
+const readyBy = Date.now() + 60_000;
+while (Date.now() < readyBy && !serverExited && !stopping) {
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
     if (res.ok) { ready = true; break; }
   } catch { /* not listening yet */ }
   await sleep(250);
 }
+if (stopping) await new Promise(() => {}); // the signal handler exits
 if (!ready) {
   console.error(`with-server.mjs: ${url} did not answer within 60 s${serverExited ? ' (the server exited)' : ''}`);
   await stopServer();
   process.exit(1);
 }
 
-const agent = spawn(agentCmd[0], agentCmd.slice(1), { stdio: 'inherit' });
+agent = spawn(agentCmd[0], agentCmd.slice(1), { stdio: 'inherit' });
 const code = await new Promise((resolve) => {
   agent.on('exit', (c, s) => resolve(c ?? (s ? 128 : 1)));
   agent.on('error', (err) => { console.error(err.message); resolve(1); });
 });
+if (stopping) await new Promise(() => {});
 await stopServer();
 process.exit(code);

@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCpuTime, parsePs, procKey } from '../lib/ps.mjs';
 import { Tracker } from '../lib/tracker.mjs';
-import { expand, planAgents } from '../lib/scenario.mjs';
+import { expand, loadScenario, planAgents } from '../lib/scenario.mjs';
+import { reap } from '../lib/reap.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 test('parseCpuTime reads macOS and Linux formats', () => {
   assert.equal(parseCpuTime('0:00.04'), 0.04);
@@ -64,6 +68,55 @@ test('tracker attributes a detached daemon by command prefix, but not one from b
   assert.deepEqual(t.alive(procs).map((e) => e.pid).sort(), [60, 61]);
 });
 
+test('tracker attributes a group member whose parent died between samples, but not the harness group', () => {
+  const t = new Tracker({ excludePgids: [5] });
+  t.addRoot(10);
+  t.observe([P(10, 1, 'agent', { pgid: 10 })]);
+  // The intermediate parent (pid 11) came and went between samples: the grandchild is reparented
+  // to pid 1 but stays in the agent's group.
+  const procs = [P(12, 1, 'grandchild', { pgid: 10 }), P(13, 1, 'harness helper', { pgid: 5 })];
+  t.observe(procs);
+  assert.deepEqual(t.alive(procs).map((e) => e.pid), [12]);
+});
+
+test('tracker reports agents it never saw', () => {
+  const t = new Tracker();
+  t.addRoot(10);
+  t.addRoot(20);
+  t.observe([P(10, 1, 'agent')]);
+  assert.deepEqual(t.unobservedRoots(), [20]);
+});
+
+test('reap signals only the process with the recorded start time', async () => {
+  const sent = [];
+  const kill = (pid, signal) => sent.push([pid, signal]);
+  // pid 7 now belongs to another process: never signalled.
+  const reused = await reap({ pid: 7, lstart: 'old' }, { snapshot: () => [P(7, 1, 'x', { lstart: 'new' })], kill, waitMs: 0 });
+  assert.equal(reused, 'not-ours');
+  assert.deepEqual(sent, []);
+  // pid 8 is ours and exits on SIGTERM.
+  let alive = true;
+  const stopped = await reap({ pid: 8, lstart: 'start-8' }, {
+    snapshot: () => (alive ? [P(8, 1, 'y')] : []),
+    kill: (pid, signal) => { sent.push([pid, signal]); alive = false; },
+    waitMs: 0,
+  });
+  assert.equal(stopped, 'stopped');
+  assert.deepEqual(sent, [[8, 'SIGTERM']]);
+});
+
+test('a scenario can extend another and replace its top-level keys', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-bench-unit-'));
+  fs.writeFileSync(path.join(dir, 'base.json'), JSON.stringify({ name: 'base', workload: 'w', agents: [{ name: 'a', command: ['x'] }] }));
+  fs.writeFileSync(path.join(dir, 'child.json'), JSON.stringify({ extends: 'base.json', name: 'child', badExits: [{ agent: 'a-0' }] }));
+  const s = loadScenario(path.join(dir, 'child.json'));
+  assert.equal(s.name, 'child');
+  assert.equal(s.agents.length, 1);
+  assert.equal(s.workload, path.join(dir, 'w'));
+  assert.equal(s.badExits.length, 1);
+  assert.equal('extends' in s, false);
+});
+
 test('expand fails loudly on an unknown placeholder', () => {
   assert.equal(expand('{a}-{b}', { a: 1, b: 'x' }), '1-x');
   assert.throws(() => expand('{nope}', {}), /unknown placeholder/);
@@ -77,7 +130,7 @@ test('planAgents gives each agent its index, port and copy', () => {
       { name: 'browse', count: 1, command: ['b', '{index}'], env: { THINK: '10' } },
     ],
   };
-  const agents = planAgents(scenario, { out: '/o', bench: '/b', workload: '/w', playright: '/p' });
+  const agents = planAgents(scenario, { out: '/o', bench: '/b', workload: '/w', playright: '/p', tmp: '/t' });
   assert.deepEqual(agents.map((a) => [a.id, a.port, a.cwd]), [
     ['tests-0', 5000, '/o/agents/tests-0'],
     ['tests-1', 5001, '/o/agents/tests-1'],

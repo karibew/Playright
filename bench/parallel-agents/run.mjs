@@ -5,6 +5,8 @@
 //   node bench/parallel-agents/run.mjs --scenario <file.json> [options]
 //
 // See README.md next to this file for the scenario format and the caveats of the numbers.
+// Exit status: 0 when the run is valid, 1 when it is not (an agent failed, was never seen, or
+// the run was interrupted or timed out), 2 on a usage error.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +16,7 @@ import { snapshot, procKey } from './lib/ps.mjs';
 import { Tracker } from './lib/tracker.mjs';
 import { expand, loadScenario, planAgents } from './lib/scenario.mjs';
 import { renderMarkdown } from './lib/report.mjs';
+import { reap } from './lib/reap.mjs';
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = path.resolve(BENCH_DIR, '..', '..');
@@ -41,7 +44,7 @@ if (opts.help || !opts.scenario) {
   --playright <path>   binary under test (default target/release/playright)
   --interval-ms <n>    sampling period (default 500)
   --grace-ms <n>       wait before each leftover check (default 3000)
-  --timeout-ms <n>     stop sampling after this long (default 30 min)
+  --timeout-ms <n>     stop the agents after this long (default 30 min)
   --reap               after the report, stop leftovers by exact pid (pid + start time checked)
   --dry-run            print the plan and exit`);
   process.exit(opts.help ? 0 : 2);
@@ -51,15 +54,27 @@ const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const outDir = path.resolve(opts.out ?? path.join(BENCH_DIR, 'out', stamp));
 const playright = path.resolve(opts.playright ?? path.join(REPO_DIR, 'target', 'release', 'playright'));
 const scenario = loadScenario(path.resolve(opts.scenario), { workload: opts.workload });
-const vars = { bench: BENCH_DIR, out: outDir, workload: scenario.workload, playright };
+// {tmp}: a short directory for paths with a length limit (the daemon's Unix socket: 104 bytes on
+// macOS, 108 on Linux) and for TMPDIR. Created for a real run only; kept, like the output dir.
+const tmpDir = opts['dry-run'] ? '/tmp/prb-XXXXXX' : fs.mkdtempSync('/tmp/prb-');
+const vars = { bench: BENCH_DIR, out: outDir, workload: scenario.workload, playright, tmp: tmpDir };
 const agents = planAgents(scenario, vars);
 
+const agentIds = new Set(agents.map((a) => a.id));
+for (const bad of scenario.badExits ?? []) {
+  if (!agentIds.has(bad.agent)) {
+    console.error(`badExits: no agent named ${bad.agent} (agents: ${[...agentIds].join(', ')})`);
+    process.exit(2);
+  }
+}
+
 if (opts['dry-run']) {
-  console.log(JSON.stringify({ outDir, playright, scenario: scenario.name, agents }, null, 2));
+  console.log(JSON.stringify({ outDir, tmpDir, playright, scenario: scenario.name, agents, badExits: scenario.badExits ?? [] }, null, 2));
   process.exit(0);
 }
 
 fs.mkdirSync(path.join(outDir, 'logs'), { recursive: true });
+fs.mkdirSync(path.join(tmpDir, 'tmpdir'), { recursive: true });
 for (const agent of agents) {
   if (!agent.copyFrom) continue;
   fs.mkdirSync(path.dirname(agent.workdir), { recursive: true });
@@ -73,16 +88,35 @@ for (const agent of agents) if (agent.workdir) diskPaths.push(agent.workdir);
 const diskBefore = measureDisk(diskPaths);
 
 const baseline = snapshot();
+const ownGroup = baseline.find((p) => p.pid === process.pid)?.pgid;
 const tracker = new Tracker({
   baselineKeys: new Set(baseline.map(procKey)),
   commandPrefixes: (scenario.attributeCommandPrefixes ?? []).map((p) => expand(p, vars)),
   categories: (scenario.categories ?? []).map(({ name, pattern }) => ({ name, pattern: new RegExp(pattern) })),
+  excludePgids: ownGroup == null ? [] : [ownGroup],
 });
 
+let interrupted = null;
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { interrupted = signal; });
+
+const timeline = [];
 const startedAt = Date.now();
+const sample = () => {
+  const s = tracker.observe(snapshot());
+  timeline.push({ t: Date.now() - startedAt, rssKb: s.rssKb, live: s.live });
+};
+
 const running = new Map();
 for (const agent of agents) {
-  if (agent.startDelayMs) await sleep(agent.startDelayMs);
+  if (agent.startDelayMs) {
+    // Keep sampling while waiting, so agents already started are seen even if they exit fast.
+    const until = Date.now() + agent.startDelayMs;
+    while (Date.now() < until && !interrupted) {
+      sample();
+      await sleep(Math.min(Number(opts['interval-ms']), until - Date.now()));
+    }
+  }
+  if (interrupted) break;
   const log = fs.openSync(path.join(outDir, 'logs', `${agent.id}.log`), 'a');
   const child = spawn(agent.command[0], agent.command.slice(1), {
     cwd: agent.cwd,
@@ -92,7 +126,7 @@ for (const agent of agents) {
   });
   fs.closeSync(log);
   tracker.addRoot(child.pid);
-  const record = { id: agent.id, pid: child.pid, startedAt: Date.now(), exit: null };
+  const record = { id: agent.id, pid: child.pid, startedAfterMs: Date.now() - startedAt, exit: null };
   running.set(agent.id, record);
   child.on('exit', (code, signal) => {
     record.exit = { code, signal, afterMs: Date.now() - startedAt };
@@ -100,12 +134,15 @@ for (const agent of agents) {
   child.on('error', (err) => {
     record.exit = { code: null, signal: null, error: err.message, afterMs: Date.now() - startedAt };
   });
+  sample();
 }
 
+const timers = [];
 for (const bad of scenario.badExits ?? []) {
   const target = running.get(bad.agent);
-  if (!target) throw new Error(`badExits: no agent named ${bad.agent}`);
-  setTimeout(() => {
+  if (!target) continue; // not started (interrupted)
+  const delay = Math.max(0, (bad.afterMs ?? 0) - (Date.now() - startedAt));
+  const timer = setTimeout(() => {
     if (target.exit) return;
     try {
       process.kill(bad.group ? -target.pid : target.pid, bad.signal ?? 'SIGKILL');
@@ -113,23 +150,40 @@ for (const bad of scenario.badExits ?? []) {
     } catch (err) {
       target.badExit = { error: err.message };
     }
-  }, bad.afterMs ?? 0);
+  }, delay);
+  timers.push(timer);
 }
 
 const interval = Number(opts['interval-ms']);
 const deadline = startedAt + Number(opts['timeout-ms']);
-const timeline = [];
 let timedOut = false;
 while ([...running.values()].some((r) => !r.exit)) {
+  if (interrupted) break;
   if (Date.now() > deadline) {
     timedOut = true;
     break;
   }
-  const sample = tracker.observe(snapshot());
-  timeline.push({ t: Date.now() - startedAt, rssKb: sample.rssKb, live: sample.live });
+  sample();
   await sleep(interval);
 }
+for (const timer of timers) clearTimeout(timer);
 const wallMs = Date.now() - startedAt;
+
+// Interrupted or timed out: stop the agents the harness started (their whole groups), so the
+// harness itself does not leave them behind. What they spawned outside their groups is reported.
+const stoppedByHarness = [];
+if (interrupted || timedOut) {
+  sample();
+  for (const record of running.values()) {
+    if (record.exit) continue;
+    stoppedByHarness.push(record.id);
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      try { process.kill(-record.pid, signal); } catch { break; }
+      for (let i = 0; i < 30 && !record.exit; i += 1) await sleep(100);
+      if (record.exit) break;
+    }
+  }
+}
 
 const graceMs = Number(opts['grace-ms']);
 await sleep(graceMs);
@@ -151,8 +205,23 @@ let afterStop = null;
 if (stopResults.length) {
   await sleep(graceMs);
   procs = snapshot();
+  tracker.observe(procs);
   afterStop = tracker.alive(procs);
 }
+
+const badExitIds = new Set((scenario.badExits ?? []).map((b) => b.agent));
+const problems = [];
+if (interrupted) problems.push(`interrupted by ${interrupted}`);
+if (timedOut) problems.push(`timed out after ${opts['timeout-ms']} ms`);
+if (stoppedByHarness.length) problems.push(`stopped by the harness: ${stoppedByHarness.join(', ')}`);
+const unobservedPids = new Set(tracker.unobservedRoots());
+for (const record of running.values()) {
+  if (unobservedPids.has(record.pid)) problems.push(`${record.id} exited before the first sample: its processes are not counted`);
+  if (badExitIds.has(record.id) || !record.exit) continue;
+  if (record.exit.error) problems.push(`${record.id} could not start: ${record.exit.error}`);
+  else if (record.exit.code !== 0) problems.push(`${record.id} failed (${record.exit.signal ?? `exit ${record.exit.code}`}), see logs/${record.id}.log`);
+}
+for (const s of stopResults) if (!s.ok) problems.push(`stop command failed: ${s.command.join(' ')}`);
 
 const diskAfter = measureDisk(diskPaths);
 const report = {
@@ -160,10 +229,14 @@ const report = {
   tool: scenario.tool,
   host: { platform: process.platform, arch: process.arch },
   playright: scenario.tool === 'playright' ? playright : undefined,
+  valid: problems.length === 0,
+  problems,
   outDir,
+  tmpDir,
   startedAt,
   wallMs,
   timedOut,
+  interrupted,
   samples: tracker.samples,
   intervalMs: interval,
   agents: [...running.values()],
@@ -184,9 +257,10 @@ if (opts.reap) {
   const left = afterStop ?? afterRun;
   for (const entry of left) await reap(entry);
 }
+process.exit(report.valid ? 0 : 1);
 
 function brief(entry) {
-  return { pid: entry.pid, category: entry.category, command: entry.command.slice(0, 160) };
+  return { pid: entry.pid, lstart: entry.lstart, category: entry.category, command: entry.command.slice(0, 160) };
 }
 
 function expandEnv(env, v) {
@@ -202,18 +276,4 @@ function measureDisk(paths) {
       return null;
     }
   });
-}
-
-/** Stops one leftover by its exact pid, only while pid and start time still match. */
-async function reap(entry) {
-  const stillOurs = () => snapshot().some((p) => p.pid === entry.pid && p.lstart === entry.lstart);
-  for (const signal of ['SIGTERM', 'SIGKILL']) {
-    if (!stillOurs()) return;
-    try {
-      process.kill(entry.pid, signal);
-    } catch {
-      return;
-    }
-    await sleep(2000);
-  }
 }

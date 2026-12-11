@@ -5,7 +5,8 @@
   "portBase": 4300,
   "env": {
     "CI": "1",
-    "PLAYRIGHT_RUNTIME_DIR": "{out}/playright-runtime"
+    "TMPDIR": "{tmp}/tmpdir",
+    "PLAYRIGHT_RUNTIME_DIR": "{tmp}/rt"
   },
   "agents": [
     {
@@ -29,10 +30,11 @@
   "attributeCommandPrefixes": ["{playright}"],
   "stop": [["{playright}", "daemon", "stop"]],
   "categories": [
+    { "name": "wrapper", "pattern": "with-server\\.mjs" },
     { "name": "daemon", "pattern": "playright daemon run" },
     { "name": "browser", "pattern": "Chrom|chrome|headless_shell|WebKit|playright-webkit" },
     { "name": "server", "pattern": "server/server\\.mjs|next" },
     { "name": "runner", "pattern": "node|npm|bun|playright" }
   ],
-  "diskPaths": ["{out}/playright-runtime"]
+  "diskPaths": ["{tmp}/tmpdir", "{tmp}/rt"]
 }

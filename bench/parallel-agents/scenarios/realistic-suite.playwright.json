@@ -3,7 +3,10 @@
   "tool": "playwright",
   "workload": "../../../trials/realistic-suite",
   "portBase": 4300,
-  "env": { "CI": "1" },
+  "env": {
+    "CI": "1",
+    "TMPDIR": "{tmp}/tmpdir"
+  },
   "agents": [
     {
       "name": "tests",
@@ -24,9 +27,10 @@
     }
   ],
   "categories": [
+    { "name": "wrapper", "pattern": "with-server\\.mjs" },
     { "name": "browser", "pattern": "Chrom|chrome|headless_shell|WebKit" },
     { "name": "server", "pattern": "server/server\\.mjs|next" },
     { "name": "runner", "pattern": "node|npm|playwright" }
   ],
-  "diskPaths": []
+  "diskPaths": ["{tmp}/tmpdir"]
 }
