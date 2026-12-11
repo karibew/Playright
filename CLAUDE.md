@@ -5,6 +5,8 @@ Rust workspace (`crates/`), TypeScript SDK `@crewkit/playright` (`packages/test`
 
 ## Two people, one repo
 Antoine and Loïc work on PlayRight at the same time, each with their own agents. GitHub issues say who does what.
+- Ideas not yet decided live in GitHub Discussions (category Ideas), not in issues: one comment per idea. Once an idea is settled, it becomes its own issue ("Create issue from discussion").
+  `gh` has no discussion commands: read with `gh api graphql -f query='{ repository(owner: "karibew", name: "Playright") { discussions(first: 20, categoryId: "DIC_kwDOWLqvFM4DNPMB") { nodes { number title url } } } }'` (the Ideas category). Comment with the `addDiscussionComment` mutation.
 - Every piece of work has an issue. If there is none yet, create it already claimed and labelled: `gh issue create --assignee @me --label area:<x>`.
 - The assignee owns the issue. Before starting, check it: `gh issue view <n> --json assignees`.
   - No assignee: assign yourself first, with `gh issue edit <n> --add-assignee @me`.
