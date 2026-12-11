@@ -63,6 +63,13 @@ interface WorkerJob {
   parallelIndex?: number;
   /** Tests a crashed worker already reported: its replacement must not run them again. */
   excludeTests?: Array<{ file: string; line: number; titlePath: string[] }>;
+  /**
+   * Only load the spec files and report how many tests of each the filters select, without
+   * running any: the coordinator needs it to tell which projects bring in their dependencies.
+   */
+  collectOnly?: boolean;
+  /** Which repetition of its tests this worker runs (`--repeat-each`). */
+  repeatEachIndex?: number;
 }
 
 interface TestResultEvent {
@@ -622,6 +629,53 @@ async function runGlobalHooks(
   }
 }
 
+/** The tests of a loaded spec file that this job runs: `.only`, `--grep`, `file:line`. */
+function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFile: string): RegisteredTest[] {
+  const grepRe = job.grep ? new RegExp(job.grep) : null;
+  const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
+  const hasOnly = reg.tests.some((t) => t.only);
+  const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
+  return reg.tests.filter((t) => {
+    if (hasOnly && !t.only) return false;
+    if (
+      excluded.some(
+        (e) =>
+          e.line === t.line &&
+          e.titlePath.length === t.titlePath.length &&
+          e.titlePath.every((part, i) => part === t.titlePath[i])
+      )
+    ) {
+      return false;
+    }
+    if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
+    if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Prints, for each spec file of the job, how many of its tests the filters select. A file
+ * that cannot load counts as selected: running it is what reports the error.
+ */
+async function collectTests(job: WorkerJob): Promise<void> {
+  // A spec that rejects at import fails when it runs; it must not discard the other files.
+  process.on('unhandledRejection', () => {});
+  const counts: Record<string, number> = {};
+  for (const file of job.specFiles) {
+    const absFile = path.resolve(file);
+    const reg = resetRegistry(absFile);
+    try {
+      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      counts[file] = selectTests(job, reg, absFile, file).length;
+    } catch {
+      counts[file] = 1;
+    }
+  }
+  process.stdout.write(`\n__PR_COLLECT__:${JSON.stringify(counts)}\n`);
+}
+
 async function main(): Promise<void> {
   const rawJob = process.env.PLAYRIGHT_WORKER_JOB;
   if (!rawJob) {
@@ -643,6 +697,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (job.collectOnly) {
+    await collectTests(job);
+    return;
+  }
+
   // A timed-out test body cannot be cancelled; whatever it throws later must not take the
   // rest of the file down with it.
   process.on('unhandledRejection', (reason) => {
@@ -657,7 +716,6 @@ async function main(): Promise<void> {
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
 
-  const grepRe = job.grep ? new RegExp(job.grep) : null;
   const hookFailures: unknown[] = [];
 
   try {
@@ -700,28 +758,7 @@ async function main(): Promise<void> {
     }
 
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
-      const fileLineFilter =
-        job.lineFilters?.[absFile] ?? job.lineFilters?.[file] ?? job.lineFilter;
-      const hasOnly = reg.tests.some((t) => t.only);
-      const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
-      const selected = reg.tests.filter((t) => {
-        if (hasOnly && !t.only) return false;
-        if (
-          excluded.some(
-            (e) =>
-              e.line === t.line &&
-              e.titlePath.length === t.titlePath.length &&
-              e.titlePath.every((part, i) => part === t.titlePath[i])
-          )
-        ) {
-          return false;
-        }
-        if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
-        if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
-          return false;
-        }
-        return true;
-      });
+      const selected = selectTests(job, reg, absFile, file);
 
       if (selected.length === 0) {
         emitEvent({ type: 'file_done', file });
@@ -929,7 +966,9 @@ async function main(): Promise<void> {
             const started = Date.now();
             const slugParts = [path.basename(absFile, '.ts'), ...t.titlePath, projectName];
             if (attempt > 0) slugParts.push(`retry${attempt}`);
-            const outputDir = path.join(job.resultsDir, slugify(slugParts));
+            // As in Playwright, each repetition has its own directory (the suffix is never cut).
+            const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : '';
+            const outputDir = path.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const testInfo: TestInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -940,6 +979,7 @@ async function main(): Promise<void> {
               project: { name: projectName, use: { ...useOpts } },
               workerIndex: job.workerIndex ?? 0,
               parallelIndex: job.parallelIndex ?? 0,
+              repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments: string[]) =>
                 path.join(

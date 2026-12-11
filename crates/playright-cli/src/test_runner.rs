@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use playright_daemon::config::RuntimePaths;
@@ -25,6 +25,8 @@ pub struct TestCmdOpts {
     pub json: bool,
     pub update_snapshots: bool,
     pub retries: Option<usize>,
+    /// `--repeat-each`: runs each test of the projects the run is about this many times.
+    pub repeat_each: Option<usize>,
     pub forbid_only: bool,
     pub engine_override: Option<EngineKind>,
 }
@@ -42,6 +44,7 @@ struct LoadedConfigMeta {
     test_dir: Option<String>,
     workers: Option<usize>,
     retries: Option<usize>,
+    repeat_each: Option<usize>,
     reporter: Option<serde_json::Value>,
     projects: Option<Vec<LoadedProjectMeta>>,
     web_server: Option<LoadedWebServerField>,
@@ -60,6 +63,8 @@ struct LoadedProjectMeta {
     r#use: serde_json::Value,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(rename = "repeatEach", default)]
+    repeat_each: Option<usize>,
 }
 
 /// Orders `projects` so that every project comes after its dependencies, keeping only the
@@ -159,6 +164,12 @@ struct WorkerJobPayload {
     /// Tests a crashed worker already reported: its replacement does not run them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_tests: Vec<TestKey>,
+    /// Load the spec files and report what the filters select, without running anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collect_only: bool,
+    /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
+    #[serde(default)]
+    repeat_each_index: usize,
 }
 
 /// Identifies a test of a spec file across worker processes.
@@ -447,6 +458,14 @@ struct TestResultEvent {
     diff_paths: Option<DiffPathsMeta>,
     #[serde(default)]
     telemetry_events: Vec<serde_json::Value>,
+    /// Which repetition this is under `--repeat-each` / `repeatEach`; left out when 0, as in
+    /// Playwright's reports.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    repeat_each_index: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl TestResultEvent {
@@ -475,6 +494,7 @@ impl TestResultEvent {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            repeat_each_index: 0,
         }
     }
 }
@@ -513,6 +533,7 @@ impl TestBegin {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            repeat_each_index: 0,
         }
     }
 }
@@ -710,31 +731,6 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             })
             .collect()
     };
-    if narrowed && has_dependencies {
-        // Everything a project with something to run depends on, transitively.
-        let deps_of: HashMap<String, Vec<String>> = project_runs
-            .iter()
-            .filter_map(|p| p.name.clone().map(|n| (n, p.dependencies.clone())))
-            .collect();
-        let mut needed: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = project_runs
-            .iter()
-            .filter(|p| !p.files.is_empty())
-            .flat_map(|p| p.dependencies.clone())
-            .collect();
-        while let Some(name) = queue.pop() {
-            if needed.insert(name.clone()) {
-                queue.extend(deps_of.get(&name).cloned().unwrap_or_default());
-            }
-        }
-        for run in &mut project_runs {
-            if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
-                run.files = std::mem::take(&mut run.all_files);
-                run.unfiltered = true;
-            }
-        }
-    }
-
     if project_runs.iter().all(|p| p.files.is_empty()) {
         if project_files.is_some() {
             for name in project_runs.iter().filter_map(|p| p.name.as_deref()) {
@@ -745,11 +741,6 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         shutdown_servers(managed_servers).await;
         return Ok(1);
     }
-
-    let worker_count = opts
-        .workers
-        .or(cfg_meta.workers)
-        .unwrap_or_else(|| spec_files.len().clamp(1, 4));
 
     let mut all_results: Vec<TestResultEvent> = Vec::new();
     let mut worker_crashed = false;
@@ -772,6 +763,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         worker_index: 0,
         parallel_index: 0,
         exclude_tests: Vec::new(),
+        collect_only: false,
+        repeat_each_index: 0,
     };
     // Shared with the worker slots: a crashed worker's replacement takes the next index.
     let next_worker_index = Arc::new(AtomicUsize::new(0));
@@ -805,10 +798,86 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
     }
 
+    let mut run_whole: Option<HashSet<String>> = None;
+    // Projects whose files hold no test the filters select: nothing to run or report.
+    let mut emptied_by_filters: HashSet<String> = HashSet::new();
+    if narrowed && has_dependencies {
+        // As in Playwright, a project brings in its dependencies only when the filters leave
+        // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
+        // need the files loaded (after globalSetup, whose env they may read at import).
+        let selected_files = if opts.grep.is_some() || !line_filters.is_empty() {
+            let files: Vec<String> = project_runs
+                .iter()
+                .filter(|p| !p.dependencies.is_empty())
+                .flat_map(|p| p.files.iter().cloned())
+                .collect::<HashSet<String>>()
+                .into_iter()
+                .collect();
+            let job = WorkerJobPayload { spec_files: files, collect_only: true, ..job_template.clone() };
+            collect_selected_files(&launcher, &worker_script, &job).await
+        } else {
+            None
+        };
+        let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+            let name = p.name.as_deref()?;
+            let selects = match &selected_files {
+                Some(selected) => p.files.iter().any(|f| selected.contains(f)),
+                None => !p.files.is_empty(),
+            };
+            Some((name, p.dependencies.as_slice(), selects))
+        }));
+        for run in &mut project_runs {
+            if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
+                run.files = std::mem::take(&mut run.all_files);
+                run.unfiltered = true;
+            } else if let (Some(selected), false) = (&selected_files, run.dependencies.is_empty()) {
+                // The collect pass loaded these files: a file the filters leave no test in
+                // would only start workers (once per repetition) that run nothing.
+                let before = run.files.len();
+                run.files.retain(|f| selected.contains(f));
+                if before > 0 && run.files.is_empty() {
+                    if let Some(name) = &run.name {
+                        emptied_by_filters.insert(name.clone());
+                    }
+                }
+            }
+        }
+        run_whole = Some(needed);
+    }
+
+    // How many times each project runs its tests: its `repeatEach`, else the config's, else 1.
+    // As in Playwright, `--repeat-each` replaces that for the projects the run is about, not
+    // for those that only run because another one depends on them.
+    // When the filters narrowed the run, the projects run whole for another one's sake are
+    // exactly the dependencies of projects with selected tests, worked out above.
+    // Otherwise every project with files brings in its dependencies, transitively.
+    let depended_on: HashSet<String> = run_whole.unwrap_or_else(|| {
+        dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+            Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
+        }))
+    });
+    let repeat_each_of = |name: Option<&str>| -> usize {
+        let configured = name
+            .and_then(|n| cfg_meta.projects.as_deref()?.iter().find(|p| p.name == n)?.repeat_each)
+            .or(cfg_meta.repeat_each);
+        let cli = if name.is_some_and(|n| depended_on.contains(n)) { None } else { opts.repeat_each };
+        // 0 runs each test once, as in Playwright.
+        cli.or(configured).unwrap_or(1).max(1)
+    };
+    let project_repeats: Vec<usize> = project_runs.iter().map(|p| repeat_each_of(p.name.as_deref())).collect();
+    let max_repeat = project_repeats.iter().copied().max().unwrap_or(1);
+
+    let worker_count = opts
+        .workers
+        .or(cfg_meta.workers)
+        .unwrap_or_else(|| (spec_files.len() * max_repeat).clamp(1, 4));
+
+
     let mut failed_projects: HashSet<String> = HashSet::new();
-    for run in project_runs {
+    for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
         if run.files.is_empty() {
-            if let (Some(name), true) = (run.name.as_deref(), project_files.is_some()) {
+            let filtered_out = run.name.as_ref().is_some_and(|n| emptied_by_filters.contains(n));
+            if let (Some(name), true, false) = (run.name.as_deref(), project_files.is_some(), filtered_out) {
                 eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
             }
             continue;
@@ -836,55 +905,49 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             chunks[idx % chunk_count].push(file.clone());
         }
 
-        let mut join_handles = Vec::new();
-        for (parallel_index, chunk) in chunks.into_iter().enumerate() {
-            if chunk.is_empty() {
-                continue;
+        // One job per chunk and repetition: as in Playwright, a worker runs one repetition.
+        let mut jobs = Vec::new();
+        for repeat_each_index in 0..repeat_each {
+            for chunk in chunks.iter().filter(|c| !c.is_empty()) {
+                let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
+                    line_filters.get(&chunk[0]).copied()
+                } else {
+                    None
+                };
+                let mut job = WorkerJobPayload {
+                    spec_files: chunk.clone(),
+                    line_filter: single_line,
+                    project_name: run.name.clone(),
+                    project_use: run.r#use.clone(),
+                    repeat_each_index,
+                    ..job_template.clone()
+                };
+                if run.unfiltered {
+                    job.grep = None;
+                    job.line_filter = None;
+                    job.line_filters = HashMap::new();
+                }
+                jobs.push(job);
             }
-            let worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
-            let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
-                line_filters.get(&chunk[0]).copied()
-            } else {
-                None
-            };
-            let mut job = WorkerJobPayload {
-                spec_files: chunk,
-                line_filter: single_line,
-                project_name: run.name.clone(),
-                project_use: run.r#use.clone(),
-                worker_index,
-                parallel_index,
-                ..job_template.clone()
-            };
-            if run.unfiltered {
-                job.grep = None;
-                job.line_filter = None;
-                job.line_filters = HashMap::new();
-            }
-            let launcher = launcher.clone();
-            let ws_path = worker_script.clone();
-            let next_worker_index = next_worker_index.clone();
-            let cwd = cwd.clone();
-
-            join_handles.push(tokio::spawn(async move {
-                run_worker_slot(&launcher, &ws_path, &cwd, job, machine_stdout, &next_worker_index).await
-            }));
         }
 
-        let mut project_failed = false;
-        for h in join_handles {
-            // Never bail out here: globalTeardown still has to run.
-            let (chunk_res, crash_msgs) = match h.await {
-                Ok(v) => v,
-                Err(err) => (Vec::new(), vec![format!("worker task failed: {err}")]),
-            };
-            project_failed |= chunk_res.iter().any(|r| r.status == "failed");
-            all_results.extend(chunk_res);
-            for msg in crash_msgs {
-                worker_crashed = true;
-                project_failed = true;
-                eprintln!("{msg}");
-            }
+        // Never bail out here: globalTeardown still has to run.
+        let (project_results, crash_msgs) = run_jobs_on_worker_slots(
+            &launcher,
+            &worker_script,
+            &cwd,
+            jobs,
+            worker_count,
+            machine_stdout,
+            &next_worker_index,
+        )
+        .await;
+        let mut project_failed = project_results.iter().any(|r| r.status == "failed");
+        all_results.extend(project_results);
+        for msg in crash_msgs {
+            worker_crashed = true;
+            project_failed = true;
+            eprintln!("{msg}");
         }
         if project_failed {
             if let Some(name) = run.name {
@@ -1038,6 +1101,142 @@ fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
     )
+}
+
+/// The projects that run whole, unfiltered, as Playwright's project closure has it: everything
+/// a project with selected tests depends on, transitively. Takes each project's name, its
+/// dependencies, and whether the filters leave it a test to run.
+fn dependencies_to_run_whole<'a>(
+    projects: impl IntoIterator<Item = (&'a str, &'a [String], bool)>,
+) -> HashSet<String> {
+    let mut deps_of: HashMap<&str, &[String]> = HashMap::new();
+    let mut queue: Vec<&str> = Vec::new();
+    for (name, deps, selects) in projects {
+        deps_of.insert(name, deps);
+        if selects {
+            queue.extend(deps.iter().map(String::as_str));
+        }
+    }
+    let mut needed: HashSet<String> = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if needed.insert(name.to_string()) {
+            queue.extend(deps_of.get(name).copied().unwrap_or_default().iter().map(String::as_str));
+        }
+    }
+    needed
+}
+
+/// The spec files of `job` holding at least one test its filters (`.only`, `--grep`,
+/// `file:line`) select, found by a worker that loads them and runs nothing. `None` when that
+/// worker fails: the caller then takes every file as selected.
+async fn collect_selected_files(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+) -> Option<HashSet<String>> {
+    if job.spec_files.is_empty() {
+        return Some(HashSet::new());
+    }
+    let fallback = |why: String| {
+        eprintln!(
+            "Warning: could not list the tests the filters select ({why}); \
+             every project with a matching file brings in its dependencies."
+        );
+        None
+    };
+    let mut cmd = launcher.command();
+    cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job).ok()?);
+    cmd.arg(worker_script);
+    // What the specs print while loading shows once, when they run.
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let out = match tokio::time::timeout(COLLECT_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return fallback(err.to_string()),
+        Err(_) => return fallback(format!("loading the spec files took over {}s", COLLECT_TIMEOUT.as_secs())),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let counts = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("__PR_COLLECT__:"))
+        .and_then(|json| serde_json::from_str::<HashMap<String, usize>>(json).ok());
+    match counts {
+        Some(counts) if out.status.success() => {
+            Some(counts.into_iter().filter(|(_, n)| *n > 0).map(|(f, _)| f).collect())
+        }
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.trim().lines().last().unwrap_or_default().to_string();
+            fallback(format!("{}{}", out.status, if detail.is_empty() { String::new() } else { format!(": {detail}") }))
+        }
+    }
+}
+
+/// How long loading the spec files to see what the filters select may take.
+const COLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs `jobs` on at most `slots` workers at a time: each slot (its `parallelIndex`) takes the
+/// next job when its worker is done. Returns every result, stamped with its job's repetition
+/// and in job order, and the message of each crash.
+async fn run_jobs_on_worker_slots(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    cwd: &Path,
+    jobs: Vec<WorkerJobPayload>,
+    slots: usize,
+    machine_stdout: bool,
+    next_worker_index: &Arc<AtomicUsize>,
+) -> (Vec<TestResultEvent>, Vec<String>) {
+    type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
+    type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
+    /// The next job (and its rank in `jobs`), given to a new worker in slot `parallel_index`.
+    fn take(queue: &JobQueue, next_worker_index: &AtomicUsize, parallel_index: usize) -> Option<(usize, WorkerJobPayload)> {
+        let (seq, mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()?;
+        job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+        job.parallel_index = parallel_index;
+        Some((seq, job))
+    }
+    let queue: Arc<JobQueue> = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect()));
+    let mut join_handles = Vec::new();
+    for parallel_index in 0..slots.max(1) {
+        // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
+        let Some(first) = take(&queue, next_worker_index, parallel_index) else { break };
+        let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
+        let (queue, next_worker_index) = (queue.clone(), next_worker_index.clone());
+        join_handles.push(tokio::spawn(async move {
+            let mut outcomes: Vec<JobOutcome> = Vec::new();
+            let mut next = Some(first);
+            while let Some((seq, job)) = next {
+                let repeat_each_index = job.repeat_each_index;
+                let (mut results, crashes) =
+                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index).await;
+                for r in &mut results {
+                    r.repeat_each_index = repeat_each_index;
+                }
+                outcomes.push((seq, results, crashes));
+                next = take(&queue, &next_worker_index, parallel_index);
+            }
+            outcomes
+        }));
+    }
+    let mut outcomes: Vec<JobOutcome> = Vec::new();
+    let mut task_failures = Vec::new();
+    for h in join_handles {
+        match h.await {
+            Ok(v) => outcomes.extend(v),
+            Err(err) => task_failures.push(format!("worker task failed: {err}")),
+        }
+    }
+    outcomes.sort_by_key(|(seq, _, _)| *seq);
+    let mut results = Vec::new();
+    let mut crash_msgs = Vec::new();
+    for (_, r, c) in outcomes {
+        results.extend(r);
+        crash_msgs.extend(c);
+    }
+    crash_msgs.extend(task_failures);
+    (results, crash_msgs)
 }
 
 /// Runs one worker slot's files. When the worker dies, the test it was running fails with the
@@ -1952,7 +2151,7 @@ fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
     } else {
         title_parts.extend(r.title_path.iter().cloned());
     }
-    let title = title_parts.join(" › ");
+    let title = title_parts.join(" › ") + &r.repeat_suffix();
 
     let mut message = r.error_message.clone().unwrap_or_else(|| "failed".to_string());
     for (label, value) in [("Locator", &r.locator), ("Expected", &r.expected), ("Received", &r.actual)] {
@@ -2031,7 +2230,7 @@ fn render_report(
                 elapsed_ms as f64 / 1000.0
             );
             for r in results {
-                let name = xml_escape(&r.titlePath_str());
+                let name = xml_escape(&(r.titlePath_str() + &r.repeat_suffix()));
                 let cls = xml_escape(&r.file);
                 let sec = r.duration_ms as f64 / 1000.0;
                 xml.push_str(&format!(
@@ -2055,21 +2254,23 @@ fn render_report(
             for r in results {
                 if r.status == "passed" {
                     println!(
-                        "PASS  {}:{} > {} [{}] ({}ms)",
+                        "PASS  {}:{} > {}{} [{}] ({}ms)",
                         r.file,
                         r.line,
                         r.titlePath_str(),
+                        r.repeat_suffix(),
                         r.project_name,
                         r.duration_ms
                     );
                 } else if r.status == "skipped" {
-                    println!("SKIP  {}:{} > {}", r.file, r.line, r.titlePath_str());
+                    println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else {
                     println!(
-                        "FAIL  {}:{} > {} [{}] ({}ms)",
+                        "FAIL  {}:{} > {}{} [{}] ({}ms)",
                         r.file,
                         r.line,
                         r.titlePath_str(),
+                        r.repeat_suffix(),
                         r.project_name,
                         r.duration_ms
                     );
@@ -2153,8 +2354,9 @@ fn render_report(
                     _ => "FAIL",
                 };
                 println!(
-                    "  {tag}  {} [{}] ({}ms)",
+                    "  {tag}  {}{} [{}] ({}ms)",
                     r.titlePath_str(),
+                    r.repeat_suffix(),
                     r.project_name,
                     r.duration_ms
                 );
@@ -2215,6 +2417,14 @@ impl TestResultEvent {
             self.title.clone()
         } else {
             self.title_path.join(" > ")
+        }
+    }
+
+    /// ` (repeat #N)` for every repetition but the first, so that the reports tell them apart.
+    fn repeat_suffix(&self) -> String {
+        match self.repeat_each_index {
+            0 => String::new(),
+            n => format!(" (repeat #{n})"),
         }
     }
 }
@@ -2353,6 +2563,7 @@ mod tests {
             name: name.to_string(),
             r#use: serde_json::Value::Null,
             dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            repeat_each: None,
         }
     }
 
@@ -2370,6 +2581,30 @@ mod tests {
         // Selecting one project keeps what it needs, transitively, and nothing else.
         assert_eq!(names(&order_projects(&all, Some("app")).unwrap()), ["seed", "setup", "app"]);
         assert_eq!(names(&order_projects(&all, Some("other")).unwrap()), ["other"]);
+    }
+
+    #[test]
+    fn only_projects_with_selected_tests_bring_in_their_dependencies() {
+        // seed <- setup <- app <- extra
+        let deps = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (seed, setup, app, extra) = (deps(&[]), deps(&["seed"]), deps(&["setup"]), deps(&["app"]));
+        let whole = |selects: [bool; 4]| {
+            let mut v: Vec<String> = dependencies_to_run_whole([
+                ("seed", seed.as_slice(), selects[0]),
+                ("setup", setup.as_slice(), selects[1]),
+                ("app", app.as_slice(), selects[2]),
+                ("extra", extra.as_slice(), selects[3]),
+            ])
+            .into_iter()
+            .collect();
+            v.sort();
+            v
+        };
+        assert!(whole([true, false, false, false]).is_empty());
+        assert!(whole([false; 4]).is_empty());
+        assert_eq!(whole([false, false, true, false]), ["seed", "setup"]);
+        assert_eq!(whole([false, false, false, true]), ["app", "seed", "setup"]);
+        assert_eq!(whole([false, true, false, false]), ["seed"]);
     }
 
     fn failed_result(file: &str, line: u32, at: Option<&str>, msg: &str) -> TestResultEvent {
@@ -2392,6 +2627,7 @@ mod tests {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            repeat_each_index: 0,
         }
     }
 

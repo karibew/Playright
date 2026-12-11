@@ -173,6 +173,8 @@ export interface PlayRightProject {
   testIgnore?: string | RegExp | Array<string | RegExp>;
   /** Projects that must run, and pass, before this one. */
   dependencies?: string[];
+  /** Runs each test this many times (overrides the config's `repeatEach`). */
+  repeatEach?: number;
   use?: PlayRightUseOptions;
 }
 
@@ -226,6 +228,8 @@ export interface PlayRightConfig {
   };
   workers?: number;
   retries?: number;
+  /** Runs each test this many times (default 1); `--repeat-each` overrides it. */
+  repeatEach?: number;
   fullyParallel?: boolean;
   forbidOnly?: boolean;
   reporter?: ReporterName | ReporterDescription[];
@@ -834,6 +838,8 @@ export interface TestInfo {
   workerIndex: number;
   /** The worker's slot, between 0 and `workers - 1`. */
   parallelIndex: number;
+  /** Which repetition of the test this is under `--repeat-each` / `repeatEach` (from 0). */
+  repeatEachIndex: number;
   outputDir: string;
   snapshotPath(...segments: string[]): string;
   /** Milliseconds the current test may run (set by config, `test.setTimeout` or `test.slow`). */
