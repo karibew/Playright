@@ -4385,11 +4385,10 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
         "PageDown" => ("PageDown".into(), "PageDown".into(), 34, None),
         // Blink opens the keyboard context menu on VK_APPS, or VK_F10 with Shift.
         "ContextMenu" => ("ContextMenu".into(), "ContextMenu".into(), 93, None),
-        f if f.len() > 1 && f.starts_with('F') && matches!(f[1..].parse::<u32>(), Ok(1..=12)) => {
-            let n: u32 = f[1..].parse().unwrap();
-            (f.to_string(), f.to_string(), 111 + n, None)
-        }
         other => {
+            if let Some(vk) = function_key_vk(other) {
+                return (other.to_string(), other.to_string(), vk, None);
+            }
             if other.len() == 1 {
                 let ch = other.chars().next().unwrap();
                 let vk = ch.to_ascii_uppercase() as u32;
@@ -4398,6 +4397,15 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
                 (other.to_string(), other.to_string(), 0, None)
             }
         }
+    }
+}
+
+/// The virtual key code of `F1`…`F24` (VK_F1 = 112), as in Playwright's US layout.
+fn function_key_vk(token: &str) -> Option<u32> {
+    let digits = token.strip_prefix('F').filter(|d| !d.starts_with('0'))?;
+    match digits.parse::<u32>() {
+        Ok(n @ 1..=24) => Some(111 + n),
+        _ => None,
     }
 }
 
