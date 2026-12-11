@@ -139,6 +139,13 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<U
         let _ = std::fs::remove_file(&paths.socket_path);
     }
 
+    // Still under the lock: concurrent cold starts install the browser once.
+    let install_paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::setup_cmd::ensure_headless_shell_before_daemon_start(&install_paths)
+    })
+    .await?;
+
     spawn_detached_daemon(paths)?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

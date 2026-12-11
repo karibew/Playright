@@ -312,7 +312,7 @@ When an agent sends a command targeting a `COLD` tab:
 ├── playrightd.pid              # Daemon PID
 ├── playrightd.lock             # `flock` startup mutex
 ├── playrightd.log              # Rotating structured daemon logs
-├── browsers/                   # Optional managed chrome-headless-shell-<version>/ builds (pinned per release; `.active` names the one the launcher runs)
+├── browsers/                   # Managed chrome-headless-shell-<version>/ builds (pinned per release, its archive SHA-256 pinned per platform and recorded in `.verified-sha256`; `--latest` builds are HTTPS-only; `.active` names the one the launcher runs). The first daemon start installs the pinned build here if no headless shell is found; daemons isolated with PLAYRIGHT_RUNTIME_DIR look here after their own browsers/
 ├── profiles/                   # Saved auth profiles (`<name>.json`, 0600)
 ├── chrome-profile/             # Chromium user-data dir of the shared browser
 ├── hibernated/                 # Serialized COLD tab state (`<session>.msgpack`)

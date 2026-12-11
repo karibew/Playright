@@ -10,6 +10,15 @@ permissions:
   contents: read
 
 jobs:
+  # The pinned chrome-headless-shell hashes (crates/playright-cdp/src/launcher.rs) must match
+  # the real archives, or every user's automatic install fails its integrity check.
+  verify-browser-pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check pinned chrome-headless-shell archive hashes
+        run: python3 -I scripts/chrome-headless-shell-pins.py --check
+
   build-release:
     strategy:
       matrix:
@@ -82,7 +91,7 @@ jobs:
           path: playright-${{ matrix.target }}.tar.gz
 
   publish-release:
-    needs: build-release
+    needs: [verify-browser-pins, build-release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

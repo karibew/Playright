@@ -668,6 +668,7 @@ async fn main() {
 
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    setup_cmd::SETUP_QUIET.store(cli.quiet || cli.json, std::sync::atomic::Ordering::Relaxed);
     if cli.headed {
         std::env::set_var("PLAYRIGHT_HEADED", "1");
     }

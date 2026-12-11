@@ -5,8 +5,8 @@ use std::process::Command;
 
 use playright_cdp::discover_chrome_binary_for_mode;
 use playright_cdp::launcher::{
-    managed_browser_dir, ACTIVE_MANAGED_BROWSER_FILE, MANAGED_BROWSER_BIN,
-    PINNED_CHROME_HEADLESS_SHELL_VERSION,
+    is_headless_shell_binary, managed_browser_dir, pinned_chrome_headless_shell_sha256,
+    ACTIVE_MANAGED_BROWSER_FILE, MANAGED_BROWSER_BIN, PINNED_CHROME_HEADLESS_SHELL_VERSION,
 };
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
@@ -289,6 +289,136 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Runs before the CLI starts a daemon. A headless daemon with no chrome-headless-shell would
+/// run the full installed Chrome, 1.6x slower with 3-4x the memory (#102), so the pinned build
+/// is downloaded once, with a message on stderr. Never fails the command: on any error it warns
+/// and the daemon falls back to the full browser.
+///
+/// Only for the default runtime dir. A daemon isolated with `PLAYRIGHT_RUNTIME_DIR` (tests,
+/// benchmarks, CI) never downloads; it still finds a build in `~/.playright/browsers`.
+/// `PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1` turns it off, and an explicit browser
+/// (`PLAYRIGHT_CHROME_PATH`, a configured `binary_path`) is left alone.
+pub fn ensure_headless_shell_before_daemon_start(paths: &RuntimePaths) {
+    let env_present = |key: &str| std::env::var_os(key).is_some();
+    let skip = std::env::var("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off"));
+    // Present at all, even empty: `RuntimePaths::resolve` treats an empty value as set too.
+    if skip || env_present("PLAYRIGHT_RUNTIME_DIR") || env_present("PLAYRIGHT_CHROME_PATH") {
+        return;
+    }
+    let cfg = PlayRightConfig::load(paths);
+    let chromium = &cfg.engines.chromium;
+    if !chromium.headless || !(chromium.binary_path.is_empty() || chromium.binary_path == "auto") {
+        return;
+    }
+    let fallback = match discover_chrome_binary_for_mode(&paths.runtime_dir, &chromium.binary_path, true) {
+        Ok(bin) if is_headless_shell_binary(&bin) => return,
+        Ok(bin) => bin.display().to_string(),
+        Err(_) => "no browser".to_string(),
+    };
+    let quiet = SETUP_QUIET.load(std::sync::atomic::Ordering::Relaxed);
+    let browsers_dir = paths.runtime_dir.join("browsers");
+    let failed_marker = browsers_dir.join(AUTO_INSTALL_FAILED_FILE);
+
+    // A failed automatic install is not retried for a day: every cold start holds the daemon
+    // start lock while it runs, and a blocked or slow network would stall each one.
+    if let Some(age) = std::fs::metadata(&failed_marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+    {
+        if age < AUTO_INSTALL_RETRY_AFTER {
+            if !quiet {
+                eprintln!(
+                    "[playright] warning: using {fallback}, which is slower and heavier than chrome-headless-shell; the automatic download failed {} min ago. Run `playright install chromium` to retry now.",
+                    age.as_secs() / 60
+                );
+            }
+            return;
+        }
+    }
+
+    if !quiet {
+        eprintln!(
+            "[playright] downloading chrome-headless-shell {PINNED_CHROME_HEADLESS_SHELL_VERSION} (about 110 MB, once) to {}: headless runs are much lighter on it than on {fallback}. Set PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1 to skip.",
+            browsers_dir.display()
+        );
+    }
+    // Marked as failed until it succeeds (the install removes the marker): a download that is
+    // interrupted (Ctrl+C on a stalled link) then counts as a failure too.
+    if std::fs::create_dir_all(&browsers_dir).is_ok() {
+        let _ = std::fs::write(&failed_marker, "interrupted\n");
+    }
+    match install_chromium_shell(paths, ChromiumChannel::Pinned, false, false) {
+        Ok(report) => {
+            if !quiet {
+                eprintln!("[playright] chrome-headless-shell ready: {}", report.binary_path);
+            }
+        }
+        Err(err) => {
+            if std::fs::create_dir_all(&browsers_dir).is_ok() {
+                let _ = std::fs::write(&failed_marker, format!("{err:#}\n"));
+            }
+            eprintln!(
+                "[playright] warning: could not install chrome-headless-shell ({err:#}). Using {fallback}, which is slower and heavier; the next automatic try is in a day, or run `playright install chromium`."
+            );
+        }
+    }
+}
+
+/// Set by `main` from `--quiet` / `--json`: the automatic install then prints only failures.
+pub static SETUP_QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// In a managed build dir: the archive SHA-256 it was verified against at install time.
+const VERIFIED_SHA256_FILE: &str = ".verified-sha256";
+/// Under `<runtime>/browsers/`: the last automatic install failed (its mtime says when).
+const AUTO_INSTALL_FAILED_FILE: &str = ".auto-install-failed";
+const AUTO_INSTALL_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// SHA-256 the downloaded archive must have. The pinned build's bytes are pinned too, since the
+/// CfT manifest publishes no checksum (#102). A local mock (tests) serves other bytes and states
+/// their hash in its manifest. `--latest` is a manual opt-in to an unpinned build: HTTPS, plus
+/// the manifest's hash if it has one.
+fn expected_archive_sha256(
+    channel: ChromiumChannel,
+    allow_local_http: bool,
+    platform: &str,
+    manifest_sha: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if allow_local_http {
+        // A local mirror (tests) must state the hash of the bytes it serves: never no check.
+        return manifest_sha.map(|m| Some(m.to_string())).ok_or_else(|| {
+            anyhow::anyhow!("a local Chrome for Testing mirror must give the archive's sha256")
+        });
+    }
+    if channel != ChromiumChannel::Pinned {
+        return Ok(manifest_sha.map(str::to_string));
+    }
+    let pinned = pinned_chrome_headless_shell_sha256(platform)
+        .ok_or_else(|| anyhow::anyhow!("no pinned SHA-256 for chrome-headless-shell on {platform}"))?;
+    if manifest_sha.is_some_and(|m| m != pinned) {
+        anyhow::bail!(
+            "the Chrome for Testing manifest gives a SHA-256 for {platform} that differs from the one pinned by this release"
+        );
+    }
+    Ok(Some(pinned.to_string()))
+}
+
+/// Exclusive `flock` on `<browsers>/.install.lock`, released when the file is dropped.
+fn lock_browsers_dir(browsers_root: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(browsers_root.join(".install.lock"))?;
+    // SAFETY: flock on a file descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(file)
+}
+
 fn install_chromium_shell(
     paths: &RuntimePaths,
     channel: ChromiumChannel,
@@ -355,10 +485,19 @@ fn install_chromium_shell(
         .ok_or_else(|| anyhow::anyhow!("manifest entry missing download url"))?
         .to_string();
     validate_download_url(&url, allow_local_http)?;
-    let expected_sha = entry["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
+    let manifest_sha = entry["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
+    let expected_sha =
+        expected_archive_sha256(channel, allow_local_http, platform, manifest_sha.as_deref())?;
 
     let browsers_root = paths.runtime_dir.join("browsers");
     std::fs::create_dir_all(&browsers_root)?;
+    // 0700 whatever the umask: daemons isolated with PLAYRIGHT_RUNTIME_DIR use this dir only if
+    // nobody else can write it (launcher `owned_and_private`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&browsers_root, std::fs::Permissions::from_mode(0o700));
+    }
     let target_dir = managed_browser_dir(&browsers_root, &version);
     let target_bin = target_dir.join(MANAGED_BROWSER_BIN);
 
@@ -375,8 +514,32 @@ fn install_chromium_shell(
         });
     }
 
-    if !force && target_bin.is_file() {
+    // One install at a time per browsers dir, held until this function returns. Agents that
+    // start at once each try the automatic install: the next one finds the build already there
+    // (checked below, under the lock) instead of downloading it again. A daemon does not take
+    // this lock: a reinstall (`--force`, or a build with no matching `.verified-sha256`) still
+    // replaces the directory under a daemon that is running it.
+    let _install_lock = lock_browsers_dir(&browsers_root)?;
+    // Every install holds this lock, so a staging dir left now is from an install that was
+    // killed (Ctrl+C during a download): reclaim its space.
+    if let Ok(entries) = std::fs::read_dir(&browsers_root) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".staging-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    // A build already on disk is reused only if it was verified against the same hash: an
+    // older HTTPS-only install, or one dropped there by hand, is downloaded and checked again.
+    let verified_file = target_dir.join(VERIFIED_SHA256_FILE);
+    let verified = match &expected_sha {
+        Some(exp) => std::fs::read_to_string(&verified_file).is_ok_and(|v| v.trim() == exp),
+        None => true,
+    };
+    if !force && verified && target_bin.is_file() {
         set_active_managed_browser(&browsers_root, &target_dir)?;
+        let _ = std::fs::remove_file(browsers_root.join(AUTO_INSTALL_FAILED_FILE));
         return Ok(InstallReport {
             browser: "chrome-headless-shell".to_string(),
             version,
@@ -447,11 +610,19 @@ fn install_chromium_shell(
     }
     #[cfg(target_os = "macos")]
     {
+        // stdout null: this can run inside `playright mcp --stdio`, whose stdout is JSON-RPC.
         let _ = Command::new("xattr")
             .args(["-cr", &target_dir.to_string_lossy()])
+            .stdout(std::process::Stdio::null())
             .status();
     }
+    // Only this process writes the marker: an archive could carry its own.
+    let _ = std::fs::remove_file(&verified_file);
+    if let Some(exp) = &expected_sha {
+        std::fs::write(&verified_file, format!("{exp}\n"))?;
+    }
     set_active_managed_browser(&browsers_root, &target_dir)?;
+    let _ = std::fs::remove_file(browsers_root.join(AUTO_INSTALL_FAILED_FILE));
 
     Ok(InstallReport {
         browser: "chrome-headless-shell".to_string(),
@@ -466,9 +637,17 @@ fn install_chromium_shell(
 }
 
 /// Doctor detail for the resolved Chromium binary; notes when a managed build other
-/// than the one pinned by this release is the one that will run.
-fn chromium_doctor_detail(runtime_dir: &Path, binary: &Path) -> String {
+/// than the one pinned by this release is the one that will run, and when a headless
+/// daemon would run a full browser instead of chrome-headless-shell (#102).
+fn chromium_doctor_detail(runtime_dir: &Path, binary: &Path, headless: bool, configured: &str) -> String {
     let shown = binary.to_string_lossy().to_string();
+    let explicit = std::env::var_os("PLAYRIGHT_CHROME_PATH").is_some()
+        || !(configured.is_empty() || configured == "auto");
+    if headless && !explicit && !is_headless_shell_binary(binary) {
+        return format!(
+            "{shown} (a full browser: headless runs are about 1.6x slower with 3-4x the memory than on chrome-headless-shell; run `playright install chromium`, then `playright daemon stop` so the next daemon picks it up)"
+        );
+    }
     let browsers_dir = runtime_dir.join("browsers");
     let pinned_dir = managed_browser_dir(&browsers_dir, PINNED_CHROME_HEADLESS_SHELL_VERSION);
     match binary.parent() {
@@ -638,7 +817,7 @@ pub async fn run_doctor(
             name: "chromium",
             ok: true,
             required: true,
-            detail: chromium_doctor_detail(&paths.runtime_dir, &p),
+            detail: chromium_doctor_detail(&paths.runtime_dir, &p, headless, &cfg.engines.chromium.binary_path),
         },
         Err(e) => DoctorCheck {
             name: "chromium",
@@ -1138,19 +1317,19 @@ fn curl_fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     if let Some(token) = github_api_token(url) {
         if let Ok(bytes) = run_curl_command(
             url,
-            &["--max-time", "60"],
+            &["--connect-timeout", "20", "--max-time", "60"],
             Some("application/vnd.github+json"),
             Some(&token),
         ) {
             return Ok(bytes);
         }
     }
-    run_curl_command(url, &["--max-time", "60"], None, None)
+    run_curl_command(url, &["--connect-timeout", "20", "--max-time", "60"], None, None)
 }
 
 fn curl_download_file(url: &str, dest: &Path) -> anyhow::Result<()> {
     let dest_str = dest.to_string_lossy().to_string();
-    run_curl_command(url, &["--max-time", "300", "-o", &dest_str], None, None)?;
+    run_curl_command(url, &["--connect-timeout", "20", "--max-time", "300", "-o", &dest_str], None, None)?;
     Ok(())
 }
 
@@ -1231,13 +1410,21 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         if perm:
             os.chmod(target, perm)
 "#;
+    // `-I` (isolated) and a cwd we own: with `-c`, Python puts the current directory first on
+    // sys.path, so a `zipfile.py`/`tarfile.py` in the user's project would run as the user. The
+    // automatic install runs this from whatever directory a command was started in (#102).
+    let zip_path = std::path::absolute(zip_path)?;
+    let dest_dir = std::path::absolute(dest_dir)?;
+    std::fs::create_dir_all(&dest_dir)?;
     match Command::new("python3")
         .args([
+            "-I",
             "-c",
             py_script,
             &zip_path.to_string_lossy(),
             &dest_dir.to_string_lossy(),
         ])
+        .current_dir(&dest_dir)
         .output()
     {
         Ok(out) => {
@@ -1256,12 +1443,15 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
     }
 
     let status = Command::new("unzip")
+        .current_dir(&dest_dir)
         .args([
             "-q",
             &zip_path.to_string_lossy(),
             "-d",
             &dest_dir.to_string_lossy(),
         ])
+        // stdout null: this can run inside `playright mcp --stdio`, whose stdout is JSON-RPC.
+        .stdout(std::process::Stdio::null())
         .status()
         .map_err(|e| anyhow::anyhow!("neither `python3` nor `unzip` could extract ZIP: {e}"))?;
     if !status.success() {
@@ -1337,13 +1527,21 @@ with tarfile.open(arch_path, 'r:gz') as tf:
         if perm:
             os.chmod(target, perm)
 "#;
+    // `-I` (isolated) and a cwd we own: with `-c`, Python puts the current directory first on
+    // sys.path, so a `zipfile.py`/`tarfile.py` in the user's project would run as the user. The
+    // automatic install runs this from whatever directory a command was started in (#102).
+    let archive_path = std::path::absolute(archive_path)?;
+    let dest_dir = std::path::absolute(dest_dir)?;
+    std::fs::create_dir_all(&dest_dir)?;
     match Command::new("python3")
         .args([
+            "-I",
             "-c",
             py_script,
             &archive_path.to_string_lossy(),
             &dest_dir.to_string_lossy(),
         ])
+        .current_dir(&dest_dir)
         .output()
     {
         Ok(out) => {
@@ -1409,7 +1607,7 @@ with tarfile.open(arch_path, 'r:gz') as tf:
         }
     }
 
-    std::fs::create_dir_all(dest_dir)?;
+    std::fs::create_dir_all(&dest_dir)?;
     let status = Command::new("tar")
         .args([
             "-xzf",
@@ -2131,5 +2329,35 @@ mod skill_mirror_tests {
         let _ = std::fs::remove_dir(&config);
         let _ = std::fs::remove_dir(home.join(".claude"));
         let _ = std::fs::remove_dir(&home);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pinned_build_must_match_its_pinned_hash() {
+        let pinned = pinned_chrome_headless_shell_sha256("mac-arm64").unwrap();
+        // The real CfT manifest has no checksum: the pinned one is required.
+        assert_eq!(
+            expected_archive_sha256(ChromiumChannel::Pinned, false, "mac-arm64", None).unwrap(),
+            Some(pinned.to_string())
+        );
+        // A manifest that disagrees with the pinned hash is refused.
+        assert!(expected_archive_sha256(ChromiumChannel::Pinned, false, "mac-arm64", Some("00")).is_err());
+        assert!(expected_archive_sha256(ChromiumChannel::Pinned, false, "plan9", None).is_err());
+        // A local mock states the hash of its own bytes, and must.
+        assert_eq!(
+            expected_archive_sha256(ChromiumChannel::Pinned, true, "mac-arm64", Some("ab")).unwrap(),
+            Some("ab".to_string())
+        );
+        assert!(expected_archive_sha256(ChromiumChannel::Pinned, true, "mac-arm64", None).is_err());
+        assert!(expected_archive_sha256(ChromiumChannel::LatestStable, true, "mac-arm64", None).is_err());
+        // `--latest` is not pinned.
+        assert_eq!(
+            expected_archive_sha256(ChromiumChannel::LatestStable, false, "mac-arm64", None).unwrap(),
+            None
+        );
     }
 }

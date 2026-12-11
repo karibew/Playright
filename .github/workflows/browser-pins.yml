@@ -1,0 +1,31 @@
+name: Browser pins
+
+# A pull request that changes the pinned chrome-headless-shell (version or archive hashes in
+# crates/playright-cdp/src/launcher.rs) re-downloads the four archives and checks the hashes
+# before it can merge. The release workflow checks them again before publishing.
+on:
+  pull_request:
+    paths:
+      - crates/playright-cdp/src/launcher.rs
+      - scripts/chrome-headless-shell-pins.py
+
+permissions:
+  contents: read
+
+jobs:
+  verify-browser-pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check pinned chrome-headless-shell archive hashes, if the pins changed
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git diff "origin/$BASE_REF...HEAD" -- crates/playright-cdp/src/launcher.rs scripts/chrome-headless-shell-pins.py \
+              | grep -qE '^[+-].*(PINNED_CHROME_HEADLESS_SHELL|"(mac-arm64|mac-x64|linux64|linux-arm64)", "[0-9a-f]{64}"|^[+-]{3} .*pins\.py)'; then
+            python3 -I scripts/chrome-headless-shell-pins.py --check
+          else
+            echo "pins unchanged"
+          fi
