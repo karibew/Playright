@@ -9,6 +9,7 @@
 // the run was interrupted or timed out), 2 on a usage error.
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -28,6 +29,11 @@ function snapshot() {
       if (attempt >= 3) throw err;
     }
   }
+}
+
+/** The agent ended because of `signal`: killed by it, or it caught it and exited with 128 + n. */
+function diedOf(exit, signal) {
+  return exit.signal === signal || exit.code === 128 + os.constants.signals[signal];
 }
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -51,7 +57,7 @@ const { values: opts } = parseArgs({
 
 if (opts.help || !opts.scenario) {
   console.log(`usage: node bench/parallel-agents/run.mjs --scenario <file.json>
-  --workload <dir>     workload directory (overrides the scenario's)
+  --workload <dir>     workload directory (overrides the scenario's), relative to the current directory
   --out <dir>          where logs, copies and the report go (default bench/parallel-agents/out/<time>)
   --playright <path>   binary under test (default target/release/playright)
   --interval-ms <n>    sampling period (default 500)
@@ -65,7 +71,7 @@ if (opts.help || !opts.scenario) {
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const outDir = path.resolve(opts.out ?? path.join(BENCH_DIR, 'out', stamp));
 const playright = path.resolve(opts.playright ?? path.join(REPO_DIR, 'target', 'release', 'playright'));
-const scenario = loadScenario(path.resolve(opts.scenario), { workload: opts.workload });
+const scenario = loadScenario(path.resolve(opts.scenario), { workload: opts.workload && path.resolve(opts.workload) });
 // {tmp}: a short directory for paths with a length limit (the daemon's Unix socket: 104 bytes on
 // macOS, 108 on Linux) and for TMPDIR. Created for a real run only; kept, like the output dir.
 const tmpDir = opts['dry-run'] ? '/tmp/prb-XXXXXX' : fs.mkdtempSync('/tmp/prb-');
@@ -155,7 +161,11 @@ for (const bad of scenario.badExits ?? []) {
   if (!target) continue; // not started (interrupted)
   const delay = Math.max(0, (bad.afterMs ?? 0) - (Date.now() - startedAt));
   const timer = setTimeout(() => {
-    if (target.exit) return;
+    if (target.exit) {
+      // The agent finished before its bad exit: the scenario did not test what it says.
+      target.badExit = { missed: true, plannedAtMs: bad.afterMs ?? 0, exitedAtMs: target.exit.afterMs };
+      return;
+    }
     try {
       process.kill(bad.group ? -target.pid : target.pid, bad.signal ?? 'SIGKILL');
       target.badExit = { signal: bad.signal ?? 'SIGKILL', group: !!bad.group, afterMs: Date.now() - startedAt };
@@ -179,6 +189,16 @@ while ([...running.values()].some((r) => !r.exit)) {
   await sleep(interval);
 }
 for (const timer of timers) clearTimeout(timer);
+// Every agent exited before some bad exits were due: their timers were just cancelled, so mark
+// those as missed here (an interrupted or timed-out run is not valid anyway).
+if (!interrupted && !timedOut) {
+  for (const bad of scenario.badExits ?? []) {
+    const target = running.get(bad.agent);
+    if (target?.exit && !target.badExit) {
+      target.badExit = { missed: true, plannedAtMs: bad.afterMs ?? 0, exitedAtMs: target.exit.afterMs };
+    }
+  }
+}
 const wallMs = Date.now() - startedAt;
 
 // Interrupted or timed out: stop the agents the harness started (their whole groups), so the
@@ -229,6 +249,16 @@ if (stoppedByHarness.length) problems.push(`stopped by the harness: ${stoppedByH
 const unobservedPids = new Set(tracker.unobservedRoots());
 for (const record of running.values()) {
   if (unobservedPids.has(record.pid)) problems.push(`${record.id} exited before the first sample: its processes are not counted`);
+  if (record.exit?.error && badExitIds.has(record.id)) {
+    problems.push(`${record.id} could not start: ${record.exit.error}`);
+  } else if (record.badExit?.missed) {
+    problems.push(`${record.id} exited at ${(record.badExit.exitedAtMs / 1000).toFixed(1)} s, before its bad exit at ${(record.badExit.plannedAtMs / 1000).toFixed(1)} s: the bad exit did not happen`);
+  } else if (record.badExit?.signal && !record.badExit.group && record.exit && !diedOf(record.exit, record.badExit.signal)) {
+    // The agent exited on its own just as the signal went out (it was a zombie not yet reaped).
+    problems.push(`${record.id} exited on its own (${record.exit.signal ?? `exit ${record.exit.code}`}) as its bad exit was sent: the bad exit did not happen`);
+  } else if (record.badExit?.error) {
+    problems.push(`${record.id}: the bad exit could not be sent (${record.badExit.error})`);
+  }
   if (badExitIds.has(record.id) || !record.exit) continue;
   if (record.exit.error) problems.push(`${record.id} could not start: ${record.exit.error}`);
   else if (record.exit.code !== 0) problems.push(`${record.id} failed (${record.exit.signal ?? `exit ${record.exit.code}`}), see logs/${record.id}.log`);

@@ -18,19 +18,37 @@ agreeing.
 # 1. The binary under test: a release build of this checkout.
 nice -n 19 cargo build --release -j 2 -p playright-cli
 
-# 2. A workload whose server takes its port from $PORT (see "Workloads").
+# 2. A workload whose server takes its port from $PORT (see "Workloads"). PlayRight runs a migrated
+#    copy: its specs import @crewkit/playright. The Playwright side runs the original.
+#    Run from the repo root; the copy is made once (a second cp would nest it). --workload paths
+#    are relative to the current directory.
+PR_WORKLOAD=bench/parallel-agents/out/workloads/realistic-suite-playright
+if [ ! -d "$PR_WORKLOAD" ]; then
+  mkdir -p bench/parallel-agents/out/workloads
+  cp -cR trials/realistic-suite "$PR_WORKLOAD"   # cp -R on Linux
+  (cd "$PR_WORKLOAD" && ../../../../../target/release/playright codemod .)
+fi
 
 # 3. A dry run prints the plan (agents, commands, ports, the variables the scenario sets) and starts nothing.
-node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.json --dry-run
+node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.json --workload $PR_WORKLOAD --dry-run
 
-# 4. The real run, then the same scenario on Playwright.
-node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.json
+# 4. The real run, then the same scenario on Playwright. One at a time.
+node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.json --workload $PR_WORKLOAD
 node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playwright.json
 
-# 5. The same with bad exits (kill -9 a test run at 20 s, Ctrl+C a browsing agent at 45 s).
-node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.bad-exits.json
+# 5. The same with bad exits (kill -9 a test run at 5 s, mid-suite on both sides; Ctrl+C a browsing agent at 45 s).
+node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.bad-exits.json --workload $PR_WORKLOAD
 node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playwright.bad-exits.json
 ```
+
+Without the migrated copy, `playright test` loads the real `@playwright/test` from the copy's
+`node_modules`, every spec fails to load, and the run comes out as not valid.
+
+The test agents start the runner itself, not `npx`: a `kill -9` on `npx` leaves the runner running
+as an orphan that finishes the suite, which is not the bad exit the scenario means.
+
+A bad exit planned after its agent has already finished makes the run not valid: check the timing
+when the suite gets faster.
 
 Each run writes the following to `bench/parallel-agents/out/<time>/` (ignored by git), which is
 never deleted:
@@ -119,7 +137,7 @@ Options:
       "name": "tests",
       "count": 2,
       "copyWorkload": true,  // own copy (copy-on-write clone) under out/agents/<id>, used as cwd
-      "command": ["npx", "playwright", "test", "--workers=2"],
+      "command": ["node", "node_modules/@playwright/test/cli.js", "test", "--workers=2"], // not npx: kill -9 must hit the runner itself
       "env": {},
       "startDelayMs": 0
     }
