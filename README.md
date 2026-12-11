@@ -126,7 +126,7 @@ PlayRight terminates all three taxes in a single binary: `playright` (CLI + `pla
 
 | Capability | Playwright + Node MCP | PlayRight (Measured) |
 | :--- | :--- | :--- |
-| **Shipped Binary Footprint** | ~1.2 GB downloaded browser binaries + Node | **`~11 MB`** Rust CLI/daemon + **`336 KB`** Swift 6 WebKit helper on macOS (**0 MB downloads** when Chrome is installed; Linux: ~11 MB glibc binary + a ~282 MB `chrome-headless-shell` download if no Chrome/Chromium is present) |
+| **Shipped Binary Footprint** | ~1.2 GB downloaded browser binaries + Node | **`~11 MB`** Rust CLI/daemon + **`336 KB`** Swift 6 WebKit helper on macOS (+ the pinned `chrome-headless-shell`, ~110 MB compressed, downloaded once on first use; Linux: ~11 MB glibc binary + the same one-time download, ~282 MB unpacked) |
 | **Process Model** | *N* Node servers + *N* full browser trees | **1** Rust daemon (`playrightd`) + shared multi-context Chromium & WebKit pools |
 | **15 Concurrent Sessions RAM** | ~7,800 MB (`~6–10 GB`) | **`348.3 MB`** total RSS (`4` Hot/Frozen + `11` Cold hibernated sessions — **~95% less RAM**) |
 | **WebKit-Only Tree RAM** | ~350–450 MB custom WebKit build | **`201.3 MB`** across **4 live `WKWebView` contexts** (`Chromium` lazy=off) |
@@ -294,7 +294,7 @@ brew install --HEAD --formula ./Formula/playright.rb
 make install
 
 # Zero-friction browser runtime setup, self-update, diagnostics & MCP client registration
-playright install chromium   # downloads the chrome-headless-shell build pinned by this release (add --latest for CfT Stable)
+playright install chromium   # downloads the chrome-headless-shell build pinned by this release (add --latest for CfT Stable); the first daemon start does it for you
 playright upgrade            # upgrades playright CLI, WebKit helper, SDK & SKILL.md with SHA-256 verification
 playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), Auth Vault, SDK & JS runtime
 playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
@@ -388,7 +388,7 @@ The benchmark figures above were measured on Apple Silicon. What differs elsewhe
 | Area | Status |
 | :--- | :--- |
 | **Linux binary** | ~11 MB, dynamically linked against glibc (not a static binary). |
-| **Chromium on Linux** | Uses an installed Chrome/Chromium; otherwise `playright install` downloads `chrome-headless-shell` (~282 MB). Each PlayRight release pins the exact build it installs and is tested against (`PINNED_CHROME_HEADLESS_SHELL_VERSION` in `crates/playright-cdp/src/launcher.rs`), so a lockfile fully determines the browser; bump it deliberately as part of a release. |
+| **Chromium browser** | Headless runs use `chrome-headless-shell`: the full Chrome in `--headless=new` is about 1.6x slower with 3-4x the memory. With none installed, the first daemon start downloads the pinned build once into `~/.playright/browsers` (SHA-256 pinned per platform; `PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1` to skip; a daemon isolated with `PLAYRIGHT_RUNTIME_DIR` never downloads but uses that shared build). Without it, PlayRight falls back to an installed Chrome/Chromium, and `playright doctor` says so. Each PlayRight release pins the exact build it installs and is tested against (`PINNED_CHROME_HEADLESS_SHELL_VERSION` in `crates/playright-cdp/src/launcher.rs`), so a lockfile fully determines the browser; bump it deliberately as part of a release. |
 | **WebKit** | macOS only (system `WebKit.framework`). On Linux `--engine webkit` and WebKit projects are unavailable. |
 | **Locale / timezone** | Emulated on Chromium (`navigator.language`, `Intl`, `Accept-Language`). On WebKit, emulated for page JavaScript in documents (`navigator.language`, `Intl`, `Date`); not in workers, and the `Accept-Language` header keeps the system value. |
 | **`emulateMedia`** | Chromium: `media`, `colorScheme`, `reducedMotion`, `forcedColors`. WebKit: `colorScheme` only. |

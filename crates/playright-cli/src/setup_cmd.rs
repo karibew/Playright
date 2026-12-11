@@ -5,8 +5,8 @@ use std::process::Command;
 
 use playright_cdp::discover_chrome_binary_for_mode;
 use playright_cdp::launcher::{
-    managed_browser_dir, ACTIVE_MANAGED_BROWSER_FILE, MANAGED_BROWSER_BIN,
-    PINNED_CHROME_HEADLESS_SHELL_VERSION,
+    is_headless_shell_binary, managed_browser_dir, pinned_chrome_headless_shell_sha256,
+    ACTIVE_MANAGED_BROWSER_FILE, MANAGED_BROWSER_BIN, PINNED_CHROME_HEADLESS_SHELL_VERSION,
 };
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
@@ -289,6 +289,84 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Runs before the CLI starts a daemon. A headless daemon with no chrome-headless-shell would
+/// run the full installed Chrome, 1.6x slower with 3-4x the memory (#102), so the pinned build
+/// is downloaded once, with a message on stderr. Never fails the command: on any error it warns
+/// and the daemon falls back to the full browser.
+///
+/// Only for the default runtime dir. A daemon isolated with `PLAYRIGHT_RUNTIME_DIR` (tests,
+/// benchmarks, CI) never downloads; it still finds a build in `~/.playright/browsers`.
+/// `PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1` turns it off, and an explicit browser
+/// (`PLAYRIGHT_CHROME_PATH`, a configured `binary_path`) is left alone.
+pub fn ensure_headless_shell_before_daemon_start(paths: &RuntimePaths) {
+    let env_set = |key: &str| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    let skip = std::env::var("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off"));
+    if skip || env_set("PLAYRIGHT_RUNTIME_DIR") || env_set("PLAYRIGHT_CHROME_PATH") {
+        return;
+    }
+    let cfg = PlayRightConfig::load(paths);
+    let chromium = &cfg.engines.chromium;
+    if !chromium.headless || !(chromium.binary_path.is_empty() || chromium.binary_path == "auto") {
+        return;
+    }
+    let fallback = match discover_chrome_binary_for_mode(&paths.runtime_dir, &chromium.binary_path, true) {
+        Ok(bin) if is_headless_shell_binary(&bin) => return,
+        Ok(bin) => bin.display().to_string(),
+        Err(_) => "no browser".to_string(),
+    };
+
+    eprintln!(
+        "[playright] downloading chrome-headless-shell {PINNED_CHROME_HEADLESS_SHELL_VERSION} (about 110 MB, once) to {}: headless runs are much lighter on it than on {fallback}. Set PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1 to skip.",
+        paths.runtime_dir.join("browsers").display()
+    );
+    match install_chromium_shell(paths, ChromiumChannel::Pinned, false, false) {
+        Ok(report) => eprintln!("[playright] chrome-headless-shell ready: {}", report.binary_path),
+        Err(err) => eprintln!(
+            "[playright] warning: could not install chrome-headless-shell ({err:#}). Using {fallback}, which is slower and heavier; run `playright install chromium` to retry."
+        ),
+    }
+}
+
+/// SHA-256 the downloaded archive must have. The pinned build's bytes are pinned too, since the
+/// CfT manifest publishes no checksum (#102). A local mock (tests) serves other bytes and states
+/// their hash in its manifest. `--latest` is a manual opt-in to an unpinned build: HTTPS, plus
+/// the manifest's hash if it has one.
+fn expected_archive_sha256(
+    channel: ChromiumChannel,
+    allow_local_http: bool,
+    platform: &str,
+    manifest_sha: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if channel != ChromiumChannel::Pinned || allow_local_http {
+        return Ok(manifest_sha.map(str::to_string));
+    }
+    let pinned = pinned_chrome_headless_shell_sha256(platform)
+        .ok_or_else(|| anyhow::anyhow!("no pinned SHA-256 for chrome-headless-shell on {platform}"))?;
+    if manifest_sha.is_some_and(|m| m != pinned) {
+        anyhow::bail!(
+            "the Chrome for Testing manifest gives a SHA-256 for {platform} that differs from the one pinned by this release"
+        );
+    }
+    Ok(Some(pinned.to_string()))
+}
+
+/// Exclusive `flock` on `<browsers>/.install.lock`, released when the file is dropped.
+fn lock_browsers_dir(browsers_root: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(browsers_root.join(".install.lock"))?;
+    // SAFETY: flock on a file descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(file)
+}
+
 fn install_chromium_shell(
     paths: &RuntimePaths,
     channel: ChromiumChannel,
@@ -355,7 +433,9 @@ fn install_chromium_shell(
         .ok_or_else(|| anyhow::anyhow!("manifest entry missing download url"))?
         .to_string();
     validate_download_url(&url, allow_local_http)?;
-    let expected_sha = entry["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
+    let manifest_sha = entry["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
+    let expected_sha =
+        expected_archive_sha256(channel, allow_local_http, platform, manifest_sha.as_deref())?;
 
     let browsers_root = paths.runtime_dir.join("browsers");
     std::fs::create_dir_all(&browsers_root)?;
@@ -374,6 +454,12 @@ fn install_chromium_shell(
             dry_run: true,
         });
     }
+
+    // One install at a time per browsers dir, held until this function returns. Agents that
+    // start at once each try the automatic install: the next one must find the build already
+    // there (checked below, under the lock), not download it again or replace the directory
+    // a first daemon is already launching.
+    let _install_lock = lock_browsers_dir(&browsers_root)?;
 
     if !force && target_bin.is_file() {
         set_active_managed_browser(&browsers_root, &target_dir)?;
@@ -466,9 +552,15 @@ fn install_chromium_shell(
 }
 
 /// Doctor detail for the resolved Chromium binary; notes when a managed build other
-/// than the one pinned by this release is the one that will run.
-fn chromium_doctor_detail(runtime_dir: &Path, binary: &Path) -> String {
+/// than the one pinned by this release is the one that will run, and when a headless
+/// daemon would run a full browser instead of chrome-headless-shell (#102).
+fn chromium_doctor_detail(runtime_dir: &Path, binary: &Path, headless: bool) -> String {
     let shown = binary.to_string_lossy().to_string();
+    if headless && !is_headless_shell_binary(binary) {
+        return format!(
+            "{shown} (a full browser: headless runs are about 1.6x slower with 3-4x the memory than on chrome-headless-shell; run `playright install chromium`, then `playright daemon stop` so the next daemon picks it up)"
+        );
+    }
     let browsers_dir = runtime_dir.join("browsers");
     let pinned_dir = managed_browser_dir(&browsers_dir, PINNED_CHROME_HEADLESS_SHELL_VERSION);
     match binary.parent() {
@@ -638,7 +730,7 @@ pub async fn run_doctor(
             name: "chromium",
             ok: true,
             required: true,
-            detail: chromium_doctor_detail(&paths.runtime_dir, &p),
+            detail: chromium_doctor_detail(&paths.runtime_dir, &p, headless),
         },
         Err(e) => DoctorCheck {
             name: "chromium",
@@ -2131,5 +2223,33 @@ mod skill_mirror_tests {
         let _ = std::fs::remove_dir(&config);
         let _ = std::fs::remove_dir(home.join(".claude"));
         let _ = std::fs::remove_dir(&home);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pinned_build_must_match_its_pinned_hash() {
+        let pinned = pinned_chrome_headless_shell_sha256("mac-arm64").unwrap();
+        // The real CfT manifest has no checksum: the pinned one is required.
+        assert_eq!(
+            expected_archive_sha256(ChromiumChannel::Pinned, false, "mac-arm64", None).unwrap(),
+            Some(pinned.to_string())
+        );
+        // A manifest that disagrees with the pinned hash is refused.
+        assert!(expected_archive_sha256(ChromiumChannel::Pinned, false, "mac-arm64", Some("00")).is_err());
+        assert!(expected_archive_sha256(ChromiumChannel::Pinned, false, "plan9", None).is_err());
+        // A local mock states the hash of its own bytes.
+        assert_eq!(
+            expected_archive_sha256(ChromiumChannel::Pinned, true, "mac-arm64", Some("ab")).unwrap(),
+            Some("ab".to_string())
+        );
+        // `--latest` is not pinned.
+        assert_eq!(
+            expected_archive_sha256(ChromiumChannel::LatestStable, false, "mac-arm64", None).unwrap(),
+            None
+        );
     }
 }

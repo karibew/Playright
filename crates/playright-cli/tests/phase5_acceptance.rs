@@ -973,3 +973,132 @@ test('RFC 6265 cookies, multi-tab storageState, and synchronous page.url() on cl
 
     println!("[PASS P5-3] Beton Phase 5 regressions verified ({expected_total}/{expected_total} specs + CLI + setup security)");
 }
+
+/// ZIP shaped like a Chrome for Testing archive, with a dummy executable `chrome-headless-shell`.
+fn dummy_cft_zip(stage: &Path) -> Vec<u8> {
+    let src = stage.join("src");
+    let inner = src.join(format!("chrome-headless-shell-{}", cft_platform_key()));
+    std::fs::create_dir_all(&inner).unwrap();
+    let bin = inner.join("chrome-headless-shell");
+    std::fs::write(&bin, "#!/bin/sh\necho managed-chrome-ok\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let zip_file = stage.join("cft.zip");
+    let ok = StdCommand::new("python3")
+        .args([
+            "-c",
+            r#"import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(src):
+        for f in files:
+            full = os.path.join(root, f)
+            zf.write(full, os.path.relpath(full, src))
+"#,
+            src.to_str().unwrap(),
+            zip_file.to_str().unwrap(),
+        ])
+        .status()
+        .expect("python3 zipfile builder failed");
+    assert!(ok.success());
+    std::fs::read(&zip_file).unwrap()
+}
+
+/// A plain run (default runtime dir, `~/.playright`) on a machine with no chrome-headless-shell
+/// downloads the pinned build once, before starting the daemon (#102). It never does when
+/// opted out, for an isolated runtime dir, or when a headless shell is on PATH, and a failed
+/// download only warns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p5_4_auto_installs_the_headless_shell_once_for_the_default_runtime_dir() {
+    let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Short paths: the daemon socket lives in $HOME/.playright, and macOS caps socket paths.
+    let root = PathBuf::from(format!("/tmp/pr5ai-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let zip = dummy_cft_zip(&root.join("zip"));
+    let (cft_url, _srv) = start_mock_cft_server(zip).await;
+
+    let run = |home: &Path, path_env: &str, args: &[&str], extra: &[(&str, &str)]| -> (bool, String) {
+        std::fs::create_dir_all(home).unwrap();
+        let mut cmd = StdCommand::new(Phase5Env::bin());
+        cmd.args(args)
+            .current_dir(home)
+            .env("HOME", home)
+            .env("PATH", path_env)
+            .env("PLAYRIGHT_CFT_BASE_URL", &cft_url)
+            .env_remove("PLAYRIGHT_RUNTIME_DIR")
+            .env_remove("PLAYRIGHT_CHROME_PATH")
+            .env_remove("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD")
+            .env_remove("PLAYRIGHT_HEADED")
+            .env_remove("PLAYRIGHT_SESSION")
+            .env_remove("AGENT_SESSION_ID")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("failed to execute playright");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        // Stop the daemon this run started (the isolated case stops its own below).
+        let _ = StdCommand::new(Phase5Env::bin())
+            .args(["daemon", "stop"])
+            .env("HOME", home)
+            .env("PATH", path_env)
+            .env("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD", "1")
+            .env_remove("PLAYRIGHT_RUNTIME_DIR")
+            .output();
+        (out.status.success(), stderr)
+    };
+    let system_path = "/usr/bin:/bin";
+    let installed = |home: &Path| {
+        home.join(".playright")
+            .join("browsers")
+            .join(format!("chrome-headless-shell-{PINNED_CHROME_HEADLESS_SHELL_VERSION}"))
+            .join("chrome-headless-shell")
+    };
+    let downloading = "downloading chrome-headless-shell";
+
+    // Opted out: nothing is downloaded.
+    let home = root.join("h1");
+    let (ok, err) = run(&home, system_path, &["status"], &[("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD", "1")]);
+    assert!(ok, "status failed: {err}");
+    assert!(!err.contains(downloading), "{err}");
+    assert!(!installed(&home).exists());
+
+    // An isolated runtime dir (tests, benchmarks) never downloads.
+    let rt = root.join("rt");
+    let (ok, err) = run(&home, system_path, &["status"], &[("PLAYRIGHT_RUNTIME_DIR", rt.to_str().unwrap())]);
+    let _ = StdCommand::new(Phase5Env::bin()).args(["daemon", "stop"]).env("PLAYRIGHT_RUNTIME_DIR", &rt).output();
+    assert!(ok, "status failed: {err}");
+    assert!(!err.contains(downloading), "{err}");
+    assert!(!installed(&home).exists() && !rt.join("browsers").exists());
+
+    // A failed download warns, and the command still works.
+    let (ok, err) = run(&home, system_path, &["status"], &[("PLAYRIGHT_CFT_BASE_URL", "http://127.0.0.1:9")]);
+    assert!(ok, "status failed: {err}");
+    assert!(err.contains("could not install chrome-headless-shell"), "{err}");
+    assert!(!installed(&home).exists());
+
+    // Downloaded once, then found.
+    let (ok, err) = run(&home, system_path, &["status"], &[]);
+    assert!(ok, "status failed: {err}");
+    assert!(err.contains(downloading), "{err}");
+    assert!(installed(&home).is_file(), "not installed:\n{err}");
+    let (ok, err) = run(&home, system_path, &["status"], &[]);
+    assert!(ok, "status failed: {err}");
+    assert!(!err.contains(downloading), "second start downloaded again: {err}");
+
+    // A chrome-headless-shell on PATH is used as it is.
+    let home2 = root.join("h2");
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let shell = bin_dir.join("chrome-headless-shell");
+    std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_with_shell = format!("{}:{system_path}", bin_dir.display());
+    let (ok, err) = run(&home2, &path_with_shell, &["status"], &[]);
+    assert!(ok, "status failed: {err}");
+    assert!(!err.contains(downloading), "{err}");
+    assert!(!installed(&home2).exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

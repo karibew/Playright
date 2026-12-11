@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Tests isolate their daemons (PLAYRIGHT_RUNTIME_DIR), which already turns the automatic
+# chrome-headless-shell download off; this keeps a test that forgets from downloading 110 MB.
+env:
+  PLAYRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+
 jobs:
   linux:
     runs-on: ubuntu-latest
