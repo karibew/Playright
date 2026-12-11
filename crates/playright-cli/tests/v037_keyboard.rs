@@ -1,8 +1,8 @@
 //! `keyboard.press` sends the key codes Chromium acts on (issue #21): `Shift+F10` and the
 //! `ContextMenu` key open the page's context menu (`contextmenu` event), as in Playwright.
 //!
-//! Chromium only, and not on macOS: Blink opens the keyboard context menu only outside macOS
-//! (`WebFrameWidgetImpl::HandleKeyEvent`), so Playwright fires no `contextmenu` there either.
+//! Chromium only, and not on macOS: Blink ignores Shift+F10 there
+//! (`WebFrameWidgetImpl::HandleKeyEvent`), so Playwright fires no `contextmenu` for it either.
 //!
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 #![cfg(not(target_os = "macos"))]
@@ -142,7 +142,8 @@ const SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
 
 const readLog = async (page: any) => ((await page.locator('#log').textContent()) ?? '').split(',');
 
-// The reproduction of issue #21.
+// The reproduction of issue #21. Playwright also logs a `keydown:Shift` first: `press` does not
+// send the modifier keys of a chord as their own events yet, a separate parity gap.
 test('Shift+F10 and the ContextMenu key fire contextmenu', async ({ page }) => {
   await page.goto('/');
   await page.locator('#c').focus();
