@@ -21,7 +21,7 @@ export function renderMarkdown(r) {
   lines.push('## Agents', '', '| Agent | Exit | Bad exit |', '|---|---|---|');
   for (const a of r.agents) {
     const exit = a.exit ? (a.exit.error ?? (a.exit.signal ?? `code ${a.exit.code}`)) : 'still running';
-    const bad = a.badExit?.missed ? `missed (exited before ${(a.badExit.plannedAtMs / 1000).toFixed(1)} s)` : a.badExit ? (a.badExit.error ??`${a.badExit.signal}${a.badExit.group ? ' (group)' : ''} at ${(a.badExit.afterMs / 1000).toFixed(1)} s`) : '';
+    const bad = a.badExit?.missed ? `missed (exited before ${(a.badExit.plannedAtMs / 1000).toFixed(1)} s)` : a.badExit ? (a.badExit.error ?? `${a.badExit.signal}${a.badExit.group ? ' (group)' : ''} at ${(a.badExit.afterMs / 1000).toFixed(1)} s`) : '';
     lines.push(`| ${a.id} | ${exit} | ${bad} |`);
   }
   lines.push('');

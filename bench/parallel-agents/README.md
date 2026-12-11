@@ -20,10 +20,14 @@ nice -n 19 cargo build --release -j 2 -p playright-cli
 
 # 2. A workload whose server takes its port from $PORT (see "Workloads"). PlayRight runs a migrated
 #    copy: its specs import @crewkit/playright. The Playwright side runs the original.
-mkdir -p bench/parallel-agents/out/workloads
-cp -cR trials/realistic-suite bench/parallel-agents/out/workloads/realistic-suite-playright   # cp -R on Linux
-(cd bench/parallel-agents/out/workloads/realistic-suite-playright && ../../../../../target/release/playright codemod .)
+#    Run from the repo root; the copy is made once (a second cp would nest it). --workload paths
+#    are relative to the current directory.
 PR_WORKLOAD=bench/parallel-agents/out/workloads/realistic-suite-playright
+if [ ! -d "$PR_WORKLOAD" ]; then
+  mkdir -p bench/parallel-agents/out/workloads
+  cp -cR trials/realistic-suite "$PR_WORKLOAD"   # cp -R on Linux
+  (cd "$PR_WORKLOAD" && ../../../../../target/release/playright codemod .)
+fi
 
 # 3. A dry run prints the plan (agents, commands, ports, the variables the scenario sets) and starts nothing.
 node bench/parallel-agents/run.mjs --scenario bench/parallel-agents/scenarios/realistic-suite.playright.json --workload $PR_WORKLOAD --dry-run

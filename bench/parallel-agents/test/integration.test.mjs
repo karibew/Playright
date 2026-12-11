@@ -117,19 +117,34 @@ test('a failing agent makes the run invalid and the harness exit 1', () => {
   assert.match(stdout, /NOT A VALID RUN/);
 });
 
-test('a bad exit that comes after the agent finished makes the run invalid', () => {
-  const { status, report } = runHarness((dir) => ({
-    name: 'missed bad exit',
-    tool: 'fake',
-    agents: [
+for (const [label, withSlowAgent] of [['while other agents still run', true], ['after every agent finished', false]]) {
+  test(`a bad exit planned after its agent finished makes the run invalid (${label})`, () => {
+    const agents = (dir) => [
       { name: 'quick', cwd: dir, command: ['sh', '-c', 'sleep 0.5'] },
-      { name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 2'] },
-    ],
-    badExits: [{ agent: 'quick-0', afterMs: 1500, signal: 'SIGKILL' }],
-  }));
-  assert.equal(status, 1);
-  assert.equal(report.valid, false);
-  assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 1\.5 s/);
+      ...(withSlowAgent ? [{ name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 4'] }] : []),
+    ];
+    const { status, report } = runHarness((dir) => ({
+      name: 'missed bad exit',
+      tool: 'fake',
+      agents: agents(dir),
+      badExits: [{ agent: 'quick-0', afterMs: 2500, signal: 'SIGKILL' }],
+    }));
+    assert.equal(status, 1);
+    assert.equal(report.valid, false);
+    assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 2\.5 s/);
+  });
+}
+
+test('--workload is relative to the current directory, not to the scenario file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-bench-wl-'));
+  fs.mkdirSync(path.join(dir, 'wl'));
+  fs.mkdirSync(path.join(dir, 'scenarios'));
+  const file = path.join(dir, 'scenarios', 's.json');
+  fs.writeFileSync(file, JSON.stringify({ name: 'wl', tool: 'fake', agents: [{ name: 'a', command: ['true'] }] }));
+  const res = spawnSync(process.execPath, [RUN, '--scenario', file, '--workload', 'wl', '--dry-run', '--out', path.join(dir, 'out')],
+    { encoding: 'utf8', cwd: dir });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).agents[0].cwd, fs.realpathSync(path.join(dir, 'wl')));
 });
 
 test('--dry-run prints the scenario variables, never the inherited environment', () => {
