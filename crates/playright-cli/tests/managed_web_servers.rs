@@ -227,9 +227,22 @@ fn killing_the_first_runner_keeps_the_second_lease_until_release_then_idle() {
 fn sequential_runs_reuse_the_server_and_daemon_sigkill_reaps_it() {
     let env = Env::new(60, "");
     let mut agent = env.command();
-    agent.env("AGENT_INDEX", "1");
+    agent
+        .env("AGENT_INDEX", "1")
+        .env("PLAYRIGHT_SESSION", "agent-a")
+        .env("CLAUDE_SESSION_ID", "claude-1")
+        .env("CODEX_THREAD_ID", "codex-1");
     let (runner, server) = env.start_with(agent, true);
     runner.finish();
+    let mut second_agent = env.command();
+    second_agent
+        .env("AGENT_INDEX", "2")
+        .env("PLAYRIGHT_SESSION", "agent-b")
+        .env("CLAUDE_SESSION_ID", "claude-2")
+        .env("CODEX_THREAD_ID", "codex-2");
+    let (runner2, server2) = env.start_with(second_agent, true);
+    runner2.finish();
+    assert_eq!(server2, server);
     assert_eq!(env.probe(), server);
     let pid: i32 = fs::read_to_string(env.0.join("rt/playrightd.pid"))
         .unwrap()
