@@ -1216,13 +1216,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               let p;
               try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
               promiseThen(p, (resp) => {
-                postTel({ type: 'fetch_end', id });
                 reportFetchResponse(m, reportUrl, resp, reportHeaders, post);
                 resolve(resp);
+                // Settle after the page's microtasks (`await fetch(...)`) have had one macrotask
+                // to start a follow-up request, DOM mutation, or `location.assign(...)`.
+                setT(() => postTel({ type: 'fetch_end', id }), 0);
               }, (err) => {
-                postTel({ type: 'fetch_end', id });
                 postTel({ type: 'request_failed', method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
                 reject(err);
+                setT(() => postTel({ type: 'fetch_end', id }), 0);
               });
             };
             const plain = () => {
@@ -3340,20 +3342,26 @@ final class WebKitServer {
 
         case "settle_probe":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
-            let now = Date()
-            let pending = page.inFlight.filter { (k, _) in
-                if let f = page.untrustedSince[k] {
-                    guard let w = page.untrustedWindows[f.origin] else { return false }
-                    return now.timeIntervalSince(w.start) < WebKitPageHost.untrustedSettleWindow
+            page.afterPendingInputEvents {
+                let now = Date()
+                var pending = page.inFlight.filter { (k, _) in
+                    if let f = page.untrustedSince[k] {
+                        guard let w = page.untrustedWindows[f.origin] else { return false }
+                        return now.timeIntervalSince(w.start) < WebKitPageHost.untrustedSettleWindow
+                    }
+                    return true
+                }.map { $0.value }
+                if page.provisionalNavigationInFlight || page.webView.isLoading {
+                    let loadingUrl = page.webView.url?.absoluteString ?? "document"
+                    pending.append("NAV \(WebKitPageHost.clip(loadingUrl, 2048))")
                 }
-                return true
-            }.map { $0.value }
-            page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
-                switch res {
-                case .success(let jsonStr):
-                    self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
-                case .failure:
-                    self.sendOk(id: reqId, result: ["pending": pending, "timing_json": "{\"last\":0,\"now\":1000}"], to: clientFd)
+                page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
+                    switch res {
+                    case .success(let jsonStr):
+                        self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
+                    case .failure:
+                        self.sendOk(id: reqId, result: ["pending": pending, "timing_json": "{\"last\":0,\"now\":1000}"], to: clientFd)
+                    }
                 }
             }
 
