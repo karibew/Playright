@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
+/// Private scratch root shared by the engines of this process, if managed.
+pub static DOWNLOAD_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 static URL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Number for a new main-frame URL (see `EnginePage::committed_url`). Shared by every page

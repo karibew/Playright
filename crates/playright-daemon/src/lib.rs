@@ -3,6 +3,7 @@ pub mod budget;
 pub mod config;
 pub mod reaper;
 pub mod recorder;
+pub mod retention;
 pub mod rpc;
 pub mod session;
 pub mod settle;
@@ -43,12 +44,23 @@ pub async fn run_daemon() -> anyhow::Result<()> {
             .truncate(false)
             .mode(0o600)
             .open(&instance_lock_path)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
+        let mut attempts = 0u8;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                break;
+            }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::WouldBlock
                 || err.raw_os_error() == Some(libc::EWOULDBLOCK)
             {
+                // `retention::sweep` probes liveness with a microsecond try_lock()+drop.
+                // Retry briefly before concluding another daemon holds the lock.
+                if attempts < 10 {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
                 anyhow::bail!("playrightd is already running on {}", paths.socket_path.display());
             }
             return Err(err.into());
@@ -56,6 +68,7 @@ pub async fn run_daemon() -> anyhow::Result<()> {
         file
     };
 
+    retention::init_downloads(&paths)?;
     if paths.socket_path.exists() {
         let _ = std::fs::remove_file(&paths.socket_path);
     }

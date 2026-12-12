@@ -115,10 +115,9 @@ fn find_managed_browser(browsers_dir: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.is_dir()
-                && !p
-                    .file_name()
+                && p.file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.starts_with('.'))
+                    .is_some_and(|n| n.starts_with(MANAGED_BROWSER_DIR_PREFIX))
         })
         .collect();
     dirs.sort_by(|a, b| {

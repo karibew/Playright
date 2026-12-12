@@ -438,7 +438,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     /// Stored in a directory private to the root context, removed with it (never ~/Downloads).
     var downloadDir: URL {
-        FileManager.default.temporaryDirectory
+        if let root = ProcessInfo.processInfo.environment["PLAYRIGHT_DOWNLOAD_ROOT"] {
+            return URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(rootContextId)
+        }
+        return FileManager.default.temporaryDirectory
             .appendingPathComponent("playright-downloads")
             .appendingPathComponent(String(ProcessInfo.processInfo.processIdentifier))
             .appendingPathComponent(rootContextId)

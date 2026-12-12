@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -58,6 +59,7 @@ interface WorkerJob {
   retries: number;
   forbidOnly?: boolean;
   resultsDir: string;
+  retentionDir?: string;
   /** When set, this process only runs the config's global setup / teardown modules. */
   globalHooks?: { setup?: string | null; teardown?: string | null } | null;
   workerIndex?: number;
@@ -255,6 +257,35 @@ function slugify(parts: string[]): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 80);
+}
+
+// Body attachments are generated here. An attachment supplied by path belongs
+// to the caller and never comes through this function. Match retention::Record
+// exactly, including 64-bit inode numbers that may exceed Number.MAX_SAFE_INTEGER.
+async function writeAttachment(job: WorkerJob, target: string, body: Buffer): Promise<string> {
+  if (!job.retentionDir) {
+    await fs.writeFile(target, body);
+    return target;
+  }
+  const file = await fs.open(target, 'wx', 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+    target += `-${randomUUID()}`;
+    return fs.open(target, 'wx', 0o600);
+  });
+  try {
+    await file.writeFile(body);
+    const stat = await file.stat({ bigint: true });
+    const absolute = await fs.realpath(target);
+    const key = createHash('sha256').update(absolute).digest('hex');
+    const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` +
+      `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
+    const tmp = path.join(job.retentionDir, `${key}.${randomUUID()}.new`);
+    await fs.writeFile(tmp, record, { flag: 'wx', mode: 0o600 });
+    await fs.rename(tmp, path.join(job.retentionDir, `${key}.json`));
+    return target;
+  } finally {
+    await file.close();
+  }
 }
 
 /** Position of the spec-file frame closest to where `err` was thrown. */
@@ -1046,8 +1077,8 @@ async function main(): Promise<void> {
                   ? options.body
                   : Buffer.from(String(options.body ?? ''), 'utf8');
                 await fs.mkdir(outputDir, { recursive: true });
-                const file = path.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs.writeFile(file, body);
+                const target = path.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                const file = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file, body });
               },
             };
@@ -1213,6 +1244,22 @@ async function main(): Promise<void> {
                 if (failedErr && useOpts.screenshot !== 'off') {
                   await fs.mkdir(outputDir, { recursive: true });
                   failureSomPath = path.join(outputDir, 'failure-som.webp');
+                  const occupied = (p: string): boolean => {
+                    try {
+                      fsSync.lstatSync(p);
+                      return true;
+                    } catch {
+                      return false;
+                    }
+                  };
+                  if (job.retentionDir && occupied(failureSomPath)) {
+                    let candidate = path.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let seq = 1;
+                    while (occupied(candidate)) {
+                      candidate = path.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                    }
+                    failureSomPath = candidate;
+                  }
                 }
                 const relResp = await client.send(
                   sessionId,
@@ -1227,6 +1274,7 @@ async function main(): Promise<void> {
               }
             }
 
+            if (failureSomPath && !fsSync.existsSync(failureSomPath)) failureSomPath = undefined;
             const durationMs = Date.now() - started;
 
             if (skippedDynamic) {
