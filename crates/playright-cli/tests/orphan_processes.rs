@@ -110,10 +110,15 @@ fn is_zombie(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// A copy of the reaper's check (`src/reaper.rs`, `is_zombie`): a test cannot import from the
+/// binary crate. Keep the two in step.
 #[cfg(target_os = "macos")]
 fn is_zombie(pid: i32) -> bool {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    unsafe {
+        *libc::__error() = 0;
+    }
     let n = unsafe {
         libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
     };

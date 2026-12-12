@@ -1366,9 +1366,9 @@ async fn run_single_worker(
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let worker_pid = child.id().map(|p| p as i32);
-    // Unregisters on every way out of this function; declared after `child`, so it runs first,
-    // while the killed worker is still an unreaped zombie whose pid cannot be reused.
-    let _untrack_worker = worker_pid.map(|pid| {
+    // Unregisters on every early way out of this function. Declared after `child`, so it drops
+    // first, while the worker is not yet reaped and its pid cannot be reused.
+    let mut untrack_worker = worker_pid.map(|pid| {
         crate::reaper::track(crate::reaper::Target::Process(pid));
         UntrackOnDrop(crate::reaper::Target::Process(pid))
     });
@@ -1418,10 +1418,8 @@ async fn run_single_worker(
     }
 
     let status = child.wait().await;
-    // Reaped: its pid may be reused from now on, so the reaper must forget it now.
-    if let Some(pid) = worker_pid {
-        crate::reaper::untrack(crate::reaper::Target::Process(pid));
-    }
+    // Reaped: its pid may be reused from now on, so the reaper must forget it now, once.
+    drop(untrack_worker.take());
     let status = status?;
     let err_out = stderr_task.await.unwrap_or_default();
     if !status.success() {

@@ -35,6 +35,9 @@ pub const SUBCOMMAND: &str = "__reaper";
 /// Second argument of the process that actually serves: the first one only starts it.
 const SERVE: &str = "serve";
 
+/// How long the launcher may take to start the server.
+const LAUNCH_WAIT: Duration = Duration::from_secs(5);
+
 /// How long a teardown may run after its owner died: the runner gives a normal one as long.
 const TEARDOWN_WAIT: Duration = Duration::from_secs(120);
 
@@ -72,8 +75,8 @@ pub fn start() {
 }
 
 /// Starts `playright __reaper`, which starts `playright __reaper serve` and exits at once:
-/// the server is then nobody's child (init adopts it), so a tool that kills the owner's
-/// process tree by parent pid does not reach it.
+/// the server is then no longer the owner's descendant (init, or the nearest subreaper,
+/// adopts it), so a tool that kills the owner's process tree by parent pid does not reach it.
 fn spawn() -> std::io::Result<ChildStdin> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg(SUBCOMMAND)
@@ -85,7 +88,20 @@ fn spawn() -> std::io::Result<ChildStdin> {
     // The owner's end is close-on-exec (std creates pipes that way), so no other child
     // inherits it and keeps the reaper waiting after the owner died.
     let stdin = child.stdin.take().expect("piped stdin");
-    let status = child.wait()?;
+    // The launcher exits as soon as it has started the server. Bounded: an executable that is
+    // not this build (replaced since this process started) must not hang the owner.
+    let deadline = Instant::now() + LAUNCH_WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!("`{SUBCOMMAND}` did not start within {}s", LAUNCH_WAIT.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     if !status.success() {
         return Err(std::io::Error::other(format!("`{SUBCOMMAND}` exited with {status}")));
     }
@@ -93,7 +109,8 @@ fn spawn() -> std::io::Result<ChildStdin> {
 }
 
 /// Fds the owner got from its own parent without close-on-exec (a jobserver, extra pipes)
-/// must not be held by the reaper after the owner is gone.
+/// must not be held by the reaper after the owner is gone. Swept up to fd 4096, as in the
+/// other spawns.
 fn close_inherited_fds_on_exec(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     let max_fd = unsafe {
@@ -138,6 +155,12 @@ pub fn untrack(target: Target) {
 pub fn main(args: &[std::ffi::OsString]) -> ! {
     if args.first().is_some_and(|a| a == SERVE) {
         serve();
+    }
+    // Only an owner's pipe, never a terminal: a server would read the user's keystrokes from
+    // another session, ignoring Ctrl+C.
+    if unsafe { libc::isatty(0) } == 1 {
+        eprintln!("`playright {SUBCOMMAND}` is internal: PlayRight starts it with a pipe on stdin");
+        std::process::exit(2);
     }
     // The launcher: start the server in its own session, with this stdin, and exit.
     use std::os::unix::process::CommandExt;
@@ -272,6 +295,10 @@ fn is_zombie(pid: i32) -> bool {
 fn is_zombie(pid: i32) -> bool {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // A stale ESRCH from an earlier kill() must not be read as this call's answer.
+    unsafe {
+        *libc::__error() = 0;
+    }
     let n = unsafe {
         libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
     };

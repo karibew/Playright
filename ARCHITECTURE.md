@@ -25,7 +25,7 @@ This document defines the cross-cutting architectural contracts shared across **
 
 ### Process lifetime (#92)
 
-Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and a daemon started by the CLI (`daemon run --detached`) each start one reaper: a hidden `playright __reaper` process (`crates/playright-cli/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree, and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
+Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and a daemon started by the CLI (`daemon run --detached`) each start one reaper: a hidden `playright __reaper` process (`crates/playright-cli/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree (init or the nearest subreaper adopts it), and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
 
 The owner holds the write end of the reaper's stdin. It registers what it starts on that pipe, and unregisters what it cleans up itself. When the pipe closes, which happens however the owner dies, the reaper kills what is still registered and exits:
 - **The runner:**
