@@ -1243,20 +1243,60 @@ function __prEvalStep(roots, step, scopeRoots) {
     case 'css': {
       const visibleCss = __prCompileVisibleCss(step.selector);
       const selector = visibleCss ? visibleCss.selector : step.selector;
-      const out = [];
-      for (const r of roots) {
-        const doc = r.ownerDocument || document;
-        const host = r === doc.documentElement ? doc : r;
+      const splitDescendantCss = (sel) => {
+        const splits = [];
+        let br = 0, pr = 0, q = '';
+        for (let i = 0; i < sel.length; i++) {
+          const c = sel[i];
+          if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+          if (c === '"' || c === "'") { q = c; continue; }
+          if (c === '[') { br++; continue; }
+          if (c === ']') { if (br > 0) br--; continue; }
+          if (c === '(') { pr++; continue; }
+          if (c === ')') { if (pr > 0) pr--; continue; }
+          if (br === 0 && pr === 0 && /\s/.test(c)) {
+            let j = i;
+            while (j < sel.length && /\s/.test(sel[j])) j++;
+            const prev = sel.slice(0, i).trimEnd();
+            const next = sel.slice(j).trimStart();
+            const prevLast = prev[prev.length - 1];
+            const nextFirst = next[0];
+            if (prev && next
+                && prevLast !== '>' && prevLast !== '+' && prevLast !== '~' && prevLast !== ','
+                && nextFirst !== '>' && nextFirst !== '+' && nextFirst !== '~' && nextFirst !== ',') {
+              splits.push([prev, next]);
+            }
+            i = j - 1;
+          }
+        }
+        return splits;
+      };
+      const queryPiercing = (sel, scopeRoot, out) => {
+        const doc = scopeRoot.ownerDocument || document;
+        const host = scopeRoot === doc.documentElement ? doc : scopeRoot;
         try {
-          host.querySelectorAll(selector).forEach(el => out.push(el));
+          host.querySelectorAll(sel).forEach(el => out.push(el));
         } catch (_) {}
-        for (const node of __prAllElements(r, true)) {
+        for (const node of __prAllElements(scopeRoot, true)) {
           if (node.shadowRoot) {
             try {
-              node.shadowRoot.querySelectorAll(selector).forEach(el => out.push(el));
+              node.shadowRoot.querySelectorAll(sel).forEach(el => out.push(el));
             } catch (_) {}
           }
         }
+        for (const [hostPart, innerPart] of splitDescendantCss(sel)) {
+          const hostHits = [];
+          queryPiercing(hostPart, scopeRoot, hostHits);
+          for (const h of dedup(hostHits)) {
+            if (h && h.shadowRoot) {
+              queryPiercing(innerPart, h.shadowRoot, out);
+            }
+          }
+        }
+      };
+      const out = [];
+      for (const r of roots) {
+        queryPiercing(selector, r, out);
       }
       if (!visibleCss) return dedup(out);
       return __prWithCache(() => dedup(out).filter(el => {

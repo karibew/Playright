@@ -74,6 +74,41 @@ const PAGE_LOGIN: &str = r#"<!doctype html><html><head><title>Login</title></hea
   <a id="forgot-password" href="/login" onclick="return false">Forgot?</a>
   <select id="f4" aria-label="Colour"><option value="">-</option><option value="teal">Teal</option></select>
   <div id="secret-note" contenteditable="true" style="min-height:20px;border:1px solid #999"></div>
+  <div><input id="plain-box" placeholder="Plain box"></div>
+  <div id="shadow-login"></div>
+  <div id="dyn-shadow-mount"></div>
+  <button id="mount-dyn-shadow" type="button">Mount dynamic shadow</button>
+  <closed-vault id="closed-vault" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Closed vault</closed-vault>
+  <script>
+    (() => {
+      const host = document.getElementById('shadow-login');
+      const sr = host.attachShadow({ mode: 'open' });
+      sr.innerHTML = `
+        <div><input id="spw" type="password" placeholder="Shadow secret"></div>
+        <div><input id="sf1" type="password" placeholder="Shadow hidden"></div>
+        <button id="sreveal" type="button">Shadow reveal</button>
+        <div><input id="s-early" type="password" placeholder="Shadow pre-revealed"></div>
+        <div class="anon-wrap"><input type="password"></div>
+      `;
+      // Revealed synchronously during initial load before any PlayRight RPC runs (B2).
+      sr.getElementById('s-early').type = 'text';
+      sr.getElementById('sreveal').addEventListener('click', () => {
+        sr.getElementById('sf1').type = 'text';
+      });
+      document.getElementById('mount-dyn-shadow').addEventListener('click', () => {
+        const dhost = document.getElementById('dyn-shadow-mount');
+        if (!dhost.shadowRoot) {
+          const dsr = dhost.attachShadow({ mode: 'open' });
+          dsr.innerHTML = `<input id="dyn-spw" type="password" placeholder="Dynamic shadow">`;
+          dsr.getElementById('dyn-spw').setAttribute('type', 'text');
+        }
+      });
+      const closedHost = document.getElementById('closed-vault');
+      const csr = closedHost.attachShadow({ mode: 'closed' });
+      csr.innerHTML = `<input type="password" placeholder="Closed inner">`;
+      closedHost.addEventListener('focus', () => csr.querySelector('input').focus());
+    })();
+  </script>
   <button onclick="document.title='signed-in'">Sign in</button>
 </body></html>"#;
 
@@ -1066,11 +1101,13 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     secret_ok(&["fill", "input[name=cvv]", "737-S3cret"], "737-S3cret");
     secret_ok(&["fill", "#masked", "masked-S3cret!"], "masked-S3cret!");
     secret_ok(&["fill", "#recovery-secret", "words-S3cret!"], "words-S3cret!");
-    // Entered key by key.
+    // Entered key by key (including Shift++ and Numpad keys).
     for digit in ["9", "8", "7", "6"] {
         json_ok(&["press", digit, "--target", "#pin"]);
     }
     json_ok(&["press", "Shift+A", "--target", "#pin"]);
+    json_ok(&["press", "Shift++", "--target", "#pin"]);
+    json_ok(&["press", "Numpad4", "--target", "#pin"]);
     // Revealed ("show password") before the first keystroke, with no name / id hint.
     json_ok(&["click", "#reveal"]);
     secret_ok(&["fill", "#f1", "revealed-S3cret!"], "revealed-S3cret!");
@@ -1082,8 +1119,39 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     json_ok(&["press", "x", "--target", "#forgot-password"]);
     // An editable region is named by its content: that name must not echo a secret one.
     secret_ok(&["type", "#secret-note", "note-S3cret!"], "note-S3cret!");
+    // Password fields inside an open shadow DOM: direct, revealed after load, revealed during
+    // initial page load (`#s-early`), truly attribute-less anonymous `<input type="password">`
+    // filled via its `@N` ref, dynamic shadow root mounted + revealed + filled inside a single
+    // `do` batch, and a closed shadow-root custom element focused before `press` (#82).
+    secret_ok(&["fill", "#spw", "shadow-S3cret!"], "shadow-S3cret!");
+    json_ok(&["click", "#sreveal"]);
+    secret_ok(&["fill", "#sf1", "srevealed-S3cret!"], "srevealed-S3cret!");
+    secret_ok(&["fill", "#s-early", "searly-S3cret!"], "searly-S3cret!");
+    let snap = json_ok(&["snap", "--full"]);
+    let anon_ref = snap["data"]["payload"]["refs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing refs in snap: {snap:#}"))
+        .iter()
+        .rfind(|el| el["role"] == "textbox" && el["name"] == "")
+        .and_then(|el| el["ref_id"].as_u64())
+        .map(|id| format!("@{id}"))
+        .unwrap_or_else(|| panic!("missing anonymous shadow password ref in snap: {snap:#}"));
+    secret_ok(&["fill", &anon_ref, "sanon-S3cret!"], "sanon-S3cret!");
+    // Untargeted key while focus sits inside an open shadow root (`:focus` matches host + input).
+    json_ok(&["press", "z"]);
+    // Closed shadow-root custom element: fail-closed redaction on untargeted `press`.
+    json_ok(&["click", "#closed-vault"]);
+    json_ok(&["press", "q"]);
     // Batched steps go through a different recording path.
-    json_ok(&["do", "fill #pw batch-S3cret!", "fill #card 5555555555554444", "press 5 --target #pin", "click \"text=Sign in\""]);
+    json_ok(&[
+        "do",
+        "click #mount-dyn-shadow",
+        "fill #dyn-spw dynshadow-S3cret!",
+        "fill #pw batch-S3cret!",
+        "fill #card 5555555555554444",
+        "press 5 --target #pin",
+        "click \"text=Sign in\"",
+    ]);
 
     let spec_path = env.project_dir.join("tests/login.spec.ts");
     json_ok(&["export-test", spec_path.to_str().unwrap(), "--name", "login flow"]);
@@ -1105,8 +1173,17 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
         "revealed-S3cret!",
         "camel-S3cret!",
         "multi-S3cret!",
+        "shadow-S3cret!",
+        "srevealed-S3cret!",
+        "searly-S3cret!",
+        "sanon-S3cret!",
+        "dynshadow-S3cret!",
         "selectOption(\"2031\")",
         "Shift+A",
+        "Shift++",
+        "Numpad4",
+        ".press(\"z\")",
+        ".press(\"q\")",
     ] {
         assert!(!code.contains(secret), "secret {secret:?} leaked into the spec:\n{code}");
     }
@@ -1135,11 +1212,55 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
 
     let mut cmd = env.command(&["test", "tests/login.spec.ts", "--json"]);
     cmd.env("PLAYRIGHT_SECRET", "123456");
-    for n in 2..=20 {
+    for n in 2..=35 {
         cmd.env(format!("PLAYRIGHT_SECRET_{n}"), "123456");
     }
     let out = cmd.output().unwrap();
-    assert!(out.status.success(), "{}", RunnerEnv::text(&out));
+    assert!(out.status.success(), "{}\nExported spec:\n{code}", RunnerEnv::text(&out));
+
+    // WebKit end-to-end parity (#82): pre-revealed shadow input, anonymous shadow input via `@N`
+    // ref, and dynamic shadow mount must redact and replay cleanly on WebKit too.
+    #[cfg(target_os = "macos")]
+    {
+        let wk_ok = |args: &[&str]| {
+            let mut full = vec!["--session", "wk-sec", "--engine", "webkit", "--json"];
+            full.extend_from_slice(args);
+            let out = env.run(&full);
+            let v: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("wk {args:?}: {e}\n{}", RunnerEnv::text(&out)));
+            assert_eq!(v["status"], "ok", "wk {args:?}: {v:#}");
+            v
+        };
+        wk_ok(&["open", &format!("{base}/login")]);
+        wk_ok(&["fill", "#user", "wk@example.test"]);
+        let v1 = wk_ok(&["fill", "#s-early", "wkearly-S3cret!"]);
+        assert!(!v1.to_string().contains("wkearly-S3cret!"), "{v1:#}");
+        let wk_snap = wk_ok(&["snap", "--full"]);
+        let wk_anon = wk_snap["data"]["payload"]["refs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing refs in wk snap: {wk_snap:#}"))
+            .iter()
+            .rfind(|el| el["role"] == "textbox" && el["name"] == "")
+            .and_then(|el| el["ref_id"].as_u64())
+            .map(|id| format!("@{id}"))
+            .unwrap();
+        let v2 = wk_ok(&["fill", &wk_anon, "wkanon-S3cret!"]);
+        assert!(!v2.to_string().contains("wkanon-S3cret!"), "{v2:#}");
+        wk_ok(&["do", "click #mount-dyn-shadow", "fill #dyn-spw wkdyn-S3cret!", "click \"text=Sign in\""]);
+        let wk_spec = env.project_dir.join("tests/wk-login.spec.ts");
+        wk_ok(&["export-test", wk_spec.to_str().unwrap(), "--name", "wk login flow"]);
+        let wk_code = std::fs::read_to_string(&wk_spec).unwrap();
+        for leaked in ["wkearly-S3cret!", "wkanon-S3cret!", "wkdyn-S3cret!"] {
+            assert!(!wk_code.contains(leaked), "WebKit leaked {leaked:?}:\n{wk_code}");
+        }
+        let mut wk_cmd = env.command(&["test", "tests/wk-login.spec.ts", "--engine", "webkit", "--json"]);
+        wk_cmd.env("PLAYRIGHT_SECRET", "123456");
+        for n in 2..=10 {
+            wk_cmd.env(format!("PLAYRIGHT_SECRET_{n}"), "123456");
+        }
+        let wk_out = wk_cmd.output().unwrap();
+        assert!(wk_out.status.success(), "{}\nWebKit spec:\n{wk_code}", RunnerEnv::text(&wk_out));
+    }
 }
 
 /// The headed recorder injects its own script into the page. Assemble it the way `record`
@@ -1150,7 +1271,7 @@ fn test_headed_recorder_script_never_keeps_secret_values() {
     assert!(body.contains("__PR_SECRET_FIELD_FN__"), "placeholder missing from the recorder script");
     let script = body.replace("__PR_SECRET_FIELD_FN__", playright_engine::dom_js::SECRET_FIELD_FN_JS);
     let probe = format!(
-        "{script}\n;(() => {{\n  const set = (sel, v) => {{ const el = document.querySelector(sel); el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};\n  set('#user', 'demo@example.test');\n  document.querySelector('#f1').type = 'text';\n  set('#f1', 'revealed-S3cret!');\n  set('#pw', 'hunter2-S3cret!');\n  document.querySelector('#pw').type = 'text';\n  set('#pw', 'hunter2-S3cret!!');\n  set('input[name=cvv]', '737-S3cret');\n  set('input[name=newPassword]', 'camel-S3cret!');\n  set('#f2', 'multi-S3cret!');\n  set('#f3', '2031');\n  set('#f4', 'teal');\n  return JSON.stringify(window.__prDrainRecEvents());\n}})()"
+        "{script}\n;(() => {{\n  const setEl = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};\n  const set = (sel, v) => setEl(document.querySelector(sel), v);\n  const sr = document.querySelector('#shadow-login').shadowRoot;\n  set('#user', 'demo@example.test');\n  document.querySelector('#f1').type = 'text';\n  set('#f1', 'revealed-S3cret!');\n  set('#pw', 'hunter2-S3cret!');\n  document.querySelector('#pw').type = 'text';\n  set('#pw', 'hunter2-S3cret!!');\n  setEl(sr.querySelector('#spw'), 'shadow-S3cret!');\n  sr.querySelector('#sf1').type = 'text';\n  setEl(sr.querySelector('#sf1'), 'srevealed-S3cret!');\n  setEl(sr.querySelector('.anon-wrap input'), 'sanon-S3cret!');\n  document.querySelector('#mount-dyn-shadow').click();\n  setEl(document.querySelector('#dyn-shadow-mount').shadowRoot.querySelector('#dyn-spw'), 'dyn-S3cret!');\n  set('input[name=cvv]', '737-S3cret');\n  set('input[name=newPassword]', 'camel-S3cret!');\n  set('#f2', 'multi-S3cret!');\n  set('#f3', '2031');\n  set('#f4', 'teal');\n  return JSON.stringify(window.__prDrainRecEvents());\n}})()"
     );
     let base = start_server();
     let env = RunnerEnv::new("recorder");
@@ -1167,7 +1288,7 @@ fn test_headed_recorder_script_never_keeps_secret_values() {
         assert!(!events.contains("\"value\":\"2031\""), "{engine}: card expiry kept: {events}");
         assert!(events.contains("demo@example.test"), "{engine}: plain value lost: {events}");
         assert!(events.contains("\"value\":\"teal\""), "{engine}: plain select lost: {events}");
-        assert!(events.matches("\"secret\":true").count() >= 5, "{engine}: {events}");
+        assert!(events.matches("\"secret\":true").count() >= 7, "{engine}: {events}");
     };
     run("chromium");
     #[cfg(target_os = "macos")]

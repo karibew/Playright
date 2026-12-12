@@ -20,8 +20,78 @@ pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   });
   window.__pr_last_mutation = nativeNow();
 
+  // Track every password input from document start (including open shadow roots and synchronous
+  // `type = 'text'` toggles before any MutationObserver microtask runs).
+  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
+  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+  const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
+  const watchSecretRoot = (root) => {
+    if (!root) return;
+    if (!roots.has(root)) {
+      roots.add(root);
+      try {
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === 'attributes') {
+              if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
+            } else {
+              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+            }
+          }
+        }).observe(root, {
+          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+        });
+      } catch (_) {}
+    }
+    sweepSecretNode(root);
+  };
+  const sweepSecretNode = (node) => {
+    try {
+      if (isPwInput(node)) seen.add(node);
+      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
+      if (node.querySelectorAll) {
+        node.querySelectorAll('*').forEach((n) => {
+          if (isPwInput(n)) seen.add(n);
+          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
+        });
+      }
+    } catch (_) {}
+  };
+  try {
+    const origAttach = Element.prototype.attachShadow;
+    if (typeof origAttach === 'function') {
+      Element.prototype.attachShadow = function attachShadow(init) {
+        const sr = origAttach.apply(this, arguments);
+        if (init && init.mode === 'open') watchSecretRoot(sr);
+        return sr;
+      };
+    }
+    const origSetAttr = Element.prototype.setAttribute;
+    if (typeof origSetAttr === 'function') {
+      Element.prototype.setAttribute = function setAttribute(name, val) {
+        if (this && this.tagName === 'INPUT' && String(name || '').toLowerCase() === 'type') {
+          if (isPwInput(this) || String(val || '').toLowerCase() === 'password') seen.add(this);
+        }
+        return origSetAttr.apply(this, arguments);
+      };
+    }
+    const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+    if (typeDesc && typeDesc.set) {
+      Object.defineProperty(HTMLInputElement.prototype, 'type', {
+        configurable: true,
+        enumerable: typeDesc.enumerable,
+        get: typeDesc.get,
+        set(v) {
+          if (isPwInput(this) || String(v || '').toLowerCase() === 'password') seen.add(this);
+          return typeDesc.set.call(this, v);
+        },
+      });
+    }
+  } catch (_) {}
+
   const touch = () => { window.__pr_last_mutation = nativeNow(); };
   const startObserver = () => {
+    watchSecretRoot(document);
     const target = document.documentElement || document;
     if (!target || window.__pr_observer) return;
     const obs = new MutationObserver(touch);
@@ -146,15 +216,20 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   function inferRole(el) {{ return semanticRole(el) || 'button'; }}
 
   function accessibleName(el, doc) {{
+    const rootNode = (el.getRootNode && el.getRootNode()) || doc;
+    const byId = (id) =>
+      (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) ||
+      doc.getElementById(id);
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {{
-      const parts = labelledBy.split(/\s+/).map(id => doc.getElementById(id)?.innerText?.trim()).filter(Boolean);
+      const parts = labelledBy.split(/\s+/).map(id => byId(id)?.innerText?.trim()).filter(Boolean);
       if (parts.length) return parts.join(' ').slice(0, 80);
     }}
     const ariaLabel = el.getAttribute('aria-label');
     if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim().slice(0, 80);
     if (el.id) {{
-      const lbl = doc.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+      const sel = `label[for="${{CSS.escape(el.id)}}"]`;
+      const lbl = (rootNode && rootNode.querySelector ? rootNode.querySelector(sel) : null) || doc.querySelector(sel);
       const lblText = lbl ? withPseudoText(lbl, lbl.innerText).replace(/\s+/g, ' ').trim() : '';
       if (lblText) return lblText.slice(0, 80);
     }}
@@ -177,14 +252,21 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   }}
 
   function buildUniqueCss(el, doc) {{
+    const rootNode = (el.getRootNode && el.getRootNode()) || doc;
+    const inShadow = rootNode !== doc && !!rootNode.host;
+    const uniqueInScope = (sel) => {{
+      const inRoot = rootNode && rootNode.querySelectorAll ? rootNode.querySelectorAll(sel).length : 0;
+      const inDoc = inShadow ? doc.querySelectorAll(sel).length : 0;
+      return inRoot === 1 && inDoc === 0;
+    }};
     const testId = el.getAttribute('data-testid');
     if (testId) {{
       const sel = `[data-testid="${{CSS.escape(testId)}}"]`;
-      if (doc.querySelectorAll(sel).length === 1) return sel;
+      if (uniqueInScope(sel)) return sel;
     }}
     if (el.id) {{
       const sel = `#${{CSS.escape(el.id)}}`;
-      if (doc.querySelectorAll(sel).length === 1) return sel;
+      if (uniqueInScope(sel)) return sel;
     }}
     const parts = [];
     let cur = el;
@@ -196,8 +278,9 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
         break;
       }}
       const parent = cur.parentElement;
-      if (parent) {{
-        const sameTag = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+      const siblingsHost = parent || (cur.parentNode && cur.parentNode.nodeType === 11 ? cur.parentNode : null);
+      if (siblingsHost && siblingsHost.children) {{
+        const sameTag = Array.from(siblingsHost.children).filter(c => c.tagName === cur.tagName);
         if (sameTag.length > 1) {{
           const idx = sameTag.indexOf(cur) + 1;
           part += `:nth-of-type(${{idx}})`;
@@ -206,7 +289,12 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
       parts.unshift(part);
       cur = parent;
     }}
-    return parts.join(' > ');
+    const localSel = parts.join(' > ');
+    if (inShadow && rootNode.host) {{
+      const hostSel = buildUniqueCss(rootNode.host, doc);
+      return hostSel ? `${{hostSel}} ${{localSel}}` : localSel;
+    }}
+    return localSel;
   }}
 
   const FIELD_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
@@ -422,29 +510,65 @@ pub fn build_resolve_selector_js(
     const w = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let n = w.currentNode;
     while (n) {{
-      out.push(n);
-      if (n.shadowRoot) out.push(...allElements(n.shadowRoot));
-      if (n.tagName === 'IFRAME') {{
-        try {{
-          if (n.contentDocument && n.contentDocument.body) {{
-            out.push(...allElements(n.contentDocument.body));
-          }}
-        }} catch (_) {{}}
+      if (n.nodeType === 1) {{
+        out.push(n);
+        if (n.shadowRoot) out.push(...allElements(n.shadowRoot));
+        if (n.tagName === 'IFRAME') {{
+          try {{
+            if (n.contentDocument && n.contentDocument.body) {{
+              out.push(...allElements(n.contentDocument.body));
+            }}
+          }} catch (_) {{}}
+        }}
       }}
       n = w.nextNode();
     }}
     return out;
   }}
 
+  function splitDescendantCss(sel) {{
+    const splits = [];
+    let br = 0, pr = 0, q = '';
+    for (let i = 0; i < sel.length; i++) {{
+      const c = sel[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (c === '(') {{ pr++; continue; }}
+      if (c === ')') {{ if (pr > 0) pr--; continue; }}
+      if (br === 0 && pr === 0 && /\s/.test(c)) {{
+        let j = i;
+        while (j < sel.length && /\s/.test(sel[j])) j++;
+        const prev = sel.slice(0, i).trimEnd();
+        const next = sel.slice(j).trimStart();
+        const prevLast = prev[prev.length - 1];
+        const nextFirst = next[0];
+        if (prev && next
+            && prevLast !== '>' && prevLast !== '+' && prevLast !== '~' && prevLast !== ','
+            && nextFirst !== '>' && nextFirst !== '+' && nextFirst !== '~' && nextFirst !== ',') {{
+          splits.push([prev, next]);
+        }}
+        i = j - 1;
+      }}
+    }}
+    return splits;
+  }}
+
   function deepQuerySelector(selector, root = document) {{
     try {{
       const direct = root.querySelector(selector);
       if (direct) return direct;
-    }} catch (_) {{
-      return null;
-    }}
+    }} catch (_) {{}}
     const base = root === document ? document.documentElement : root;
     if (!base) return null;
+    for (const [hostPart, innerPart] of splitDescendantCss(selector)) {{
+      const hostHit = deepQuerySelector(hostPart, root);
+      if (hostHit && hostHit.shadowRoot) {{
+        const innerHit = deepQuerySelector(innerPart, hostHit.shadowRoot);
+        if (innerHit) return innerHit;
+      }}
+    }}
     for (const el of allElements(base)) {{
       if (el.shadowRoot) {{
         const found = deepQuerySelector(selector, el.shadowRoot);
@@ -958,31 +1082,51 @@ pub const ROLE_INFERENCE_JS: &str = r#"  const INTERACTIVE_ROLES = new Set([
 macro_rules! secret_field_fn_js {
     () => {
         r#"((el) => {
-  // Remember every password input of the page, and any that later stops being one ("show
-  // password" toggles), from the first time this predicate runs in the document.
+  // Remember every password input of the page (light DOM and open shadow roots), and any
+  // that later stops being one ("show password" toggles), from the first time this predicate
+  // runs in the document.
   const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
-  if (!window.__prSecretWatch) {
-    window.__prSecretWatch = true;
-    const sweep = (root) => {
+  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+  const watchRoot = (root) => {
+    if (!root) return;
+    const isNew = !roots.has(root);
+    if (isNew) {
+      roots.add(root);
       try {
-        if (root.matches && root.matches('input[type=password]')) seen.add(root);
-        if (root.querySelectorAll) root.querySelectorAll('input[type=password]').forEach((n) => seen.add(n));
-      } catch (_) {}
-    };
-    sweep(document);
-    try {
-      new MutationObserver((records) => {
-        for (const r of records) {
-          if (r.type === 'attributes') {
-            if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
-          } else {
-            r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweep(n); });
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === 'attributes') {
+              if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
+            } else {
+              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepNode(n); });
+            }
           }
-        }
-      }).observe(document, {
-        subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
-      });
+        }).observe(root, {
+          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+        });
+      } catch (_) {}
+    }
+    sweepNode(root);
+  };
+  const sweepNode = (node) => {
+    try {
+      if (node.tagName === 'INPUT' && (node.getAttribute('type') || '').toLowerCase() === 'password') seen.add(node);
+      if (node.shadowRoot) watchRoot(node.shadowRoot);
+      if (node.querySelectorAll) {
+        node.querySelectorAll('*').forEach((n) => {
+          if (n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password') {
+            seen.add(n);
+          }
+          if (n.shadowRoot) watchRoot(n.shadowRoot);
+        });
+      }
     } catch (_) {}
+  };
+  watchRoot(document);
+  if (el && el.getRootNode) {
+    for (let r = el.getRootNode(); r && r.nodeType === 11; r = r.host && r.host.getRootNode ? r.host.getRootNode() : null) {
+      watchRoot(r);
+    }
   }
   if (!el || el.nodeType !== 1 || !el.getAttribute) return false;
   // Only controls that take typed or chosen input can hold a secret.
@@ -1013,13 +1157,15 @@ macro_rules! secret_field_fn_js {
 pub const SECRET_FIELD_FN_JS: &str = secret_field_fn_js!();
 
 /// `SECRET_FIELD_FN_JS` applied to the focused element, through open shadow roots and
-/// same-origin frames. A frame whose document cannot be inspected counts as secret.
+/// same-origin frames. A frame or closed shadow host whose inner focus cannot be inspected
+/// counts as secret (fail-closed).
 pub fn focused_field_is_secret_js() -> String {
     format!(
         r#"(() => {{
   const isSecret = {SECRET_FIELD_FN_JS};
   let el = document.activeElement;
-  for (let i = 0; i < 12 && el; i++) {{
+  let steps = 0;
+  for (; steps < 12 && el; steps++) {{
     if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
     if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
       let doc = null;
@@ -1028,6 +1174,15 @@ pub fn focused_field_is_secret_js() -> String {
       if (doc.activeElement) {{ el = doc.activeElement; continue; }}
     }}
     break;
+  }}
+  if (steps >= 12) return true;
+  if (el) {{
+    const doc = el.ownerDocument || document;
+    if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
+      const customEl = typeof el.tagName === 'string' && el.tagName.includes('-');
+      const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,a[href],area[href],summary,[tabindex]'));
+      if (customEl || !nativeFocusable) return true;
+    }}
   }}
   return isSecret(el);
 }})()"#

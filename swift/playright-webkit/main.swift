@@ -629,14 +629,56 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             controller.addUserScript(WKUserScript(source: emu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
 
-        // 1. Isolated PlayRight world MutationObserver for Smart Settle
+        // 1. Isolated PlayRight world MutationObserver for Smart Settle + credential-field tracking
         let settleScript = """
         (() => {
           if (window.__pr_bootstrapped) return;
           window.__pr_bootstrapped = true;
           window.__pr_last_mutation = performance.now();
+          const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
+          const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+          const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
+          window.addEventListener('__pr_pw_mark', (e) => {
+            try {
+              const n = e.composedPath ? e.composedPath()[0] : e.target;
+              if (n && n.nodeType === 1) seen.add(n);
+            } catch (_) {}
+          }, true);
+          const sweepSecretNode = (node) => {
+            try {
+              if (isPwInput(node)) seen.add(node);
+              if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
+              if (node.querySelectorAll) {
+                node.querySelectorAll('*').forEach((n) => {
+                  if (isPwInput(n)) seen.add(n);
+                  if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
+                });
+              }
+            } catch (_) {}
+          };
+          const watchSecretRoot = (root) => {
+            if (!root) return;
+            if (!roots.has(root)) {
+              roots.add(root);
+              try {
+                new MutationObserver((records) => {
+                  for (const r of records) {
+                    if (r.type === 'attributes') {
+                      if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
+                    } else {
+                      r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+                    }
+                  }
+                }).observe(root, {
+                  subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+                });
+              } catch (_) {}
+            }
+            sweepSecretNode(root);
+          };
           const touch = () => { window.__pr_last_mutation = performance.now(); };
           const start = () => {
+            watchSecretRoot(document);
             const target = document.documentElement || document;
             if (!target || window.__pr_observer) return;
             const obs = new MutationObserver(touch);
@@ -648,6 +690,85 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         })();
         """
         controller.addUserScript(WKUserScript(source: settleScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
+
+        // 1b. Page-world synchronous password-toggle tracker (relays DOM references to playrightWorld via composed event, holds no token/state)
+        let secretTrackScript = """
+        (() => {
+          try {
+            const uncurry = (f) => Function.prototype.call.bind(f);
+            const Str = String, WeakSetC = WeakSet, EventC = Event, defProp = Object.defineProperty;
+            const wsAdd = uncurry(WeakSetC.prototype.add), wsHas = uncurry(WeakSetC.prototype.has);
+            const etAdd = uncurry(EventTarget.prototype.addEventListener);
+            const etDispatch = uncurry(EventTarget.prototype.dispatchEvent);
+            const composedPath = uncurry(EventC.prototype.composedPath);
+            const elGetAttr = uncurry(Element.prototype.getAttribute);
+            const origSetAttr = Element.prototype.setAttribute;
+            const origAttach = Element.prototype.attachShadow;
+            const sLower = uncurry(String.prototype.toLowerCase);
+            const nodeConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+            const isConn = nodeConnDesc && nodeConnDesc.get ? uncurry(nodeConnDesc.get) : () => true;
+            const tagDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
+            const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
+            const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
+            const pwSeen = new WeakSetC();
+            const isPw = (el) => {
+              try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
+              catch (_) { return false; }
+            };
+            const notify = (el) => {
+              try {
+                wsAdd(pwSeen, el);
+                if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
+              } catch (_) {}
+            };
+            if (typeof origSetAttr === 'function') {
+              Element.prototype.setAttribute = function setAttribute(name, val) {
+                const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type'
+                  && (isPw(this) || sLower(Str(val || '')) === 'password');
+                const r = origSetAttr.apply(this, arguments);
+                if (hit) notify(this);
+                return r;
+              };
+            }
+            const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+            if (typeDesc && typeDesc.set) {
+              defProp(HTMLInputElement.prototype, 'type', {
+                configurable: true,
+                enumerable: typeDesc.enumerable,
+                get: typeDesc.get,
+                set(v) {
+                  const hit = isPw(this) || sLower(Str(v || '')) === 'password';
+                  const r = typeDesc.set.call(this, v);
+                  if (hit) notify(this);
+                  return r;
+                },
+              });
+            }
+            if (typeof origAttach === 'function') {
+              Element.prototype.attachShadow = function attachShadow(init) {
+                const sr = origAttach.apply(this, arguments);
+                if (init && init.mode === 'open') {
+                  try {
+                    const list = qsa(sr, 'input');
+                    for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
+                  } catch (_) {}
+                }
+                return sr;
+              };
+            }
+            const onInteract = (e) => {
+              try {
+                const path = composedPath(e);
+                const t = path && path[0];
+                if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
+              } catch (_) {}
+            };
+            etAdd(window, 'focusin', onInteract, true);
+            etAdd(window, 'mousedown', onInteract, true);
+          } catch (_) {}
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: secretTrackScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
 
         // 2. Page-world telemetry, console capture, and fetch/XHR network & route interception bridge
         let patternsJson = encodeJsonString(routePatterns) ?? "[]"
