@@ -851,6 +851,15 @@ fn test_post_open_client_redirect_in_batch_refuses_unique_namesake_on_landing() 
         false,
         "must not have clicked 'Confirm' on /gate-landing"
     );
+    // Retrying `click @1` right after the failed batch (whose failure screenshot ran an internal
+    // capsule rebuild without disclosing refs) must STILL refuse `@1` until a real `snap` (#83).
+    let retry_after_fail = env.json(&["--session", "r", "click", "@1"]);
+    assert_eq!(retry_after_fail["error"]["code"], "STALE_REF", "{retry_after_fail:#}");
+    assert_eq!(
+        env.eval("r", "Boolean(window.__landing_clicked)"),
+        false,
+        "follow-up click @1 after failed batch must not click /gate-landing"
+    );
 
     // Same guard when the client-side redirect bounces back to the pre-batch URL (`/gate-origin`).
     env.json_ok(&["--session", "r", "open", &format!("{base}/gate-origin")]);

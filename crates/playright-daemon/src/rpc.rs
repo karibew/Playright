@@ -744,14 +744,21 @@ async fn dispatch_command(
                     };
                     (outcome, settle)
                 };
-                entry.url = outcome.final_url.clone();
+                let settled_url = {
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| outcome.final_url.clone())
+                };
+                entry.url = settled_url.clone();
                 entry.title = outcome.title;
                 entry.record_action(
                     RecordedActionKind::Goto {
                         url: opts.url.clone(),
                     },
                     url_before,
-                    outcome.final_url,
+                    settled_url,
                 );
 
                 entry.next_ref_reason = Some(format!("open {}", entry.url));
@@ -917,7 +924,7 @@ async fn dispatch_command(
             if opts.cached {
                 // The cached capsule hands the current ref table to the caller.
                 entry.refs_unseen = false;
-                entry.prev_ref_url = Some(entry.url.clone());
+                entry.seen_ref_url = Some(entry.url.clone());
                 let cached_res = Ok(build_cached_capsule(&entry, started.elapsed().as_millis() as u64));
                 return (cached_res.map(ResponsePayload::Capsule), None);
             }
@@ -1694,6 +1701,8 @@ async fn dispatch_command(
                             }
                         }
                         Err(mut err) => {
+                            let saved_prev_ref_url = entry.prev_ref_url.clone();
+                            let saved_seen_ref_url = entry.seen_ref_url.clone();
                             // Capture failure screenshot if live
                             entry.next_ref_reason = Some(format!("batch step #{idx} failure snap"));
                             // Bounded: on a page whose main thread is busy (an endless loop) the
@@ -1734,6 +1743,8 @@ async fn dispatch_command(
                             // This error carries no ref table, so the rebuild above stays
                             // invisible to the caller until its next successful command. When
                             // nothing was rebuilt the caller's table is still the current one.
+                            entry.prev_ref_url = saved_prev_ref_url;
+                            entry.seen_ref_url = saved_seen_ref_url;
                             if entry.last_ref_generation != generation_before {
                                 entry.refs_unseen = true;
                             }
