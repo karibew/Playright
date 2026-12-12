@@ -376,6 +376,7 @@ pub struct DaemonState {
     pub paths: RuntimePaths,
     pub config: PlayRightConfig,
     pub chromium_engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
+    pub chromium_profile_dir: Mutex<Option<PathBuf>>,
     pub webkit_engine: Arc<RwLock<Option<Arc<WebKitEngine>>>>,
     pub chromium_epoch: AtomicU64,
     pub webkit_epoch: AtomicU64,
@@ -526,6 +527,7 @@ impl DaemonState {
             paths,
             config,
             chromium_engine: Arc::new(RwLock::new(None)),
+            chromium_profile_dir: Mutex::new(None),
             webkit_engine: Arc::new(RwLock::new(None)),
             chromium_epoch: AtomicU64::new(1),
             webkit_epoch: AtomicU64::new(1),
@@ -597,6 +599,9 @@ impl DaemonState {
             self.demote_live_for_engine(EngineKind::Chromium).await;
             let _ = eng.shutdown().await;
             *guard = None;
+            if let Some(old_profile) = self.chromium_profile_dir.lock().await.take() {
+                retention::discard(&self.paths, &old_profile, Kind::Profiles);
+            }
         }
 
         let bin = discover_chrome_binary_for_mode(
@@ -606,10 +611,11 @@ impl DaemonState {
         )
         .map_err(CodedAppError::from_engine)?;
 
+        let profile_dir = retention::browser_dir(&self.paths, Kind::Profiles)
+            .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
         let launch_cfg = ChromiumLaunchConfig {
             binary_path: bin,
-            user_data_dir: retention::browser_dir(&self.paths, Kind::Profiles)
-                .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?,
+            user_data_dir: profile_dir.clone(),
             headless: self.config.engines.chromium.headless,
             renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
             js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
@@ -618,9 +624,14 @@ impl DaemonState {
             gpu: self.config.engines.chromium.gpu || !self.config.engines.chromium.headless,
         };
 
-        let eng = ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts)
-            .await
-            .map_err(CodedAppError::from_engine)?;
+        let eng = match ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts).await {
+            Ok(e) => e,
+            Err(err) => {
+                retention::discard(&self.paths, &profile_dir, Kind::Profiles);
+                return Err(CodedAppError::from_engine(err));
+            }
+        };
+        *self.chromium_profile_dir.lock().await = Some(profile_dir);
         info!(
             "Chromium engine started (pid={})",
             eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
@@ -1458,8 +1469,8 @@ impl DaemonState {
             entry.last_raw_frame_path = None;
             if let Some(raw) = companion {
                 let raw_dest = dest.with_extension("raw.webp");
-                if retention::write(&self.paths, Kind::Frames, &raw_dest, &raw.webp_bytes).is_ok() {
-                    entry.last_raw_frame_path = Some(raw_dest.to_string_lossy().to_string());
+                if let Ok(actual_raw) = retention::artifact(&self.paths, Kind::Frames, &raw_dest, &raw.webp_bytes) {
+                    entry.last_raw_frame_path = Some(actual_raw.to_string_lossy().to_string());
                 }
             }
             entry.last_frame_path = Some(dest.to_string_lossy().to_string());
@@ -2551,8 +2562,14 @@ impl DaemonState {
         if let Some(eng) = self.chromium_engine.write().await.take() {
             let _ = eng.shutdown().await;
         }
+        if let Some(profile) = self.chromium_profile_dir.lock().await.take() {
+            retention::discard(&self.paths, &profile, Kind::Profiles);
+        }
         if let Some(eng) = self.webkit_engine.write().await.take() {
             let _ = eng.shutdown().await;
+        }
+        if let Some(dl) = playright_engine::DOWNLOAD_ROOT.get() {
+            retention::discard(&self.paths, dl, Kind::Downloads);
         }
         let _ = std::fs::remove_file(&self.paths.socket_path);
         let _ = std::fs::remove_file(&self.paths.pid_path);

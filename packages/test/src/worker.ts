@@ -1207,8 +1207,21 @@ async function main(): Promise<void> {
                 if (failedErr && useOpts.screenshot !== 'off') {
                   await fs.mkdir(outputDir, { recursive: true });
                   failureSomPath = path.join(outputDir, 'failure-som.webp');
-                  if (job.retentionDir && fsSync.existsSync(failureSomPath)) {
-                    failureSomPath = path.join(outputDir, `${Date.now()}-failure-som.webp`);
+                  const occupied = (p: string): boolean => {
+                    try {
+                      fsSync.lstatSync(p);
+                      return true;
+                    } catch {
+                      return false;
+                    }
+                  };
+                  if (job.retentionDir && occupied(failureSomPath)) {
+                    let candidate = path.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let seq = 1;
+                    while (occupied(candidate)) {
+                      candidate = path.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                    }
+                    failureSomPath = candidate;
                   }
                 }
                 const relResp = await client.send(

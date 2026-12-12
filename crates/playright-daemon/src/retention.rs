@@ -309,7 +309,7 @@ impl Record {
         }
         m.is_file()
             && m.nlink() == 1
-            && ((self.kind == Kind::Logs && self.born.is_some())
+            && (self.kind == Kind::Logs
                 || (m.ctime() == self.ctime && m.ctime_nsec() == self.ctime_ns))
     }
 
@@ -428,11 +428,18 @@ pub fn open_log(paths: &RuntimePaths) -> io::Result<File> {
             Record::save(&index(paths), path, Kind::Logs, &f.metadata()?)?;
             Ok(f)
         }
-        Err(e)
-            if e.kind() == io::ErrorKind::AlreadyExists
-                && owned(&index(paths), &path, Kind::Logs) =>
-        {
-            options.create_new(false).open(path)
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if owned(&index(paths), &path, Kind::Logs) {
+                return options.create_new(false).open(path);
+            }
+            // Neither primary nor fallback log is owned (e.g., retention-v1 was wiped):
+            // open fallback in append mode without recording ownership so we never brick
+            // daemon startup and never reclaim an unowned log file.
+            let meta = path.symlink_metadata()?;
+            if meta.is_file() && meta.uid() == unsafe { libc::geteuid() } {
+                return options.create_new(false).open(path);
+            }
+            Err(e)
         }
         Err(e) => Err(e),
     }
@@ -507,10 +514,14 @@ fn private_tree(paths: &RuntimePaths, kind: Kind, root: &Path) -> io::Result<Pat
 }
 
 pub fn init_downloads(paths: &RuntimePaths) -> io::Result<()> {
+    if playright_engine::DOWNLOAD_ROOT.get().is_some() {
+        return Ok(());
+    }
     let dir = browser_dir(paths, Kind::Downloads)?;
-    playright_engine::DOWNLOAD_ROOT
-        .set(dir)
-        .map_err(|_| io::ErrorKind::AlreadyExists.into())
+    if playright_engine::DOWNLOAD_ROOT.set(dir.clone()).is_err() {
+        discard(paths, &dir, Kind::Downloads);
+    }
+    Ok(())
 }
 
 fn tree_bytes(path: &Path) -> io::Result<u64> {
@@ -563,12 +574,16 @@ fn remove(record: &Record) -> io::Result<()> {
 }
 
 pub fn discard(paths: &RuntimePaths, path: &Path, kind: Kind) {
-    let (Ok(_lock), Ok(path)) = (lock_index(paths, false), absolute(path)) else {
+    let (Ok(_lock), Ok(path), Ok(runtime)) = (
+        lock_index(paths, false),
+        absolute(path),
+        paths.runtime_dir.canonicalize(),
+    ) else {
         return;
     };
     let name = receipt(&index(paths), &path, kind);
     let Ok(r) = load(&name) else { return };
-    if r.path == path && r.kind == kind && remove(&r).is_ok() {
+    if r.path == path && r.kind == kind && r.in_scope(&runtime) && remove(&r).is_ok() {
         let _ = fs::remove_file(name);
     }
 }
@@ -578,24 +593,27 @@ pub fn discard(paths: &RuntimePaths, path: &Path, kind: Kind) {
 /// is consumed, preventing old cookies from returning on the next restart.
 pub(crate) fn checkpoint(paths: &RuntimePaths, sid: &str) -> PathBuf {
     let shadow = paths.hibernated_dir.join(sid);
-    let root = if shadow.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        &shadow
-    } else {
-        &paths.hibernated_dir
-    };
-    root.join(format!("{sid}.msgpack"))
+    if shadow.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let primary = shadow.join(format!("{sid}.msgpack"));
+        if primary.symlink_metadata().is_ok()
+            && !absolute(&primary).is_ok_and(|p| owned(&index(paths), &p, Kind::Hibernated))
+        {
+            return shadow.join(format!("{}-{sid}.msgpack", nonce()));
+        }
+        return primary;
+    }
+    paths.hibernated_dir.join(format!("{sid}.msgpack"))
 }
 
 pub(crate) fn consume_checkpoint(paths: &RuntimePaths, entry: &mut crate::session::SessionEntry) {
-    if !entry.hibernated_file.exists() {
+    if entry.hibernated_file.symlink_metadata().is_err() {
         return;
     }
     discard(paths, &entry.hibernated_file, Kind::Hibernated);
-    if entry.hibernated_file.exists()
-        && entry.hibernated_file.parent() == Some(paths.hibernated_dir.as_path())
-    {
+    if entry.hibernated_file.symlink_metadata().is_ok() {
         let dir = paths.hibernated_dir.join(&entry.session_id);
-        if fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() {
+        let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             entry.hibernated_file = checkpoint(paths, &entry.session_id);
         }
     }
@@ -612,6 +630,7 @@ pub fn close_frames(paths: &RuntimePaths, session: &str) {
                 discard(paths, &item.path(), Kind::Frames);
             }
         }
+        let _ = fs::remove_dir(&dir);
     }
 }
 
@@ -752,7 +771,7 @@ fn sweep(
                 receipt: file,
                 bytes,
                 modified: meta.modified()?,
-                orphan: matches!(r.kind, Kind::Temp | Kind::Downloads),
+                orphan: matches!(r.kind, Kind::Temp | Kind::Downloads | Kind::Profiles),
                 record: r,
             });
         }
