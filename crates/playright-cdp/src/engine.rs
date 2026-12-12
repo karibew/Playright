@@ -4578,7 +4578,14 @@ fn derive_vendor_brand(
     let is_headless_shell =
         bin_lc.contains("headless-shell") || bin_lc.contains("headless_shell");
     if !is_headless_shell
-        && (bin_lc.contains("google chrome") || bin_lc.contains("google-chrome"))
+        && (bin_lc.contains("chrome for testing") || bin_lc.contains("chrome-for-testing"))
+    {
+        Some("Google Chrome for Testing")
+    } else if !is_headless_shell
+        && (bin_lc.contains("google chrome")
+            || bin_lc.contains("google-chrome")
+            || bin_lc.contains("google/chrome")
+            || bin_lc.contains("google\\chrome"))
     {
         Some("Google Chrome")
     } else if user_agent.contains("Edg/")
@@ -4993,5 +5000,31 @@ mod router_tests {
             .unwrap()
             .iter()
             .any(|b| b["brand"] == "Microsoft Edge" && b["version"] == "142"));
+
+        let opt_chrome = derive_ua_metadata(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.0.0 Safari/537.36",
+            "HeadlessChrome/146.0.0.0",
+            Some(Path::new("/opt/google/chrome/chrome")),
+            Some("6.8.0"),
+        )
+        .expect("opt google chrome metadata");
+        assert!(opt_chrome["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome"));
+
+        let cft = derive_ua_metadata(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+            "Chrome/146.0.0.0",
+            Some(Path::new("/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")),
+            Some("15.4.1"),
+        )
+        .expect("chrome for testing metadata");
+        assert!(cft["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome for Testing"));
     }
 }
