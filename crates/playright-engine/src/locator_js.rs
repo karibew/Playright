@@ -1244,6 +1244,7 @@ function __prEvalStep(roots, step, scopeRoots) {
       const visibleCss = __prCompileVisibleCss(step.selector);
       const selector = visibleCss ? visibleCss.selector : step.selector;
       const splitCommaCss = (sel) => {
+        if (!sel || !sel.trim()) return [];
         const parts = [];
         let br = 0, pr = 0, q = '', start = 0;
         for (let i = 0; i < sel.length; i++) {
@@ -1256,13 +1257,15 @@ function __prEvalStep(roots, step, scopeRoots) {
           if (c === ')') { if (pr > 0) pr--; continue; }
           if (br === 0 && pr === 0 && c === ',') {
             const p = sel.slice(start, i).trim();
-            if (p) parts.push(p);
+            if (!p) return [];
+            parts.push(p);
             start = i + 1;
           }
         }
         const tail = sel.slice(start).trim();
-        if (tail) parts.push(tail);
-        return parts.length ? parts : [sel];
+        if (!tail) return [];
+        parts.push(tail);
+        return parts;
       };
       const splitDescendantCss = (sel) => {
         const splits = [];
@@ -1332,11 +1335,48 @@ function __prEvalStep(roots, step, scopeRoots) {
         byRoot.set(branchSel, uniq);
         return uniq;
       };
+      const rootChain = (n) => {
+        const chain = [];
+        let cur = n;
+        while (cur) {
+          chain.unshift(cur);
+          const rn = cur.getRootNode ? cur.getRootNode() : null;
+          cur = (rn && rn.nodeType === 11 && rn.host) ? rn.host : null;
+        }
+        return chain;
+      };
+      const compareComposed = (a, b) => {
+        if (a === b) return 0;
+        if (a.getRootNode && b.getRootNode && a.getRootNode() === b.getRootNode()) {
+          return (a.compareDocumentPosition(b) & 4) ? -1 : 1;
+        }
+        const ca = rootChain(a), cb = rootChain(b);
+        const len = Math.min(ca.length, cb.length);
+        for (let i = 0; i < len; i++) {
+          if (ca[i] !== cb[i]) {
+            return (ca[i].compareDocumentPosition(cb[i]) & 4) ? -1 : 1;
+          }
+        }
+        return ca.length - cb.length;
+      };
       const branches = splitCommaCss(selector);
+      if (branches.length === 0) return [];
+      try {
+        document.createDocumentFragment().querySelector(selector);
+      } catch (_) {
+        return [];
+      }
       const out = [];
       for (const r of roots) {
-        for (const b of branches) {
-          for (const hit of queryBranch(b, r)) out.push(hit);
+        if (branches.length === 1) {
+          for (const hit of queryBranch(branches[0], r)) out.push(hit);
+        } else {
+          const rHits = [];
+          for (const b of branches) {
+            for (const hit of queryBranch(b, r)) rHits.push(hit);
+          }
+          const sorted = dedup(rHits).sort(compareComposed);
+          for (const hit of sorted) out.push(hit);
         }
       }
       if (!visibleCss) return dedup(out);

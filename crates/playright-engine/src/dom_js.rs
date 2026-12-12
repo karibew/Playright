@@ -529,6 +529,7 @@ pub fn build_resolve_selector_js(
   }}
 
   function splitCommaCss(sel) {{
+    if (!sel || !sel.trim()) return [];
     const parts = [];
     let br = 0, pr = 0, q = '', start = 0;
     for (let i = 0; i < sel.length; i++) {{
@@ -541,13 +542,15 @@ pub fn build_resolve_selector_js(
       if (c === ')') {{ if (pr > 0) pr--; continue; }}
       if (br === 0 && pr === 0 && c === ',') {{
         const p = sel.slice(start, i).trim();
-        if (p) parts.push(p);
+        if (!p) return [];
+        parts.push(p);
         start = i + 1;
       }}
     }}
     const tail = sel.slice(start).trim();
-    if (tail) parts.push(tail);
-    return parts.length ? parts : [sel];
+    if (!tail) return [];
+    parts.push(tail);
+    return parts;
   }}
 
   function splitDescendantCss(sel) {{
@@ -639,6 +642,12 @@ pub fn build_resolve_selector_js(
 
   function deepQuerySelector(selector, root = document) {{
     if (!selector) return null;
+    try {{
+      const direct = root.querySelector(selector);
+      if (direct) return direct;
+    }} catch (_) {{
+      return null;
+    }}
     for (const branch of splitCommaCss(selector)) {{
       const hit = deepQueryBranch(branch, root);
       if (hit) return hit;
