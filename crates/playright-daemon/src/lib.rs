@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod recorder;
+pub mod retention;
 pub mod rpc;
 pub mod session;
 pub mod settle;
@@ -52,6 +53,7 @@ pub async fn run_daemon() -> anyhow::Result<()> {
         file
     };
 
+    retention::init_downloads(&paths)?;
     if paths.socket_path.exists() {
         let _ = std::fs::remove_file(&paths.socket_path);
     }

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::time::Duration;
 
 use globset::Glob;
@@ -11,34 +10,10 @@ use playright_cdp::{
 use playright_daemon::auth::{load_profile, save_profile};
 use playright_daemon::config::RuntimePaths;
 use playright_daemon::recorder::{compile_exported_test, ActionLogEntry, RecordedActionKind};
+use playright_daemon::retention;
 use playright_engine::{BrowserEngine, ContextOptions, EnginePage, OriginStorageSnapshot};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
-
-static HEADFUL_TMP_COUNTER: AtomicU32 = AtomicU32::new(1);
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Keeps Chrome `SingletonSocket` paths well under macOS's 104-byte `sun_path` limit
-/// even when `PLAYRIGHT_RUNTIME_DIR` sits inside a long `/var/folders/...` path.
-fn create_short_headful_tmp_dir(tag: &str) -> anyhow::Result<PathBuf> {
-    let seq = HEADFUL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = PathBuf::from(format!("/tmp/pr-{tag}-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(dir)
-}
 
 pub async fn run_auth_login(
     paths: &RuntimePaths,
@@ -52,13 +27,14 @@ pub async fn run_auth_login(
     let bin = discover_chrome_binary_for_mode(&paths.runtime_dir, "auto", headless_test)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let tmp_dir = create_short_headful_tmp_dir("au")?;
-    let _guard = TempDirGuard(tmp_dir.clone());
+    // Keep the SingletonSocket path below the macOS limit.
+    let tmp_dir = retention::ScratchDir::new(paths, Path::new("/tmp"))?;
+    retention::init_downloads(paths)?;
 
     let engine = ChromiumEngine::launch(
         ChromiumLaunchConfig {
             binary_path: bin,
-            user_data_dir: tmp_dir,
+            user_data_dir: tmp_dir.path.clone(),
             headless: headless_test,
             renderer_process_limit: 2,
             js_max_old_space_mb: 256,
@@ -255,13 +231,14 @@ pub async fn run_record(
     let bin = discover_chrome_binary_for_mode(&paths.runtime_dir, "auto", headless_test)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let tmp_dir = create_short_headful_tmp_dir("rc")?;
-    let _guard = TempDirGuard(tmp_dir.clone());
+    // Keep the SingletonSocket path below the macOS limit.
+    let tmp_dir = retention::ScratchDir::new(paths, Path::new("/tmp"))?;
+    retention::init_downloads(paths)?;
 
     let engine = ChromiumEngine::launch(
         ChromiumLaunchConfig {
             binary_path: bin,
-            user_data_dir: tmp_dir,
+            user_data_dir: tmp_dir.path.clone(),
             headless: headless_test,
             renderer_process_limit: 2,
             js_max_old_space_mb: 256,

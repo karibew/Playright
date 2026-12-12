@@ -324,10 +324,12 @@ When an agent sends a command targeting a `COLD` tab:
 ├── playrightd.sock             # Unix Domain Socket (0600)
 ├── playrightd.pid              # Daemon PID
 ├── playrightd.lock             # `flock` startup mutex
-├── playrightd.log              # Rotating structured daemon logs
+├── playrightd.log              # Append-only while running, truncated at the configured limit
+├── retention-v1/               # Private ownership records for garbage collection
+├── playright-downloads/        # Private per-process downloads, separated by engine and context
 ├── browsers/                   # Managed chrome-headless-shell-<version>/ builds (pinned per release, its archive SHA-256 pinned per platform and recorded in `.verified-sha256`; `--latest` builds are HTTPS-only; `.active` names the one the launcher runs). The first daemon start installs the pinned build here if no headless shell is found; daemons isolated with PLAYRIGHT_RUNTIME_DIR look here after their own browsers/
 ├── profiles/                   # Saved auth profiles (`<name>.json`, 0600)
-├── chrome-profile/             # Chromium user-data dir of the shared browser
+├── chrome-profile/             # Private user-data directories for the shared browser
 ├── hibernated/                 # Serialized COLD tab state (`<session>.msgpack`)
 └── cache/
     └── frames/                 # WebP raw & SoM-annotated screenshots (auto-pruned LRU)
@@ -373,6 +375,27 @@ ignore_url_patterns = [
 
 [vision]
 max_som_badges = 120
+
+[retention]
+results    = { max_age_days = 14, max_mb = 512 }
+frames     = { max_age_days = 7,  max_mb = 256 }
+hibernated = { max_age_days = 30, max_mb = 128 }
+profiles   = { max_age_days = 1,  max_mb = 256 }
+downloads  = { max_age_days = 1,  max_mb = 256 }
+temp       = { max_age_days = 1,  max_mb = 64 }
+logs       = { max_age_days = 7,  max_mb = 16 }
 ```
 
 These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`, `PLAYRIGHT_CHROME_GPU=1`.
+
+### 6.3 Disk retention
+
+Run `playright gc --dry-run` to preview cleanup. Run `playright gc` to apply it. Both work without a daemon. With `--json`, each kind reports logical bytes before collection, reclaimable bytes and bytes actually reclaimed. `playright doctor --json` includes the same preview under `disk`. Counts cover recorded data for the current runtime across workspaces. They exclude pre-existing files, the ownership index and filesystem overhead.
+
+Each limit in `config.toml` is optional. The collector removes expired items first, then the oldest remaining items until the kind fits its total budget. Age uses file modification time or the private directory's modification time. Sizes are in MiB. Zero days expires eligible items immediately. Zero MiB leaves no budget. When `retention.frames.max_mb` is absent, the older `daemon.frame_cache_max_mb` applies with its original zero-means-unlimited behavior. An unreadable or invalid policy stops garbage collection.
+
+- Test startup collects before taking a shared run lock. While a suite holds the lock, its runtime protects all results, including generated JSON and JUnit reports, body attachments, failure screenshots and comparison images. Exiting or being killed releases the lock.
+- The daemon checks frame and log budgets during activity. During idle time it also collects expired checkpoints, private browser directories and orphaned scratch space. It skips pinned or busy sessions and removes evicted cold sessions from both session maps. An external collector leaves loaded checkpoints to the daemon.
+- Only newly created outputs receive private ownership records. For regular files, the collector verifies the canonical location, device, inode and change time. The daemon log can grow in place, so it uses file identity and creation time and keeps its open descriptor when truncated. A legacy log stays in place and new output goes to `playrightd-current.log`.
+- Each browser profile, download root and staging area is an exclusively created private directory. It is tracked as one unit, including files the browser creates inside it. The collector checks the directory identity, private permissions, owner marker and process liveness. Do not store personal files in these disposable directories. Active owners take priority over limits. Scratch files, temporary profiles and downloads left by dead owners are immediately eligible regardless of age.
+- User exports, attachments supplied by path, saved auth profiles, screenshot baselines, explicit reporter destinations and arbitrary files inside `test-results/` are outside automatic retention. A collision with an unowned artifact gets a new name. Legacy session checkpoints can be restored once, after which a session-specific subdirectory shadows the old data.

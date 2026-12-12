@@ -1,4 +1,4 @@
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +9,7 @@ use playright_cdp::launcher::{
     ACTIVE_MANAGED_BROWSER_FILE, MANAGED_BROWSER_BIN, PINNED_CHROME_HEADLESS_SHELL_VERSION,
 };
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
+use playright_daemon::retention;
 use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -37,6 +38,7 @@ struct DoctorCheck {
 struct DoctorReport {
     healthy: bool,
     checks: Vec<DoctorCheck>,
+    disk: Option<playright_daemon::retention::Report>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,14 +102,6 @@ fn set_active_managed_browser(browsers_root: &Path, target_dir: &Path) -> anyhow
     std::fs::write(&tmp, format!("{name}\n"))?;
     std::fs::rename(&tmp, &marker)?;
     Ok(())
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 pub fn run_install_browsers(
@@ -520,16 +514,6 @@ fn install_chromium_shell(
     // this lock: a reinstall (`--force`, or a build with no matching `.verified-sha256`) still
     // replaces the directory under a daemon that is running it.
     let _install_lock = lock_browsers_dir(&browsers_root)?;
-    // Every install holds this lock, so a staging dir left now is from an install that was
-    // killed (Ctrl+C during a download): reclaim its space.
-    if let Ok(entries) = std::fs::read_dir(&browsers_root) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(".staging-") {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-
     // A build already on disk is reused only if it was verified against the same hash: an
     // older HTTPS-only install, or one dropped there by hand, is downloaded and checked again.
     let verified_file = target_dir.join(VERIFIED_SHA256_FILE);
@@ -552,23 +536,9 @@ fn install_chromium_shell(
         });
     }
 
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_dir = browsers_root.join(format!(".staging-{}-{nonce}", std::process::id()));
-    {
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&tmp_dir)?;
-    }
-    let _guard = TempDirGuard(tmp_dir.clone());
+    let tmp_dir = retention::ScratchDir::new(paths, &browsers_root)?;
 
-    let tmp_zip = tmp_dir.join("chrome-headless-shell.zip");
+    let tmp_zip = tmp_dir.path.join("chrome-headless-shell.zip");
     curl_download_file(&url, &tmp_zip)?;
 
     let mut header = [0u8; 4];
@@ -589,7 +559,7 @@ fn install_chromium_shell(
         }
     }
 
-    let extract_dir = tmp_dir.join("extracted");
+    let extract_dir = tmp_dir.path.join("extracted");
     std::fs::create_dir_all(&extract_dir)?;
     extract_zip(&tmp_zip, &extract_dir)?;
 
@@ -1035,11 +1005,23 @@ pub async fn run_doctor(
         ),
     });
 
+    let disk = match playright_daemon::retention::collect(paths, &cfg, true) {
+        Ok(report) => Some(report),
+        Err(e) => {
+            checks.push(DoctorCheck {
+                name: "disk",
+                ok: false,
+                required: false,
+                detail: e.to_string(),
+            });
+            None
+        }
+    };
     let healthy = checks.iter().all(|c| !c.required || c.ok);
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(&DoctorReport { healthy, checks })?
+            serde_json::to_string_pretty(&DoctorReport { healthy, checks, disk })?
         );
     } else if !quiet {
         println!("PlayRight Doctor ({})\n", if healthy { "HEALTHY" } else { "ISSUES DETECTED" });
@@ -1052,6 +1034,9 @@ pub async fn run_doctor(
                 "[WARN]"
             };
             println!("  {:<6} {:<16} {}", mark, c.name, c.detail);
+        }
+        if let Some(disk) = disk {
+            disk.display(true);
         }
     }
 
@@ -1950,19 +1935,7 @@ pub async fn run_upgrade(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let staging = paths
-        .runtime_dir
-        .join(format!(".upgrade-{}-{nonce}", std::process::id()));
-    {
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&staging)?;
-    }
-    let _guard = TempDirGuard(staging.clone());
+    let staging = retention::ScratchDir::new(paths, &paths.runtime_dir)?;
 
     let sums_url = format!("{base_url}/SHA256SUMS");
     let archive_name = format!("playright-{target}.tar.gz");
@@ -2018,7 +1991,7 @@ pub async fn run_upgrade(
         anyhow::bail!("invalid SHA-256 checksum format in {sums_url} for {archive_name}");
     }
 
-    let archive_path = staging.join(&archive_name);
+    let archive_path = staging.path.join(&archive_name);
     if let Err(direct_err) = curl_download_file(&archive_url, &archive_path) {
         if can_use_github_api_assets {
             let rel_json = match cached_release_json.as_ref() {
@@ -2044,7 +2017,7 @@ pub async fn run_upgrade(
         );
     }
 
-    let extract_dir = staging.join("extracted");
+    let extract_dir = staging.path.join("extracted");
     std::fs::create_dir_all(&extract_dir)?;
     extract_tar_gz(&archive_path, &extract_dir)?;
 

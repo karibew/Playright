@@ -23,9 +23,10 @@ use crate::auth::{list_profiles, load_profile, remove_profile};
 use crate::recorder::{compile_exported_test, RecordedActionKind};
 use crate::session::{
     focused_field_is_secret, is_character_key, locator_near_matches, typed_field_is_secret, CodedAppError, CodedAppErrorDetails, DaemonState,
-    SessionEntry,
+    CaptureOutput, SessionEntry,
 };
 use crate::settle::wait_for_smart_settle;
+use crate::retention::{self, Kind};
 
 #[derive(serde::Deserialize)]
 struct RpcRequestHeader {
@@ -930,7 +931,7 @@ async fn dispatch_command(
                         true,
                         opts.full_page,
                         opts.raw_only,
-                        opts.out_path.as_deref(),
+                        opts.out_path.as_deref().map(CaptureOutput::Export),
                         rehydrated,
                         true,
                         None,
@@ -1860,7 +1861,7 @@ async fn dispatch_command(
                             true,
                             false,
                             false,
-                            Some(snap_path),
+                            Some(CaptureOutput::Failure(snap_path)),
                             false,
                             true,
                             None,
@@ -2703,9 +2704,10 @@ async fn dispatch_command(
                 };
 
                 let art_dir = Path::new(&artifact_dir);
-                let expected_out = art_dir.join("expected.webp");
-                let actual_out = art_dir.join("actual.webp");
-                let diff_out = art_dir.join("diff.webp");
+                let save = |name: &str, bytes: &[u8]| {
+                    retention::artifact(&state.paths, Kind::Results, &art_dir.join(name), bytes)
+                        .ok().map(|p| p.to_string_lossy().into_owned())
+                };
 
                 match diff_webp_images(&expected_bytes, &actual.webp_bytes, threshold) {
                     Ok(report) => {
@@ -2734,9 +2736,9 @@ async fn dispatch_command(
                             }
                         } else if raw_failed {
                             let _ = std::fs::create_dir_all(art_dir);
-                            let _ = std::fs::write(&expected_out, &expected_bytes);
-                            let _ = std::fs::write(&actual_out, &actual.webp_bytes);
-                            let _ = std::fs::write(&diff_out, &report.diff_webp_bytes);
+                            let expected_out = save("expected.webp", &expected_bytes);
+                            let actual_out = save("actual.webp", &actual.webp_bytes);
+                            let diff_out = save("diff.webp", &report.diff_webp_bytes);
                             Err(CodedAppError::with_details(
                                 ErrorCode::VisualDiffFailed,
                                 format!(
@@ -2746,9 +2748,9 @@ async fn dispatch_command(
                                 ),
                                 false,
                                 CodedAppErrorDetails {
-                                    snapshot_path: Some(diff_out.to_string_lossy().to_string()),
-                                    expected: Some(expected_out.to_string_lossy().to_string()),
-                                    actual: Some(actual_out.to_string_lossy().to_string()),
+                                    snapshot_path: diff_out,
+                                    expected: expected_out,
+                                    actual: actual_out,
                                     ..Default::default()
                                 },
                             ))
@@ -2760,15 +2762,15 @@ async fn dispatch_command(
                     }
                     Err(e) => {
                         let _ = std::fs::create_dir_all(art_dir);
-                        let _ = std::fs::write(&expected_out, &expected_bytes);
-                        let _ = std::fs::write(&actual_out, &actual.webp_bytes);
+                        let expected_out = save("expected.webp", &expected_bytes);
+                        let actual_out = save("actual.webp", &actual.webp_bytes);
                         Err(CodedAppError::with_details(
                             ErrorCode::VisualDiffFailed,
                             e.to_string(),
                             false,
                             CodedAppErrorDetails {
-                                expected: Some(expected_out.to_string_lossy().to_string()),
-                                actual: Some(actual_out.to_string_lossy().to_string()),
+                                expected: expected_out,
+                                actual: actual_out,
                                 ..Default::default()
                             },
                         ))

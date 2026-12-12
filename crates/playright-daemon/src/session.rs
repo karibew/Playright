@@ -30,6 +30,7 @@ use crate::auth::{load_profile, now_unix_ms, save_profile, AuthProfile};
 use crate::config::{PlayRightConfig, RuntimePaths};
 use crate::recorder::{ActionLogEntry, RecordedActionKind};
 use crate::settle::wait_for_smart_settle;
+use crate::retention::{self, Kind};
 
 const TELEMETRY_RING_CAPACITY: usize = 512;
 
@@ -295,7 +296,7 @@ impl SessionEntry {
             last_frame_path: None,
         }));
         Self {
-            hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
+            hibernated_file: retention::checkpoint(paths, &session_id),
             session_id,
             parent_session_id: None,
             test_emulation: None,
@@ -363,6 +364,12 @@ impl SessionEntry {
             });
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum CaptureOutput<'a> {
+    Export(&'a str),
+    Failure(&'a str),
 }
 
 pub struct DaemonState {
@@ -479,10 +486,14 @@ impl DaemonState {
         if let Ok(entries) = std::fs::read_dir(&paths.hibernated_dir) {
             for item in entries.flatten() {
                 let p = item.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("msgpack") {
+                let name = if item.file_type().is_ok_and(|t| t.is_dir()) {
+                    p.file_name()
+                } else if p.extension().is_some_and(|s| s == "msgpack") {
+                    p.file_stem()
+                } else {
                     continue;
-                }
-                let Some(sid) = p.file_stem().and_then(|s| s.to_str()) else {
+                };
+                let Some(sid) = name.and_then(|s| s.to_str()) else {
                     continue;
                 };
                 if playright_protocol::validate_session_id(sid).is_err() {
@@ -493,7 +504,7 @@ impl DaemonState {
                     &paths,
                     config.engines.chromium.default_viewport.clone(),
                 );
-                if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(bytes) = std::fs::read(&entry.hibernated_file) {
                     if let Ok(st) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
                         entry.url = st.url;
                         entry.title = st.title;
@@ -597,7 +608,8 @@ impl DaemonState {
 
         let launch_cfg = ChromiumLaunchConfig {
             binary_path: bin,
-            user_data_dir: self.paths.chrome_profile_dir.clone(),
+            user_data_dir: retention::browser_dir(&self.paths, Kind::Profiles)
+                .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?,
             headless: self.config.engines.chromium.headless,
             renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
             js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
@@ -838,6 +850,10 @@ impl DaemonState {
             };
             debug!("LRU evicting session '{victim_id}' to COLD");
             self.dehydrate_entry(&mut victim_entry).await;
+            if victim_entry.live.is_some() {
+                return Err(CodedAppError::simple(ErrorCode::EngineUnavailable,
+                    "could not save the session before eviction", true));
+            }
         }
     }
 
@@ -910,12 +926,12 @@ impl DaemonState {
                 },
             };
 
-            if let Ok(bytes) = rmp_serde::to_vec_named(&state) {
-                let tmp = entry.hibernated_file.with_extension("tmp");
-                let wrote = write_private_file(&tmp, &bytes).is_ok();
-                if wrote {
-                    let _ = std::fs::rename(&tmp, &entry.hibernated_file);
-                }
+            let saved = rmp_serde::to_vec_named(&state).map_err(std::io::Error::other)
+                .and_then(|bytes| retention::write(&self.paths, Kind::Hibernated, &entry.hibernated_file, &bytes));
+            if let Err(e) = saved {
+                warn!("could not persist hibernated session: {e}");
+                entry.live = Some(live);
+                return;
             }
 
             live._event_task.abort();
@@ -1218,7 +1234,7 @@ impl DaemonState {
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
         entry.sync_meta();
-        let _ = std::fs::remove_file(&entry.hibernated_file);
+        retention::consume_checkpoint(&self.paths, entry);
         drop(_reservation);
 
         if !skip_saved_url_navigation {
@@ -1332,7 +1348,7 @@ impl DaemonState {
         capture_frame: bool,
         full_page: bool,
         raw_only: bool,
-        out_path: Option<&str>,
+        out_path: Option<CaptureOutput<'_>>,
         rehydrated: bool,
         settled: bool,
         settle_warning: Option<String>,
@@ -1416,7 +1432,7 @@ impl DaemonState {
             };
 
             entry.frame_counter += 1;
-            let dest = if let Some(custom) = out_path {
+            let dest = if let Some(CaptureOutput::Export(custom) | CaptureOutput::Failure(custom)) = out_path {
                 PathBuf::from(custom)
             } else {
                 let dir = self.paths.frames_dir.join(&entry.session_id);
@@ -1426,7 +1442,12 @@ impl DaemonState {
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&dest, &annotated.webp_bytes).map_err(|e| {
+            let dest = match out_path {
+                None => retention::artifact(&self.paths, Kind::Frames, &dest, &annotated.webp_bytes),
+                Some(CaptureOutput::Failure(_)) => retention::write(&self.paths, Kind::Results, &dest, &annotated.webp_bytes)
+                    .map(|_| dest.clone()),
+                Some(CaptureOutput::Export(_)) => std::fs::write(&dest, &annotated.webp_bytes).map(|_| dest.clone()),
+            }.map_err(|e| {
                 CodedAppError::simple(
                     ErrorCode::InvalidRequest,
                     format!("failed to write screenshot {}: {e}", dest.display()),
@@ -1437,7 +1458,7 @@ impl DaemonState {
             entry.last_raw_frame_path = None;
             if let Some(raw) = companion {
                 let raw_dest = dest.with_extension("raw.webp");
-                if std::fs::write(&raw_dest, &raw.webp_bytes).is_ok() {
+                if retention::write(&self.paths, Kind::Frames, &raw_dest, &raw.webp_bytes).is_ok() {
                     entry.last_raw_frame_path = Some(raw_dest.to_string_lossy().to_string());
                 }
             }
@@ -1490,7 +1511,7 @@ impl DaemonState {
         std::fs::create_dir_all(&dir).ok()?;
         entry.frame_counter += 1;
         let dest = dir.join(format!("{:04}.webp", entry.frame_counter));
-        std::fs::write(&dest, &encoded.webp_bytes).ok()?;
+        let dest = retention::artifact(&self.paths, Kind::Frames, &dest, &encoded.webp_bytes).ok()?;
         let path = dest.to_string_lossy().to_string();
         entry.last_frame_path = Some(path.clone());
         entry.last_raw_frame_path = None;
@@ -2247,8 +2268,8 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                 }
-                let _ = std::fs::remove_file(&entry.hibernated_file);
-                let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(target_id));
+                retention::consume_checkpoint(&self.paths, &mut entry);
+                retention::close_frames(&self.paths, target_id);
                 drop(entry);
                 if let Some(parent_sid) = parent_opt {
                     let p_opt = { self.sessions.lock().await.get(&parent_sid).cloned() };
@@ -2279,8 +2300,8 @@ impl DaemonState {
                 live._event_task.abort();
                 let _ = live.context.dispose().await;
             }
-            let _ = std::fs::remove_file(&entry.hibernated_file);
-            let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(&entry.session_id));
+            retention::consume_checkpoint(&self.paths, &mut entry);
+            retention::close_frames(&self.paths, &entry.session_id);
         }
         count
     }
@@ -2437,8 +2458,16 @@ impl DaemonState {
         let (chrom_webp, chrom_elems, chromium_errors) = chrom_res;
         let (wk_webp, wk_elems, webkit_errors) = wk_res;
 
+        let write_diff = |path: &Path, data: &[u8]| {
+            if opts.out_dir.is_some() {
+                std::fs::write(path, data).map(|_| path.to_path_buf())
+            } else {
+                retention::artifact(&self.paths, Kind::Frames, path, data)
+            }
+        };
         let out_dir = opts
             .out_dir
+            .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.paths.frames_dir.join(session_id).join("engine-diff"));
         let _ = std::fs::create_dir_all(&out_dir);
@@ -2447,14 +2476,14 @@ impl DaemonState {
         let webkit_frame_path = out_dir.join("webkit.webp");
         let diff_frame_path = out_dir.join("engine-diff.webp");
 
-        std::fs::write(&chromium_frame_path, &chrom_webp).map_err(|e| {
+        let chromium_frame_path = write_diff(&chromium_frame_path, &chrom_webp).map_err(|e| {
             CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("failed to write {}: {e}", chromium_frame_path.display()),
                 false,
             )
         })?;
-        std::fs::write(&webkit_frame_path, &wk_webp).map_err(|e| {
+        let webkit_frame_path = write_diff(&webkit_frame_path, &wk_webp).map_err(|e| {
             CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("failed to write {}: {e}", webkit_frame_path.display()),
@@ -2465,7 +2494,7 @@ impl DaemonState {
         let yiq_threshold = opts.threshold.clamp(0.01, 1.0);
         let diff = playright_vision::diff_webp_images_normalized(&chrom_webp, &wk_webp, yiq_threshold)
             .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
-        std::fs::write(&diff_frame_path, &diff.diff_webp_bytes).map_err(|e| {
+        let diff_frame_path = write_diff(&diff_frame_path, &diff.diff_webp_bytes).map_err(|e| {
             CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("failed to write {}: {e}", diff_frame_path.display()),
@@ -2511,8 +2540,8 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                 }
-                let _ = std::fs::remove_file(&entry.hibernated_file);
-                let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(&entry.session_id));
+                retention::consume_checkpoint(&self.paths, &mut entry);
+                retention::close_frames(&self.paths, &entry.session_id);
             } else if entry.live.is_some() {
                 // Persist non-test live tabs to 0600 msgpack checkpoints before shutting down engines.
                 self.dehydrate_entry(&mut entry).await;
@@ -2533,6 +2562,7 @@ impl DaemonState {
 
 pub async fn sweeper_loop(state: Arc<DaemonState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut last_gc = None::<Instant>;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -2544,14 +2574,10 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
         let arcs: Vec<Arc<Mutex<SessionEntry>>> =
             { state.sessions.lock().await.values().cloned().collect() };
 
-        if arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
-            let idle = state.last_activity.lock().await.elapsed().as_secs();
-            if idle >= state.config.daemon.idle_timeout_secs {
-                info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");
-                state.shutdown().await;
-                break;
-            }
-        }
+        let idle = state.last_activity.lock().await.elapsed().as_secs();
+        let shutting_down = arcs.is_empty()
+            && state.config.daemon.idle_timeout_secs > 0
+            && idle >= state.config.daemon.idle_timeout_secs;
 
         let freeze_after = state.config.memory.freeze_after_secs;
         let hibernate_after = state.config.memory.hibernate_after_secs;
@@ -2589,73 +2615,27 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
             }
         }
 
-        prune_frame_cache(&state.paths.frames_dir, state.config.daemon.frame_cache_max_mb);
-    }
-}
-
-fn collect_files_recursive(dir: &Path, files: &mut Vec<(std::time::SystemTime, u64, PathBuf)>, total: &mut u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            collect_files_recursive(&path, files, total);
-        } else if meta.is_file() {
-            let len = meta.len();
-            *total += len;
-            let modified = meta
-                .modified()
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            files.push((modified, len, path));
+        // Keep the frame and log budgets effective even under continuous traffic.
+        // The full pass (including browser directories) waits for a quiet period.
+        let full = shutting_down || (idle >= 2 && last_gc.is_none_or(|t| t.elapsed().as_secs() >= 30));
+        if full || idle < 2 {
+            if full {
+                last_gc = Some(Instant::now());
+            }
+            let st = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = retention::maintain(&st, full) {
+                    warn!("disk cleanup skipped: {e}");
+                }
+            }).await;
         }
-    }
-}
-
-fn prune_frame_cache(frames_dir: &Path, max_mb: usize) {
-    if max_mb == 0 {
-        return;
-    }
-    let max_bytes = (max_mb as u64) * 1024 * 1024;
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    let mut total_bytes = 0u64;
-
-    collect_files_recursive(frames_dir, &mut files, &mut total_bytes);
-
-    if total_bytes <= max_bytes {
-        return;
-    }
-    files.sort_by_key(|(m, _, _)| *m);
-    for (_, len, path) in files {
-        if total_bytes <= max_bytes {
+        if shutting_down && state.sessions.lock().await.is_empty()
+            && state.last_activity.lock().await.elapsed().as_secs() >= state.config.daemon.idle_timeout_secs
+        {
+            info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");
+            state.shutdown().await;
             break;
         }
-        if std::fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-        }
-    }
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
     }
 }
 

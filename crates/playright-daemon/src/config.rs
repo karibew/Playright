@@ -70,6 +70,9 @@ fn set_dir_mode_0700(path: &Path) {
 #[serde(default)]
 pub struct PlayRightConfig {
     pub daemon: DaemonConfig,
+    #[serde(skip)]
+    pub invalid_retention: bool,
+    pub retention: std::collections::BTreeMap<crate::retention::Kind, crate::retention::Limits>,
     pub memory: MemoryConfig,
     pub engines: EnginesConfig,
     pub settle: SettleConfig,
@@ -193,13 +196,11 @@ impl Default for VisionConfig {
 
 impl PlayRightConfig {
     pub fn load(paths: &RuntimePaths) -> Self {
-        let mut cfg = if paths.config_path.exists() {
-            std::fs::read_to_string(&paths.config_path)
-                .ok()
-                .and_then(|txt| toml::from_str::<PlayRightConfig>(&txt).ok())
-                .unwrap_or_default()
-        } else {
-            Self::default()
+        let invalid = || Self { invalid_retention: true, ..Self::default() };
+        let mut cfg = match std::fs::read_to_string(&paths.config_path) {
+            Ok(txt) => toml::from_str::<Self>(&txt).unwrap_or_else(|_| invalid()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => invalid(),
         };
 
         if let Ok(v) = std::env::var("PLAYRIGHT_MAX_HOT_TABS") {

@@ -67,6 +67,9 @@ impl WebKitTransport {
         let shm_prefix = format!("/prwk_{daemon_pid}");
 
         let mut cmd = Command::new(binary);
+        if let Some(root) = playright_engine::DOWNLOAD_ROOT.get() {
+            cmd.env("PLAYRIGHT_DOWNLOAD_ROOT", root.join("webkit"));
+        }
         cmd.args([
             "--socket",
             &socket_path.to_string_lossy(),

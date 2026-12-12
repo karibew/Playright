@@ -171,6 +171,9 @@ fn download_dir(browser_context_id: &str) -> PathBuf {
 }
 
 fn download_root() -> PathBuf {
+    if let Some(root) = playright_engine::DOWNLOAD_ROOT.get() {
+        return root.join("chromium");
+    }
     std::env::temp_dir()
         .join("playright-downloads")
         .join(std::process::id().to_string())

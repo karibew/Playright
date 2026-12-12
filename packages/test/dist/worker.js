@@ -1,4 +1,5 @@
 // src/worker.ts
+import { createHash, randomUUID } from "node:crypto";
 import fsSync from "node:fs";
 import fs4 from "node:fs/promises";
 import path5 from "node:path";
@@ -6521,6 +6522,31 @@ async function closeContexts(contexts) {
 function slugify(parts) {
   return parts.join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80);
 }
+async function writeAttachment(job, target, body) {
+  if (!job.retentionDir) {
+    await fs4.writeFile(target, body);
+    return target;
+  }
+  const file = await fs4.open(target, "wx", 384).catch((error) => {
+    if (error.code !== "EEXIST")
+      throw error;
+    target += `-${randomUUID()}`;
+    return fs4.open(target, "wx", 384);
+  });
+  try {
+    await file.writeFile(body);
+    const stat = await file.stat({ bigint: true });
+    const absolute = await fs4.realpath(target);
+    const key = createHash("sha256").update(absolute).digest("hex");
+    const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
+    const tmp = path5.join(job.retentionDir, `${key}.${randomUUID()}.new`);
+    await fs4.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs4.rename(tmp, path5.join(job.retentionDir, `${key}.json`));
+    return target;
+  } finally {
+    await file.close();
+  }
+}
 function errorLocationInSpec(err, specFile) {
   if (!(err instanceof Error))
     return;
@@ -7137,9 +7163,9 @@ async function main() {
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs4.mkdir(outputDir, { recursive: true });
-                const file = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs4.writeFile(file, body);
-                testInfo.attachments.push({ name, contentType, path: file, body });
+                const target = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                const file2 = await writeAttachment(job, target, body);
+                testInfo.attachments.push({ name, contentType, path: file2, body });
               }
             };
             beginTestAbortScope();
@@ -7282,11 +7308,16 @@ ${softSummary}`);
                 if (failedErr && useOpts.screenshot !== "off") {
                   await fs4.mkdir(outputDir, { recursive: true });
                   failureSomPath = path5.join(outputDir, "failure-som.webp");
+                  if (job.retentionDir && fsSync.existsSync(failureSomPath)) {
+                    failureSomPath = path5.join(outputDir, `${Date.now()}-failure-som.webp`);
+                  }
                 }
                 const relResp = await client.send(sessionId, "release_test_context", { capture_failure_snap: failureSomPath }, { privileged: true });
                 telemetryEvents = relResp.data?.payload ?? [];
               } catch {}
             }
+            if (failureSomPath && !fsSync.existsSync(failureSomPath))
+              failureSomPath = undefined;
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {

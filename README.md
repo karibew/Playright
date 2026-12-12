@@ -296,6 +296,8 @@ make install
 # Zero-friction browser runtime setup, self-update, diagnostics & MCP client registration
 playright install chromium   # downloads the chrome-headless-shell build pinned by this release (add --latest for CfT Stable); the first daemon start does it for you
 playright upgrade            # upgrades playright CLI, WebKit helper, SDK & SKILL.md with SHA-256 verification
+playright gc --dry-run       # preview reclaimable data by kind
+playright gc                 # reclaim expired and orphaned data
 playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), Auth Vault, SDK & JS runtime
 playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
 ```
@@ -344,7 +346,8 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
 | `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run] [--latest]` | Download & verify the managed `chrome-headless-shell` build pinned by this release into `~/.playright/browsers` (`--latest`: Chrome for Testing's current Stable instead); also checks macOS WebKit |
 | `upgrade` | `[--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for CLI binary, WebKit helper, `@crewkit/playright` SDK & skill |
-| `doctor` | `[--headed] [--json]` | Run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
+| `gc` | `[--dry-run] [--json]` | Apply [disk retention](ARCHITECTURE.md#63-disk-retention) across this runtime’s recorded outputs |
+| `doctor` | `[--headed] [--json]` | Show managed disk usage and run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
 | `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
 
 ### 3. Automatic Multi-Agent Session Isolation

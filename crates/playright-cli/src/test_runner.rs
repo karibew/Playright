@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use playright_daemon::config::RuntimePaths;
+use playright_daemon::config::{PlayRightConfig, RuntimePaths};
+use playright_daemon::retention::{self, Kind};
 use playright_protocol::{Command, EngineKind, ResponsePayload};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -153,6 +154,7 @@ struct WorkerJobPayload {
     retries: usize,
     forbid_only: bool,
     results_dir: String,
+    retention_dir: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     global_hooks: Option<GlobalHooksPayload>,
     /// Playwright's `workerInfo.workerIndex`: unique for each worker process of the run.
@@ -596,6 +598,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     crate::reaper::start();
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
+    if let Err(e) = retention::collect(paths, &PlayRightConfig::load(paths), false) {
+        eprintln!("[playright] disk cleanup skipped: {e}");
+    }
+    let _run = retention::begin_run(paths)?;
 
     let cwd = std::env::current_dir()?;
     let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
@@ -705,7 +711,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
     let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
         Some(cp) if cfg_meta.has_matchers => {
-            Some(match_project_files(&launcher, cp, &spec_files).await?)
+            Some(match_project_files(paths, &launcher, cp, &spec_files).await?)
         }
         _ => None,
     };
@@ -722,7 +728,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             cfg_meta.has_matchers,
         )?;
         let matched = match config_path.as_deref() {
-            Some(cp) if cfg_meta.has_matchers => Some(match_project_files(&launcher, cp, &all).await?),
+            Some(cp) if cfg_meta.has_matchers => Some(match_project_files(paths, &launcher, cp, &all).await?),
             _ => None,
         };
         (all, matched)
@@ -804,6 +810,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         retries,
         forbid_only: opts.forbid_only,
         results_dir: results_dir.to_string_lossy().to_string(),
+        retention_dir: paths.runtime_dir.canonicalize()?.join("retention-v1"),
         global_hooks: None,
         worker_index: 0,
         parallel_index: 0,
@@ -1020,6 +1027,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     for reporter_kind in &reporters {
         render_report(
+            paths,
             reporter_kind,
             &all_results,
             elapsed_ms,
@@ -1861,6 +1869,7 @@ fn is_source_file(name: &str) -> bool {
 /// candidate files, in the JS runtime so RegExp semantics are exactly the user's. The entry
 /// keyed `""` is the file set when no project applies.
 async fn match_project_files(
+    paths: &RuntimePaths,
     launcher: &JsLauncher,
     config_path: &Path,
     candidates: &[PathBuf],
@@ -1987,27 +1996,15 @@ console.log('__PR_MATCH__:' + JSON.stringify(result));
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&input_file)?;
-        file.write_all(
-            serde_json::json!({ "configPath": config_path.to_string_lossy(), "files": files })
-                .to_string()
-                .as_bytes(),
-        )?;
-    }
+    retention::write(
+        paths, Kind::Temp, &input_file,
+        &serde_json::to_vec(&serde_json::json!({ "configPath": config_path.to_string_lossy(), "files": files }))?,
+    )?;
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_MATCH_INPUT_FILE", &input_file);
     cmd.args(["-e", SCRIPT]);
     let out = cmd.output().await;
-    let _ = std::fs::remove_file(&input_file);
+    retention::discard(paths, &input_file, Kind::Temp);
     let out = out?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
@@ -2233,6 +2230,7 @@ fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
 }
 
 fn render_report(
+    paths: &RuntimePaths,
     reporter: &Reporter,
     results: &[TestResultEvent],
     elapsed_ms: u64,
@@ -2240,6 +2238,14 @@ fn render_report(
     results_dir: &Path,
     machine_stdout: bool,
 ) -> anyhow::Result<()> {
+    let save_report = |name: &str, data: &[u8]| {
+        let path = results_dir.join(name);
+        match retention::artifact(paths, Kind::Results, &path, data) {
+            Ok(other) if other != path => eprintln!("[playright] preserved {} and saved report to {}", path.display(), other.display()),
+            Err(e) => eprintln!("[playright] could not save {}: {e}", path.display()),
+            _ => {}
+        }
+    };
     let passed = results.iter().filter(|r| r.status == "passed").count();
     let failed = results.iter().filter(|r| r.status == "failed").count();
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
@@ -2275,7 +2281,7 @@ fn render_report(
             });
             let _ = std::fs::create_dir_all(results_dir);
             let body = serde_json::to_string_pretty(&payload)?;
-            let _ = std::fs::write(results_dir.join("results.json"), &body);
+            save_report("results.json", body.as_bytes());
             emit_machine_report(reporter, &body)?;
         }
         "junit" => {
@@ -2304,7 +2310,7 @@ fn render_report(
             }
             xml.push_str("</testsuite>\n");
             let _ = std::fs::create_dir_all(results_dir);
-            let _ = std::fs::write(results_dir.join("junit.xml"), &xml);
+            save_report("junit.xml", xml.as_bytes());
             emit_machine_report(reporter, &xml)?;
         }
         "agent" => {

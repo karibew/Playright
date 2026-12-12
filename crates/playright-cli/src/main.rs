@@ -403,6 +403,12 @@ enum Subcommands {
     },
     /// Verify Chromium, WebKit, @crewkit/playright SDK, JS runtime, and runtime health
     Doctor,
+    /// Reclaim expired, over-budget and orphaned PlayRight data
+    Gc {
+        /// Show what would be reclaimed without changing files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage background playrightd daemon
     Daemon {
         #[command(subcommand)]
@@ -689,6 +695,20 @@ async fn real_main() -> anyhow::Result<()> {
         std::env::set_var("PLAYRIGHT_HEADED", "1");
     }
     let paths = RuntimePaths::resolve()?;
+
+    if let Subcommands::Gc { dry_run } = cli.command {
+        let cfg = playright_daemon::config::PlayRightConfig::load(&paths);
+        let disk = playright_daemon::retention::collect(&paths, &cfg, dry_run)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&disk)?);
+        } else if !cli.quiet {
+            disk.display(dry_run);
+        }
+        if disk.errors != 0 {
+            anyhow::bail!("could not process {} retention entries", disk.errors);
+        }
+        return Ok(());
+    }
 
     let uses_daemon = !matches!(
         cli.command,
@@ -1220,6 +1240,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Install { .. }
         | Subcommands::Upgrade { .. }
         | Subcommands::Doctor
+        | Subcommands::Gc { .. }
         | Subcommands::Test { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
@@ -1338,10 +1359,12 @@ async fn handle_daemon_cmd(
             Ok(())
         }
         DaemonSubcommand::Logs => {
-            if !paths.log_path.exists() {
+            let log = playright_daemon::retention::log_path(paths);
+            let log = if log.exists() { log } else { paths.log_path.clone() };
+            if !log.exists() {
                 println!("No daemon log file yet at {}", paths.log_path.display());
             } else {
-                let txt = std::fs::read_to_string(&paths.log_path)?;
+                let txt = std::fs::read_to_string(log)?;
                 let lines: Vec<&str> = txt.lines().collect();
                 let start = lines.len().saturating_sub(100);
                 println!("{}", lines[start..].join("\n"));
