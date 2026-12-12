@@ -184,6 +184,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var routePatterns: [String] = []
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
+    var openPanelTriggered: Bool = false
     var frozen: Bool = false
     var allowPopups: Bool = false
     var popupQueue: [(String, String)] = []
@@ -1696,6 +1697,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
+        openPanelTriggered = true
         let urls = pendingUploadURLs
         pendingUploadURLs = nil
         completionHandler(urls)
@@ -3473,8 +3475,13 @@ final class WebKitServer {
         case "prepare_file_upload":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let files = params["files"] as? [String] ?? []
+            page.openPanelTriggered = false
             page.pendingUploadURLs = files.isEmpty ? nil : files.map { URL(fileURLWithPath: $0) }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
+
+        case "upload_panel_status":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            sendOk(id: reqId, result: ["triggered": page.openPanelTriggered], to: clientFd)
 
         case "capture_rgba":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
