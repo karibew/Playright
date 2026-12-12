@@ -209,6 +209,8 @@ pub struct SessionEntry {
     /// step or an unrequested mid-batch page change moves to another document so a unique
     /// `(role, name)` match from an earlier page cannot authorise `@N` on a new landing page.
     pub prev_ref_url: Option<String>,
+    /// URL at which the currently disclosed `ref_map` (`refs_unseen == false`) was handed out.
+    pub seen_ref_url: Option<String>,
     /// Why refs were last rebuilt (`open <url>`, `batch step #2 failure snap`, ...).
     pub last_ref_reason: Option<String>,
     /// Reason to record for the next rebuild performed by `build_capsule`.
@@ -259,7 +261,7 @@ impl SessionEntry {
     pub fn begin_ref_rebuild(&mut self, reason: &str) {
         if !self.ref_map.is_empty() && !self.refs_unseen {
             self.prev_ref_map = std::mem::take(&mut self.ref_map);
-            self.prev_ref_url = Some(self.url.clone());
+            self.prev_ref_url = self.seen_ref_url.clone();
         }
         self.refs_unseen = true;
         self.refs_rebound = false;
@@ -323,6 +325,7 @@ impl SessionEntry {
             last_ref_generation: 0,
             prev_ref_map: HashMap::new(),
             prev_ref_url: None,
+            seen_ref_url: None,
             last_ref_reason: None,
             next_ref_reason: None,
             refs_unseen: false,
@@ -1561,7 +1564,7 @@ impl DaemonState {
         entry.sync_meta();
         // The refs below go back to the caller, so its view of the table is current again.
         entry.refs_unseen = false;
-        entry.prev_ref_url = Some(entry.url.clone());
+        entry.seen_ref_url = Some(entry.url.clone());
         Ok(ContextCapsule {
             session_id: entry.session_id.clone(),
             engine: entry.engine_kind,
@@ -3636,7 +3639,7 @@ mod target_parsing_tests {
         entry.url = "http://localhost/origin".into();
         entry.ref_map.insert(1, target(1, Some(10), "Confirm"));
         entry.refs_unseen = false;
-        entry.prev_ref_url = Some(entry.url.clone());
+        entry.seen_ref_url = Some(entry.url.clone());
 
         // Step 0 (`open /gate`): rebuilds refs and invalidates pre-batch `prev_ref_url`.
         entry.url = "http://localhost/gate".into();
