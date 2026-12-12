@@ -98,7 +98,10 @@ fn report(snapshot: Snapshot, samples: Vec<Sample>) -> Report {
                             "runner-helper"
                         }
                     }
-                    "browser" if p.renderer || snapshot.renderer_pids.contains(&p.pid) => {
+                    "browser"
+                        if p.pid != pid
+                            && (p.renderer || snapshot.renderer_pids.contains(&p.pid)) =>
+                    {
                         "renderer"
                     }
                     "browser" if p.pid != pid => "browser-helper",
@@ -191,6 +194,7 @@ fn human(r: &Report) -> String {
     }
     if !s.runs.is_empty() {
         out.push_str("\nRUN PID  PHASE       SLOTS       CPU          RSS    AGE\n");
+        let zero = Usage::default();
         for (pid, run) in &s.runs {
             let phase = match run.phase {
                 Phase::Setup => "setup",
@@ -198,19 +202,18 @@ fn human(r: &Report) -> String {
                 Phase::Running => "running",
                 Phase::Teardown => "teardown",
             };
-            if let Some(u) = r.run_usage.get(pid) {
-                let age = r
-                    .processes
-                    .iter()
-                    .find(|p| p.pid == *pid)
-                    .map_or(0, |p| p.age_secs);
-                let _ = writeln!(
-                    out,
-                    "{pid:>7}  {phase:<10}  {:>5}  {}  {age:>5}s",
-                    run.slots,
-                    u.display()
-                );
-            }
+            let u = r.run_usage.get(pid).unwrap_or(&zero);
+            let age = r
+                .processes
+                .iter()
+                .find(|p| p.pid == *pid)
+                .map_or(0, |p| p.age_secs);
+            let _ = writeln!(
+                out,
+                "{pid:>7}  {phase:<10}  {:>5}  {}  {age:>5}s",
+                run.slots,
+                u.display()
+            );
         }
     }
     if !s.sessions.is_empty() {

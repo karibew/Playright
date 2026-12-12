@@ -205,7 +205,11 @@ pub fn main(args: &[std::ffi::OsString]) -> ! {
         });
     }
     let Ok(server) = cmd.spawn() else { std::process::exit(1) };
-    let _ = std::io::stdout().lock().write_all(&server.id().to_be_bytes());
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&server.id().to_be_bytes());
+        let _ = out.flush();
+    }
     std::process::exit(0);
 }
 

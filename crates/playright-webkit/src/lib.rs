@@ -68,6 +68,10 @@ mod stub {
     pub struct WebKitEngine;
 
     impl WebKitEngine {
+        pub fn helper_pid(&self) -> Option<u32> {
+            None
+        }
+
         pub async fn launch(_runtime_dir: &Path) -> Result<Arc<Self>, EngineError> {
             Err(EngineError::coded(
                 ErrorCode::UnsupportedByEngine,

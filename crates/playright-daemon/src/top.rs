@@ -126,7 +126,8 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         return;
     };
     if pid == 0 {
-        let _ = write_frame(&mut stream, MsgPack, &snapshot(&state).await).await;
+        let snap = snapshot(&state).await;
+        let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, MsgPack, &snap)).await;
         return;
     }
     if peer.pid().is_some_and(|p| p as u32 != pid) {
