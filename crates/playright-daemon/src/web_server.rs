@@ -54,7 +54,22 @@ impl Endpoint {
             .strip_prefix("https://")
             .or_else(|| url.strip_prefix("http://"))
             .unwrap_or(url);
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let (authority, path) = match rest.find(['/', '?', '#']) {
+            Some(idx) => {
+                let tail = &rest[idx..];
+                let path = match tail.split_once('#') {
+                    Some((before_hash, _)) => before_hash,
+                    None => tail,
+                };
+                let path = if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                };
+                (&rest[..idx], path)
+            }
+            None => (rest, "/".to_string()),
+        };
         let authority = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) if !authority.ends_with(']') => (host, port.parse::<u16>()?),
@@ -74,7 +89,7 @@ impl Endpoint {
             host: host.into(),
             port,
             https,
-            path: format!("/{path}"),
+            path,
         })
     }
 
@@ -174,6 +189,24 @@ impl Server {
         if endpoint.port == 0 {
             command.env("PORT", port.to_string());
         }
+        {
+            let max_fd = unsafe {
+                let mut rlim: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 && rlim.rlim_cur > 0 {
+                    rlim.rlim_cur.clamp(256, 4096) as libc::c_int
+                } else {
+                    1024
+                }
+            };
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in 3..max_fd {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = command.spawn()?;
         let pgid = child.id().expect("just spawned") as i32;
         reaper::track(reaper::Target::Group(pgid));
@@ -210,9 +243,21 @@ pub(crate) struct Pool {
     servers: Vec<Server>,
     dir: PathBuf,
     next_id: u64,
+    mutation_epoch: u64,
     limit: usize,
     idle: Duration,
     closed: bool,
+}
+
+enum AcquireDecision {
+    Granted {
+        id: Option<u64>,
+        address: Address,
+        reused_idle: bool,
+    },
+    NeedsFixedPortProbe {
+        epoch: u64,
+    },
 }
 
 impl Pool {
@@ -221,6 +266,7 @@ impl Pool {
             servers: Vec::new(),
             dir,
             next_id: 0,
+            mutation_epoch: 0,
             limit: config.max_web_servers,
             idle: Duration::from_secs(config.web_server_idle_secs),
             closed: false,
@@ -228,6 +274,7 @@ impl Pool {
     }
 
     async fn remove(&mut self, index: usize) {
+        self.mutation_epoch += 1;
         let mut server = self.servers.swap_remove(index);
         server.kill_group();
         let _ = server.child.wait().await;
@@ -260,7 +307,16 @@ impl Pool {
             "127.0.0.1"
         };
         for _ in 0..16 {
-            let port = std::net::TcpListener::bind((host, 0))?.local_addr()?.port();
+            let listener = std::net::TcpListener::bind((host, 0))?;
+            let port = listener.local_addr()?.port();
+            if endpoint.host == "localhost" {
+                match std::net::TcpListener::bind(("::1", port)) {
+                    Ok(_v6) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(_) => {}
+                }
+            }
+            drop(listener);
             if !self.servers.iter().any(|s| s.port == port) {
                 return Ok(port);
             }
@@ -272,8 +328,8 @@ impl Pool {
         &mut self,
         request: Request,
         endpoint: &Endpoint,
-        occupied: bool,
-    ) -> anyhow::Result<(Option<u64>, Address)> {
+        probed: Option<(u64, bool)>,
+    ) -> anyhow::Result<AcquireDecision> {
         anyhow::ensure!(!self.closed, "daemon shutting down");
         self.sweep().await;
         // Keep only a fingerprint, never a second long-lived copy of the runner's
@@ -286,20 +342,39 @@ impl Pool {
         ))?)
         .into();
         if let Some(server) = self.servers.iter_mut().find(|s| s.key == key) {
+            let reused_idle = server.idle_since.is_some();
             server.leases += 1;
             server.idle_since = None;
-            return Ok((Some(server.id), endpoint.address(server.port)));
+            return Ok(AcquireDecision::Granted {
+                id: Some(server.id),
+                address: endpoint.address(server.port),
+                reused_idle,
+            });
         }
         if endpoint.port != 0 {
-            anyhow::ensure!(!self.servers.iter().any(|s| s.port == endpoint.port),
-                "webServer port {} belongs to a different managed server. Use port 0 for automatic allocation", endpoint.port);
+            anyhow::ensure!(
+                !self.servers.iter().any(|s| s.port == endpoint.port),
+                "webServer port {} belongs to a different managed server. Use port 0 for automatic allocation",
+                endpoint.port
+            );
+            let Some((epoch, occupied)) = probed.filter(|(ep, _)| *ep == self.mutation_epoch)
+            else {
+                return Ok(AcquireDecision::NeedsFixedPortProbe {
+                    epoch: self.mutation_epoch,
+                });
+            };
+            let _ = epoch;
             if occupied {
                 anyhow::ensure!(
                     request.reuse_existing,
                     "webServer port {} is already in use",
                     endpoint.port
                 );
-                return Ok((None, endpoint.address(endpoint.port)));
+                return Ok(AcquireDecision::Granted {
+                    id: None,
+                    address: endpoint.address(endpoint.port),
+                    reused_idle: false,
+                });
             }
         }
         if self.servers.len() >= self.limit {
@@ -323,6 +398,7 @@ impl Pool {
             endpoint.port
         };
         self.next_id += 1;
+        self.mutation_epoch += 1;
         self.servers.push(Server::spawn(
             &self.dir,
             self.next_id,
@@ -331,7 +407,11 @@ impl Pool {
             endpoint,
             port,
         )?);
-        Ok((Some(self.next_id), endpoint.address(port)))
+        Ok(AcquireDecision::Granted {
+            id: Some(self.next_id),
+            address: endpoint.address(port),
+            reused_idle: false,
+        })
     }
 
     async fn release(&mut self, id: u64, keep_warm: bool) {
@@ -353,25 +433,37 @@ impl Pool {
 async fn acquire(
     state: &DaemonState,
     mut req: Request,
-) -> anyhow::Result<(Endpoint, Option<u64>, Address)> {
+) -> anyhow::Result<(Endpoint, Option<u64>, Address, bool)> {
     let endpoint = Endpoint::parse(&req.url)?;
     if endpoint.port == 0 {
         req.env.remove(std::ffi::OsStr::new("PORT"));
     }
-    // Never hold the pool lock across network I/O. Managed entries always take
-    // precedence over an external listener, including while they are starting.
-    let occupied = endpoint.port != 0
-        && matches!(
-            timeout(Duration::from_millis(500), endpoint.connect(endpoint.port)).await,
-            Ok(Ok(_))
-        );
-    let (id, address) = state
-        .web_servers
-        .lock()
-        .await
-        .acquire(req, &endpoint, occupied)
-        .await?;
-    Ok((endpoint, id, address))
+    // Check managed entries under the lock first so a releasing managed server on a
+    // fixed port cannot race with an unlocked TCP occupancy probe.
+    let mut probed: Option<(u64, bool)> = None;
+    for _ in 0..4 {
+        let decision = state
+            .web_servers
+            .lock()
+            .await
+            .acquire(req.clone(), &endpoint, probed)
+            .await?;
+        match decision {
+            AcquireDecision::Granted {
+                id,
+                address,
+                reused_idle,
+            } => return Ok((endpoint, id, address, reused_idle)),
+            AcquireDecision::NeedsFixedPortProbe { epoch } => {
+                let occupied = matches!(
+                    timeout(Duration::from_millis(500), endpoint.connect(endpoint.port)).await,
+                    Ok(Ok(_))
+                );
+                probed = Some((epoch, occupied));
+            }
+        }
+    }
+    anyhow::bail!("webServer port {} state kept changing during startup", endpoint.port)
 }
 
 async fn wait_ready(
@@ -429,7 +521,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
             .timeout_ms
             .saturating_sub(started.elapsed().as_millis() as u64);
         let mut byte = [0];
-        let (endpoint, id, address) = match acquire(&state, req.clone()).await {
+        let (endpoint, id, address, reused_idle) = match acquire(&state, req.clone()).await {
             Ok(acquired) => acquired,
             Err(err) => {
                 let _ = write_frame(&mut stream, MsgPack, &Reply::Err(err.to_string())).await;
@@ -448,16 +540,17 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
                 })
             }
         };
-        // Only retry a failed dynamic launch if another listener owns its port.
-        // Concurrent waiters rejoin the replacement through the normal pool lookup.
-        if dynamic
-            && attempt < 2
+        // Retry if a warm-idle server died right as we reused it, or if a dynamic launch lost
+        // its port to another listener. Concurrent waiters rejoin through normal pool lookup.
+        if attempt < 2
             && matches!(&ready, Some(Err(_)))
             && started.elapsed() < Duration::from_millis(req.timeout_ms)
-            && matches!(
-                timeout(Duration::from_millis(100), endpoint.connect(port)).await,
-                Ok(Ok(_))
-            )
+            && (reused_idle
+                || (dynamic
+                    && matches!(
+                        timeout(Duration::from_millis(100), endpoint.connect(port)).await,
+                        Ok(Ok(_))
+                    )))
         {
             if let Some(id) = id {
                 state.web_servers.lock().await.release(id, false).await;
