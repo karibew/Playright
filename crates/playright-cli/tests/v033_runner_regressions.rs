@@ -284,6 +284,7 @@ fn test_sdk_matches_playwright_on_responses_status_locale_fixtures_and_apis() {
 const B = '{base}';
 let unusedRuns = 0;
 let autoRuns = 0;
+let nativeHints: any = null;
 const order: string[] = [];
 const test = base.extend<{{ unused: string; used: string; db: string; user: string; auto: void; flavor: string }}>({{
   unused: async ({{}}, use) => {{ unusedRuns++; await use('u'); }},
@@ -296,6 +297,12 @@ const test = base.extend<{{ unused: string; used: string; db: string; user: stri
 
 test('200 response exposes its body', async ({{ page }}) => {{
   await page.goto(B + '/page');
+  nativeHints = await page.evaluate(async () => {{
+    const d = (navigator as any).userAgentData;
+    if (!d || !d.getHighEntropyValues) return null;
+    const h = await d.getHighEntropyValues(['platformVersion', 'fullVersionList']);
+    return {{ brands: d.brands ?? [], fullVersionList: h.fullVersionList ?? [], platformVersion: h.platformVersion ?? '' }};
+  }});
   const [res] = await Promise.all([page.waitForResponse('**/api/ok'), page.locator('#go').click()]);
   expect(res.status()).toBe(200);
   expect(res.ok()).toBe(true);
@@ -343,8 +350,22 @@ test.describe('locale', () => {{
     await expect(page.locator('#lang')).toHaveText('fr-FR|fr-FR');
     expect(await page.evaluate(() => (1234.5).toLocaleString())).toMatch(/^1\s234,5$/);
     expect(await page.evaluate(() => fetch('/api/lang').then((r) => r.text()))).toContain('fr-FR');
-    // Emulating the locale must not strip the browser's client hints.
-    expect(await page.evaluate(() => ((navigator as any).userAgentData?.brands ?? []).length)).toBeGreaterThan(0);
+    // Emulating the locale must preserve the browser's vendor brand and platformVersion (#84).
+    const derivedHints = await page.evaluate(async () => {{
+      const d = (navigator as any).userAgentData;
+      if (!d || !d.getHighEntropyValues) return null;
+      const h = await d.getHighEntropyValues(['platformVersion', 'fullVersionList']);
+      return {{ brands: d.brands ?? [], fullVersionList: h.fullVersionList ?? [], platformVersion: h.platformVersion ?? '' }};
+    }});
+    expect(derivedHints).not.toBeNull();
+    expect(derivedHints.platformVersion).toMatch(/^\d+\.\d+\.\d+$/);
+    if (nativeHints) {{
+      expect(derivedHints.platformVersion).toBe(nativeHints.platformVersion);
+      const nonGrease = (list: Array<{{ brand: string }}>) =>
+        list.map((b) => b.brand).filter((b) => !/not.*brand/i.test(b)).sort();
+      expect(nonGrease(derivedHints.brands)).toEqual(nonGrease(nativeHints.brands));
+      expect(nonGrease(derivedHints.fullVersionList)).toEqual(nonGrease(nativeHints.fullVersionList));
+    }}
   }});
   test('locale also applies to other pages of the context', async ({{ context }}) => {{
     const second = await context.newPage();
