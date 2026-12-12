@@ -546,6 +546,7 @@ const WHEEL_SHIM_JS: &str = include_str!("wheel_shim.js");
 /// JS snippet resolving `(window.__pr_loc_target, css)` across light DOM, open shadow roots,
 /// and same-origin iframes in WebKit's `"playright"` isolated world.
 const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
+    if (!sel || !sel.trim()) return [];
     const parts = [];
     let br = 0, pr = 0, q = '', start = 0;
     for (let i = 0; i < sel.length; i++) {
@@ -558,13 +559,15 @@ const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
       if (c === ')') { if (pr > 0) pr--; continue; }
       if (br === 0 && pr === 0 && c === ',') {
         const p = sel.slice(start, i).trim();
-        if (p) parts.push(p);
+        if (!p) return [];
+        parts.push(p);
         start = i + 1;
       }
     }
     const tail = sel.slice(start).trim();
-    if (tail) parts.push(tail);
-    return parts.length ? parts : [sel];
+    if (!tail) return [];
+    parts.push(tail);
+    return parts;
   };
   const splitDescendantCss = (sel) => {
     const splits = [];
@@ -649,6 +652,12 @@ const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
   };
   const deepQuery = (sel, root = document) => {
     if (!sel) return null;
+    try {
+      const direct = root.querySelector(sel);
+      if (direct) return direct;
+    } catch (_) {
+      return null;
+    }
     for (const branch of splitCommaCss(sel)) {
       const hit = deepQueryBranch(branch, root);
       if (hit) return hit;
