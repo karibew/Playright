@@ -461,9 +461,24 @@ async fn lease_server(
         .map_err(|e| anyhow::anyhow!("cannot connect to the webServer manager ({e}). Restart playrightd with `playright daemon stop` and retry"))?;
     anyhow::ensure!(stream.peer_cred()?.uid() == unsafe { libc::geteuid() }, "unexpected webServer manager owner");
     let mut env = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
-    // Runner identity must neither fragment sharing nor leak the first agent's
-    // index into a shared process. Explicit webServer.env still takes precedence.
-    env.remove(std::ffi::OsStr::new("AGENT_INDEX"));
+    // Runner/agent session and terminal-pane identifiers must neither fragment sharing
+    // across concurrent agents in the same worktree nor leak the first agent's identity
+    // into a shared server. Explicit webServer.env still takes precedence.
+    for transient in [
+        "AGENT_INDEX",
+        "PLAYRIGHT_SESSION",
+        "AGENT_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "TERM_SESSION_ID",
+        "ITERM_SESSION_ID",
+        "TMUX_PANE",
+        "SHLVL",
+        "OLDPWD",
+        "_",
+    ] {
+        env.remove(std::ffi::OsStr::new(transient));
+    }
     for (key, value) in ws.env {
         env.insert(key.into(), value.into());
     }
@@ -630,6 +645,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     use playright_daemon::top::{Phase, Reporter as RunReporter};
     let monitor = RunReporter::start(paths);
+    let config_dir = config_path
+        .as_deref()
+        .and_then(|p| p.parent())
+        .unwrap_or(&cwd)
+        .to_path_buf();
     let mut managed_servers = Vec::new();
     let mut web_server_origins = Vec::new();
     let mut extra_env = HashMap::new();
@@ -640,7 +660,13 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
     let single = web_servers.len() == 1;
     for ws in web_servers {
-        let (lease, address) = lease_server(paths, &cwd, ws).await?;
+        let (lease, address) = match lease_server(paths, &config_dir, ws).await {
+            Ok(v) => v,
+            Err(err) => {
+                shutdown_servers(managed_servers).await;
+                return Err(err);
+            }
+        };
         if single && address.dynamic {
             extra_env.insert("PORT".to_string(), address.port.to_string());
         }
@@ -648,18 +674,19 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         managed_servers.push(lease);
     }
 
-    let config_dir = config_path
-        .as_deref()
-        .and_then(|p| p.parent())
-        .unwrap_or(&cwd)
-        .to_path_buf();
-    let (spec_files, line_filters) = discover_specs(
+    let (spec_files, line_filters) = match discover_specs(
         &cwd,
         &config_dir,
         &opts.targets,
         cfg_meta.test_dir.as_deref(),
         cfg_meta.has_matchers,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            shutdown_servers(managed_servers).await;
+            return Err(err);
+        }
+    };
 
     let reporters = if opts.json {
         vec![Reporter { name: "json".to_string(), output_file: None }]
@@ -701,9 +728,13 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         None => Vec::new(),
     };
     let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
-        Some(cp) if cfg_meta.has_matchers => {
-            Some(match_project_files(&launcher, cp, &spec_files).await?)
-        }
+        Some(cp) if cfg_meta.has_matchers => match match_project_files(&launcher, cp, &spec_files).await {
+            Ok(v) => Some(v),
+            Err(err) => {
+                shutdown_servers(managed_servers).await;
+                return Err(err);
+            }
+        },
         _ => None,
     };
     // File targets, `file:line` and `--grep` narrow what the user asked to run. A project
