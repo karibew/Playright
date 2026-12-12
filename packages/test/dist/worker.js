@@ -3949,7 +3949,7 @@ class PageImpl {
           headers: () => reqHeaders,
           postData: () => typeof k.post_data === "string" ? k.post_data : null,
           resourceType: () => "fetch",
-          response: async () => k.type === "http_request" && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null
+          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null
         });
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {

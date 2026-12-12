@@ -1343,9 +1343,10 @@ export class PageImpl implements Page {
           headers: () => reqHeaders,
           postData: () => (typeof k.post_data === 'string' ? k.post_data : null),
           resourceType: () => 'fetch',
-          // The engine reports a request once answered, with its status: failed ones have none.
+          // The engine reports a request once answered (2xx/3xx or >= 400), with its status;
+          // transport-level `request_failed` entries have none.
           response: async () =>
-            k.type === 'http_request' && k.status != null
+            (k.type === 'http_request' || k.type === 'http_failure') && k.status != null
               ? this.makeNetworkResponse(reqUrl, Number(k.status), k)
               : null,
         });

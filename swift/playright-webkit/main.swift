@@ -919,21 +919,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             try { return mkRes(tdDecode(new TDC('utf-8', fatalOpts), buf), false); }
             catch (_) { return mkRes(toB64(buf), true); }
           };
-          const isTextual = (ct) => sTest(/^(text\\/|application\\/(json|xml|javascript|x-www-form-urlencoded)|[^;]*\\+(json|xml))/i, ct);
+          const isLiveStream = (ct) => sTest(/^(text\\/event-stream|multipart\\/x-mixed-replace|audio\\/|video\\/)/i, ct);
           // Reads a clone chunk by chunk in the background (never awaited by fetch()). Bounded:
           // by size (MAX_BODY), by idleness and by total time; the reader is cancelled at each
-          // bound, which also releases the tee'd stream. Event streams, and bodies of unknown
-          // length that are not text, are not kept at all.
+          // bound, which also releases the tee'd stream. Event and live media streams of unknown
+          // length are not kept at all.
           const keepResponseBody = (resp) => {
             try {
               const hs = respHeaders(resp);
               const ct = Str(headerGet(hs, 'content-type') || '');
-              if (sTest(/text\\/event-stream/i, ct)) return undefined;
+              if (sTest(/^(text\\/event-stream|multipart\\/x-mixed-replace)/i, ct)) return undefined;
               const lenHdr = headerGet(hs, 'content-length');
               const len = lenHdr == null ? NaN : Num(lenHdr);
               if (len > MAX_BODY) return keepBody(mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
               if (!respBody(resp)) return keepBody(mkEntry(promiseResolve(mkRes('', false))));
-              if (len !== len && !isTextual(ct)) return undefined;
+              if (len !== len && isLiveStream(ct)) return undefined;
               const reader = rsGetReader(respBody(respClone(resp)));
               let stop = false, timer = 0, deadline = 0;
               const cancel = () => { stop = true; try { rdCancel(reader); } catch (_) {} };
@@ -1035,13 +1035,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           };
           // Not awaited by fetch(): the telemetry of a >= 400 response waits (bounded) for the
           // body preview, the others go out at once.
-          const reportFetchResponse = (method, url, resp, reqHeaders, postData) => {
+          const reportFetchResponse = (method, url, resp, reqHeaders, postData, knownBytes) => {
             try {
-              const bodyId = keepResponseBody(resp);
+              const bodyId = knownBytes !== undefined
+                ? keepLazyBody(u8ByteLength(knownBytes), () => decodeBody(knownBytes))
+                : keepResponseBody(resp);
               const status = respStatus(resp), statusText = respStatusText(resp);
               const send = (preview) => reportHttp(method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), bodyId, preview);
               if (status < 400 || !bodyId) { send(null); return; }
               const e = mapGet(bodies, bodyId);
+              if (e && !e.p && e.thunk) {
+                try { e.p = promiseResolve(e.thunk()); } catch (_) {}
+              }
               let done = false, timer = 0;
               const once = (preview) => { if (done) return; done = true; clearT(timer); send(preview); };
               timer = setT(() => once(null), 1500);
@@ -1240,7 +1245,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               if (rr.resolution === 'fulfill') {
                 const bytes = rr.body_base64 ? b64ToBytes(rr.body_base64) : new U8(0);
                 const resp = new ResponseC(bytes, respInit(Num(rr.status || 200), new HeadersC(rr.headers || newMap())));
-                reportFetchResponse(method, resolvedUrl, resp, hdrs, postData);
+                reportFetchResponse(method, resolvedUrl, resp, hdrs, postData, bytes);
                 resolve(resp);
               } else if (rr.resolution === 'abort') {
                 postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted' });
