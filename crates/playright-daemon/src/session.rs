@@ -2044,12 +2044,14 @@ impl DaemonState {
             }
             BatchStep::Press(opts) => {
                 let mut loc_ts = None;
+                let mut target_secret = false;
                 if let Some(ref t) = opts.target {
                     let (x, y, bnid, css) = self
                         .resolve_action_target(entry, t, false, default_timeout)
                         .await?;
                     loc_ts = Some(self.compute_ts_locator(entry, bnid, css.as_deref(), t).await);
                     let live = entry.live.as_ref().unwrap();
+                    target_secret = typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                     live.page
                         .mouse_click(x, y, MouseButton::Left, 1)
                         .await
@@ -2058,7 +2060,7 @@ impl DaemonState {
                 let (settle, url_after, secret_key) = {
                     let live = entry.live.as_ref().unwrap();
                     let secret_key = is_character_key(&opts.key)
-                        && typed_field_is_secret(live.page.as_ref(), None).await;
+                        && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                     live.page
                         .key_press(&opts.key)
                         .await
@@ -3169,14 +3171,48 @@ pub fn is_character_key(key: &str) -> bool {
     if key.chars().count() == 1 {
         return true;
     }
-    // `Shift+A` still types "A"; `Control+A` / `Meta+V` do not type anything.
-    let mut parts: Vec<&str> = key.split('+').collect();
-    let last = parts.pop().unwrap_or_default();
-    let typing_modifiers_only = parts.iter().all(|m| m.eq_ignore_ascii_case("shift"));
-    // Physical key codes type a character too: `KeyA`, `Digit1`.
-    let code_key = (last.len() == 4 && last.starts_with("Key") && last.as_bytes()[3].is_ascii_uppercase())
-        || (last.len() == 6 && last.starts_with("Digit") && last.as_bytes()[5].is_ascii_digit());
-    typing_modifiers_only && (last.chars().count() == 1 || last.eq_ignore_ascii_case("space") || code_key)
+    // `Shift+A` / `Shift++` still type a character; `Control+A` / `Meta+V` do not.
+    let (mods_raw, last) = if let Some(prefix) = key.strip_suffix("++") {
+        (prefix, "+")
+    } else if let Some((prefix, tail)) = key.rsplit_once('+') {
+        (prefix, tail)
+    } else {
+        ("", key)
+    };
+    let typing_modifiers_only = mods_raw
+        .split('+')
+        .filter(|m| !m.is_empty())
+        .all(|m| m.eq_ignore_ascii_case("shift"));
+    if !typing_modifiers_only {
+        return false;
+    }
+    if last.chars().count() == 1 || last.eq_ignore_ascii_case("space") {
+        return true;
+    }
+    // Physical key codes that type a character (`KeyA`, `Digit1`, `Numpad0`..`9`, punctuation).
+    let key_letter = last.len() == 4 && last.starts_with("Key") && last.as_bytes()[3].is_ascii_uppercase();
+    let digit_code = last.len() == 6 && last.starts_with("Digit") && last.as_bytes()[5].is_ascii_digit();
+    let numpad_digit = last.len() == 7 && last.starts_with("Numpad") && last.as_bytes()[6].is_ascii_digit();
+    let punct_code = matches!(
+        last,
+        "NumpadDecimal"
+            | "NumpadAdd"
+            | "NumpadSubtract"
+            | "NumpadMultiply"
+            | "NumpadDivide"
+            | "Minus"
+            | "Equal"
+            | "BracketLeft"
+            | "BracketRight"
+            | "Backslash"
+            | "Semicolon"
+            | "Quote"
+            | "Backquote"
+            | "Comma"
+            | "Period"
+            | "Slash"
+    );
+    key_letter || digit_code || numpad_digit || punct_code
 }
 
 /// Up to three elements that plausibly are what `query` meant. Elements sharing nothing with

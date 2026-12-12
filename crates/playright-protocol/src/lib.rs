@@ -1009,7 +1009,7 @@ pub fn validate_session_id(id: &str) -> Result<(), String> {
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "token", "access_token", "id_token", "refresh_token", "magic", "code", "key", "api_key",
     "apikey", "secret", "sig", "signature", "auth", "password", "passwd", "jwt", "otp",
-    "session_token", "state",
+    "session_token", "state", "invite", "invitation", "voucher", "coupon",
 ];
 
 /// True for URL query / fragment parameter names whose value is a credential (`token`,

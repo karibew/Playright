@@ -1190,6 +1190,7 @@ async fn dispatch_command(
                     .unwrap_or(state.config.settle.default_timeout_ms);
                 let url_before = entry.url.clone();
                 let mut loc_ts = None;
+                let mut target_secret = false;
                 if let Some(ref target) = opts.target {
                     if target.starts_with('@') && entry.ref_map.is_empty() {
                         state.refresh_refs_for_entry(&mut entry, false).await?;
@@ -1203,6 +1204,7 @@ async fn dispatch_command(
                             .await,
                     );
                     let live = entry.live.as_ref().unwrap();
+                    target_secret = typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                     live.page
                         .mouse_click(x, y, MouseButton::Left, 1)
                         .await
@@ -1210,7 +1212,7 @@ async fn dispatch_command(
                 }
                 let live = entry.live.as_ref().unwrap();
                 let secret_key = is_character_key(&opts.key)
-                    && typed_field_is_secret(live.page.as_ref(), None).await;
+                    && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                 live.page
                     .key_press(&opts.key)
                     .await

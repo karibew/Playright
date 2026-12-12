@@ -547,6 +547,89 @@ const EMULATION_SHIM_JS: &str = include_str!("emulation_shim.js");
 /// `page.mouse.wheel()` as a page script: the wheel event at the pointer, then the scroll.
 const WHEEL_SHIM_JS: &str = include_str!("wheel_shim.js");
 
+/// JS snippet resolving `(window.__pr_loc_target, css)` across light DOM, open shadow roots,
+/// and same-origin iframes in WebKit's `"playright"` isolated world.
+const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitDescendantCss = (sel) => {
+    const splits = [];
+    let br = 0, pr = 0, q = '';
+    for (let i = 0; i < sel.length; i++) {
+      const c = sel[i];
+      if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === '[') { br++; continue; }
+      if (c === ']') { if (br > 0) br--; continue; }
+      if (c === '(') { pr++; continue; }
+      if (c === ')') { if (pr > 0) pr--; continue; }
+      if (br === 0 && pr === 0 && /\s/.test(c)) {
+        let j = i;
+        while (j < sel.length && /\s/.test(sel[j])) j++;
+        const prev = sel.slice(0, i).trimEnd();
+        const next = sel.slice(j).trimStart();
+        const prevLast = prev[prev.length - 1];
+        const nextFirst = next[0];
+        if (prev && next
+            && prevLast !== '>' && prevLast !== '+' && prevLast !== '~' && prevLast !== ','
+            && nextFirst !== '>' && nextFirst !== '+' && nextFirst !== '~' && nextFirst !== ',') {
+          splits.push([prev, next]);
+        }
+        i = j - 1;
+      }
+    }
+    return splits;
+  };
+  const deepQuery = (sel, root = document) => {
+    if (!sel) return null;
+    try {
+      const direct = root.querySelector(sel);
+      if (direct) return direct;
+    } catch (_) {}
+    const base = root === document ? document.documentElement : root;
+    if (!base || !base.querySelectorAll) return null;
+    for (const [hostPart, innerPart] of splitDescendantCss(sel)) {
+      const hostHit = deepQuery(hostPart, root);
+      if (hostHit && hostHit.shadowRoot) {
+        const innerHit = deepQuery(innerPart, hostHit.shadowRoot);
+        if (innerHit) return innerHit;
+      }
+    }
+    for (const n of base.querySelectorAll('*')) {
+      if (n.shadowRoot) {
+        const hit = deepQuery(sel, n.shadowRoot);
+        if (hit) return hit;
+      }
+      if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
+        try {
+          if (n.contentDocument) {
+            const hit = deepQuery(sel, n.contentDocument);
+            if (hit) return hit;
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  };
+  const deepActive = () => {
+    let a = document.activeElement;
+    for (let i = 0; i < 12 && a; i++) {
+      if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+      if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') {
+        try {
+          if (a.contentDocument && a.contentDocument.activeElement) {
+            a = a.contentDocument.activeElement;
+            continue;
+          }
+        } catch (_) {}
+      }
+      break;
+    }
+    return a;
+  };
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const locNonTop = locEl && ((locEl.getRootNode && locEl.getRootNode() !== document) || locEl.ownerDocument !== document);
+  const el = (locEl && (!css || locNonTop || locEl.matches?.(css)))
+    ? locEl
+    : (deepQuery(css) || locEl);"#;
+
 impl WebKitPage {
     async fn mouse_button_op(
         &self,
@@ -1062,19 +1145,17 @@ impl EnginePage for WebKitPage {
             let prep_js = format!(
                 r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl || document.activeElement);
-  if (!el) return false;
-  window.__pr_loc_target = el;
-  el.focus();
-  if (typeof el.select === 'function') el.select();
-  else if (el.isContentEditable) {{
-    const doc = el.ownerDocument || document;
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
+  const target = el || deepActive();
+  if (!target) return false;
+  window.__pr_loc_target = target;
+  target.focus();
+  if (typeof target.select === 'function') target.select();
+  else if (target.isContentEditable) {{
+    const doc = target.ownerDocument || document;
     const win = doc.defaultView || window;
     const r = doc.createRange();
-    r.selectNodeContents(el);
+    r.selectNodeContents(target);
     const s = win.getSelection();
     if (s) {{
       s.removeAllRanges();
@@ -1104,25 +1185,23 @@ impl EnginePage for WebKitPage {
             r#"(() => {{
   const css = {css_json};
   const expected = {val_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl || document.activeElement);
-  if (!el) return;
-  if ('value' in el && el.value !== expected && !el.isContentEditable) {{
-    const win = el.ownerDocument?.defaultView || window;
-    const proto = el.tagName === 'TEXTAREA'
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
+  const target = el || deepActive();
+  if (!target) return;
+  if ('value' in target && target.value !== expected && !target.isContentEditable) {{
+    const win = target.ownerDocument?.defaultView || window;
+    const proto = target.tagName === 'TEXTAREA'
       ? win.HTMLTextAreaElement.prototype
       : win.HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(el, expected);
-    else el.value = expected;
-    el.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
+    if (desc && desc.set) desc.set.call(target, expected);
+    else target.value = expected;
+    target.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
+    target.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
     return;
   }}
-  const win = el.ownerDocument?.defaultView || window;
-  el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
+  const win = target.ownerDocument?.defaultView || window;
+  target.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
 }})()"#
         );
         let _ = self.eval_in_world("playright", &settle_val_js, false).await;
@@ -1169,10 +1248,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return {{ err: 'select element not found' }};
   try {{
     const selected = ({SELECT_OPTIONS_FN_JS}).call(el, {specs_json}, {fallback_json});
@@ -1206,10 +1282,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   window.__pr_check_target = el || null;
   if (!el) return null;
   if (typeof el.checked === 'boolean') return el.checked;
@@ -1279,10 +1352,7 @@ impl EnginePage for WebKitPage {
         let rect_js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
   const chain = [];
   let cur = el;
@@ -1945,10 +2015,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
   return {pred}(el);
 }})()"#,
@@ -1974,10 +2041,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
   return ({extract_js}).call(el, css);
 }})()"#
