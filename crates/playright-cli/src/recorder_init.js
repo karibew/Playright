@@ -166,18 +166,29 @@
     const isControl = tag === 'input' || tag === 'textarea' || tag === 'select';
     const lbl = getLabelText(el);
     if (isControl && lbl && lbl.length < 80) {
-      const sameLbl = pool.filter((n) => ['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName) && getLabelText(n) === lbl);
-      if (sameLbl.length === 1 && sameLbl[0] === el) return `page.getByLabel(${esc(lbl)}, { exact: true })`;
+      const lblLc = lbl.toLowerCase();
+      const controls = pool.filter((n) => ['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName));
+      const subLbl = controls.filter((n) => getLabelText(n).toLowerCase().includes(lblLc));
+      if (subLbl.length === 1 && subLbl[0] === el) return `page.getByLabel(${esc(lbl)})`;
+      const exactLbl = controls.filter((n) => getLabelText(n) === lbl);
+      if (exactLbl.length === 1 && exactLbl[0] === el) return `page.getByLabel(${esc(lbl)}, { exact: true })`;
     }
     const ph = el.getAttribute('placeholder');
     if (ph) {
+      const phLc = ph.toLowerCase();
+      const subPh = pool.filter((n) => (n.getAttribute('placeholder') || '').toLowerCase().includes(phLc));
+      if (subPh.length === 1 && subPh[0] === el) return `page.getByPlaceholder(${esc(ph)})`;
       const hit = withNth(`page.getByPlaceholder(${esc(ph)}, { exact: true })`, pool.filter((n) => n.getAttribute('placeholder') === ph), el);
       if (hit) return hit;
     }
     const role = inferNativeRole(el);
-    const accText = lbl || norm(ph) || (!isControl ? norm(el.innerText) : '');
+    const accNameOf = (n) => getLabelText(n) || norm(n.getAttribute('placeholder')) || (!['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName) ? norm(n.innerText) : '');
+    const accText = accNameOf(el);
     if (role && accText && accText.length < 60) {
-      const sameRole = pool.filter((n) => inferNativeRole(n) === role && (getLabelText(n) || norm(n.getAttribute('placeholder')) || (!['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName) ? norm(n.innerText) : '')) === accText);
+      const accLc = accText.toLowerCase();
+      const sameRoleSub = pool.filter((n) => inferNativeRole(n) === role && accNameOf(n).toLowerCase().includes(accLc));
+      if (sameRoleSub.length === 1 && sameRoleSub[0] === el) return `page.getByRole(${esc(role)}, { name: ${esc(accText)} })`;
+      const sameRole = pool.filter((n) => inferNativeRole(n) === role && accNameOf(n) === accText);
       const hit = withNth(`page.getByRole(${esc(role)}, { name: ${esc(accText)}, exact: true })`, sameRole, el);
       if (hit) return hit;
     }
@@ -192,8 +203,13 @@
     }
     if (!isControl) {
       const text = norm(el.innerText);
-      if (text && text.length < 60 && pool.filter((n) => norm(n.innerText) === text).length === 1) {
-        return `page.getByText(${esc(text)}, { exact: true })`;
+      if (text && text.length < 60) {
+        const textLc = text.toLowerCase();
+        const subTxt = pool.filter((n) => norm(n.innerText).toLowerCase().includes(textLc));
+        if (subTxt.length === 1 && subTxt[0] === el) return `page.getByText(${esc(text)})`;
+        if (pool.filter((n) => norm(n.innerText) === text).length === 1) {
+          return `page.getByText(${esc(text)}, { exact: true })`;
+        }
       }
     }
     if (el.id && pool.filter((n) => n.id === el.id).length === 1) {
