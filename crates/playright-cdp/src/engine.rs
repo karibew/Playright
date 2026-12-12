@@ -2709,7 +2709,7 @@ impl EnginePage for ChromiumPage {
             return Err(EngineError::coded(
                 ErrorCode::ElementNotFound,
                 "checkbox/switch element not found",
-                false,
+                true,
             ));
         };
 

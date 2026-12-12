@@ -337,7 +337,27 @@ where
             None => HitTarget::Reached,
         };
         let HitTarget::Missed(other) = hit else {
-            return outcome.map_err(CodedAppError::from_engine);
+            return match outcome {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if err.code() == ErrorCode::ElementNotFound
+                        && err.retryable()
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    let pause =
+                        std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
+                    retries += 1;
+                    tokio::time::sleep(pause).await;
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let ap = page
+                        .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    at = action_point(ap, locator)?;
+                    continue;
+                }
+                Err(err) => Err(CodedAppError::from_engine(err)),
+            };
         };
         let split = other.starts_with("split ");
         let pause = std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
