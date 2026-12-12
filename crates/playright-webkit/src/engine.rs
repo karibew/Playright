@@ -1223,7 +1223,7 @@ impl EnginePage for WebKitPage {
             return Err(EngineError::coded(
                 ErrorCode::ElementNotFound,
                 "checkbox/switch element not found",
-                false,
+                true,
             ));
         }
         if cur.as_bool().unwrap_or(false) == checked {
