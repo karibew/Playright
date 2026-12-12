@@ -712,7 +712,7 @@ async fn dispatch_command(
             let mut entry = arc.lock().await;
             let res = async {
                 entry.telemetry.lock().await.reset_dropped();
-                let rehydrated = state
+                let mut rehydrated = state
                     .ensure_session_hot(
                         &mut entry,
                         opts.engine,
@@ -725,13 +725,35 @@ async fn dispatch_command(
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
                 let url_before = entry.url.clone();
+                let outcome = {
+                    let first = {
+                        let live = entry.live.as_ref().unwrap();
+                        live.page.navigate(&opts.url, timeout).await
+                    };
+                    match first {
+                        Ok(o) => o,
+                        Err(err) if err.code() == ErrorCode::EngineDisconnected => {
+                            state.force_restart_engine(entry.engine_kind).await;
+                            rehydrated |= state
+                                .ensure_session_hot(
+                                    &mut entry,
+                                    opts.engine,
+                                    opts.as_profile.as_deref(),
+                                    opts.viewport.as_ref(),
+                                    true,
+                                )
+                                .await?;
+                            let live = entry.live.as_ref().unwrap();
+                            live.page
+                                .navigate(&opts.url, timeout)
+                                .await
+                                .map_err(CodedAppError::from_engine)?
+                        }
+                        Err(err) => return Err(CodedAppError::from_engine(err)),
+                    }
+                };
                 let (outcome, settle) = {
                     let live = entry.live.as_ref().unwrap();
-                    let outcome = live
-                        .page
-                        .navigate(&opts.url, timeout)
-                        .await
-                        .map_err(CodedAppError::from_engine)?;
                     let load_only = matches!(
                         opts.wait_until.as_deref(),
                         Some("load" | "domcontentloaded" | "commit")

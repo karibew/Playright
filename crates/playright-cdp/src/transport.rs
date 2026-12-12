@@ -244,7 +244,30 @@ impl CdpConnection {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        if !self.alive.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(child) = guard.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    let _ = guard.take();
+                    self.alive.store(false, Ordering::SeqCst);
+                    return false;
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.child_pid as i32;
+            if pid > 1 {
+                let rc = unsafe { libc::kill(pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Main-frame URL of the page attached as `session_id`, after its latest navigation.
