@@ -960,6 +960,7 @@ async fn dispatch_command(
             if opts.cached {
                 // The cached capsule hands the current ref table to the caller.
                 entry.refs_unseen = false;
+                entry.prev_ref_url = Some(entry.url.clone());
                 let cached_res = Ok(build_cached_capsule(&entry, started.elapsed().as_millis() as u64));
                 return (cached_res.map(ResponsePayload::Capsule), None);
             }
@@ -1703,12 +1704,16 @@ async fn dispatch_command(
                         .await;
                         if let Ok(Ok(cur)) = probe {
                             if cur != last_url {
+                                entry.url = cur.clone();
                                 let reason = format!("batch step #{idx}: page changed to {cur}");
                                 let _ = state
                                     .refresh_refs_for_entry_with_reason(&mut entry, false, &reason)
                                     .await;
                                 // This page change was not asked for by an `open` step: refs
-                                // of the page the caller navigated to are guarded again.
+                                // of the page the caller navigated to are guarded again, and
+                                // any earlier seen page's uniqueness cannot validate `@N` on
+                                // the new document (#83).
+                                entry.prev_ref_url = None;
                                 entry.batch_explicit_nav = false;
                                 last_url = cur;
                             }

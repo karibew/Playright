@@ -312,6 +312,22 @@ fn start_server() -> String {
                     "/rows" => ("200 OK", PAGE_ROWS),
                     "/del3" => ("200 OK", PAGE_DEL3),
                     "/to-del3" => ("200 OK", "<!doctype html><script>location.replace('/del3?via=redirect')</script>"),
+                    "/gate-origin" => (
+                        "200 OK",
+                        r#"<!doctype html><html><body><button onclick="window.__origin_clicked=true">Confirm</button></body></html>"#,
+                    ),
+                    "/gate-late-redirect" => (
+                        "200 OK",
+                        r#"<!doctype html><html><body><button>Proceed</button><script>setTimeout(() => location.replace('/gate-landing'), 180);</script></body></html>"#,
+                    ),
+                    "/gate-bounce-back" => (
+                        "200 OK",
+                        r#"<!doctype html><html><body><button>Proceed</button><script>setTimeout(() => location.replace('/gate-origin'), 180);</script></body></html>"#,
+                    ),
+                    "/gate-landing" => (
+                        "200 OK",
+                        r#"<!doctype html><html><body><button onclick="window.__landing_clicked=true">Confirm</button></body></html>"#,
+                    ),
                     // One mail on the first visit; a newer one sits above it afterwards.
                     "/inbox" => {
                         static VISITS: AtomicU64 = AtomicU64::new(0);
@@ -799,6 +815,60 @@ fn test_refs_never_slide_onto_a_namesake() {
     // The same when the opened URL lands somewhere else.
     env2.json_ok(&["--session", "o", "do", &format!("open {base}/to-del3"), "click @1"]);
     assert_eq!(env2.eval("o", "location.search + window.__gone.join()"), "?via=redirectA");
+}
+
+#[test]
+fn test_post_open_client_redirect_in_batch_refuses_unique_namesake_on_landing() {
+    let base = start_server();
+    let env = FieldEnv::new("postopenredir");
+
+    // Pre-batch page has a uniquely named `@1` = [button] "Confirm".
+    let opened = env.json_ok(&["--session", "r", "open", &format!("{base}/gate-origin")]);
+    assert_eq!(opened["data"]["payload"]["refs"][0]["name"], "Confirm");
+
+    // Batch opens `/gate-late-redirect`, which settles first and then client-side redirects to
+    // `/gate-landing` (where `@1` is also uniquely [button] "Confirm"). `@1` must be refused
+    // rather than clicking the landing page's control (#83).
+    let redirected = env.json(&[
+        "--session",
+        "r",
+        "do",
+        &format!("open {base}/gate-late-redirect"),
+        "wait 300",
+        "click @1",
+    ]);
+    assert_eq!(redirected["error"]["code"], "BATCH_STEP_FAILED", "{redirected:#}");
+    assert_eq!(redirected["error"]["failed_step_index"], 2, "{redirected:#}");
+    assert!(
+        redirected["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown ref '@1'"),
+        "{redirected:#}"
+    );
+    assert_eq!(
+        env.eval("r", "Boolean(window.__landing_clicked)"),
+        false,
+        "must not have clicked 'Confirm' on /gate-landing"
+    );
+
+    // Same guard when the client-side redirect bounces back to the pre-batch URL (`/gate-origin`).
+    env.json_ok(&["--session", "r", "open", &format!("{base}/gate-origin")]);
+    let bounced = env.json(&[
+        "--session",
+        "r",
+        "do",
+        &format!("open {base}/gate-bounce-back"),
+        "wait 300",
+        "click @1",
+    ]);
+    assert_eq!(bounced["error"]["code"], "BATCH_STEP_FAILED", "{bounced:#}");
+    assert_eq!(bounced["error"]["failed_step_index"], 2, "{bounced:#}");
+    assert_eq!(
+        env.eval("r", "Boolean(window.__origin_clicked)"),
+        false,
+        "must not have clicked 'Confirm' after bounce back to /gate-origin"
+    );
 }
 
 /// After hibernation a ref is found again by role and name; when a second control with that
