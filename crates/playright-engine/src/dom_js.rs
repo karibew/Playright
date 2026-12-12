@@ -24,6 +24,7 @@ pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   // `type = 'text'` toggles before any MutationObserver microtask runs).
   const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
   const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
   const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
   const watchSecretRoot = (root) => {
     if (!root) return;
@@ -63,6 +64,7 @@ pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
       Element.prototype.attachShadow = function attachShadow(init) {
         const sr = origAttach.apply(this, arguments);
         if (init && init.mode === 'open') watchSecretRoot(sr);
+        else if (init && init.mode === 'closed' && this) closedHosts.add(this);
         return sr;
       };
     }
@@ -526,6 +528,28 @@ pub fn build_resolve_selector_js(
     return out;
   }}
 
+  function splitCommaCss(sel) {{
+    const parts = [];
+    let br = 0, pr = 0, q = '', start = 0;
+    for (let i = 0; i < sel.length; i++) {{
+      const c = sel[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (c === '(') {{ pr++; continue; }}
+      if (c === ')') {{ if (pr > 0) pr--; continue; }}
+      if (br === 0 && pr === 0 && c === ',') {{
+        const p = sel.slice(start, i).trim();
+        if (p) parts.push(p);
+        start = i + 1;
+      }}
+    }}
+    const tail = sel.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts.length ? parts : [sel];
+  }}
+
   function splitDescendantCss(sel) {{
     const splits = [];
     let br = 0, pr = 0, q = '';
@@ -555,33 +579,69 @@ pub fn build_resolve_selector_js(
     return splits;
   }}
 
-  function deepQuerySelector(selector, root = document) {{
+  const deepQueryMemo = new WeakMap();
+  const deepTreeMeta = new WeakMap();
+  function getTreeMeta(base) {{
+    let m = deepTreeMeta.get(base);
+    if (!m) {{
+      const shadows = [];
+      const frames = [];
+      const w = (base.ownerDocument || document).createTreeWalker(base, NodeFilter.SHOW_ELEMENT);
+      let n = w.currentNode;
+      while (n) {{
+        if (n.nodeType === 1) {{
+          if (n.shadowRoot) shadows.push(n.shadowRoot);
+          if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') frames.push(n);
+        }}
+        n = w.nextNode();
+      }}
+      m = {{ shadows, frames }};
+      deepTreeMeta.set(base, m);
+    }}
+    return m;
+  }}
+
+  function deepQueryBranch(branchSel, root) {{
+    let byRoot = deepQueryMemo.get(root);
+    if (!byRoot) {{ byRoot = new Map(); deepQueryMemo.set(root, byRoot); }}
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    byRoot.set(branchSel, null);
     try {{
-      const direct = root.querySelector(selector);
-      if (direct) return direct;
+      const direct = root.querySelector(branchSel);
+      if (direct) {{ byRoot.set(branchSel, direct); return direct; }}
     }} catch (_) {{}}
     const base = root === document ? document.documentElement : root;
     if (!base) return null;
-    for (const [hostPart, innerPart] of splitDescendantCss(selector)) {{
-      const hostHit = deepQuerySelector(hostPart, root);
-      if (hostHit && hostHit.shadowRoot) {{
-        const innerHit = deepQuerySelector(innerPart, hostHit.shadowRoot);
-        if (innerHit) return innerHit;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {{
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {{
+        const hostHit = deepQueryBranch(hostPart, root);
+        if (hostHit && hostHit.shadowRoot) {{
+          const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
+          if (innerHit) {{ byRoot.set(branchSel, innerHit); return innerHit; }}
+        }}
+      }}
+      for (const sr of meta.shadows) {{
+        const found = deepQueryBranch(branchSel, sr);
+        if (found) {{ byRoot.set(branchSel, found); return found; }}
       }}
     }}
-    for (const el of allElements(base)) {{
-      if (el.shadowRoot) {{
-        const found = deepQuerySelector(selector, el.shadowRoot);
-        if (found) return found;
-      }}
-      if (el.tagName === 'IFRAME') {{
-        try {{
-          if (el.contentDocument) {{
-            const found = deepQuerySelector(selector, el.contentDocument);
-            if (found) return found;
-          }}
-        }} catch (_) {{}}
-      }}
+    for (const fr of meta.frames) {{
+      try {{
+        if (fr.contentDocument) {{
+          const found = deepQueryBranch(branchSel, fr.contentDocument);
+          if (found) {{ byRoot.set(branchSel, found); return found; }}
+        }}
+      }} catch (_) {{}}
+    }}
+    return null;
+  }}
+
+  function deepQuerySelector(selector, root = document) {{
+    if (!selector) return null;
+    for (const branch of splitCommaCss(selector)) {{
+      const hit = deepQueryBranch(branch, root);
+      if (hit) return hit;
     }}
     return null;
   }}
@@ -1087,6 +1147,7 @@ macro_rules! secret_field_fn_js {
   // runs in the document.
   const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
   const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
   const watchRoot = (root) => {
     if (!root) return;
     const isNew = !roots.has(root);
@@ -1177,11 +1238,14 @@ pub fn focused_field_is_secret_js() -> String {
   }}
   if (steps >= 12) return true;
   if (el) {{
-    const doc = el.ownerDocument || document;
-    if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
-      const customEl = typeof el.tagName === 'string' && el.tagName.includes('-');
-      const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,a[href],area[href],summary,[tabindex]'));
-      if (customEl || !nativeFocusable) return true;
+    if (window.__prClosedShadowHosts && window.__prClosedShadowHosts.has(el)) return true;
+    if (!window.__prClosedShadowHosts) {{
+      const doc = el.ownerDocument || document;
+      if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
+        const customEl = typeof el.tagName === 'string' && el.tagName.includes('-') && !el.isContentEditable;
+        const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary,[tabindex]'));
+        if (customEl || !nativeFocusable) return true;
+      }}
     }}
   }}
   return isSecret(el);

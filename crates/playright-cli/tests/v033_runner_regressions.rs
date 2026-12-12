@@ -1261,6 +1261,17 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
         let wk_out = wk_cmd.output().unwrap();
         assert!(wk_out.status.success(), "{}\nWebKit spec:\n{wk_code}", RunnerEnv::text(&wk_out));
     }
+
+    // Comma-separated CSS selectors across shadow hosts and deep descendant chains must match
+    // Playwright parity without cross-branch false matches or exponential traversal.
+    env.write(
+        "tests/shadow-css.spec.ts",
+        &format!(
+            "import {{ test, expect }} from '@crewkit/playright';\ntest('comma and deep css parity', async ({{ page }}) => {{\n  await page.goto('{base}/login');\n  await expect(page.locator('#shadow-login, #nonexistent-host input')).toHaveCount(1);\n  await expect(page.locator('html body div.a main section div.b form div.c div.d span a.missing')).toHaveCount(0);\n}});\n"
+        ),
+    );
+    let css_report = env.test_json(&["tests/shadow-css.spec.ts"]);
+    assert_passed(&css_report, "comma and deep css parity");
 }
 
 /// The headed recorder injects its own script into the page. Assemble it the way `record`

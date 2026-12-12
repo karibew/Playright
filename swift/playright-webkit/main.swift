@@ -637,11 +637,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           window.__pr_last_mutation = performance.now();
           const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
           const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+          const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
           const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
           window.addEventListener('__pr_pw_mark', (e) => {
             try {
               const n = e.composedPath ? e.composedPath()[0] : e.target;
               if (n && n.nodeType === 1) seen.add(n);
+            } catch (_) {}
+          }, true);
+          window.addEventListener('__pr_closed_host', (e) => {
+            try {
+              const n = e.composedPath ? e.composedPath()[0] : e.target;
+              if (n && n.nodeType === 1) closedHosts.add(n);
             } catch (_) {}
           }, true);
           const sweepSecretNode = (node) => {
@@ -711,6 +718,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
             const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
             const pwSeen = new WeakSetC();
+            const closedSeen = new WeakSetC();
             const isPw = (el) => {
               try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
               catch (_) { return false; }
@@ -719,6 +727,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               try {
                 wsAdd(pwSeen, el);
                 if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
+              } catch (_) {}
+            };
+            const notifyClosed = (el) => {
+              try {
+                wsAdd(closedSeen, el);
+                if (isConn(el)) etDispatch(el, new EventC('__pr_closed_host', { bubbles: true, composed: true }));
               } catch (_) {}
             };
             if (typeof origSetAttr === 'function') {
@@ -752,6 +766,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     const list = qsa(sr, 'input');
                     for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
                   } catch (_) {}
+                } else if (init && init.mode === 'closed' && this) {
+                  notifyClosed(this);
                 }
                 return sr;
               };
@@ -761,6 +777,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 const path = composedPath(e);
                 const t = path && path[0];
                 if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
+                if (path) {
+                  for (let i = 0; i < path.length; i++) {
+                    if (wsHas(closedSeen, path[i])) notifyClosed(path[i]);
+                  }
+                }
               } catch (_) {}
             };
             etAdd(window, 'focusin', onInteract, true);
