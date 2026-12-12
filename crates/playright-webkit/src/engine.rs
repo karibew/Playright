@@ -1316,7 +1316,7 @@ impl EnginePage for WebKitPage {
     doc = frEl.ownerDocument;
   }}
   window.__pr_wk_upload_el = el;
-  return {{ x: left + width * 0.5, y: top + height * 0.5, w: width, h: height }};
+  return {{ left: left, x: left + width * 0.5, y: top + height * 0.5, w: width, h: height }};
 }})()"#
         );
         let box_val = self.eval_in_world("playright", &rect_js, false).await?;
@@ -1339,7 +1339,12 @@ impl EnginePage for WebKitPage {
         let w = box_val["w"].as_f64().unwrap_or(0.0);
         let h = box_val["h"].as_f64().unwrap_or(0.0);
         if w >= 1.0 && h >= 1.0 {
-            let cx = box_val["x"].as_f64().unwrap_or(0.0);
+            // Native `<input type="file">` only opens its file panel when clicked on the
+            // "Choose File" button (~left side), not in the filename label area at 0.5 * width.
+            let cx = box_val["left"]
+                .as_f64()
+                .map(|left| left + (w * 0.15).clamp(4.0, 24.0))
+                .unwrap_or_else(|| box_val["x"].as_f64().unwrap_or(0.0));
             let cy = box_val["y"].as_f64().unwrap_or(0.0);
             self.mouse_click(cx, cy, MouseButton::Left, 1).await?;
         } else {
@@ -1348,10 +1353,12 @@ impl EnginePage for WebKitPage {
                 .await;
         }
 
-        // Wait for WebKit's open panel handler + change event to apply the FileList. Polled
-        // against a deadline, not a count: on a loaded machine (CI, parallel workers) the open
-        // panel can take well over the half second a fixed count of polls allowed.
+        // Wait for WebKit's open panel handler + change event to apply the FileList. If a
+        // coordinate click missed the native button (layout shift or custom styling) and never
+        // opened the panel at all, trigger `el.click()` once as a deterministic fallback.
         let upload_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let fallback_at = tokio::time::Instant::now() + Duration::from_millis(250);
+        let mut fallback_clicked = !(w >= 1.0 && h >= 1.0);
         let applied_len = loop {
             let len_val = self
                 .eval_in_world(
@@ -1364,6 +1371,21 @@ impl EnginePage for WebKitPage {
             let applied = len_val.as_u64().unwrap_or(0);
             if applied >= expected_len as u64 || tokio::time::Instant::now() >= upload_deadline {
                 break applied;
+            }
+            if !fallback_clicked && tokio::time::Instant::now() >= fallback_at {
+                fallback_clicked = true;
+                let triggered = self
+                    .transport
+                    .call("upload_panel_status", json!({ "page_id": self.page_id }))
+                    .await
+                    .ok()
+                    .and_then(|v| v["triggered"].as_bool())
+                    .unwrap_or(false);
+                if !triggered {
+                    let _ = self
+                        .eval_in_world("playright", "window.__pr_wk_upload_el?.click?.()", false)
+                        .await;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
