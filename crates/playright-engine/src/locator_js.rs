@@ -1243,6 +1243,27 @@ function __prEvalStep(roots, step, scopeRoots) {
     case 'css': {
       const visibleCss = __prCompileVisibleCss(step.selector);
       const selector = visibleCss ? visibleCss.selector : step.selector;
+      const splitCommaCss = (sel) => {
+        const parts = [];
+        let br = 0, pr = 0, q = '', start = 0;
+        for (let i = 0; i < sel.length; i++) {
+          const c = sel[i];
+          if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+          if (c === '"' || c === "'") { q = c; continue; }
+          if (c === '[') { br++; continue; }
+          if (c === ']') { if (br > 0) br--; continue; }
+          if (c === '(') { pr++; continue; }
+          if (c === ')') { if (pr > 0) pr--; continue; }
+          if (br === 0 && pr === 0 && c === ',') {
+            const p = sel.slice(start, i).trim();
+            if (p) parts.push(p);
+            start = i + 1;
+          }
+        }
+        const tail = sel.slice(start).trim();
+        if (tail) parts.push(tail);
+        return parts.length ? parts : [sel];
+      };
       const splitDescendantCss = (sel) => {
         const splits = [];
         let br = 0, pr = 0, q = '';
@@ -1271,32 +1292,52 @@ function __prEvalStep(roots, step, scopeRoots) {
         }
         return splits;
       };
-      const queryPiercing = (sel, scopeRoot, out) => {
+      const shadowHostsMemo = new WeakMap();
+      const getShadowHosts = (scopeRoot) => {
+        let h = shadowHostsMemo.get(scopeRoot);
+        if (!h) {
+          h = __prAllElements(scopeRoot, true).filter(n => !!n.shadowRoot);
+          shadowHostsMemo.set(scopeRoot, h);
+        }
+        return h;
+      };
+      const queryMemo = new WeakMap();
+      const queryBranch = (branchSel, scopeRoot) => {
+        let byRoot = queryMemo.get(scopeRoot);
+        if (!byRoot) { byRoot = new Map(); queryMemo.set(scopeRoot, byRoot); }
+        const cached = byRoot.get(branchSel);
+        if (cached) return cached;
+        const res = [];
+        byRoot.set(branchSel, res);
         const doc = scopeRoot.ownerDocument || document;
         const host = scopeRoot === doc.documentElement ? doc : scopeRoot;
         try {
-          host.querySelectorAll(sel).forEach(el => out.push(el));
+          host.querySelectorAll(branchSel).forEach(el => res.push(el));
         } catch (_) {}
-        for (const node of __prAllElements(scopeRoot, true)) {
-          if (node.shadowRoot) {
-            try {
-              node.shadowRoot.querySelectorAll(sel).forEach(el => out.push(el));
-            } catch (_) {}
-          }
+        const shadowHosts = getShadowHosts(scopeRoot);
+        if (shadowHosts.length === 0) return res;
+        for (const sh of shadowHosts) {
+          try {
+            sh.shadowRoot.querySelectorAll(branchSel).forEach(el => res.push(el));
+          } catch (_) {}
         }
-        for (const [hostPart, innerPart] of splitDescendantCss(sel)) {
-          const hostHits = [];
-          queryPiercing(hostPart, scopeRoot, hostHits);
-          for (const h of dedup(hostHits)) {
+        for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {
+          for (const h of queryBranch(hostPart, scopeRoot)) {
             if (h && h.shadowRoot) {
-              queryPiercing(innerPart, h.shadowRoot, out);
+              for (const innerEl of queryBranch(innerPart, h.shadowRoot)) res.push(innerEl);
             }
           }
         }
+        const uniq = dedup(res);
+        byRoot.set(branchSel, uniq);
+        return uniq;
       };
+      const branches = splitCommaCss(selector);
       const out = [];
       for (const r of roots) {
-        queryPiercing(selector, r, out);
+        for (const b of branches) {
+          for (const hit of queryBranch(b, r)) out.push(hit);
+        }
       }
       if (!visibleCss) return dedup(out);
       return __prWithCache(() => dedup(out).filter(el => {

@@ -120,13 +120,13 @@
           break;
         }
         let seg = el.tagName.toLowerCase();
-        const p = el.parentElement;
-        if (p) {
+        const p = el.parentElement || (el.parentNode && el.parentNode.nodeType === 11 ? el.parentNode : null);
+        if (p && p.children) {
           const same = Array.from(p.children).filter((c) => c.tagName === el.tagName);
           if (same.length > 1) seg += `:nth-of-type(${same.indexOf(el) + 1})`;
         }
         parts.unshift(seg);
-        el = p;
+        el = el.parentElement;
       }
       if (parts.length) segments.unshift(parts.join(' > '));
       const root = cur.getRootNode ? cur.getRootNode() : null;

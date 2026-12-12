@@ -549,7 +549,28 @@ const WHEEL_SHIM_JS: &str = include_str!("wheel_shim.js");
 
 /// JS snippet resolving `(window.__pr_loc_target, css)` across light DOM, open shadow roots,
 /// and same-origin iframes in WebKit's `"playright"` isolated world.
-const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitDescendantCss = (sel) => {
+const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
+    const parts = [];
+    let br = 0, pr = 0, q = '', start = 0;
+    for (let i = 0; i < sel.length; i++) {
+      const c = sel[i];
+      if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === '[') { br++; continue; }
+      if (c === ']') { if (br > 0) br--; continue; }
+      if (c === '(') { pr++; continue; }
+      if (c === ')') { if (pr > 0) pr--; continue; }
+      if (br === 0 && pr === 0 && c === ',') {
+        const p = sel.slice(start, i).trim();
+        if (p) parts.push(p);
+        start = i + 1;
+      }
+    }
+    const tail = sel.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts.length ? parts : [sel];
+  };
+  const splitDescendantCss = (sel) => {
     const splits = [];
     let br = 0, pr = 0, q = '';
     for (let i = 0; i < sel.length; i++) {
@@ -577,34 +598,64 @@ const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitDescendantCss = (sel) =>
     }
     return splits;
   };
-  const deepQuery = (sel, root = document) => {
-    if (!sel) return null;
+  const deepMemo = new WeakMap();
+  const treeMeta = new WeakMap();
+  const getTreeMeta = (base) => {
+    let m = treeMeta.get(base);
+    if (!m) {
+      const shadows = [];
+      const frames = [];
+      if (base.querySelectorAll) {
+        for (const n of base.querySelectorAll('*')) {
+          if (n.shadowRoot) shadows.push(n.shadowRoot);
+          if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') frames.push(n);
+        }
+      }
+      m = { shadows, frames };
+      treeMeta.set(base, m);
+    }
+    return m;
+  };
+  const deepQueryBranch = (branchSel, root) => {
+    let byRoot = deepMemo.get(root);
+    if (!byRoot) { byRoot = new Map(); deepMemo.set(root, byRoot); }
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    byRoot.set(branchSel, null);
     try {
-      const direct = root.querySelector(sel);
-      if (direct) return direct;
+      const direct = root.querySelector(branchSel);
+      if (direct) { byRoot.set(branchSel, direct); return direct; }
     } catch (_) {}
     const base = root === document ? document.documentElement : root;
-    if (!base || !base.querySelectorAll) return null;
-    for (const [hostPart, innerPart] of splitDescendantCss(sel)) {
-      const hostHit = deepQuery(hostPart, root);
-      if (hostHit && hostHit.shadowRoot) {
-        const innerHit = deepQuery(innerPart, hostHit.shadowRoot);
-        if (innerHit) return innerHit;
+    if (!base) return null;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {
+        const hostHit = deepQueryBranch(hostPart, root);
+        if (hostHit && hostHit.shadowRoot) {
+          const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
+          if (innerHit) { byRoot.set(branchSel, innerHit); return innerHit; }
+        }
+      }
+      for (const sr of meta.shadows) {
+        const hit = deepQueryBranch(branchSel, sr);
+        if (hit) { byRoot.set(branchSel, hit); return hit; }
       }
     }
-    for (const n of base.querySelectorAll('*')) {
-      if (n.shadowRoot) {
-        const hit = deepQuery(sel, n.shadowRoot);
-        if (hit) return hit;
-      }
-      if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
-        try {
-          if (n.contentDocument) {
-            const hit = deepQuery(sel, n.contentDocument);
-            if (hit) return hit;
-          }
-        } catch (_) {}
-      }
+    for (const fr of meta.frames) {
+      try {
+        if (fr.contentDocument) {
+          const hit = deepQueryBranch(branchSel, fr.contentDocument);
+          if (hit) { byRoot.set(branchSel, hit); return hit; }
+        }
+      } catch (_) {}
+    }
+    return null;
+  };
+  const deepQuery = (sel, root = document) => {
+    if (!sel) return null;
+    for (const branch of splitCommaCss(sel)) {
+      const hit = deepQueryBranch(branch, root);
+      if (hit) return hit;
     }
     return null;
   };
