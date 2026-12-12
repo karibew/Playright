@@ -206,6 +206,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// into a download: the web view may then show the URL being requested, which `page.url()`
     /// must not report.
     var provisionalNavigationInFlight = false
+    /// Timestamp of a main-frame `beforeunload` signal from the page bridge, closing the brief
+    /// WebContent -> UIProcess IPC gap before `decidePolicyFor` / `didStartProvisionalNavigation`.
+    var navStartingAt: Date? = nil
     /// A popup (a fresh realm cannot be proven for its first document): no header state in it.
     let isPopup: Bool
     static func newToken() -> String {
@@ -377,6 +380,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         inFlight.removeAll()
         untrustedSince.removeAll()
         untrustedWindows.removeAll()
+        navStartingAt = nil
     }
 
     /// A main-frame navigation started: the document it commits is injected with a new token.
@@ -401,6 +405,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         provisionalNavigationInFlight = true
+        navStartingAt = nil
         rotateToken()
     }
 
@@ -944,7 +949,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           // The token and the header state exist only in the top-level document's variant
           // (injected for the main frame alone). Every subframe, same-origin or not, runs the
           // low-trust variant: no token, no header state, authenticated by its frame instead.
-          \(trusted ? "postTel({ type: 'doc_hello' }); etAdd(window, 'pageshow', (e) => { if (e.isTrusted && e.persisted) postTel({ type: 'doc_hello' }); });" : "postTel({ type: 'lt_hello' });")
+          \(trusted ? "postTel({ type: 'doc_hello' }); etAdd(window, 'pageshow', (e) => { if (e.isTrusted && e.persisted) postTel({ type: 'doc_hello' }); }); etAdd(window, 'beforeunload', () => postTel({ type: 'nav_starting' }), true);" : "postTel({ type: 'lt_hello' });")
 
           // `<a download="name">`: the name is not visible to the native side when a download
           // is reissued with extra headers, so tell it before the navigation happens.
@@ -1368,11 +1373,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 resolve(resp);
                 // Settle after the page's microtasks (`await fetch(...)`) have had one macrotask
                 // to start a follow-up request, DOM mutation, or `location.assign(...)`.
-                setT(() => postTel({ type: 'fetch_end', id }), 0);
+                setT(() => postTel({ type: 'fetch_end', id }), 25);
               }, (err) => {
                 postTel({ type: 'request_failed', method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
                 reject(err);
-                setT(() => postTel({ type: 'fetch_end', id }), 0);
+                setT(() => postTel({ type: 'fetch_end', id }), 25);
               });
             };
             const plain = () => {
@@ -1978,8 +1983,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         let origin = sender.origin
         let cross = sender.crossOrigin
         let ns = origin.map { "\($0)|" } ?? ""
-        if origin != nil, ["download_hint", "body_result"].contains(kindType) { return }
+        if origin != nil, ["download_hint", "body_result", "nav_starting"].contains(kindType) { return }
         switch kindType {
+        case "nav_starting":
+            navStartingAt = Date()
         case "lt_hello":
             guard let o = origin else { break }
             // Bounded per origin (a frame may only displace its own origin's entries) and in total.
@@ -3513,7 +3520,8 @@ final class WebKitServer {
                     }
                     return true
                 }.map { $0.value }
-                if page.provisionalNavigationInFlight || page.webView.isLoading {
+                let navStarting = page.navStartingAt.map { now.timeIntervalSince($0) < 1.0 } ?? false
+                if page.provisionalNavigationInFlight || page.webView.isLoading || navStarting {
                     let loadingUrl = page.webView.url?.absoluteString ?? "document"
                     pending.append("NAV \(WebKitPageHost.clip(loadingUrl, 2048))")
                 }
