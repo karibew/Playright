@@ -339,7 +339,10 @@ impl ChromiumEngine {
             }
             match Self::launch_once(launch_cfg.clone(), prewarmed_target).await {
                 Ok(eng) => return Ok(eng),
-                Err(err @ EngineError::Disconnected(_)) => {
+                Err(err)
+                    if matches!(err, EngineError::Disconnected(_))
+                        || is_cdp_call_timeout(&err) =>
+                {
                     last_err = Some(err);
                 }
                 Err(err) => return Err(err),
@@ -355,7 +358,10 @@ impl ChromiumEngine {
         prewarmed_target: usize,
     ) -> Result<Arc<Self>, EngineError> {
         let conn = CdpConnection::spawn(&launch_cfg)?;
-        if let Err(err) = conn.call(None, "Browser.getVersion", None).await {
+        if let Err(err) = conn
+            .call_with_timeout(None, "Browser.getVersion", None, Duration::from_secs(10))
+            .await
+        {
             conn.shutdown().await;
             return Err(err);
         }
@@ -373,11 +379,24 @@ impl ChromiumEngine {
         });
 
         tokio::spawn(cdp_event_router(conn.clone(), page_dispatchers, shutting_down));
-        if let Err(err) = engine.replenish_prewarmed_sync().await {
-            let _ = engine.shutdown().await;
-            return Err(err);
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            engine.replenish_prewarmed_sync(),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(engine),
+            Ok(Err(err)) => {
+                let _ = engine.shutdown().await;
+                Err(err)
+            }
+            Err(_) => {
+                let _ = engine.shutdown().await;
+                Err(EngineError::Internal(
+                    "CDP call timed out: prewarmed context initialization".to_string(),
+                ))
+            }
         }
-        Ok(engine)
     }
 
     pub fn launch_config(&self) -> &ChromiumLaunchConfig {
@@ -520,7 +539,10 @@ impl BrowserEngine for ChromiumEngine {
 
     async fn shutdown(&self) -> Result<(), EngineError> {
         self.shutting_down.store(true, Ordering::Relaxed);
-        let _ = self.conn.call(None, "Browser.close", None).await;
+        let _ = self
+            .conn
+            .call_with_timeout(None, "Browser.close", None, Duration::from_secs(2))
+            .await;
         self.conn.shutdown().await;
         let _ = std::fs::remove_dir_all(download_root());
         Ok(())
@@ -1125,7 +1147,10 @@ impl EngineContext for ChromiumContext {
         loop {
             let found_tid = {
                 let _create_guard = self.target_create_lock.lock().await;
-                let res = self.conn.call(None, "Target.getTargets", None).await?;
+                let res = self
+                    .conn
+                    .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+                    .await?;
                 if let Some(list) = res["targetInfos"].as_array() {
                     let mut known = self.known_targets.lock().await;
                     let mut opener_match: Option<String> = None;
@@ -1155,27 +1180,46 @@ impl EngineContext for ChromiumContext {
             };
 
             if let Some(tid) = found_tid {
-                if let Ok(child) = self.attach_existing_target(tid).await {
-                    if let Ok(page) = child.primary_page().await {
-                        let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-                        loop {
-                            let u = page.current_url().await.unwrap_or_default();
-                            let rs = page
-                                .eval_json("document.readyState", false)
+                match self.attach_existing_target(tid.clone()).await {
+                    Ok(child) => {
+                        if let Ok(page) = child.primary_page().await {
+                            let nav_deadline =
+                                tokio::time::Instant::now() + Duration::from_millis(1200);
+                            loop {
+                                let remaining = nav_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                let probe_budget = remaining.min(Duration::from_millis(400));
+                                let u = tokio::time::timeout(probe_budget, page.current_url())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or_default();
+                                let rs = tokio::time::timeout(
+                                    probe_budget,
+                                    page.eval_json("document.readyState", false),
+                                )
                                 .await
                                 .ok()
+                                .and_then(Result::ok)
                                 .and_then(|v| v.as_str().map(ToString::to_string))
                                 .unwrap_or_default();
-                            if !u.is_empty() && u != "about:blank" && rs == "complete" {
-                                break;
+                                if !u.is_empty() && u != "about:blank" && rs == "complete" {
+                                    break;
+                                }
+                                if tokio::time::Instant::now() >= nav_deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(25)).await;
                             }
-                            if tokio::time::Instant::now() >= nav_deadline {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
+                        return Ok(Some(child));
                     }
-                    return Ok(Some(child));
+                    Err(_) => {
+                        self.known_targets.lock().await.remove(&tid);
+                    }
                 }
             }
 
@@ -1187,6 +1231,7 @@ impl EngineContext for ChromiumContext {
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
+        let dispose_timeout = Duration::from_secs(5);
         let had_active_dialog = {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = false;
@@ -1196,10 +1241,11 @@ impl EngineContext for ChromiumContext {
         if had_active_dialog {
             let _ = self
                 .conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "Page.handleJavaScriptDialog",
                     Some(json!({ "accept": false })),
+                    dispose_timeout,
                 )
                 .await;
         }
@@ -1213,10 +1259,11 @@ impl EngineContext for ChromiumContext {
             .remove(&self.cdp_session_id);
         let _ = self
             .conn
-            .call(
+            .call_with_timeout(
                 None,
                 "Target.closeTarget",
                 Some(json!({ "targetId": self.target_id })),
+                dispose_timeout,
             )
             .await;
         if self.owns_browser_context {
@@ -1224,10 +1271,11 @@ impl EngineContext for ChromiumContext {
             let _ = std::fs::remove_dir(download_root());
             let _ = self
                 .conn
-                .call(
+                .call_with_timeout(
                     None,
                     "Target.disposeBrowserContext",
                     Some(json!({ "browserContextId": self.browser_context_id })),
+                    dispose_timeout,
                 )
                 .await;
         }

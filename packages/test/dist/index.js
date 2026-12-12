@@ -4418,6 +4418,7 @@ class BrowserContextImpl {
       viewport
     });
     child.setBrowserContext(this);
+    this.openPages.push(child);
     try {
       const resp = await child.client.send(child.sessionId, "locator_query", {
         query: { query: "page_url" }
@@ -4426,7 +4427,6 @@ class BrowserContextImpl {
         child.setKnownUrl(String(resp.data.payload));
       }
     } catch {}
-    this.openPages.push(child);
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];

@@ -4474,6 +4474,7 @@ class BrowserContextImpl {
       viewport
     });
     child.setBrowserContext(this);
+    this.openPages.push(child);
     try {
       const resp = await child.client.send(child.sessionId, "locator_query", {
         query: { query: "page_url" }
@@ -4482,7 +4483,6 @@ class BrowserContextImpl {
         child.setKnownUrl(String(resp.data.payload));
       }
     } catch {}
-    this.openPages.push(child);
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];
@@ -6435,7 +6435,7 @@ async function loadStorageState(state2, configDir) {
   return state2;
 }
 async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
-  const leaseResp = await client.send("default", "lease_test_context", {
+  const rawLease = client.send("default", "lease_test_context", {
     engine,
     viewport: useOpts.viewport ? {
       width: useOpts.viewport.width,
@@ -6447,7 +6447,25 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     timezone_id: useOpts.timezoneId,
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as
-  });
+  }, { privileged: true });
+  let leaseAborted = false;
+  let leaseResp;
+  try {
+    leaseResp = await raceTestAbort(rawLease);
+  } catch (err) {
+    leaseAborted = true;
+    rawLease.then(async (lateResp) => {
+      if (!leaseAborted)
+        return;
+      const lateSid = lateResp.data?.payload?.session_id;
+      if (lateSid) {
+        await client.send(lateSid, "release_test_context", {}, { privileged: true });
+      }
+    }).catch(() => {
+      return;
+    });
+    throw err;
+  }
   const leased = leaseResp.data?.payload;
   const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
@@ -6947,6 +6965,7 @@ async function main() {
     process.exit(1);
   });
   let warnedWebkitLocale = false;
+  const warmedEngines = new Set;
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
   const hookFailures = [];
@@ -7154,6 +7173,19 @@ async function main() {
               telemetryEvents: []
             });
             continue;
+          }
+          if (!warmedEngines.has(engine)) {
+            warmedEngines.add(engine);
+            const warmClient = new DaemonSocketClient(job.socketPath);
+            try {
+              const warmResp = await warmClient.send("default", "lease_test_context", { engine }, { privileged: true });
+              const warmSid = warmResp.data?.payload?.session_id;
+              if (warmSid) {
+                await warmClient.send(warmSid, "release_test_context", {}, { privileged: true });
+              }
+            } catch {} finally {
+              warmClient.close();
+            }
           }
           const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
           let finalEvent = null;
