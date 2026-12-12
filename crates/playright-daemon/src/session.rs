@@ -654,6 +654,29 @@ impl DaemonState {
         Ok(eng)
     }
 
+    pub async fn force_restart_engine(&self, kind: EngineKind) {
+        match kind {
+            EngineKind::Chromium => {
+                let mut guard = self.chromium_engine.write().await;
+                if let Some(eng) = guard.take() {
+                    warn!("Forcing Chromium engine restart after EngineDisconnected");
+                    self.chromium_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.demote_live_for_engine(EngineKind::Chromium).await;
+                    let _ = eng.shutdown().await;
+                }
+            }
+            EngineKind::WebKit => {
+                let mut guard = self.webkit_engine.write().await;
+                if let Some(eng) = guard.take() {
+                    warn!("Forcing WebKit engine restart after EngineDisconnected");
+                    self.webkit_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.demote_live_for_engine(EngineKind::WebKit).await;
+                    let _ = eng.shutdown().await;
+                }
+            }
+        }
+    }
+
     async fn demote_live_for_engine(&self, kind: EngineKind) {
         let items: Vec<(String, Arc<Mutex<SessionEntry>>)> = {
             self.sessions
@@ -1119,7 +1142,18 @@ impl DaemonState {
         }
 
         if let Some(ref live) = entry.live {
-            if live.engine_epoch != self.engine_epoch_for(entry.engine_kind) {
+            let current_epoch = self.engine_epoch_for(entry.engine_kind);
+            let engine_alive = match entry.engine_kind {
+                EngineKind::Chromium => match self.chromium_engine.read().await.as_ref() {
+                    Some(eng) => eng.health_check().await.map(|h| h.alive).unwrap_or(false),
+                    None => false,
+                },
+                EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
+                    Some(eng) => eng.health_check().await.map(|h| h.alive).unwrap_or(false),
+                    None => false,
+                },
+            };
+            if live.engine_epoch != current_epoch || !engine_alive {
                 if let Some(stale) = entry.live.take() {
                     stale._event_task.abort();
                 }
@@ -1147,24 +1181,37 @@ impl DaemonState {
             return Ok(false);
         }
 
-        // Session is COLD (either newly created or hibernated). Claim capacity & engine.
-        let cap_guard = self.capacity_lock.lock().await;
-        self.ensure_hot_capacity(&entry.session_id).await?;
-        let engine = self.ensure_engine_for(entry.engine_kind).await?;
-        let engine_epoch = self.engine_epoch_for(entry.engine_kind);
-        // The context is made outside the lock: making one keeps the browser busy for tens of
-        // milliseconds, and parallel test workers would wait for each other's. The session
-        // counts as hot meanwhile.
-        let _reservation = HotReservation::new(&self.hot_reservations);
-        drop(cap_guard);
+        // Session is COLD (either newly created or hibernated). Claim capacity & engine,
+        // retrying once if the browser died right as we claimed its context.
+        let mut engine_epoch;
+        let mut _reservation;
+        let ctx = {
+            let mut attempt = 0u8;
+            loop {
+                let cap_guard = self.capacity_lock.lock().await;
+                self.ensure_hot_capacity(&entry.session_id).await?;
+                let engine = self.ensure_engine_for(entry.engine_kind).await?;
+                engine_epoch = self.engine_epoch_for(entry.engine_kind);
+                _reservation = HotReservation::new(&self.hot_reservations);
+                drop(cap_guard);
 
-        let ctx = engine
-            .claim_context(ContextOptions {
-                viewport: entry.viewport.clone(),
-                extra_headers: BTreeMap::new(),
-            })
-            .await
-            .map_err(CodedAppError::from_engine)?;
+                match engine
+                    .claim_context(ContextOptions {
+                        viewport: entry.viewport.clone(),
+                        extra_headers: BTreeMap::new(),
+                    })
+                    .await
+                {
+                    Ok(ctx) => break ctx,
+                    Err(err) if err.code() == ErrorCode::EngineDisconnected && attempt == 0 => {
+                        attempt += 1;
+                        drop(_reservation);
+                        self.force_restart_engine(entry.engine_kind).await;
+                    }
+                    Err(err) => return Err(CodedAppError::from_engine(err)),
+                }
+            }
+        };
 
         let saved_state: Option<HibernatedTabState> = if entry.hibernated_file.exists() {
             std::fs::read(&entry.hibernated_file)
@@ -1761,13 +1808,35 @@ impl DaemonState {
                     entry.auth_profile = Some(prof_name.clone());
                 }
                 let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let outcome = {
+                    let first = {
+                        let live = entry.live.as_ref().unwrap();
+                        live.page.navigate(&opts.url, timeout).await
+                    };
+                    match first {
+                        Ok(o) => o,
+                        Err(err) if err.code() == ErrorCode::EngineDisconnected => {
+                            self.force_restart_engine(entry.engine_kind).await;
+                            let _ = self
+                                .ensure_session_hot(
+                                    entry,
+                                    opts.engine,
+                                    opts.as_profile.as_deref(),
+                                    opts.viewport.as_ref(),
+                                    true,
+                                )
+                                .await?;
+                            let live = entry.live.as_ref().unwrap();
+                            live.page
+                                .navigate(&opts.url, timeout)
+                                .await
+                                .map_err(CodedAppError::from_engine)?
+                        }
+                        Err(err) => return Err(CodedAppError::from_engine(err)),
+                    }
+                };
                 let (outcome, settle) = {
                     let live = entry.live.as_ref().unwrap();
-                    let outcome = live
-                        .page
-                        .navigate(&opts.url, timeout)
-                        .await
-                        .map_err(CodedAppError::from_engine)?;
                     let settle = wait_for_smart_settle(
                         live.page.as_ref(),
                         &self.config.settle.ignore_url_patterns,
