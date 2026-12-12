@@ -705,14 +705,14 @@ async fn dispatch_command(
                     .unwrap_or(state.config.settle.default_timeout_ms);
                 let url_before = entry.url.clone();
                 let outcome = {
-                    let first = {
+                    let (failed_epoch, first) = {
                         let live = entry.live.as_ref().unwrap();
-                        live.page.navigate(&opts.url, timeout).await
+                        (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
                     };
                     match first {
                         Ok(o) => o,
                         Err(err) if err.code() == ErrorCode::EngineDisconnected => {
-                            state.force_restart_engine(entry.engine_kind).await;
+                            state.force_restart_engine(entry.engine_kind, failed_epoch).await;
                             rehydrated |= state
                                 .ensure_session_hot(
                                     &mut entry,

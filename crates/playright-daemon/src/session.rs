@@ -654,12 +654,15 @@ impl DaemonState {
         Ok(eng)
     }
 
-    pub async fn force_restart_engine(&self, kind: EngineKind) {
+    pub async fn force_restart_engine(&self, kind: EngineKind, failed_epoch: u64) {
         match kind {
             EngineKind::Chromium => {
                 let mut guard = self.chromium_engine.write().await;
+                if self.chromium_epoch.load(Ordering::Acquire) != failed_epoch {
+                    return;
+                }
                 if let Some(eng) = guard.take() {
-                    warn!("Forcing Chromium engine restart after EngineDisconnected");
+                    warn!("Forcing Chromium engine restart after EngineDisconnected (epoch={failed_epoch})");
                     self.chromium_epoch.fetch_add(1, Ordering::AcqRel);
                     self.demote_live_for_engine(EngineKind::Chromium).await;
                     let _ = eng.shutdown().await;
@@ -667,8 +670,11 @@ impl DaemonState {
             }
             EngineKind::WebKit => {
                 let mut guard = self.webkit_engine.write().await;
+                if self.webkit_epoch.load(Ordering::Acquire) != failed_epoch {
+                    return;
+                }
                 if let Some(eng) = guard.take() {
-                    warn!("Forcing WebKit engine restart after EngineDisconnected");
+                    warn!("Forcing WebKit engine restart after EngineDisconnected (epoch={failed_epoch})");
                     self.webkit_epoch.fetch_add(1, Ordering::AcqRel);
                     self.demote_live_for_engine(EngineKind::WebKit).await;
                     let _ = eng.shutdown().await;
@@ -1206,7 +1212,7 @@ impl DaemonState {
                     Err(err) if err.code() == ErrorCode::EngineDisconnected && attempt == 0 => {
                         attempt += 1;
                         drop(_reservation);
-                        self.force_restart_engine(entry.engine_kind).await;
+                        self.force_restart_engine(entry.engine_kind, engine_epoch).await;
                     }
                     Err(err) => return Err(CodedAppError::from_engine(err)),
                 }
@@ -1809,14 +1815,14 @@ impl DaemonState {
                 }
                 let timeout = opts.timeout_ms.unwrap_or(default_timeout);
                 let outcome = {
-                    let first = {
+                    let (failed_epoch, first) = {
                         let live = entry.live.as_ref().unwrap();
-                        live.page.navigate(&opts.url, timeout).await
+                        (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
                     };
                     match first {
                         Ok(o) => o,
                         Err(err) if err.code() == ErrorCode::EngineDisconnected => {
-                            self.force_restart_engine(entry.engine_kind).await;
+                            self.force_restart_engine(entry.engine_kind, failed_epoch).await;
                             let _ = self
                                 .ensure_session_hot(
                                     entry,
