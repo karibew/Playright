@@ -2640,9 +2640,22 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// evaluation can otherwise overtake the end of a click. Older WebKit without these
     /// testing hooks: at once.
     func afterPendingInputEvents(_ done: @escaping @MainActor () -> Void) {
+        var finished = false
+        let finish: @MainActor () -> Void = {
+            guard !finished else { return }
+            finished = true
+            done()
+        }
+        let timer = DispatchWorkItem {
+            finish()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: timer)
         runAfterPendingEvents("_doAfterProcessingAllPendingMouseEvents:") { [weak self] in
-            guard let self = self else { done(); return }
-            self.runAfterPendingEvents("_doAfterProcessingAllPendingKeyEvents:", done)
+            guard let self = self else { timer.cancel(); finish(); return }
+            self.runAfterPendingEvents("_doAfterProcessingAllPendingKeyEvents:") {
+                timer.cancel()
+                finish()
+            }
         }
     }
 

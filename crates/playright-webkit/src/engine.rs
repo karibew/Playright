@@ -1582,7 +1582,11 @@ impl EnginePage for WebKitPage {
 
         let res = self
             .transport
-            .call("settle_probe", json!({ "page_id": self.page_id }))
+            .call_with_timeout(
+                "settle_probe",
+                json!({ "page_id": self.page_id }),
+                Duration::from_millis(800),
+            )
             .await
             .unwrap_or_else(|_| json!({ "pending": [], "timing_json": "{\"last\":0,\"now\":1000}" }));
 
