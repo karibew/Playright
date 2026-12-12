@@ -2005,6 +2005,7 @@ export class BrowserContextImpl implements BrowserContext {
       viewport,
     });
     child.setBrowserContext(this);
+    this.openPages.push(child);
     try {
       const resp = await child.client.send(child.sessionId, 'locator_query', {
         query: { query: 'page_url' },
@@ -2015,7 +2016,6 @@ export class BrowserContextImpl implements BrowserContext {
     } catch {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
-    this.openPages.push(child);
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];
     this.pageWaiters = [];

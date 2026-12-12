@@ -11,6 +11,7 @@ import {
   endTestAbortScope,
   liftTestAbort,
   PlayRightRpcError,
+  raceTestAbort,
   setTestDeadline,
   TestAbortedError,
   isTestAbortedError,
@@ -135,21 +136,43 @@ async function leaseBrowserContext(
   useOpts: PlayRightUseOptions,
   configDir: string
 ): Promise<{ sessionId: string; page: PageImpl; context: BrowserContextImpl }> {
-  const leaseResp = await client.send('default', 'lease_test_context', {
-    engine,
-    viewport: useOpts.viewport
-      ? {
-          width: useOpts.viewport.width,
-          height: useOpts.viewport.height,
-          device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+  const rawLease = client.send(
+    'default',
+    'lease_test_context',
+    {
+      engine,
+      viewport: useOpts.viewport
+        ? {
+            width: useOpts.viewport.width,
+            height: useOpts.viewport.height,
+            device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+          }
+        : undefined,
+      color_scheme: useOpts.colorScheme,
+      locale: useOpts.locale,
+      timezone_id: useOpts.timezoneId,
+      extra_headers: useOpts.extraHTTPHeaders ?? {},
+      as_profile: useOpts.as,
+    },
+    { privileged: true }
+  );
+  let leaseAborted = false;
+  let leaseResp;
+  try {
+    leaseResp = await raceTestAbort(rawLease);
+  } catch (err) {
+    leaseAborted = true;
+    void rawLease
+      .then(async (lateResp) => {
+        if (!leaseAborted) return;
+        const lateSid = (lateResp.data?.payload as { session_id?: string } | undefined)?.session_id;
+        if (lateSid) {
+          await client.send(lateSid, 'release_test_context', {}, { privileged: true });
         }
-      : undefined,
-    color_scheme: useOpts.colorScheme,
-    locale: useOpts.locale,
-    timezone_id: useOpts.timezoneId,
-    extra_headers: useOpts.extraHTTPHeaders ?? {},
-    as_profile: useOpts.as,
-  });
+      })
+      .catch(() => undefined);
+    throw err;
+  }
   const leased = leaseResp.data?.payload as { session_id: string; viewport?: unknown };
   const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
@@ -712,6 +735,7 @@ async function main(): Promise<void> {
   });
 
   let warnedWebkitLocale = false;
+  const warmedEngines = new Set<string>();
 
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
@@ -957,6 +981,28 @@ async function main(): Promise<void> {
               telemetryEvents: [],
             });
             continue;
+          }
+
+          if (!warmedEngines.has(engine)) {
+            warmedEngines.add(engine);
+            const warmClient = new DaemonSocketClient(job.socketPath);
+            try {
+              const warmResp = await warmClient.send(
+                'default',
+                'lease_test_context',
+                { engine },
+                { privileged: true }
+              );
+              const warmSid = (warmResp.data?.payload as { session_id?: string } | undefined)
+                ?.session_id;
+              if (warmSid) {
+                await warmClient.send(warmSid, 'release_test_context', {}, { privileged: true });
+              }
+            } catch {
+              // Let the test body's own fixture lease report any engine launch failure.
+            } finally {
+              warmClient.close();
+            }
           }
 
           const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
