@@ -233,6 +233,15 @@ impl Pool {
         let _ = server.child.wait().await;
     }
 
+    pub(crate) fn snapshot(&self) -> Vec<crate::top::Server> {
+        self.servers.iter().map(|s| crate::top::Server {
+            pid: s.pgid as u32,
+            port: s.port,
+            leases: s.leases,
+            idle_secs: s.idle_since.map(|t| t.elapsed().as_secs()),
+        }).collect()
+    }
+
     pub(crate) async fn shutdown(&mut self) {
         self.closed = true;
         while !self.servers.is_empty() {

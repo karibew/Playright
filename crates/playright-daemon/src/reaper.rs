@@ -58,6 +58,13 @@ impl Target {
     }
 }
 
+static REAPER_PID: OnceLock<u32> = OnceLock::new();
+
+/// The detached server reports its PID through the short-lived launcher.
+pub fn pid() -> Option<u32> {
+    REAPER_PID.get().copied().filter(|&pid| running(pid as i32))
+}
+
 static REAPER: OnceLock<Option<Mutex<ChildStdin>>> = OnceLock::new();
 
 /// Starts this process's reaper, once. Call it before this process starts any other child:
@@ -81,7 +88,7 @@ fn spawn() -> std::io::Result<ChildStdin> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg(SUBCOMMAND)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     close_inherited_fds_on_exec(&mut cmd);
     let mut child = cmd.spawn()?;
@@ -104,6 +111,22 @@ fn spawn() -> std::io::Result<ChildStdin> {
     };
     if !status.success() {
         return Err(std::io::Error::other(format!("`{SUBCOMMAND}` exited with {status}")));
+    }
+    // The launcher has exited and the detached process uses null stdout.
+    // Never let missing monitoring data disable the reaper.
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let mut bytes = [0; 4];
+        // A mismatched launcher may have let another child inherit stdout.
+        // The PID fits in one atomic pipe write. Never wait for more bytes.
+        let mut fd = libc::pollfd { fd: out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && out.read(&mut bytes).ok() == Some(bytes.len()) {
+            let pid = u32::from_be_bytes(bytes);
+            if (2..=i32::MAX as u32).contains(&pid) {
+                let _ = REAPER_PID.set(pid);
+            }
+        }
     }
     Ok(stdin)
 }
@@ -181,7 +204,9 @@ pub fn main(args: &[std::ffi::OsString]) -> ! {
             Ok(())
         });
     }
-    std::process::exit(if cmd.spawn().is_ok() { 0 } else { 1 });
+    let Ok(server) = cmd.spawn() else { std::process::exit(1) };
+    let _ = std::io::stdout().lock().write_all(&server.id().to_be_bytes());
+    std::process::exit(0);
 }
 
 fn serve() -> ! {

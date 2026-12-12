@@ -203,6 +203,7 @@ struct GlobalHooksPayload {
 /// Everything needed to start a JS process that can import the SDK and the user's files.
 #[derive(Clone)]
 struct JsLauncher {
+    monitor: playright_daemon::top::Reporter,
     runtime_bin: String,
     is_bun: bool,
     node_modules_root: PathBuf,
@@ -627,6 +628,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     // Ensure warm playrightd is already running before spawning worker processes
     let _ = connect(paths, true).await?;
 
+    use playright_daemon::top::{Phase, Reporter as RunReporter};
+    let monitor = RunReporter::start(paths);
     let mut managed_servers = Vec::new();
     let mut web_server_origins = Vec::new();
     let mut extra_env = HashMap::new();
@@ -677,6 +680,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
 
     let mut launcher = JsLauncher {
+        monitor: monitor.clone(),
         runtime_bin: runtime_bin.clone(),
         is_bun,
         node_modules_root: node_modules_root.clone(),
@@ -972,6 +976,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
         // Never bail out here: globalTeardown still has to run.
         let requested = worker_count.max(1).min(jobs.len());
+        monitor.update(Phase::Waiting, requested);
         let (lease, slots) = match playright_daemon::budget::reserve(paths, requested).await {
             Ok(grant) => grant,
             Err(err) => {
@@ -980,6 +985,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 break;
             }
         };
+        monitor.update(Phase::Running, slots);
         let (project_results, crash_msgs) = run_jobs_on_worker_slots(
             &launcher,
             &worker_script,
@@ -1006,6 +1012,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
     let failed_or_skipped_projects = failed_projects.len();
 
+    monitor.update(Phase::Teardown, 0);
     let global_teardown_failed = match global_hooks {
         Some(proc_handle) => !proc_handle.finish().await,
         None => false,
@@ -1374,7 +1381,7 @@ async fn run_single_worker(
     // first, while the worker is not yet reaped and its pid cannot be reused.
     let mut untrack_worker = worker_pid.map(|pid| {
         crate::reaper::track(crate::reaper::Target::Process(pid));
-        UntrackOnDrop(crate::reaper::Target::Process(pid))
+        (UntrackOnDrop(crate::reaper::Target::Process(pid)), launcher.monitor.worker(pid as u32))
     });
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();

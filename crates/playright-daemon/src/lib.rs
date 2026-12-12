@@ -6,6 +6,7 @@ pub mod recorder;
 pub mod rpc;
 pub mod session;
 pub mod settle;
+pub mod top;
 pub mod web_server;
 
 use std::sync::Arc;
@@ -61,6 +62,11 @@ pub async fn run_daemon() -> anyhow::Result<()> {
 
     web_server::recovery::reap(&paths.runtime_dir.join("web-servers"))?;
     // Bind this private runner endpoint before advertising the daemon as ready.
+    let top_socket = paths.runtime_dir.join(top::SOCKET);
+    if top_socket.exists() {
+        std::fs::remove_file(&top_socket)?;
+    }
+    let top_listener = UnixListener::bind(&top_socket)?;
     let worker_socket = paths.runtime_dir.join(budget::SOCKET);
     if worker_socket.exists() {
         std::fs::remove_file(&worker_socket)?;
@@ -75,6 +81,7 @@ pub async fn run_daemon() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&top_socket, std::fs::Permissions::from_mode(0o600))?;
         std::fs::set_permissions(&worker_socket, std::fs::Permissions::from_mode(0o600))?;
         std::fs::set_permissions(&web_socket, std::fs::Permissions::from_mode(0o600))?;
         let _ = std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600));
@@ -114,6 +121,17 @@ pub async fn run_daemon() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
+            top = top_listener.accept() => {
+                match top {
+                    Ok((stream, _)) => {
+                        tokio::spawn(top::serve(stream, Arc::clone(&state)));
+                    }
+                    Err(e) => {
+                        error!("monitor accept error: {e}");
+                        break;
+                    }
+                }
+            }
             worker = worker_listener.accept() => {
                 match worker {
                     Ok((stream, _)) => {

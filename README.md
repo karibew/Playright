@@ -187,6 +187,22 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
 - **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `mouse.wheel` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 5 reporters (`terminal`, `agent`, `json`, `junit`, `github`).
 
+### Live resource usage
+
+Run `playright top` in a terminal to refresh every two seconds. Press Ctrl+C to leave. The command observes an existing daemon in the current runtime directory. It does not start one. After upgrading, restart an older daemon to enable monitoring.
+
+```sh
+playright top --once          # one human-readable report
+playright top --json          # one snapshot for an agent
+playright top --json --watch  # one JSON object per line
+```
+
+The busiest processes appear first. Look up a runner PID to see the CPU and RSS of its process tree, including workers, setup processes and its detached reaper. Only PIDs registered by the runner appear as `worker`. Setup and other descendants appear as `runner-helper`. The daemon's own reaper contributes to machine totals only. Waiting runs show requested slots and running projects show granted slots. Web servers show their port, lease count and idle time. Browser and web server costs appear separately because runs can share them.
+
+Session rows show the engine, lifecycle state, seconds in that state and idle time. For test sessions, `session_workers` links the session ID to its owning worker's sample where available. A worker can own several sessions. A dash or JSON `null` means no worker could be attributed. Browsers can share renderers between pages, so the report does not assign browser CPU or RSS to individual tabs.
+
+CPU is the OS `ps` estimate (lifetime average on Linux). RSS is summed across distinct PIDs and can include shared memory more than once. Detached WebKit services outside the helper tree are excluded. Snapshots omit page titles, URLs, environment values and command lines.
+
 ### Shared worker budget
 
 All test runs using one daemon share a worker limit. The default is the smaller of half the available CPU threads and one worker per 4 GiB of physical memory, rounded down and limited to 1–8. To override it, set `max_workers = 2` under `[daemon]` in `~/.playright/config.toml`, or set `PLAYRIGHT_MAX_WORKERS=2` when starting the daemon. The environment wins. Restart the daemon after changes.

@@ -72,7 +72,10 @@ fn queued_runner_inherits_slot_after_sigkill() {
         env.0.join("tests/run.spec.ts"),
         r#"import {test} from '@crewkit/playright';
 import {appendFileSync} from 'node:fs';
-test('lease', async () => {
+test('lease', async ({ page, context }) => {
+  const second = await context.newPage();
+  await second.goto('data:text/html,second-page');
+  await page.goto('data:text/html,private-page-name');
   appendFileSync('workers', process.env.RUN_NAME + '\n');
   if (process.env.RUN_NAME === 'first') await new Promise(resolve => setTimeout(resolve, 20000));
 });
@@ -87,6 +90,66 @@ test('lease', async () => {
         fs::read_to_string(env.0.join("workers")).unwrap(),
         "first\n"
     );
+    let out = env.command().args(["top", "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let view: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(view["runs"][env.1[0].id().to_string()]["phase"], "running");
+    assert_eq!(view["runs"][env.1[1].id().to_string()]["phase"], "waiting");
+    assert_eq!(view["max_workers"], 1);
+    assert_eq!(view["by_kind"]["runner"]["processes"], 2);
+    assert_eq!(view["by_kind"]["daemon"]["processes"], 1);
+    assert!(view["total"]["rss_bytes"].as_u64().unwrap() > 0);
+    let processes = view["processes"].as_array().unwrap();
+    assert_eq!(
+        view["total"]["rss_bytes"],
+        processes
+            .iter()
+            .map(|p| p["rss_bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert!(processes
+        .iter()
+        .any(|p| p["kind"] == "worker" && p["run_pid"] == env.1[0].id()));
+    assert_eq!(view["by_kind"]["worker"]["processes"], 1);
+    assert_eq!(view["by_kind"]["reaper"]["processes"], 3);
+    assert!(processes.iter().any(|p| p["kind"] == "reaper"
+        && p["pid"] == view["daemon_reaper_pid"]
+        && p["run_pid"].is_null()));
+    for runner in &env.1 {
+        let pid = runner.id();
+        let reaper = &view["runs"][pid.to_string()]["reaper_pid"];
+        assert!(processes
+            .iter()
+            .any(|p| p["kind"] == "reaper" && p["pid"] == *reaper && p["run_pid"] == pid));
+    }
+    let tabs = view["sessions"].as_array().unwrap();
+    assert_eq!(tabs.len(), 2);
+    for tab in tabs {
+        assert_eq!(tab["state"], "HOT");
+        let id = tab["id"].as_str().unwrap();
+        assert_eq!(view["session_workers"][id]["run_pid"], env.1[0].id());
+        assert_eq!(tab["worker_pid"], tabs[0]["worker_pid"]);
+    }
+    assert!(
+        view["by_kind"]["renderer"]["processes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(!view.to_string().contains("private-page-name"));
+    assert!(!view.to_string().contains("RUN_NAME"));
+    let human = env.command().args(["top", "--once"]).output().unwrap();
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        text.contains("waiting") && text.contains("workers 1/1"),
+        "{text}"
+    );
+    assert!(!text.contains('\x1b'));
     env.1[0].kill().unwrap();
     env.1[0].wait().unwrap();
     assert!(env.1[1].wait().unwrap().success());

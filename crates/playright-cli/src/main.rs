@@ -7,6 +7,7 @@ use playright_daemon::reaper;
 mod session_id;
 mod setup_cmd;
 mod test_runner;
+mod top;
 mod watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -288,6 +289,15 @@ enum Subcommands {
     },
     /// Show playrightd status, RAM RSS, and tab pool metrics
     Status,
+    /// Show live resource usage. JSON and redirected output default to one snapshot.
+    Top {
+        /// Print a single snapshot even in a terminal
+        #[arg(long, conflicts_with = "watch")]
+        once: bool,
+        /// Refresh every two seconds even when redirected (JSON Lines with --json)
+        #[arg(long)]
+        watch: bool,
+    },
     /// Run @crewkit/playright E2E suite against warm playrightd
     Test {
         targets: Vec<String>,
@@ -689,6 +699,10 @@ async fn real_main() -> anyhow::Result<()> {
         std::env::set_var("PLAYRIGHT_HEADED", "1");
     }
     let paths = RuntimePaths::resolve()?;
+
+    if let Subcommands::Top { once, watch } = cli.command {
+        return top::run(&paths, cli.json, once, watch).await;
+    }
 
     let uses_daemon = !matches!(
         cli.command,
@@ -1220,6 +1234,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Install { .. }
         | Subcommands::Upgrade { .. }
         | Subcommands::Doctor
+        | Subcommands::Top { .. }
         | Subcommands::Test { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }

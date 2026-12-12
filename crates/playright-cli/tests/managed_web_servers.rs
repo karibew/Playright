@@ -73,6 +73,7 @@ export default async function setup(config) {
   assert.equal(base.pathname, 'EXPECTED_PATH');
   process.env.SETUP_SERVER = String(pid);
   const runner = process.ppid;
+  fs.writeFileSync('setup-' + runner, String(process.pid));
   fs.writeFileSync('ready-' + runner, JSON.stringify([pid, port]));
   for (;;) {
     // Bun caches process.ppid. Probe the original runner before writing the ready
@@ -206,6 +207,27 @@ fn killing_the_first_runner_keeps_the_second_lease_until_release_then_idle() {
     let (mut first, server) = env.start(false);
     let (second, shared) = env.start(false);
     assert_eq!(server, shared);
+    let snapshot = env.command().args(["top", "--json"]).output().unwrap();
+    assert!(snapshot.status.success());
+    let view: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    let rows = view["processes"].as_array().unwrap();
+    assert!(!rows.iter().any(|row| row["kind"] == "worker"));
+    for runner in [first.0.id(), second.0.id()] {
+        let setup: u32 = fs::read_to_string(env.0.join(format!("setup-{runner}")))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(rows.iter().any(|row| row["pid"] == setup
+            && row["kind"] == "runner-helper"
+            && row["run_pid"] == runner));
+    }
+    assert_eq!(view["servers"][0]["leases"], 2);
+    assert_eq!(view["servers"][0]["port"], server.1);
+    assert!(view["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["pid"] == server.0 && p["kind"] == "web-server" && p["run_pid"].is_null()));
     first.0.kill().unwrap();
     first.0.wait().unwrap();
     // Hold the second lease past the idle limit before the worker checks the same PID.

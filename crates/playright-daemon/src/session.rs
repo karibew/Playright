@@ -163,6 +163,8 @@ pub struct LiveSessionHandles {
 
 #[derive(Debug, Clone)]
 pub struct SessionMetaSnapshot {
+    pub state_since: Instant,
+    pub worker_pid: Option<u32>,
     pub session_id: String,
     pub engine: EngineKind,
     pub state: TabLifecycleState,
@@ -283,6 +285,8 @@ impl SessionEntry {
 
     pub fn new(session_id: String, paths: &RuntimePaths, viewport: ViewportConfig) -> Self {
         let meta = Arc::new(StdRwLock::new(SessionMetaSnapshot {
+            state_since: Instant::now(),
+            worker_pid: None,
             session_id: session_id.clone(),
             engine: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
@@ -343,6 +347,9 @@ impl SessionEntry {
     pub fn sync_meta(&self) {
         if let Ok(mut m) = self.meta.write() {
             m.engine = self.engine_kind;
+            if m.state != self.state {
+                m.state_since = Instant::now();
+            }
             m.state = self.state;
             m.pinned = self.pinned;
             m.url = self.url.clone();
@@ -366,6 +373,7 @@ impl SessionEntry {
 }
 
 pub struct DaemonState {
+    pub(crate) runs: Mutex<HashMap<u32, crate::top::Run>>,
     pub(crate) worker_budget: Arc<tokio::sync::Semaphore>,
     pub(crate) web_servers: Mutex<crate::web_server::Pool>,
     pub paths: RuntimePaths,
@@ -514,6 +522,7 @@ impl DaemonState {
             }
         }
         Self {
+            runs: Mutex::new(HashMap::new()),
             worker_budget: Arc::new(tokio::sync::Semaphore::new(config.daemon.max_workers)),
             web_servers: Mutex::new(crate::web_server::Pool::new(&config.daemon, paths.runtime_dir.join("web-servers"))),
             paths,
@@ -1000,11 +1009,15 @@ impl DaemonState {
             }
         }
 
-        let inherited_emulation = {
+        let (inherited_emulation, worker_pid) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
-                Some(arc) => arc.lock().await.test_emulation.clone(),
-                None => None,
+                Some(arc) => {
+                    let root = arc.lock().await;
+                    let pid = root.meta.read().ok().and_then(|m| m.worker_pid);
+                    (root.test_emulation.clone(), pid)
+                }
+                None => (None, None),
             }
         };
 
@@ -1031,6 +1044,9 @@ impl DaemonState {
         let engine_epoch = self.engine_epoch_for(engine);
         let mut entry = arc.lock().await;
         entry.parent_session_id = Some(root_parent_sid.clone());
+        if let Ok(mut meta) = entry.meta.write() {
+            meta.worker_pid = worker_pid;
+        }
         entry.allow_popups = true;
         entry.engine_kind = engine;
         entry.pinned = true;
@@ -2502,6 +2518,7 @@ impl DaemonState {
 
     pub async fn shutdown(&self) {
         self.worker_budget.close();
+        let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::top::SOCKET));
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::budget::SOCKET));
         self.web_servers.lock().await.shutdown().await;
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::web_server::SOCKET));

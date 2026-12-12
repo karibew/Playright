@@ -40,6 +40,10 @@ pub struct WebKitEngine {
 }
 
 impl WebKitEngine {
+    pub fn helper_pid(&self) -> Option<u32> {
+        self.transport.is_alive().then(|| self.transport.pid())
+    }
+
     pub async fn launch(runtime_dir: &std::path::Path) -> Result<Arc<Self>, EngineError> {
         let binary = resolve_webkit_helper_binary()?;
         let baseline_xpc_pids = snapshot_webkit_xpc_pids();

@@ -1808,6 +1808,9 @@ async fn dispatch_command(
                 Err(e) => return (Err(e), None),
             };
             let mut entry = arc.lock().await;
+            if let Ok(mut meta) = entry.meta.write() {
+                meta.worker_pid = req.client_pid;
+            }
             entry.pinned = true;
             entry.allow_popups = true;
             entry.sync_meta();

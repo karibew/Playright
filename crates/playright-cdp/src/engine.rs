@@ -307,6 +307,20 @@ pub struct ChromiumEngine {
 }
 
 impl ChromiumEngine {
+    pub fn browser_pid(&self) -> Option<u32> {
+        self.conn.is_alive().then(|| self.conn.pid())
+    }
+
+    /// Headless shell can use the same executable name for every process role.
+    pub async fn renderer_pids(&self) -> Result<Vec<u32>, EngineError> {
+        let result = self.conn.call_with_timeout(
+            None, "SystemInfo.getProcessInfo", None, Duration::from_millis(500),
+        ).await?;
+        Ok(result["processInfo"].as_array().into_iter().flatten()
+            .filter(|p| p["type"] == "renderer")
+            .filter_map(|p| u32::try_from(p["id"].as_u64()?).ok()).collect())
+    }
+
     pub async fn launch(
         launch_cfg: ChromiumLaunchConfig,
         prewarmed_target: usize,

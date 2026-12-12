@@ -35,6 +35,12 @@ The owner holds the write end of the reaper's stdin. It registers what it starts
 
 A normal run unregisters everything it cleans up. A reaper killed while its owner is alive is not replaced.
 
+### Resource monitoring (#95)
+
+The owner-only `top.sock` accepts a big-endian u32. Zero requests one MessagePack snapshot. A positive runner PID registers a connection whose phase updates track setup, waiting, running and teardown until EOF. Registration and updates run in the background with a 100 ms timeout per operation. A watch channel coalesces changes to the phase, slot count and active worker PIDs. Child pages inherit their root session's worker PID. Reading a snapshot leaves the idle timer and tab lifecycle untouched. Fast session metadata includes the time of the last lifecycle transition and the requesting worker PID for leased test contexts.
+
+The CLI samples the OS process table once per refresh and keeps descendants of registered roots. Each reaper launcher reports its detached child's PID over a private pipe. This makes the reaper a separate sampling root with the same owner. The closest root wins. Chromium renderer roles come from the browser-level `SystemInfo.getProcessInfo` command with a bounded timeout and an executable-name fallback. Per-kind totals partition the process rows. Run and session views reference the same samples and must not be added to these totals.
+
 ### Worker budget (#94)
 
 The daemon shares a FIFO semaphore across runner projects. Each project opens a same-UID connection to `workers.sock`, requests its desired concurrency as a big-endian u32, and receives a positive grant capped by `daemon.max_workers`. A zero before the grant signals that the request is queued. EOF cancels a pending request or returns the grant. The runner holds the connection across all chunks, repeats and replacement workers for the project. Global hooks and test discovery run outside the worker pool.
