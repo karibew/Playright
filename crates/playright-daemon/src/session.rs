@@ -202,6 +202,10 @@ pub struct SessionEntry {
     pub last_ref_generation: u64,
     /// The ref table the caller last saw, kept when a rebuild replaces it.
     pub prev_ref_map: HashMap<u32, RefTarget>,
+    /// URL of the document `prev_ref_map` was captured from; cleared when an explicit `open`
+    /// step or an unrequested mid-batch page change moves to another document so a unique
+    /// `(role, name)` match from an earlier page cannot authorise `@N` on a new landing page.
+    pub prev_ref_url: Option<String>,
     /// Why refs were last rebuilt (`open <url>`, `batch step #2 failure snap`, ...).
     pub last_ref_reason: Option<String>,
     /// Reason to record for the next rebuild performed by `build_capsule`.
@@ -252,6 +256,7 @@ impl SessionEntry {
     pub fn begin_ref_rebuild(&mut self, reason: &str) {
         if !self.ref_map.is_empty() && !self.refs_unseen {
             self.prev_ref_map = std::mem::take(&mut self.ref_map);
+            self.prev_ref_url = Some(self.url.clone());
         }
         self.refs_unseen = true;
         self.refs_rebound = false;
@@ -312,6 +317,7 @@ impl SessionEntry {
             ref_map: HashMap::new(),
             last_ref_generation: 0,
             prev_ref_map: HashMap::new(),
+            prev_ref_url: None,
             last_ref_reason: None,
             next_ref_reason: None,
             refs_unseen: false,
@@ -1450,6 +1456,7 @@ impl DaemonState {
         entry.sync_meta();
         // The refs below go back to the caller, so its view of the table is current again.
         entry.refs_unseen = false;
+        entry.prev_ref_url = Some(entry.url.clone());
         Ok(ContextCapsule {
             session_id: entry.session_id.clone(),
             engine: entry.engine_kind,
@@ -1779,18 +1786,30 @@ impl DaemonState {
                     .map_err(CodedAppError::from_engine)?;
                     (outcome, settle)
                 };
-                entry.url = outcome.final_url.clone();
+                let settled_url = match entry.live {
+                    Some(ref live) => live
+                        .page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| outcome.final_url.clone()),
+                    None => outcome.final_url.clone(),
+                };
+                entry.url = settled_url.clone();
                 entry.title = outcome.title;
                 entry.record_action(
                     RecordedActionKind::Goto {
                         url: opts.url.clone(),
                     },
                     url_before,
-                    outcome.final_url,
+                    settled_url,
                 );
                 let reason = format!("open {}", entry.url);
                 self.refresh_refs_for_entry_with_reason(entry, false, &reason)
                     .await?;
+                // Any pre-batch table belonged to the page we just left: if a later unrequested
+                // redirect clears `batch_explicit_nav`, that old page must never validate `@N`
+                // on the redirect's landing page (#83).
+                entry.prev_ref_url = None;
                 // The caller navigated on purpose: the rest of this batch addresses the new
                 // page's refs knowingly.
                 entry.batch_explicit_nav = true;
@@ -2898,7 +2917,12 @@ fn parse_target_descriptor(entry: &mut SessionEntry, target: &str) -> Result<Par
                     && old.name == rt.name
                     && match (old.backend_node_id, rt.backend_node_id) {
                         (Some(a), Some(b)) if a == b => true,
-                        _ => !rt.name.is_empty() && unique(&entry.prev_ref_map) && unique(&entry.ref_map),
+                        _ => {
+                            entry.prev_ref_url.as_deref() == Some(entry.url.as_str())
+                                && !rt.name.is_empty()
+                                && unique(&entry.prev_ref_map)
+                                && unique(&entry.ref_map)
+                        }
                     }
             });
             if !same {
@@ -3453,5 +3477,45 @@ mod target_parsing_tests {
         assert_eq!(err.code, ErrorCode::StaleRef);
         assert!(err.message.contains("previously [button] \"Accept\" — now @2"), "{}", err.message);
         assert_eq!(entry.last_ref_generation, 2);
+    }
+
+    #[test]
+    fn post_open_redirect_refuses_unique_namesake_from_pre_batch_page() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+        let target = |id: u32, bnid: Option<i64>, name: &str| RefTarget {
+            ref_id: id,
+            backend_node_id: bnid,
+            role: "button".into(),
+            name: name.into(),
+            fallback_css: format!("#{name}"),
+            last_center: (0.0, 0.0),
+        };
+
+        // Pre-batch page `/origin`: caller saw `@1` = unique [button] "Confirm".
+        entry.url = "http://localhost/origin".into();
+        entry.ref_map.insert(1, target(1, Some(10), "Confirm"));
+        entry.refs_unseen = false;
+        entry.prev_ref_url = Some(entry.url.clone());
+
+        // Step 0 (`open /gate`): rebuilds refs and invalidates pre-batch `prev_ref_url`.
+        entry.url = "http://localhost/gate".into();
+        entry.begin_ref_rebuild("open http://localhost/gate");
+        entry.prev_ref_url = None;
+        entry.ref_map.insert(1, target(1, Some(20), "Proceed"));
+        entry.batch_explicit_nav = true;
+
+        // Unrequested client-side redirect to `/landing` (or back to `/origin`) before step 1:
+        for landing_url in ["http://localhost/landing", "http://localhost/origin"] {
+            entry.url = landing_url.into();
+            entry.begin_ref_rebuild(&format!("batch step #1: page changed to {landing_url}"));
+            entry.prev_ref_url = None;
+            entry.batch_explicit_nav = false;
+            entry.ref_map.insert(1, target(1, Some(99), "Confirm"));
+            entry.last_elements = vec![el("button", "Confirm")];
+
+            let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
+            assert_eq!(err.code, ErrorCode::StaleRef, "landing_url={landing_url}");
+        }
     }
 }
