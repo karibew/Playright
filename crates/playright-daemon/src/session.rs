@@ -366,6 +366,7 @@ impl SessionEntry {
 }
 
 pub struct DaemonState {
+    pub(crate) worker_budget: Arc<tokio::sync::Semaphore>,
     pub(crate) web_servers: Mutex<crate::web_server::Pool>,
     pub paths: RuntimePaths,
     pub config: PlayRightConfig,
@@ -513,6 +514,7 @@ impl DaemonState {
             }
         }
         Self {
+            worker_budget: Arc::new(tokio::sync::Semaphore::new(config.daemon.max_workers)),
             web_servers: Mutex::new(crate::web_server::Pool::new(&config.daemon, paths.runtime_dir.join("web-servers"))),
             paths,
             config,
@@ -2499,6 +2501,8 @@ impl DaemonState {
     }
 
     pub async fn shutdown(&self) {
+        self.worker_budget.close();
+        let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::budget::SOCKET));
         self.web_servers.lock().await.shutdown().await;
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::web_server::SOCKET));
         self.route_pages.write().await.clear();
@@ -2549,7 +2553,8 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
             { state.sessions.lock().await.values().cloned().collect() };
 
         let active_servers = state.web_servers.lock().await.sweep().await;
-        if !active_servers && arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
+        let workers_idle = state.worker_budget.available_permits() == state.config.daemon.max_workers;
+        if workers_idle && !active_servers && arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
             let idle = state.last_activity.lock().await.elapsed().as_secs();
             if idle >= state.config.daemon.idle_timeout_secs {
                 info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");

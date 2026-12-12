@@ -971,16 +971,26 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
 
         // Never bail out here: globalTeardown still has to run.
+        let requested = worker_count.max(1).min(jobs.len());
+        let (lease, slots) = match playright_daemon::budget::reserve(paths, requested).await {
+            Ok(grant) => grant,
+            Err(err) => {
+                eprintln!("Could not reserve test workers: {err}");
+                worker_crashed = true;
+                break;
+            }
+        };
         let (project_results, crash_msgs) = run_jobs_on_worker_slots(
             &launcher,
             &worker_script,
             &cwd,
             jobs,
-            worker_count,
+            slots,
             machine_stdout,
             &next_worker_index,
         )
         .await;
+        drop(lease);
         let mut project_failed = project_results.iter().any(|r| r.status == "failed");
         all_results.extend(project_results);
         for msg in crash_msgs {

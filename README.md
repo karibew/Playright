@@ -187,6 +187,12 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
 - **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `mouse.wheel` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 5 reporters (`terminal`, `agent`, `json`, `junit`, `github`).
 
+### Shared worker budget
+
+All test runs using one daemon share a worker limit. The default is the smaller of half the available CPU threads and one worker per 4 GiB of physical memory, rounded down and limited to 1–8. To override it, set `max_workers = 2` under `[daemon]` in `~/.playright/config.toml`, or set `PLAYRIGHT_MAX_WORKERS=2` when starting the daemon. The environment wins. Restart the daemon after changes.
+
+`--workers` still limits each run. A project asks for at most the number of jobs it can run and the daemon limit. If those slots are busy, the runner reports the wait on stderr. Projects queue in arrival order. Exiting or killing a runner frees its slots. Separate runtime directories use separate daemons and budgets. Browser hot tabs and web servers retain their own limits.
+
 ### Sharing a local web server
 
 Use port `0` on a loopback URL for a command that listens on `PORT`. The daemon picks a port per worktree. Runs in the same directory can share the process when the command, effective environment and origin match.

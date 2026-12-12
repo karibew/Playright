@@ -81,6 +81,7 @@ pub struct PlayRightConfig {
 pub struct DaemonConfig {
     pub idle_timeout_secs: u64,
     pub max_sessions: usize,
+    pub max_workers: usize,
     pub max_web_servers: usize,
     pub web_server_idle_secs: u64,
     pub frame_cache_max_mb: usize,
@@ -91,6 +92,7 @@ impl Default for DaemonConfig {
         Self {
             idle_timeout_secs: 1800,
             max_sessions: 64,
+            max_workers: crate::budget::default_workers(),
             max_web_servers: 2,
             web_server_idle_secs: 30,
             frame_cache_max_mb: 256,
@@ -206,6 +208,11 @@ impl PlayRightConfig {
             Self::default()
         };
 
+        cfg.daemon.max_workers = std::env::var("PLAYRIGHT_MAX_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(cfg.daemon.max_workers)
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize));
         if let Ok(v) = std::env::var("PLAYRIGHT_MAX_HOT_TABS") {
             if let Ok(n) = v.parse::<usize>() {
                 cfg.memory.max_hot_tabs = n.max(1);

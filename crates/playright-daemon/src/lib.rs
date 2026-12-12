@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod budget;
 pub mod config;
 pub mod reaper;
 pub mod recorder;
@@ -60,6 +61,11 @@ pub async fn run_daemon() -> anyhow::Result<()> {
 
     web_server::recovery::reap(&paths.runtime_dir.join("web-servers"))?;
     // Bind this private runner endpoint before advertising the daemon as ready.
+    let worker_socket = paths.runtime_dir.join(budget::SOCKET);
+    if worker_socket.exists() {
+        std::fs::remove_file(&worker_socket)?;
+    }
+    let worker_listener = UnixListener::bind(&worker_socket)?;
     let web_socket = paths.runtime_dir.join(web_server::SOCKET);
     if web_socket.exists() {
         std::fs::remove_file(&web_socket)?;
@@ -69,6 +75,7 @@ pub async fn run_daemon() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&worker_socket, std::fs::Permissions::from_mode(0o600))?;
         std::fs::set_permissions(&web_socket, std::fs::Permissions::from_mode(0o600))?;
         let _ = std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600));
     }
@@ -107,6 +114,17 @@ pub async fn run_daemon() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
+            worker = worker_listener.accept() => {
+                match worker {
+                    Ok((stream, _)) => {
+                        tokio::spawn(budget::serve(stream, Arc::clone(&state)));
+                    }
+                    Err(e) => {
+                        error!("worker budget accept error: {e}");
+                        break;
+                    }
+                }
+            }
             web = web_listener.accept() => {
                 match web {
                     Ok((stream, _)) => {

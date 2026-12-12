@@ -35,6 +35,10 @@ The owner holds the write end of the reaper's stdin. It registers what it starts
 
 A normal run unregisters everything it cleans up. A reaper killed while its owner is alive is not replaced.
 
+### Worker budget (#94)
+
+The daemon shares a FIFO semaphore across runner projects. Each project opens a same-UID connection to `workers.sock`, requests its desired concurrency as a big-endian u32, and receives a positive grant capped by `daemon.max_workers`. A zero before the grant signals that the request is queued. EOF cancels a pending request or returns the grant. The runner holds the connection across all chunks, repeats and replacement workers for the project. Global hooks and test discovery run outside the worker pool.
+
 ### Web server leases (#96)
 
 Each runner holds a private Unix connection to `servers.sock` per server through global teardown. Both peers check the effective UID. A single MessagePack request carries the canonical working directory, command, runner environment with server overrides, readiness URL and policy. The daemon starts the shell with that environment and returns the allocated address after readiness. Browser RPC and MCP expose no server launch command. EOF releases the lease even after runner SIGKILL.
