@@ -461,7 +461,11 @@ enum SessionsSubcommand {
 #[derive(Subcommand)]
 enum DaemonSubcommand {
     Start,
-    Run,
+    Run {
+        /// Set by the CLI when it starts the daemon in its own session (#92).
+        #[arg(long, hide = true)]
+        detached: bool,
+    },
     Stop,
     Restart,
     Logs,
@@ -659,12 +663,20 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
     graceful
 }
 
-#[tokio::main]
-async fn main() {
-    if std::env::args_os().nth(1).is_some_and(|a| a == reaper::SUBCOMMAND) {
-        reaper::serve();
+fn main() {
+    // Before the async runtime: a reaper is a single thread.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == reaper::SUBCOMMAND) {
+        reaper::main(&args[2..]);
     }
-    if let Err(e) = real_main().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not start the async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = runtime.block_on(real_main()) {
         eprintln!("{e}");
         std::process::exit(1);
     }
@@ -695,7 +707,7 @@ async fn real_main() -> anyhow::Result<()> {
                 action: AuthSubcommand::Login { .. }
             }
             | Subcommands::Daemon {
-                action: DaemonSubcommand::Stop | DaemonSubcommand::Logs | DaemonSubcommand::Run
+                action: DaemonSubcommand::Stop | DaemonSubcommand::Logs | DaemonSubcommand::Run { .. }
             }
     );
     if cli.headed && uses_daemon {
@@ -1258,7 +1270,7 @@ async fn handle_daemon_cmd(
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
-        DaemonSubcommand::Run => {
+        DaemonSubcommand::Run { detached } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1266,16 +1278,22 @@ async fn handle_daemon_cmd(
                 )
                 .with_ansi(false)
                 .init();
-            // A daemon started by the CLI leads its own session (`setsid`), so its process
+            // A daemon the CLI started (`--detached`) leads its own session, so its process
             // group holds exactly what it started: Chromium, the WebKit helper. If it is
-            // killed, its reaper kills that group (#92). A daemon run from a shell job is
-            // not a session leader and leaves its group alone.
+            // killed, its reaper kills that group (#92). A daemon started any other way
+            // leaves its group alone: it may share it with processes it did not start.
             let pid = std::process::id() as i32;
-            if unsafe { libc::getsid(0) } == pid {
+            let own_group = detached && unsafe { libc::getsid(0) } == pid;
+            if own_group {
                 reaper::start();
                 reaper::track(reaper::Target::Group(pid));
             }
-            playright_daemon::run_daemon().await
+            let result = playright_daemon::run_daemon().await;
+            // A clean exit has stopped its engines itself.
+            if own_group {
+                reaper::untrack(reaper::Target::Group(pid));
+            }
+            result
         }
         DaemonSubcommand::Start => {
             let _ = connect(paths, true).await?;

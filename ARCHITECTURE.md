@@ -23,6 +23,19 @@ This document defines the cross-cutting architectural contracts shared across **
 | `playright snap` (capture + SoM + WebP encode) | **< 45 ms** at 1280×800 | Engine frame $\rightarrow$ file ready |
 | `@crewkit/playright` runner startup overhead | **< 50 ms** | CLI spawn $\rightarrow$ first test step |
 
+### Process lifetime (#92)
+
+Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and a daemon started by the CLI (`daemon run --detached`) each start one reaper: a hidden `playright __reaper` process (`crates/playright-cli/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree, and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
+
+The owner holds the write end of the reaper's stdin. It registers what it starts on that pipe, and unregisters what it cleans up itself. When the pipe closes, which happens however the owner dies, the reaper kills what is still registered and exits:
+- **The runner:**
+  - test workers, registered by pid;
+  - `webServer` process groups;
+  - the `globalSetup` group. The reaper waits up to 120 s for the setup process to run its teardown, then kills the group.
+- **The daemon:** its own process group, which holds Chromium and the WebKit helper.
+
+A normal run unregisters everything, so its own cleanup applies. A reaper killed while its owner is alive is not replaced.
+
 ---
 
 ## 2. System Topology & Component Boundaries

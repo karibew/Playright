@@ -176,7 +176,7 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> anyhow::Result<()> {
     let log_err = log_file.try_clone()?;
 
     let mut cmd = StdCommand::new(exe);
-    cmd.args(["daemon", "run"])
+    cmd.args(["daemon", "run", "--detached"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));

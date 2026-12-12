@@ -23,6 +23,8 @@ struct Env {
     project_dir: PathBuf,
     /// PIDs to kill (SIGKILL, exact PID) when the test ends, whatever its outcome.
     recorded: Vec<i32>,
+    /// Process groups to kill the same way (the web server's `sh` wrappers).
+    groups: Vec<i32>,
 }
 
 impl Env {
@@ -34,7 +36,7 @@ impl Env {
         let project_dir = base.join("project");
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::create_dir_all(project_dir.join("tests")).unwrap();
-        Self { base, runtime_dir, project_dir, recorded: Vec::new() }
+        Self { base, runtime_dir, project_dir, recorded: Vec::new(), groups: Vec::new() }
     }
 
     fn command(&self, args: &[&str]) -> StdCommand {
@@ -64,6 +66,15 @@ impl Env {
     fn file(&self, name: &str) -> PathBuf {
         self.project_dir.join(name)
     }
+
+    /// Records `pid` for cleanup, and its process group if that is not ours.
+    fn record(&mut self, pid: i32) {
+        self.recorded.push(pid);
+        let pgid = unsafe { libc::getpgid(pid) };
+        if pgid > 1 && pgid != unsafe { libc::getpgid(0) } && !self.groups.contains(&pgid) {
+            self.groups.push(pgid);
+        }
+    }
 }
 
 impl Drop for Env {
@@ -75,14 +86,59 @@ impl Drop for Env {
                 }
             }
         }
+        for &pgid in &self.groups {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
         let _ = self.command(&["daemon", "stop"]).output();
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
 
-/// True while `pid` exists and is not a zombie of ours (callers reap their own children).
+/// True while `pid` exists and is not a zombie: an exited process its adopter has not reaped
+/// yet is gone for this test's purpose.
 fn alive(pid: i32) -> bool {
-    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0 && !is_zombie(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with('Z')))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn is_zombie(pid: i32) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
+    };
+    n <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Every descendant of `root`, from one `ps` snapshot.
+fn descendants(root: i32) -> Vec<i32> {
+    let out = StdCommand::new("ps").args(["-A", "-o", "pid=,ppid="]).output().expect("ps");
+    let pairs: Vec<(i32, i32)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().map(|n| n.parse::<i32>().ok());
+            Some((it.next()??, it.next()??))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut i = 0;
+    while i < found.len() {
+        let parent = found[i];
+        found.extend(pairs.iter().filter(|(_, ppid)| *ppid == parent).map(|(pid, _)| *pid));
+        i += 1;
+    }
+    found.remove(0);
+    found
 }
 
 fn wait_for_pid_file(path: &Path, deadline: Instant, what: &str) -> i32 {
@@ -141,7 +197,18 @@ http.createServer((req, res) => {{
 /// hangs: the runner is killed while all of them are alive.
 #[test]
 fn a_killed_runner_leaves_no_web_server_setup_or_worker_behind() {
-    let mut env = Env::new("runner");
+    killed_runner_leaves_nothing("runner", "sh -c \"node server.cjs\"", false);
+}
+
+/// Some tools (npm's `tree-kill`, agent harnesses) kill a process and all its descendants by
+/// parent pid, at once. A web server that left that tree (double fork) must still go.
+#[test]
+fn a_runner_killed_with_its_whole_process_tree_leaves_no_escaped_web_server() {
+    killed_runner_leaves_nothing("tree", "sh -c '(node server.cjs &) ; exec sleep 1000'", true);
+}
+
+fn killed_runner_leaves_nothing(name: &str, web_server_command: &str, kill_tree: bool) {
+    let mut env = Env::new(name);
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     write_server(&env, port);
     std::fs::write(
@@ -174,7 +241,7 @@ export default defineConfig({{
   globalSetup: './global-setup.ts',
   use: {{ baseURL: 'http://127.0.0.1:{port}', engine: 'chromium' }},
   webServer: {{
-    command: 'sh -c "node server.cjs"',
+    command: {web_server_command:?},
     url: 'http://127.0.0.1:{port}/',
     reuseExistingServer: false,
     timeout: 15000,
@@ -216,10 +283,19 @@ test('hangs until the runner is killed', async () => {{
         ("test worker", "worker.pid"),
     ] {
         let pid = wait_for_pid_file(&env.file(file), deadline, name);
-        env.recorded.push(pid);
+        env.record(pid);
         pids.push((name, pid));
     }
 
+    if kill_tree {
+        let tree = descendants(runner.id() as i32);
+        for &pid in &tree {
+            env.record(pid);
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
     sigkill_and_reap(&mut runner);
     let left = survivors(&pids, Duration::from_secs(10));
     assert!(left.is_empty(), "still running 10 s after the runner was killed: {left:?}");
@@ -256,7 +332,9 @@ fn a_killed_daemon_leaves_no_browser_behind() {
     if cfg!(target_os = "macos") {
         pids.push(("WebKit helper", payload["webkit_pid"].as_i64().expect("webkit_pid") as i32));
     }
-    env.recorded.extend(pids.iter().map(|(_, pid)| *pid));
+    for &(_, pid) in &pids {
+        env.recorded.push(pid);
+    }
 
     // The daemon is not our child: no zombie to reap, it is gone once kill(0) fails.
     unsafe {

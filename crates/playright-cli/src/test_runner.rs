@@ -232,12 +232,33 @@ struct GlobalHooksProcess {
     pgid: libc::pid_t,
 }
 
+/// Removes a reaper registration when dropped (#92).
+struct UntrackOnDrop(crate::reaper::Target);
+
+impl Drop for UntrackOnDrop {
+    fn drop(&mut self) {
+        crate::reaper::untrack(self.0);
+    }
+}
+
 /// Prints a line a child process wrote, keeping stdout clean when it carries a machine report.
+/// A closed stdout or stderr (`playright test | head`) is ignored, not a panic.
 fn forward_line(machine_stdout: bool, line: &str) {
-    if machine_stdout {
-        eprintln!("{line}");
+    use std::io::Write;
+    let _ = if machine_stdout {
+        writeln!(std::io::stderr(), "{line}")
     } else {
-        println!("{line}");
+        writeln!(std::io::stdout(), "{line}")
+    };
+}
+
+/// Unregisters a group from the reaper: this command has dealt with it (#92).
+#[cfg(unix)]
+fn untrack_group(target: crate::reaper::Target) {
+    if let crate::reaper::Target::Group(id) | crate::reaper::Target::TeardownGroup(id) = target {
+        if id > 0 {
+            crate::reaper::untrack(target);
+        }
     }
 }
 
@@ -297,7 +318,10 @@ impl GlobalHooksProcess {
                 Ok(_) => break,
                 Err(_) => {
                     #[cfg(unix)]
-                    kill_process_group(pgid);
+                    {
+                        kill_process_group(pgid);
+                        untrack_group(crate::reaper::Target::TeardownGroup(pgid));
+                    }
                     let _ = child.kill().await;
                     anyhow::bail!(
                         "globalSetup did not finish within {}s",
@@ -320,7 +344,10 @@ impl GlobalHooksProcess {
                     Ok(v) => v,
                     Err(err) => {
                         #[cfg(unix)]
-                        kill_process_group(pgid);
+                        {
+                            kill_process_group(pgid);
+                            untrack_group(crate::reaper::Target::TeardownGroup(pgid));
+                        }
                         let _ = child.kill().await;
                         anyhow::bail!("globalSetup reported an unreadable environment: {err}");
                     }
@@ -351,8 +378,11 @@ impl GlobalHooksProcess {
             forward_line(machine_stdout, &held);
         }
         let Some(exported) = exported else {
-            let status = child.wait().await?;
-            anyhow::bail!("globalSetup failed ({status})");
+            let status = child.wait().await;
+            // What a failed setup left running is left alone, as before #92.
+            #[cfg(unix)]
+            untrack_group(crate::reaper::Target::TeardownGroup(pgid));
+            anyhow::bail!("globalSetup failed ({})", status?);
         };
         // Keep forwarding whatever the teardown prints later.
         let forwarder = tokio::spawn(async move {
@@ -380,14 +410,14 @@ impl GlobalHooksProcess {
             let _ = stdin.shutdown().await;
         }
         let waited = tokio::time::timeout(std::time::Duration::from_secs(120), self.child.wait()).await;
-        // The teardown is over: what the setup started and left running goes with it, as it
-        // would if this command were killed (#92).
         #[cfg(unix)]
         {
-            kill_process_group(self.pgid);
-            if self.pgid > 0 {
-                crate::reaper::untrack(crate::reaper::Target::TeardownGroup(self.pgid));
+            if waited.is_err() {
+                kill_process_group(self.pgid);
             }
+            // The teardown is over: from here this command answers for the group itself, as it
+            // did before #92. Only a killed command leaves it to the reaper.
+            untrack_group(crate::reaper::Target::TeardownGroup(self.pgid));
         }
         // Let the teardown's last lines out before the report is printed.
         if let Some(forwarder) = self.forwarder.take() {
@@ -419,14 +449,15 @@ struct ManagedWebServer {
 }
 
 impl ManagedWebServer {
+    #[cfg(unix)]
+    fn kill_group(&self) {
+        kill_process_group(self.pgid);
+        untrack_group(crate::reaper::Target::Group(self.pgid));
+    }
+
     async fn shutdown(&mut self) {
         #[cfg(unix)]
-        if self.pgid > 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
-            crate::reaper::untrack(crate::reaper::Target::Group(self.pgid));
-        }
+        self.kill_group();
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
@@ -435,12 +466,7 @@ impl ManagedWebServer {
 impl Drop for ManagedWebServer {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if self.pgid > 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
-            crate::reaper::untrack(crate::reaper::Target::Group(self.pgid));
-        }
+        self.kill_group();
         let _ = self.child.start_kill();
     }
 }
@@ -1336,11 +1362,16 @@ async fn run_single_worker(
     cmd.arg(worker_script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    // A panic on the way (a closed stdout) must not leave the worker running.
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let worker_pid = child.id().map(|p| p as i32);
-    if let Some(pid) = worker_pid {
+    // Unregisters on every way out of this function; declared after `child`, so it runs first,
+    // while the killed worker is still an unreaped zombie whose pid cannot be reused.
+    let _untrack_worker = worker_pid.map(|pid| {
         crate::reaper::track(crate::reaper::Target::Process(pid));
-    }
+        UntrackOnDrop(crate::reaper::Target::Process(pid))
+    });
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
@@ -1387,7 +1418,7 @@ async fn run_single_worker(
     }
 
     let status = child.wait().await;
-    // Reaped: its pid may be reused from now on, so the reaper must forget it.
+    // Reaped: its pid may be reused from now on, so the reaper must forget it now.
     if let Some(pid) = worker_pid {
         crate::reaper::untrack(crate::reaper::Target::Process(pid));
     }
