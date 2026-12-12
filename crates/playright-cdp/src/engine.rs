@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -490,6 +490,7 @@ impl BrowserEngine for ChromiumEngine {
             origin_seeds,
             target_create_lock: Arc::new(Mutex::new(())),
             headless: self.launch_cfg.headless,
+            binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
         };
 
@@ -628,6 +629,7 @@ pub struct ChromiumContext {
     origin_seeds: OriginSeedMap,
     target_create_lock: Arc<Mutex<()>>,
     headless: bool,
+    binary_path: Arc<Path>,
     /// Permissions granted so far, by origin (`"*"` = every origin): a grant replaces what the
     /// browser holds for that origin, so each call re-sends the accumulated list, as Playwright does.
     permissions: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
@@ -795,6 +797,7 @@ impl ChromiumContext {
             origin_seeds: Arc::clone(&self.origin_seeds),
             target_create_lock: Arc::clone(&self.target_create_lock),
             headless: self.headless,
+            binary_path: Arc::clone(&self.binary_path),
             permissions: Arc::clone(&self.permissions),
         };
         let _ = child.apply_viewport(&vp).await;
@@ -817,6 +820,7 @@ impl EngineContext for ChromiumContext {
             events_tx: self.events_tx.clone(),
             viewport: self.viewport.clone(),
             headless: self.headless,
+            binary_path: Arc::clone(&self.binary_path),
             mouse: std::sync::Mutex::new(MouseState::default()),
             browser_context_id: self.browser_context_id.clone(),
             raw_sessions: Mutex::new(HashMap::new()),
@@ -1372,6 +1376,7 @@ pub struct ChromiumPage {
     events_tx: broadcast::Sender<EngineRawEvent>,
     viewport: Arc<Mutex<ViewportConfig>>,
     headless: bool,
+    binary_path: Arc<Path>,
     /// Pointer position and held buttons, shared by `mouse.move/down/up` and every action that
     /// moves the pointer (as Playwright's `Mouse` does).
     mouse: std::sync::Mutex<MouseState>,
@@ -2970,7 +2975,12 @@ impl EnginePage for ChromiumPage {
                     user_agent.as_deref(),
                     self.conn.call(None, "Browser.getVersion", None).await,
                 ) {
-                    ua_metadata = derive_ua_metadata(ua, version["product"].as_str().unwrap_or_default());
+                    ua_metadata = derive_ua_metadata(
+                        ua,
+                        version["product"].as_str().unwrap_or_default(),
+                        Some(self.binary_path.as_ref()),
+                        host_os_version(),
+                    );
                 }
             }
             let Some(user_agent) = user_agent else {
@@ -4489,36 +4499,232 @@ const UA_METADATA_JS: &str = r#"(async () => {
   };
 })()"#;
 
-/// Client hints rebuilt from the user agent string and the browser product
-/// (`Chrome/158.0.7000.1`), for when the page cannot be asked. The engine brand is exact; the
-/// vendor brand ("Google Chrome") cannot be told from the product string and is left out.
-fn derive_ua_metadata(user_agent: &str, product: &str) -> Option<Value> {
-    let full = product.split('/').nth(1).filter(|v| !v.is_empty())?;
+fn parse_three_part_version(raw: &str) -> Option<String> {
+    let mut nums = [0u32; 3];
+    let mut count = 0usize;
+    for part in raw.trim().split(['.', '_', '-']) {
+        if count == 3 {
+            break;
+        }
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            break;
+        }
+        nums[count] = digits.parse().ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(format!("{}.{}.{}", nums[0], nums[1], nums[2]))
+}
+
+fn host_os_version() -> Option<&'static str> {
+    static HOST_VER: OnceLock<Option<String>> = OnceLock::new();
+    HOST_VER
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                let mut buf = [0u8; 64];
+                let mut len = buf.len();
+                let rc = unsafe {
+                    libc::sysctlbyname(
+                        c"kern.osproductversion".as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if rc == 0 && len > 0 {
+                    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+                    if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                        if let Some(v) = parse_three_part_version(s) {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+                if unsafe { libc::uname(&mut uts) } == 0 {
+                    let cstr = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+                    if let Ok(s) = cstr.to_str() {
+                        if let Some(v) = parse_three_part_version(s) {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                None
+            }
+        })
+        .as_deref()
+}
+
+fn derive_vendor_brand(
+    user_agent: &str,
+    product_name: &str,
+    binary_path: Option<&Path>,
+) -> Option<&'static str> {
+    let bin_lc = binary_path
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_headless_shell =
+        bin_lc.contains("headless-shell") || bin_lc.contains("headless_shell");
+    if !is_headless_shell
+        && (bin_lc.contains("google chrome") || bin_lc.contains("google-chrome"))
+    {
+        Some("Google Chrome")
+    } else if user_agent.contains("Edg/")
+        || bin_lc.contains("msedge")
+        || bin_lc.contains("microsoft edge")
+    {
+        Some("Microsoft Edge")
+    } else if bin_lc.contains("brave") {
+        Some("Brave")
+    } else if is_headless_shell
+        || (bin_lc.is_empty()
+            && (product_name.eq_ignore_ascii_case("HeadlessChrome")
+                || user_agent.contains("HeadlessChrome/")))
+    {
+        Some("HeadlessChrome")
+    } else {
+        None
+    }
+}
+
+fn derive_platform_version(user_agent: &str, platform: &str, host_ver: Option<&str>) -> String {
+    match platform {
+        "macOS" => {
+            let ua_ver = user_agent
+                .split_once("Mac OS X ")
+                .and_then(|(_, tail)| {
+                    let tok: String = tail
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '_' || *c == '.')
+                        .collect();
+                    parse_three_part_version(&tok)
+                });
+            // Chromium's reduced UA string freezes macOS at 10_15_7 while `userAgentData`
+            // exposes the real macOS release from the host system.
+            match (ua_ver.as_deref(), host_ver) {
+                (None | Some("10.15.7"), Some(hv)) if cfg!(target_os = "macos") => hv.to_string(),
+                (Some(uv), _) => uv.to_string(),
+                (None, Some(hv)) => hv.to_string(),
+                (None, None) => String::new(),
+            }
+        }
+        "Windows" => {
+            if let Some((_, tail)) = user_agent.split_once("Windows NT ") {
+                let tok: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                match tok.as_str() {
+                    "6.3" => return "0.3.0".to_string(),
+                    "6.2" => return "0.2.0".to_string(),
+                    "6.1" => return "0.1.0".to_string(),
+                    _ => {
+                        if let Some(v) = parse_three_part_version(&tok) {
+                            return v;
+                        }
+                    }
+                }
+            }
+            if cfg!(target_os = "windows") {
+                host_ver.unwrap_or("").to_string()
+            } else {
+                String::new()
+            }
+        }
+        "Android" => user_agent
+            .split_once("Android ")
+            .and_then(|(_, tail)| parse_three_part_version(tail))
+            .unwrap_or_default(),
+        "Chrome OS" => user_agent
+            .split_once("CrOS ")
+            .and_then(|(_, tail)| tail.split_whitespace().nth(1))
+            .and_then(parse_three_part_version)
+            .unwrap_or_default(),
+        "Linux" => {
+            if cfg!(target_os = "linux") {
+                host_ver.unwrap_or("").to_string()
+            } else {
+                host_ver.filter(|_| !user_agent.contains("Mac") && !user_agent.contains("Windows"))
+                    .unwrap_or("")
+                    .to_string()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Client hints rebuilt from the user agent string, browser product (`Chrome/158.0.7000.1` or
+/// `HeadlessChrome/158.0.7000.1`), launched binary path, and host OS version, for when the page
+/// is still on `about:blank` (not a secure context).
+fn derive_ua_metadata(
+    user_agent: &str,
+    product: &str,
+    binary_path: Option<&Path>,
+    host_ver: Option<&str>,
+) -> Option<Value> {
+    let (prod_name, full) = product.split_once('/').filter(|(_, v)| !v.is_empty())?;
     let major = full.split('.').next().unwrap_or(full);
-    let platform = if user_agent.contains("Mac OS X") {
+    let platform = if user_agent.contains("Android") {
+        "Android"
+    } else if user_agent.contains("Mac OS X") || user_agent.contains("Macintosh") {
         "macOS"
     } else if user_agent.contains("Windows") {
         "Windows"
+    } else if user_agent.contains("CrOS") {
+        "Chrome OS"
     } else {
         "Linux"
     };
-    let architecture = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+    let mobile = user_agent.contains("Mobile") || (platform == "Android" && user_agent.contains("wv"));
+    let architecture = if mobile && platform == "Android" {
+        ""
+    } else if user_agent.contains("aarch64") || user_agent.contains("arm64") {
+        "arm"
+    } else if user_agent.contains("x86_64") || user_agent.contains("Win64") || user_agent.contains("WOW64") {
+        if platform == "macOS" && cfg!(target_arch = "aarch64") {
+            "arm"
+        } else {
+            "x86"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "x86"
+    };
+    let platform_version = derive_platform_version(user_agent, platform, host_ver);
+    let vendor_brand = derive_vendor_brand(user_agent, prod_name, binary_path);
+
+    let mut brands = vec![json!({ "brand": "Chromium", "version": major })];
+    let mut full_version_list = vec![json!({ "brand": "Chromium", "version": full })];
+    if let Some(vendor) = vendor_brand {
+        brands.push(json!({ "brand": vendor, "version": major }));
+        full_version_list.push(json!({ "brand": vendor, "version": full }));
+    }
+    brands.push(json!({ "brand": "Not.A/Brand", "version": "24" }));
+    full_version_list.push(json!({ "brand": "Not.A/Brand", "version": "24.0.0.0" }));
+
     Some(json!({
-        "brands": [
-            { "brand": "Chromium", "version": major },
-            { "brand": "Not.A/Brand", "version": "24" },
-        ],
-        "fullVersionList": [
-            { "brand": "Chromium", "version": full },
-            { "brand": "Not.A/Brand", "version": "24.0.0.0" },
-        ],
+        "brands": brands,
+        "fullVersionList": full_version_list,
         "platform": platform,
-        "platformVersion": "",
+        "platformVersion": platform_version,
         "architecture": architecture,
         "model": "",
-        "mobile": false,
-        "bitness": "64",
-        "wow64": false,
+        "mobile": mobile,
+        "bitness": if mobile && platform == "Android" { "" } else { "64" },
+        "wow64": user_agent.contains("WOW64"),
     }))
 }
 
@@ -4689,5 +4895,103 @@ mod router_tests {
             states.push((state, path.is_some()));
         }
         assert_eq!(states, vec![("started".to_string(), false), ("completed".to_string(), true)]);
+    }
+
+    #[test]
+    fn derive_ua_metadata_populates_vendor_brand_and_platform_version() {
+        let mac_chrome = derive_ua_metadata(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.7499.41 Safari/537.36",
+            "Chrome/143.0.7499.41",
+            Some(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            Some("15.4.1"),
+        )
+        .expect("derived metadata");
+        let brands: Vec<&str> = mac_chrome["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["brand"].as_str())
+            .collect();
+        assert!(brands.contains(&"Chromium"), "brands={brands:?}");
+        assert!(brands.contains(&"Google Chrome"), "brands={brands:?}");
+        assert_eq!(
+            mac_chrome["fullVersionList"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["brand"] == "Google Chrome")
+                .and_then(|b| b["version"].as_str()),
+            Some("143.0.7499.41")
+        );
+        assert_eq!(mac_chrome["platform"], "macOS");
+        let expected_mac_ver = if cfg!(target_os = "macos") {
+            "15.4.1"
+        } else {
+            "10.15.7"
+        };
+        assert_eq!(mac_chrome["platformVersion"], expected_mac_ver);
+
+        // Google Chrome in `--headless=new` reports `HeadlessChrome/...` in Browser.getVersion
+        // and navigator.userAgent, yet keeps `"Google Chrome"` in `userAgentData.brands`.
+        let mac_headless_chrome = derive_ua_metadata(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.7499.41 Safari/537.36",
+            "HeadlessChrome/143.0.7499.41",
+            Some(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            Some("15.4.1"),
+        )
+        .expect("mac headless chrome metadata");
+        assert!(mac_headless_chrome["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome"));
+
+        let headless_linux = derive_ua_metadata(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.7680.153 Safari/537.36",
+            "HeadlessChrome/146.0.7680.153",
+            Some(Path::new("/opt/playright/browsers/chromium-146/chrome-headless-shell")),
+            Some("6.8.0"),
+        )
+        .expect("headless metadata");
+        let hl_brands: Vec<&str> = headless_linux["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["brand"].as_str())
+            .collect();
+        assert!(hl_brands.contains(&"Chromium"));
+        assert!(hl_brands.contains(&"HeadlessChrome"), "brands={hl_brands:?}");
+        assert_eq!(headless_linux["platform"], "Linux");
+        assert_eq!(headless_linux["platformVersion"], "6.8.0");
+
+        let unbranded = derive_ua_metadata(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+            "Chrome/140.0.0.0",
+            Some(Path::new("/usr/bin/chromium")),
+            Some("6.5.12"),
+        )
+        .expect("unbranded metadata");
+        let ub_brands: Vec<&str> = unbranded["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["brand"].as_str())
+            .collect();
+        assert_eq!(ub_brands, vec!["Chromium", "Not.A/Brand"]);
+
+        let win = derive_ua_metadata(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.1.2 Safari/537.36 Edg/142.0.1.2",
+            "Chrome/142.0.1.2",
+            None,
+            None,
+        )
+        .expect("windows edge metadata");
+        assert_eq!(win["platform"], "Windows");
+        assert_eq!(win["platformVersion"], "10.0.0");
+        assert!(win["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Microsoft Edge" && b["version"] == "142"));
     }
 }
