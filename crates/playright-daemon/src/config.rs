@@ -81,6 +81,8 @@ pub struct PlayRightConfig {
 pub struct DaemonConfig {
     pub idle_timeout_secs: u64,
     pub max_sessions: usize,
+    pub max_web_servers: usize,
+    pub web_server_idle_secs: u64,
     pub frame_cache_max_mb: usize,
 }
 
@@ -89,6 +91,8 @@ impl Default for DaemonConfig {
         Self {
             idle_timeout_secs: 1800,
             max_sessions: 64,
+            max_web_servers: 2,
+            web_server_idle_secs: 30,
             frame_cache_max_mb: 256,
         }
     }

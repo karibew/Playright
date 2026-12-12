@@ -25,16 +25,23 @@ This document defines the cross-cutting architectural contracts shared across **
 
 ### Process lifetime (#92)
 
-Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and a daemon started by the CLI (`daemon run --detached`) each start one reaper: a hidden `playright __reaper` process (`crates/playright-cli/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree (init or the nearest subreaper adopts it), and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
+Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and `playrightd` each start one reaper: a hidden `playright __reaper` process (`crates/playright-daemon/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree (init or the nearest subreaper adopts it), and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
 
 The owner holds the write end of the reaper's stdin. It registers what it starts on that pipe, and unregisters what it cleans up itself. When the pipe closes, which happens however the owner dies, the reaper kills what is still registered and exits:
 - **The runner:**
   - test workers, registered by pid;
-  - `webServer` process groups;
   - the `globalSetup` group. The reaper waits up to 120 s for the setup process to run its teardown, then kills the group.
-- **The daemon:** its own process group, which holds Chromium and the WebKit helper.
+- **The daemon** registers dedicated `webServer` process groups and, when started by the CLI in a separate session, its own group containing Chromium and the WebKit helper.
 
-A normal run unregisters everything, so its own cleanup applies. A reaper killed while its owner is alive is not replaced.
+A normal run unregisters everything it cleans up. A reaper killed while its owner is alive is not replaced.
+
+### Web server leases (#96)
+
+Each runner holds a private Unix connection to `servers.sock` per server through global teardown. Both peers check the effective UID. A single MessagePack request carries the canonical working directory, command, runner environment with server overrides, readiness URL and policy. The daemon starts the shell with that environment and returns the allocated address after readiness. Browser RPC and MCP expose no server launch command. EOF releases the lease even after runner SIGKILL.
+
+A daemon-wide pool serializes admission and process creation. Concurrent runs with the same directory, command, environment and origin share one process group, including during startup. Each run probes its own path with its own timeout outside the pool lock. Fixed ports are released on the last disconnect. Port-zero servers receive an allocated `PORT` and may remain warm until idle expiry or capacity pressure. The pool evicts the oldest idle server first and rejects excess demand when all slots are in use. A lease belongs to one generation, so late disconnects cannot release a replacement server.
+
+The reaper handles daemon death immediately. As a fallback on Linux and macOS, the daemon also records each group's leader PID and kernel start time in the private runtime directory. The next daemon holds the instance lock and checks both values and group leadership before killing a surviving group. It skips unverifiable identities. No command or environment is written to disk.
 
 ---
 

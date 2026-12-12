@@ -197,7 +197,11 @@ export type ReporterDescription =
 
 export interface PlayRightWebServer {
   command: string;
+  /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
   url: string;
+  /** Overrides inherited environment variables for this server only. */
+  env?: Record<string, string>;
+  /** Accept a user-started listener at a fixed URL (default true). */
   reuseExistingServer?: boolean;
   timeout?: number;
 }

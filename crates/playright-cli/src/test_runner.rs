@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use playright_daemon::config::RuntimePaths;
+use playright_daemon::web_server::{self, Address, Reply, Request};
+use playright_protocol::framing::{read_frame, write_frame, WireFormat::MsgPack};
+use tokio::net::UnixStream;
 use playright_protocol::{Command, EngineKind, ResponsePayload};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -123,6 +126,8 @@ fn order_projects(
 struct LoadedWebServerMeta {
     command: String,
     url: String,
+    #[serde(default)]
+    env: HashMap<String, String>,
     #[serde(default = "default_true")]
     reuse_existing_server: bool,
     #[serde(default = "default_ws_timeout")]
@@ -141,6 +146,8 @@ fn default_ws_timeout() -> u64 {
 #[serde(rename_all = "camelCase")]
 struct WorkerJobPayload {
     socket_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    web_server_origins: Vec<Option<String>>,
     config_path: Option<String>,
     spec_files: Vec<String>,
     grep: Option<String>,
@@ -271,9 +278,11 @@ fn kill_process_group(pgid: libc::pid_t) {
     }
 }
 
-async fn shutdown_servers(servers: Vec<ManagedWebServer>) {
-    for mut s in servers.into_iter().rev() {
-        s.shutdown().await;
+async fn shutdown_servers(servers: Vec<UnixStream>) {
+    // EOF acknowledges release, so a subsequent run can immediately bind a fixed port.
+    for mut stream in servers.into_iter().rev() {
+        let _ = stream.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_u8()).await;
     }
 }
 
@@ -442,33 +451,33 @@ impl GlobalHooksProcess {
     }
 }
 
-struct ManagedWebServer {
-    #[cfg(unix)]
-    pgid: libc::pid_t,
-    child: tokio::process::Child,
-}
-
-impl ManagedWebServer {
-    #[cfg(unix)]
-    fn kill_group(&self) {
-        kill_process_group(self.pgid);
-        untrack_group(crate::reaper::Target::Group(self.pgid));
+async fn lease_server(
+    paths: &RuntimePaths,
+    cwd: &Path,
+    ws: LoadedWebServerMeta,
+) -> anyhow::Result<(UnixStream, Address)> {
+    let mut stream = UnixStream::connect(paths.runtime_dir.join(web_server::SOCKET)).await
+        .map_err(|e| anyhow::anyhow!("cannot connect to the webServer manager ({e}). Restart playrightd with `playright daemon stop` and retry"))?;
+    anyhow::ensure!(stream.peer_cred()?.uid() == unsafe { libc::geteuid() }, "unexpected webServer manager owner");
+    let mut env = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
+    // Runner identity must neither fragment sharing nor leak the first agent's
+    // index into a shared process. Explicit webServer.env still takes precedence.
+    env.remove(std::ffi::OsStr::new("AGENT_INDEX"));
+    for (key, value) in ws.env {
+        env.insert(key.into(), value.into());
     }
-
-    async fn shutdown(&mut self) {
-        #[cfg(unix)]
-        self.kill_group();
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-    }
-}
-
-impl Drop for ManagedWebServer {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        self.kill_group();
-        let _ = self.child.start_kill();
-    }
+    let request = Request {
+        cwd: cwd.canonicalize()?,
+        command: ws.command,
+        env,
+        url: ws.url,
+        reuse_existing: ws.reuse_existing_server,
+        timeout_ms: ws.timeout,
+    };
+    write_frame(&mut stream, MsgPack, &request).await?;
+    let reply: Reply = read_frame(&mut stream, MsgPack).await?
+        .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected during startup"))?;
+    Ok((stream, reply.map_err(anyhow::Error::msg)?))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -591,8 +600,7 @@ struct DiffPathsMeta {
 }
 
 pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow::Result<i32> {
-    // Web servers, the globalSetup process and the workers die with this command, even if it
-    // is killed with SIGKILL (#92).
+    // The runner owns globalSetup and workers. The daemon owns webServer groups.
     crate::reaper::start();
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
@@ -619,37 +627,22 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     // Ensure warm playrightd is already running before spawning worker processes
     let _ = connect(paths, true).await?;
 
-    // Optional webServer lifecycle with dedicated PGID & RAII cleanup on all exit/error paths
-    let mut managed_servers: Vec<ManagedWebServer> = Vec::new();
+    let mut managed_servers = Vec::new();
+    let mut web_server_origins = Vec::new();
+    let mut extra_env = HashMap::new();
     let web_servers: Vec<LoadedWebServerMeta> = match cfg_meta.web_server {
         Some(LoadedWebServerField::Single(ws)) => vec![ws],
         Some(LoadedWebServerField::Multiple(list)) => list,
         None => Vec::new(),
     };
+    let single = web_servers.len() == 1;
     for ws in web_servers {
-        let already_up = ws.reuse_existing_server && check_http_reachable(&ws.url).await;
-        if !already_up {
-            let mut ws_cmd = TokioCommand::new("sh");
-            ws_cmd
-                .args(["-c", &ws.command])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(unix)]
-            ws_cmd.process_group(0);
-            let child = ws_cmd.spawn()?;
-            #[cfg(unix)]
-            let pgid = child.id().unwrap_or(0) as libc::pid_t;
-            #[cfg(unix)]
-            if pgid > 0 {
-                crate::reaper::track(crate::reaper::Target::Group(pgid));
-            }
-            managed_servers.push(ManagedWebServer {
-                #[cfg(unix)]
-                pgid,
-                child,
-            });
-            wait_for_http_ready(&ws.url, ws.timeout).await?;
+        let (lease, address) = lease_server(paths, &cwd, ws).await?;
+        if single && address.dynamic {
+            extra_env.insert("PORT".to_string(), address.port.to_string());
         }
+        web_server_origins.push(address.dynamic.then_some(address.origin));
+        managed_servers.push(lease);
     }
 
     let config_dir = config_path
@@ -688,7 +681,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         is_bun,
         node_modules_root: node_modules_root.clone(),
         pkg_dir: pkg_dir.clone(),
-        extra_env: HashMap::new(),
+        extra_env,
     };
 
     // Determine project executions: dependencies first, each with its own file set.
@@ -791,6 +784,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut worker_crashed = false;
     let worker_script = resolve_worker_entrypoint(&pkg_dir, is_bun);
     let job_template = WorkerJobPayload {
+        web_server_origins,
         socket_path: paths.socket_path.to_string_lossy().to_string(),
         config_path: config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         spec_files: Vec::new(),
@@ -832,7 +826,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             .await
         {
             Ok((proc_handle, exported)) => {
-                launcher.extra_env = exported;
+                launcher.extra_env.extend(exported);
                 global_hooks = Some(proc_handle);
             }
             Err(err) => {
@@ -2513,77 +2507,6 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-async fn check_http_reachable(url: &str) -> bool {
-    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        (false, url)
-    };
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let host_port_raw = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    if host_port_raw.is_empty() {
-        return false;
-    }
-
-    let default_port = if is_https { 443 } else { 80 };
-    let has_port = if host_port_raw.starts_with('[') {
-        host_port_raw.contains("]:")
-    } else {
-        host_port_raw.contains(':')
-    };
-    let addr = if has_port {
-        host_port_raw.to_string()
-    } else {
-        format!("{host_port_raw}:{default_port}")
-    };
-
-    let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await else {
-        return false;
-    };
-    if is_https {
-        return true;
-    }
-    let req = format!(
-        "GET {path} HTTP/1.0\r\nHost: {host_port_raw}\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        stream.read(&mut buf),
-    )
-    .await
-    {
-        Ok(Ok(n)) if n > 0 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            head.starts_with("HTTP/")
-        }
-        _ => false,
-    }
-}
-
-async fn wait_for_http_ready(url: &str, timeout_ms: u64) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    while tokio::time::Instant::now() < deadline {
-        if check_http_reachable(url).await {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    anyhow::bail!("webServer did not become reachable at {url} within {timeout_ms}ms")
 }
 
 fn encode_base64(input: &[u8]) -> String {

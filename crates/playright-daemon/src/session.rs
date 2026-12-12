@@ -366,6 +366,7 @@ impl SessionEntry {
 }
 
 pub struct DaemonState {
+    pub(crate) web_servers: Mutex<crate::web_server::Pool>,
     pub paths: RuntimePaths,
     pub config: PlayRightConfig,
     pub chromium_engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
@@ -512,6 +513,7 @@ impl DaemonState {
             }
         }
         Self {
+            web_servers: Mutex::new(crate::web_server::Pool::new(&config.daemon, paths.runtime_dir.join("web-servers"))),
             paths,
             config,
             chromium_engine: Arc::new(RwLock::new(None)),
@@ -2497,6 +2499,8 @@ impl DaemonState {
     }
 
     pub async fn shutdown(&self) {
+        self.web_servers.lock().await.shutdown().await;
+        let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::web_server::SOCKET));
         self.route_pages.write().await.clear();
         self.route_contexts.write().await.clear();
         self.fast_sessions.write().await.clear();
@@ -2544,7 +2548,8 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
         let arcs: Vec<Arc<Mutex<SessionEntry>>> =
             { state.sessions.lock().await.values().cloned().collect() };
 
-        if arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
+        let active_servers = state.web_servers.lock().await.sweep().await;
+        if !active_servers && arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
             let idle = state.last_activity.lock().await.elapsed().as_secs();
             if idle >= state.config.daemon.idle_timeout_secs {
                 info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");

@@ -3,7 +3,7 @@ mod format;
 mod headful;
 mod init_cmd;
 mod mcp;
-mod reaper;
+use playright_daemon::reaper;
 mod session_id;
 mod setup_cmd;
 mod test_runner;
@@ -1284,8 +1284,9 @@ async fn handle_daemon_cmd(
             // leaves its group alone: it may share it with processes it did not start.
             let pid = std::process::id() as i32;
             let own_group = detached && unsafe { libc::getsid(0) } == pid;
+            // Foreground daemons also supervise dedicated webServer groups.
+            reaper::start();
             if own_group {
-                reaper::start();
                 reaper::track(reaper::Target::Group(pid));
             }
             let result = playright_daemon::run_daemon().await;

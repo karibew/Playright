@@ -187,6 +187,34 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
 - **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `mouse.wheel` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 5 reporters (`terminal`, `agent`, `json`, `junit`, `github`).
 
+### Sharing a local web server
+
+Use port `0` on a loopback URL for a command that listens on `PORT`. The daemon picks a port per worktree. Runs in the same directory can share the process when the command, effective environment and origin match.
+
+```ts
+export default defineConfig({
+  webServer: {
+    command: 'next dev --hostname 127.0.0.1',
+    url: 'http://127.0.0.1:0/health',
+    env: { APP_MODE: 'test' },
+  },
+});
+```
+
+With one dynamic server, hooks and workers get `PORT` and the server origin as the default `baseURL`. A matching `use.baseURL` such as `http://127.0.0.1:0/app/` keeps its path. Other explicit URLs stay unchanged. With multiple servers, global setup can read each resolved `config.webServer[i].url` and export the addresses tests need. For an already built Next.js app, use `next start --hostname 127.0.0.1` when hot reload is unnecessary. PlayRight never runs a build automatically.
+
+The server inherits the runner environment except for the per-agent `AGENT_INDEX`. Set it explicitly in `webServer.env` if it changes application behavior. Readiness accepts HTTP 200–403 and retries transient failures such as 503. HTTPS probes require `/usr/bin/curl` and a trusted certificate.
+
+A fixed URL keeps its port. By default a user-started server there stays running and outside the daemon budget. Set `reuseExistingServer: false` to reject an external listener. A daemon-managed fixed port is released when the last run finishes. Different worktrees cannot borrow each other's managed ports.
+
+These defaults in `~/.playright/config.toml` allow two managed servers at once and keep dynamically allocated servers warm for 30 seconds after the last run. Set the delay to zero for immediate teardown. A new request evicts the oldest idle server if needed and fails with a capacity error when all slots are active.
+
+```toml
+[daemon]
+max_web_servers = 2
+web_server_idle_secs = 30
+```
+
 ### Agent Failure Capsules (`--reporter=agent`)
 Under AI agent environments, failures automatically emit everything needed to diagnose and patch the bug in **one turn**:
 
@@ -268,7 +296,7 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 - **Lock-Free Telemetry & Deadlock-Free Crash Recovery**: `status`, `sessions list`, `console`, and `network` read through non-blocking `fast_sessions` snapshots. If Chromium or WebKit crashes mid-run (`SIGKILL`), monotonic `chromium_epoch` / `webkit_epoch` tracking demotes stale contexts cleanly and respawns the engine automatically on the next command without deadlocking.
 - **Automatic Test Lease Reaping**: UDS client disconnections (including worker `SIGKILL`) immediately reap leased `test-*` contexts and release engine memory.
 - **Leak-Free SHM Ring & Adaptive macOS Pressure**: WebKit SHM slots lock *before* capture, open with `O_CREAT | O_EXCL`, close FDs immediately after `mmap`, eagerly `shm_unlink` on Darwin, and survive `12+` consecutive ring wraparounds with **zero** leaked `/prwk_*` kernel entries. Under macOS memory pressure (`kern.memorystatus_vm_pressure_level`), `WARN` compresses `max_hot_tabs` and `CRITICAL` shrinks active renderers to `1`.
-- **Fail-Fast Test Runner**: Mid-run worker crashes always return non-zero exit codes even if earlier specs passed, and `ManagedWebServer` teardown kills the entire spawned process group (`-pgid`) to prevent zombie dev servers.
+- **Fail-Fast Test Runner**: Mid-run worker crashes always return non-zero exit codes even if earlier specs passed, and daemon-managed `webServer` teardown kills the entire spawned process group (`-pgid`) to prevent zombie dev servers.
 
 </details>
 

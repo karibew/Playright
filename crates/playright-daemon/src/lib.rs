@@ -1,9 +1,11 @@
 pub mod auth;
 pub mod config;
+pub mod reaper;
 pub mod recorder;
 pub mod rpc;
 pub mod session;
 pub mod settle;
+pub mod web_server;
 
 use std::sync::Arc;
 
@@ -56,10 +58,18 @@ pub async fn run_daemon() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&paths.socket_path);
     }
 
+    web_server::recovery::reap(&paths.runtime_dir.join("web-servers"))?;
+    // Bind this private runner endpoint before advertising the daemon as ready.
+    let web_socket = paths.runtime_dir.join(web_server::SOCKET);
+    if web_socket.exists() {
+        std::fs::remove_file(&web_socket)?;
+    }
+    let web_listener = UnixListener::bind(&web_socket)?;
     let listener = UnixListener::bind(&paths.socket_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&web_socket, std::fs::Permissions::from_mode(0o600))?;
         let _ = std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
@@ -97,6 +107,17 @@ pub async fn run_daemon() -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
+            web = web_listener.accept() => {
+                match web {
+                    Ok((stream, _)) => {
+                        tokio::spawn(web_server::serve(stream, Arc::clone(&state)));
+                    }
+                    Err(e) => {
+                        error!("webServer accept error: {e}");
+                        break;
+                    }
+                }
+            }
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {

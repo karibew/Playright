@@ -6864,6 +6864,15 @@ async function collectTests(job) {
 __PR_COLLECT__:${JSON.stringify(counts)}
 `);
 }
+function resolveBaseURL(baseURL, origin) {
+  if (baseURL === undefined)
+    return origin;
+  const placeholder = origin.replace(/:\d+$/, ":0");
+  if (!baseURL.startsWith(placeholder))
+    return baseURL;
+  const suffix = baseURL.slice(placeholder.length);
+  return !suffix || /^[/?#]/.test(suffix) ? origin + suffix : baseURL;
+}
 async function main() {
   const rawJob = process.env.PLAYRIGHT_WORKER_JOB;
   if (!rawJob) {
@@ -6876,6 +6885,26 @@ async function main() {
   if (job.configPath) {
     const mod = await import(pathToFileURL(job.configPath).href);
     config = mod.default ?? mod;
+  }
+  const origins = job.webServerOrigins;
+  const serverOrigin = origins?.length === 1 ? origins[0] : null;
+  if (origins?.some(Boolean) && config.webServer) {
+    const servers = Array.isArray(config.webServer) ? config.webServer : [config.webServer];
+    const resolved = servers.map((server, i) => {
+      const origin = origins[i];
+      return origin ? { ...server, url: resolveBaseURL(server.url, origin) } : server;
+    });
+    config = { ...config, webServer: Array.isArray(config.webServer) ? resolved : resolved[0] };
+  }
+  if (serverOrigin) {
+    config = {
+      ...config,
+      use: { ...config.use, baseURL: resolveBaseURL(config.use?.baseURL, serverOrigin) },
+      projects: config.projects?.map((p) => p.use?.baseURL ? { ...p, use: { ...p.use, baseURL: resolveBaseURL(p.use.baseURL, serverOrigin) } } : p)
+    };
+    if (job.projectUse?.baseURL) {
+      job.projectUse.baseURL = resolveBaseURL(job.projectUse.baseURL, serverOrigin);
+    }
   }
   if (job.globalHooks) {
     await runGlobalHooks(job.globalHooks, config);
@@ -7006,6 +7035,9 @@ async function main() {
             ...job.projectUse ?? {},
             ...t.useOptions
           };
+          if (serverOrigin && useOpts.baseURL) {
+            useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
+          }
           const engine = job.engineOverride ?? useOpts.engine ?? "chromium";
           const projectName = job.projectName ?? engine;
           if (t.skip || t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId)) {
