@@ -318,11 +318,11 @@ fn start_server() -> String {
                     ),
                     "/gate-late-redirect" => (
                         "200 OK",
-                        r#"<!doctype html><html><body><button>Proceed</button><script>setTimeout(() => location.replace('/gate-landing'), 180);</script></body></html>"#,
+                        r#"<!doctype html><html><body><button>Proceed</button></body></html>"#,
                     ),
                     "/gate-bounce-back" => (
                         "200 OK",
-                        r#"<!doctype html><html><body><button>Proceed</button><script>setTimeout(() => location.replace('/gate-origin'), 180);</script></body></html>"#,
+                        r#"<!doctype html><html><body><button>Proceed</button></body></html>"#,
                     ),
                     "/gate-landing" => (
                         "200 OK",
@@ -826,19 +826,21 @@ fn test_post_open_client_redirect_in_batch_refuses_unique_namesake_on_landing() 
     let opened = env.json_ok(&["--session", "r", "open", &format!("{base}/gate-origin")]);
     assert_eq!(opened["data"]["payload"]["refs"][0]["name"], "Confirm");
 
-    // Batch opens `/gate-late-redirect`, which settles first and then client-side redirects to
-    // `/gate-landing` (where `@1` is also uniquely [button] "Confirm"). `@1` must be refused
-    // rather than clicking the landing page's control (#83).
+    // Batch opens `/gate-late-redirect`, which settles, then a step makes the page redirect
+    // client-side to `/gate-landing` (where `@1` is also uniquely [button] "Confirm") and the
+    // batch waits for that landing by URL, not by clock. `@1` must be refused rather than
+    // clicking the landing page's control (#83).
     let redirected = env.json(&[
         "--session",
         "r",
         "do",
         &format!("open {base}/gate-late-redirect"),
-        "wait 300",
+        "eval setTimeout(() => location.replace('/gate-landing'), 0)",
+        "wait --url **/gate-landing",
         "click @1",
     ]);
     assert_eq!(redirected["error"]["code"], "BATCH_STEP_FAILED", "{redirected:#}");
-    assert_eq!(redirected["error"]["failed_step_index"], 2, "{redirected:#}");
+    assert_eq!(redirected["error"]["failed_step_index"], 3, "{redirected:#}");
     assert!(
         redirected["error"]["message"]
             .as_str()
@@ -868,11 +870,12 @@ fn test_post_open_client_redirect_in_batch_refuses_unique_namesake_on_landing() 
         "r",
         "do",
         &format!("open {base}/gate-bounce-back"),
-        "wait 300",
+        "eval setTimeout(() => location.replace('/gate-origin'), 0)",
+        "wait --url **/gate-origin",
         "click @1",
     ]);
     assert_eq!(bounced["error"]["code"], "BATCH_STEP_FAILED", "{bounced:#}");
-    assert_eq!(bounced["error"]["failed_step_index"], 2, "{bounced:#}");
+    assert_eq!(bounced["error"]["failed_step_index"], 3, "{bounced:#}");
     assert_eq!(
         env.eval("r", "Boolean(window.__origin_clicked)"),
         false,
