@@ -1698,17 +1698,21 @@ impl EnginePage for WebKitPage {
         }
         let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
 
-        let res = self
-            .transport
-            .call_with_timeout(
+        // The helper's answer is bounded (800 ms) and retried: a loaded machine can miss one
+        // deadline. When it never answers, the page is NOT reported quiet: a pending entry
+        // keeps the settle going until its own deadline, which then reports a warning.
+        let answer = probe_with_retry(|| {
+            self.transport.call_with_timeout(
                 "settle_probe",
                 json!({ "page_id": self.page_id }),
                 Duration::from_millis(800),
             )
-            .await
-            .unwrap_or_else(|_| json!({ "pending": [], "timing_json": "{\"last\":0,\"now\":1000}" }));
+        })
+        .await;
+        let probe_failed = answer.is_none();
+        let res = answer.unwrap_or_else(|| json!({ "pending": [], "timing_json": "{\"last\":0,\"now\":0}" }));
 
-        let pending_descriptions: Vec<String> = res["pending"]
+        let mut pending_descriptions: Vec<String> = res["pending"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -1721,6 +1725,9 @@ impl EnginePage for WebKitPage {
                     .collect()
             })
             .unwrap_or_default();
+        if probe_failed {
+            pending_descriptions.push(PROBE_UNAVAILABLE.to_string());
+        }
 
         let timing: Value = res["timing_json"]
             .as_str()
@@ -2349,6 +2356,23 @@ impl EnginePage for WebKitPage {
     }
 }
 
+/// Reported as pending when the helper's settle probe never answered.
+const PROBE_UNAVAILABLE: &str = "PROBE settle probe did not answer";
+
+/// Run the settle probe up to three times; `None` when none of them answered.
+async fn probe_with_retry<F, Fut>(mut call: F) -> Option<Value>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, EngineError>>,
+{
+    for _ in 0..3 {
+        if let Ok(v) = call().await {
+            return Some(v);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod shim_tests {
     use super::fill_emulation_shim;
@@ -2359,5 +2383,43 @@ mod shim_tests {
         assert_eq!(out, "a=\"x__PR_TZ__y\";b=\"Europe/Paris\";");
         let none = fill_emulation_shim("a=__PR_LOCALE__;b=__PR_TZ__;", None, None);
         assert_eq!(none, "a=null;b=null;");
+    }
+}
+
+#[cfg(test)]
+mod settle_probe_tests {
+    use super::{probe_with_retry, PROBE_UNAVAILABLE};
+    use playright_engine::EngineError;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_probe_that_keeps_failing_is_not_reported_quiet() {
+        let calls = AtomicUsize::new(0);
+        let res = probe_with_retry(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(EngineError::Internal("probe timed out".into())) }
+        })
+        .await;
+        assert!(calls.load(Ordering::SeqCst) > 1, "the probe is retried");
+        assert!(res.is_none(), "no answer must not look like an empty, quiet page");
+        assert!(PROBE_UNAVAILABLE.contains("probe"));
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_answers_on_retry_uses_the_answer() {
+        let calls = AtomicUsize::new(0);
+        let res = probe_with_retry(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(EngineError::Internal("probe timed out".into()))
+                } else {
+                    Ok(json!({ "pending": ["GET http://x/"], "timing_json": "{}" }))
+                }
+            }
+        })
+        .await;
+        assert_eq!(res.unwrap()["pending"][0], "GET http://x/");
     }
 }
