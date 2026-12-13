@@ -310,6 +310,15 @@ enum Subcommands {
         repeat_each: Option<usize>,
         #[arg(long)]
         forbid_only: bool,
+        /// Stop after the first N failures (0 disables)
+        #[arg(long, value_name = "N")]
+        max_failures: Option<usize>,
+        /// Stop after the first failure (shorthand for --max-failures=1)
+        #[arg(short = 'x')]
+        fail_fast: bool,
+        /// Maximum time in milliseconds for the whole test run (0 disables)
+        #[arg(long, value_name = "MS")]
+        global_timeout: Option<u64>,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -866,6 +875,9 @@ async fn real_main() -> anyhow::Result<()> {
         retries,
         repeat_each,
         forbid_only,
+        max_failures,
+        fail_fast,
+        global_timeout,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -873,6 +885,7 @@ async fn real_main() -> anyhow::Result<()> {
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
             _ => None,
         };
+        let max_failures = if fail_fast { Some(1) } else { max_failures };
         let code = test_runner::run_test_command(
             &paths,
             test_runner::TestCmdOpts {
@@ -888,6 +901,8 @@ async fn real_main() -> anyhow::Result<()> {
                 repeat_each,
                 forbid_only,
                 engine_override,
+                max_failures,
+                global_timeout,
             },
         )
         .await?;

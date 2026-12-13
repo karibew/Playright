@@ -1070,3 +1070,98 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+const MAX_FAILURES_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('fail 1', async () => {
+  expect(1).toBe(2);
+});
+
+test('fail 2', async () => {
+  await new Promise((r) => setTimeout(r, 400));
+  expect(1).toBe(3);
+});
+
+test('fail 3', async () => {
+  await new Promise((r) => setTimeout(r, 400));
+  expect(1).toBe(4);
+});
+"#;
+
+const GLOBAL_TIMEOUT_SPEC: &str = r#"import { test } from '@crewkit/playright';
+
+test('very slow test', async () => {
+  await new Promise((r) => setTimeout(r, 6000));
+});
+"#;
+
+/// Issue #62: `--max-failures` / `-x`, `--global-timeout`, and their config counterparts.
+#[test]
+fn test_v035_max_failures_and_global_timeout() {
+    let env = RunnerEnv::new("maxfail", "http://127.0.0.1:9");
+    env.write("tests/fail.spec.ts", MAX_FAILURES_SPEC);
+    env.write("tests/slow.spec.ts", GLOBAL_TIMEOUT_SPEC);
+
+    // 1. `-x` stops after 1 failure.
+    let out = env.run(&["test", "--project", "chromium", "-x", "--json", "tests/fail.spec.ts"]);
+    assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Testing stopped early after 1 maximum allowed failures."),
+        "expected early-stop notice on stderr:\n{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let report: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
+
+    // 2. Config `maxFailures: 2` stops at 2, and `--max-failures 0` disables it so all 3 run.
+    env.write(
+        "maxfail.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\n\
+         export default defineConfig({ testDir: './tests', workers: 1, maxFailures: 2, use: { engine: 'chromium' } });\n",
+    );
+    let out_cfg = env.run(&[
+        "test",
+        "--config",
+        "maxfail.config.ts",
+        "--json",
+        "tests/fail.spec.ts",
+    ]);
+    assert_eq!(out_cfg.status.code(), Some(1), "{}", RunnerEnv::text(&out_cfg));
+    let s_cfg = String::from_utf8_lossy(&out_cfg.stdout);
+    let rep_cfg: Value = serde_json::from_str(&s_cfg[s_cfg.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_cfg["stats"]["failed"], 2, "{rep_cfg:#}");
+
+    let out_zero = env.run(&[
+        "test",
+        "--config",
+        "maxfail.config.ts",
+        "--max-failures",
+        "0",
+        "--json",
+        "tests/fail.spec.ts",
+    ]);
+    assert_eq!(out_zero.status.code(), Some(1), "{}", RunnerEnv::text(&out_zero));
+    let s_zero = String::from_utf8_lossy(&out_zero.stdout);
+    let rep_zero: Value = serde_json::from_str(&s_zero[s_zero.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_zero["stats"]["failed"], 3, "{rep_zero:#}");
+
+    // 3. `--global-timeout 800` aborts a 6s test quickly.
+    let t0 = std::time::Instant::now();
+    let out_gt = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--global-timeout",
+        "800",
+        "tests/slow.spec.ts",
+    ]);
+    let elapsed = t0.elapsed();
+    assert_eq!(out_gt.status.code(), Some(1), "{}", RunnerEnv::text(&out_gt));
+    assert!(elapsed < std::time::Duration::from_secs(4), "global timeout took too long: {elapsed:?}");
+    let gt_stderr = String::from_utf8_lossy(&out_gt.stderr);
+    assert!(
+        gt_stderr.contains("Timed out waiting 800ms for the entire test run"),
+        "expected global timeout notice on stderr:\n{gt_stderr}"
+    );
+}

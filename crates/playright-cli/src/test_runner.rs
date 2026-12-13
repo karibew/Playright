@@ -29,6 +29,8 @@ pub struct TestCmdOpts {
     pub repeat_each: Option<usize>,
     pub forbid_only: bool,
     pub engine_override: Option<EngineKind>,
+    pub max_failures: Option<usize>,
+    pub global_timeout: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +53,8 @@ struct LoadedConfigMeta {
     global_setup: Option<String>,
     global_teardown: Option<String>,
     output_dir: Option<String>,
+    max_failures: Option<usize>,
+    global_timeout: Option<u64>,
     /// Set by the loader when the config or a project declares `testMatch` / `testIgnore`.
     #[serde(rename = "__hasMatchers", default)]
     has_matchers: bool,
@@ -918,8 +922,15 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         .unwrap_or_else(|| (spec_files.len() * max_repeat).clamp(1, 4));
 
 
+    let max_failures = opts.max_failures.or(cfg_meta.max_failures).filter(|&n| n > 0);
+    let global_timeout_ms = opts.global_timeout.or(cfg_meta.global_timeout).filter(|&ms| ms > 0);
+    let stop = Arc::new(RunStopState::new(max_failures, global_timeout_ms));
+
     let mut failed_projects: HashSet<String> = HashSet::new();
     for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
+        if stop.is_stopped() {
+            break;
+        }
         if run.files.is_empty() {
             let filtered_out = run.name.as_ref().is_some_and(|n| emptied_by_filters.contains(n));
             if let (Some(name), true, false) = (run.name.as_deref(), project_files.is_some(), filtered_out) {
@@ -985,6 +996,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             worker_count,
             machine_stdout,
             &next_worker_index,
+            &stop,
         )
         .await;
         let mut project_failed = project_results.iter().any(|r| r.status == "failed");
@@ -1029,9 +1041,21 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         )?;
     }
 
+    let stop_reason = stop.reason();
+    match stop_reason {
+        Some(StopReason::MaxFailures(limit)) => {
+            eprintln!("Testing stopped early after {limit} maximum allowed failures.");
+        }
+        Some(StopReason::GlobalTimeout(ms)) => {
+            eprintln!("Timed out waiting {ms}ms for the entire test run");
+        }
+        None => {}
+    }
+
     let any_failed = worker_crashed
         || global_teardown_failed
         || failed_or_skipped_projects > 0
+        || stop_reason.is_some()
         || all_results.iter().any(|r| r.status == "failed");
     Ok(if any_failed { 1 } else { 0 })
 }
@@ -1221,9 +1245,77 @@ async fn collect_selected_files(
 /// How long loading the spec files to see what the filters select may take.
 const COLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    MaxFailures(usize),
+    GlobalTimeout(u64),
+}
+
+struct RunStopState {
+    max_failures: Option<usize>,
+    failures: AtomicUsize,
+    global_timeout_ms: Option<u64>,
+    global_deadline: Option<tokio::time::Instant>,
+    reason: Mutex<Option<StopReason>>,
+    notify: tokio::sync::Notify,
+}
+
+impl RunStopState {
+    fn new(max_failures: Option<usize>, global_timeout_ms: Option<u64>) -> Self {
+        let global_deadline =
+            global_timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+        Self {
+            max_failures,
+            failures: AtomicUsize::new(0),
+            global_timeout_ms,
+            global_deadline,
+            reason: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set_reason(&self, new_reason: StopReason) {
+        let mut guard = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(new_reason);
+            drop(guard);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn record_failure(&self) {
+        let count = self.failures.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(limit) = self.max_failures {
+            if count >= limit {
+                self.set_reason(StopReason::MaxFailures(limit));
+            }
+        }
+    }
+
+    fn trigger_global_timeout(&self) {
+        if let Some(ms) = self.global_timeout_ms {
+            self.set_reason(StopReason::GlobalTimeout(ms));
+        }
+    }
+
+    fn reason(&self) -> Option<StopReason> {
+        if let Some(deadline) = self.global_deadline {
+            if tokio::time::Instant::now() >= deadline {
+                self.trigger_global_timeout();
+            }
+        }
+        *self.reason.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.reason().is_some()
+    }
+}
+
 /// Runs `jobs` on at most `slots` workers at a time: each slot (its `parallelIndex`) takes the
 /// next job when its worker is done. Returns every result, stamped with its job's repetition
 /// and in job order, and the message of each crash.
+#[allow(clippy::too_many_arguments)]
 async fn run_jobs_on_worker_slots(
     launcher: &JsLauncher,
     worker_script: &Path,
@@ -1232,6 +1324,7 @@ async fn run_jobs_on_worker_slots(
     slots: usize,
     machine_stdout: bool,
     next_worker_index: &Arc<AtomicUsize>,
+    stop: &Arc<RunStopState>,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
     type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
@@ -1245,21 +1338,31 @@ async fn run_jobs_on_worker_slots(
     let queue: Arc<JobQueue> = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect()));
     let mut join_handles = Vec::new();
     for parallel_index in 0..slots.max(1) {
+        if stop.is_stopped() {
+            break;
+        }
         // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
         let Some(first) = take(&queue, next_worker_index, parallel_index) else { break };
         let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
-        let (queue, next_worker_index) = (queue.clone(), next_worker_index.clone());
+        let (queue, next_worker_index, stop) = (queue.clone(), next_worker_index.clone(), stop.clone());
         join_handles.push(tokio::spawn(async move {
             let mut outcomes: Vec<JobOutcome> = Vec::new();
             let mut next = Some(first);
             while let Some((seq, job)) = next {
+                if stop.is_stopped() {
+                    break;
+                }
                 let repeat_each_index = job.repeat_each_index;
                 let (mut results, crashes) =
-                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index).await;
+                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index, &stop)
+                        .await;
                 for r in &mut results {
                     r.repeat_each_index = repeat_each_index;
                 }
                 outcomes.push((seq, results, crashes));
+                if stop.is_stopped() {
+                    break;
+                }
                 next = take(&queue, &next_worker_index, parallel_index);
             }
             outcomes
@@ -1296,22 +1399,30 @@ async fn run_worker_slot(
     mut job: WorkerJobPayload,
     machine_stdout: bool,
     next_worker_index: &AtomicUsize,
+    stop: &RunStopState,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     let mut results: Vec<TestResultEvent> = Vec::new();
     let mut crash_msgs: Vec<String> = Vec::new();
     loop {
-        let run = match run_single_worker(launcher, worker_script, &job, machine_stdout).await {
+        if stop.is_stopped() {
+            break;
+        }
+        let run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop).await {
             Ok(run) => run,
             Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
         };
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
+        if stop.is_stopped() {
+            break;
+        }
         let Some(crash) = run.crash else { break };
         if let Some(begun) = run.in_flight {
             let crashed = begun.crashed(&crash);
             job.exclude_tests.push(TestKey::of(&crashed));
             results.push(crashed);
+            stop.record_failure();
         }
         job.spec_files.retain(|f| !run.done_files.contains(f));
         if !made_progress {
@@ -1326,10 +1437,11 @@ async fn run_worker_slot(
                     "failed",
                     crash.clone(),
                 ));
+                stop.record_failure();
             }
         }
         crash_msgs.push(crash);
-        if job.spec_files.is_empty() {
+        if job.spec_files.is_empty() || stop.is_stopped() {
             break;
         }
         job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
@@ -1356,6 +1468,7 @@ async fn run_single_worker(
     worker_script: &Path,
     job: &WorkerJobPayload,
     machine_stdout: bool,
+    stop: &RunStopState,
 ) -> anyhow::Result<WorkerRun> {
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
@@ -1387,7 +1500,35 @@ async fn run_single_worker(
 
     let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut stopped_early = false;
+    loop {
+        let notified = stop.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.is_stopped() {
+            stopped_early = true;
+            break;
+        }
+        let next_line = tokio::select! {
+            biased;
+            _ = notified => {
+                stopped_early = true;
+                break;
+            }
+            _ = async {
+                if let Some(deadline) = stop.global_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                stop.trigger_global_timeout();
+                stopped_early = true;
+                break;
+            }
+            res = lines.next_line() => res,
+        };
+        let Ok(Some(line)) = next_line else { break };
         if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
@@ -1408,13 +1549,29 @@ async fn run_single_worker(
                 _ => {
                     if let Ok(ev) = serde_json::from_value::<TestResultEvent>(value) {
                         run.in_flight = None;
+                        let failed = ev.status == "failed";
                         run.results.push(ev);
+                        if failed {
+                            stop.record_failure();
+                            if stop.is_stopped() {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
         } else {
             forward_line(machine_stdout, &line);
         }
+    }
+
+    if stopped_early {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        drop(untrack_worker.take());
+        let _ = stderr_task.await;
+        return Ok(run);
     }
 
     let status = child.wait().await;
