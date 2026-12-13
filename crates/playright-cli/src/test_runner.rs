@@ -574,11 +574,23 @@ struct TestBegin {
     title_path: Vec<String>,
     project_name: String,
     engine: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 impl TestBegin {
     /// The result of a test whose worker died while running it.
     fn crashed(self, crash: &str) -> TestResultEvent {
+        self.failed(crash.to_string(), 0)
+    }
+
+    /// The result of a test whose worker had to be killed because its event loop stayed blocked
+    /// past the test timeout (e.g. a synchronous infinite loop).
+    fn timed_out(self, timeout_ms: u64, duration_ms: u64) -> TestResultEvent {
+        self.failed(format!("Test timeout of {timeout_ms}ms exceeded."), duration_ms)
+    }
+
+    fn failed(self, error_message: String, duration_ms: u64) -> TestResultEvent {
         TestResultEvent {
             event_type: "test_result".to_string(),
             file: self.file,
@@ -588,8 +600,8 @@ impl TestBegin {
             project_name: self.project_name,
             engine: self.engine,
             status: "failed".to_string(),
-            duration_ms: 0,
-            error_message: Some(crash.to_string()),
+            duration_ms,
+            error_message: Some(error_message),
             error_location: None,
             locator: None,
             expected: None,
@@ -1369,6 +1381,19 @@ async fn run_worker_slot(
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
+        if let Some((timeout_ms, elapsed_ms)) = run.timed_out {
+            if let Some(begun) = run.in_flight {
+                let res = begun.timed_out(timeout_ms, elapsed_ms);
+                job.exclude_tests.push(TestKey::of(&res));
+                results.push(res);
+            }
+            job.spec_files.retain(|f| !run.done_files.contains(f));
+            if job.spec_files.is_empty() {
+                break;
+            }
+            job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let Some(crash) = run.crash else { break };
         if let Some(begun) = run.in_flight {
             let crashed = begun.crashed(&crash);
@@ -1411,7 +1436,16 @@ struct WorkerRun {
     done_files: Vec<String>,
     /// Why the worker exited abnormally.
     crash: Option<String>,
+    /// Set when the runner killed the worker because a test stayed blocked past its timeout
+    /// (`(timeout_ms, elapsed_ms)`).
+    timed_out: Option<(u64, u64)>,
 }
+
+/// Grace above a test's JS timeout before the runner kills a wedged worker: gives a normal async
+/// timeout time to fire in JS and emit `test_teardown`, while interrupting a synchronous loop.
+const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
+/// Upper bound for teardown after `test_teardown` is emitted, in case teardown itself wedges.
+const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
 
 async fn run_single_worker(
     launcher: &JsLauncher,
@@ -1449,14 +1483,79 @@ async fn run_single_worker(
 
     let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut test_started: Option<tokio::time::Instant> = None;
+    let mut active_timeout_ms: u64 = 0;
+    let mut watchdog_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_line = match watchdog_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    line = lines.next_line() => Some(line),
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            }
+            None => Some(lines.next_line().await),
+        };
+        let Some(line_res) = next_line else {
+            // The worker stayed silent past the test timeout (e.g. a synchronous infinite loop).
+            let elapsed_ms = test_started
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(active_timeout_ms);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(untrack_worker.take());
+            let _ = stderr_task.await;
+            run.timed_out = Some((active_timeout_ms, elapsed_ms));
+            return Ok(run);
+        };
+        let Ok(Some(line)) = line_res else {
+            break;
+        };
         if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
             match value["type"].as_str() {
-                Some("test_begin") => run.in_flight = serde_json::from_value::<TestBegin>(value).ok(),
+                Some("test_begin") => {
+                    run.in_flight = serde_json::from_value::<TestBegin>(value).ok();
+                    let now = tokio::time::Instant::now();
+                    test_started = Some(now);
+                    active_timeout_ms = run
+                        .in_flight
+                        .as_ref()
+                        .and_then(|b| b.timeout_ms)
+                        .unwrap_or(0);
+                    watchdog_deadline = if active_timeout_ms > 0 {
+                        Some(now + std::time::Duration::from_millis(
+                            active_timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                        ))
+                    } else {
+                        None
+                    };
+                }
+                Some("test_timeout") => {
+                    let ms = value["timeoutMs"].as_u64().unwrap_or(0);
+                    active_timeout_ms = ms;
+                    let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
+                    watchdog_deadline = if ms > 0 {
+                        Some(origin + std::time::Duration::from_millis(
+                            ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                        ))
+                    } else {
+                        None
+                    };
+                }
+                Some("test_teardown") => {
+                    if active_timeout_ms > 0 {
+                        watchdog_deadline = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(TEARDOWN_WATCHDOG_GRACE_MS),
+                        );
+                    }
+                }
                 Some("file_loaded") => {
                     if let Some(file) = value["file"].as_str() {
                         run.loaded_files.push(file.to_string());
@@ -1470,6 +1569,9 @@ async fn run_single_worker(
                 _ => {
                     if let Ok(ev) = serde_json::from_value::<TestResultEvent>(value) {
                         run.in_flight = None;
+                        test_started = None;
+                        active_timeout_ms = 0;
+                        watchdog_deadline = None;
                         run.results.push(ev);
                     }
                 }

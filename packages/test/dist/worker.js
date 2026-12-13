@@ -6719,12 +6719,15 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
   const armTimer = (ms) => {
     disarm();
     testInfo.timeout = ms;
+    const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
+    emitEvent({ type: "test_timeout", timeoutMs: effective });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
         const err = testTimeoutError(ms);
         timedOut = true;
+        emitEvent({ type: "test_teardown" });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -6807,6 +6810,8 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     } finally {
       disarm();
       setTestDeadline(null);
+      if (!timedOut)
+        emitEvent({ type: "test_teardown" });
       if (timedOut) {
         const stopped = await Promise.race([
           body.then(() => true, () => true),
@@ -7134,7 +7139,8 @@ async function main() {
             title: t.title,
             titlePath: t.titlePath,
             projectName,
-            engine
+            engine,
+            timeoutMs: (t.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1)
           });
           let commonLen = 0;
           while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {

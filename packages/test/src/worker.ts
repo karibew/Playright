@@ -112,7 +112,10 @@ type WorkerProgressEvent =
       titlePath: string[];
       projectName: string;
       engine: string;
+      timeoutMs?: number;
     }
+  | { type: 'test_timeout'; timeoutMs: number }
+  | { type: 'test_teardown' }
   | { type: 'file_loaded'; file: string }
   | { type: 'file_done'; file: string };
 
@@ -471,6 +474,8 @@ async function runWithFixtures(
   const armTimer = (ms: number) => {
     disarm();
     testInfo.timeout = ms;
+    const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
+    emitEvent({ type: 'test_timeout', timeoutMs: effective });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
@@ -480,6 +485,7 @@ async function runWithFixtures(
         // Stop the body for real: its page refuses further calls and whatever it is waiting
         // on (daemon call, waitForTimeout, poll) rejects now.
         timedOut = true;
+        emitEvent({ type: 'test_teardown' });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -572,6 +578,7 @@ async function runWithFixtures(
     } finally {
       disarm();
       setTestDeadline(null);
+      if (!timedOut) emitEvent({ type: 'test_teardown' });
       if (timedOut) {
         // Teardown may use the page again once the body has really stopped. A body that
         // swallows the abort and keeps going leaves its sessions refused instead.
@@ -981,6 +988,7 @@ async function main(): Promise<void> {
             titlePath: t.titlePath,
             projectName,
             engine,
+            timeoutMs: (t.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1),
           });
 
           let commonLen = 0;
