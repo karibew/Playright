@@ -5139,6 +5139,9 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "readConsole",
   "flushConsole",
   "deliverConsole",
+  "readNetwork",
+  "flushNetwork",
+  "deliverNetwork",
   "syncTelemetryWatermark",
   "runRouteLoop",
   "syncFetchPatterns",
@@ -6938,11 +6941,11 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     }
   };
   const startedAt = Date.now();
-  const armTimer = (ms) => {
+  const armTimer = (ms, resetClock = false) => {
     disarm();
     testInfo.timeout = ms;
     const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
-    emitEvent({ type: "test_timeout", timeoutMs: effective });
+    emitEvent({ type: "test_timeout", timeoutMs: effective, ...resetClock ? { resetClock: true } : {} });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
@@ -6958,9 +6961,9 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     }
   };
   const g = globalThis;
-  g.__playrightSetActiveTestTimeout = armTimer;
+  g.__playrightSetActiveTestTimeout = (ms) => armTimer(ms, false);
   g.__playrightActiveTestInfo = testInfo;
-  armTimer(timeoutMs);
+  armTimer(timeoutMs, true);
   const steps = [];
   const pushLayers = (name) => {
     const layers = [];
@@ -7398,7 +7401,7 @@ async function main() {
             titlePath: t.titlePath,
             projectName,
             engine,
-            timeoutMs: (t.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1)
+            timeoutMs: (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1)
           });
           let commonLen = 0;
           while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {

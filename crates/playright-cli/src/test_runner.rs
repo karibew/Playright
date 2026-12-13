@@ -848,7 +848,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         || opts.last_failed
         || opts.only_changed.is_some();
     let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
-    let (all_spec_files, all_project_files) = if narrowed && has_dependencies && !opts.targets.is_empty() {
+    let (all_spec_files, all_project_files) =
+        if narrowed && has_dependencies && (!opts.targets.is_empty() || opts.only_changed.is_some()) {
         let (all, _) = match discover_specs(
             &cwd,
             &config_dir,
@@ -975,6 +976,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if machine_stdout {
                 for reporter_kind in &reporters {
                     render_report(
+                        paths,
                         reporter_kind,
                         &[],
                         suite_started.elapsed().as_millis() as u64,
@@ -2035,6 +2037,9 @@ async fn run_single_worker(
                 Some("test_timeout") => {
                     let ms = value["timeoutMs"].as_u64().unwrap_or(0);
                     active_timeout_ms = ms;
+                    if value["resetClock"].as_bool().unwrap_or(false) {
+                        test_started = Some(tokio::time::Instant::now());
+                    }
                     let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
                     watchdog_deadline = if ms > 0 {
                         Some(origin + std::time::Duration::from_millis(

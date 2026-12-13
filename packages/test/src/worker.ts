@@ -482,11 +482,11 @@ async function runWithFixtures(
   // The timeout always counts from the start of the test, also when `test.setTimeout()` or
   // `test.slow()` changes it halfway through.
   const startedAt = Date.now();
-  const armTimer = (ms: number) => {
+  const armTimer = (ms: number, resetClock = false) => {
     disarm();
     testInfo.timeout = ms;
     const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
-    emitEvent({ type: 'test_timeout', timeoutMs: effective });
+    emitEvent({ type: 'test_timeout', timeoutMs: effective, ...(resetClock ? { resetClock: true } : {}) });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
@@ -506,9 +506,9 @@ async function runWithFixtures(
   };
 
   const g = globalThis as Record<string, unknown>;
-  g.__playrightSetActiveTestTimeout = armTimer;
+  g.__playrightSetActiveTestTimeout = (ms: number) => armTimer(ms, false);
   g.__playrightActiveTestInfo = testInfo;
-  armTimer(timeoutMs);
+  armTimer(timeoutMs, true);
 
   // One step per layer of each fixture, oldest override first: each layer receives what the
   // previous one handed to `use()` (or the built-in value for the first).
@@ -1051,7 +1051,7 @@ async function main(): Promise<void> {
             titlePath: t.titlePath,
             projectName,
             engine,
-            timeoutMs: (t.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1),
+            timeoutMs: (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1),
           });
 
           let commonLen = 0;
