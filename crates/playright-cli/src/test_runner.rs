@@ -586,7 +586,11 @@ async fn lease_server(
         held,
     };
     write_frame(&mut stream, MsgPack, &request).await?;
-    let mut reply: Reply = read_frame(&mut stream, MsgPack).await?
+    // A reply this runner cannot decode comes from an older daemon that is still running.
+    let stale = |e: anyhow::Error| {
+        anyhow::anyhow!("unexpected webServer manager reply ({e}). Restart playrightd with `playright daemon stop` and retry")
+    };
+    let mut reply: Reply = read_frame(&mut stream, MsgPack).await.map_err(|e| stale(e.into()))?
         .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected during startup"))?;
     if matches!(reply, Reply::Queued) {
         eprintln!("[playright] waiting for a webServer slot (daemon.max_web_servers)");
@@ -597,7 +601,8 @@ async fn lease_server(
                 anyhow::anyhow!("global timeout reached while waiting for a webServer slot")
             })?,
             None => queued.await,
-        }?
+        }
+        .map_err(|e| stale(e.into()))?
         .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected while queued"))?;
     }
     match reply {
@@ -810,8 +815,9 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     } else {
         None
     };
+    // Only daemon-managed leases occupy a slot (a user-started server on a fixed port does not).
+    let mut held = 0;
     for ws in web_servers {
-        let held = managed_servers.len();
         let (lease, address) = match lease_server(paths, &config_dir, ws, held, lease_deadline).await {
             Ok(v) => v,
             Err(err) => {
@@ -823,6 +829,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             extra_env.insert("PORT".to_string(), address.port.to_string());
         }
         web_server_origins.push(address.dynamic.then_some(address.origin));
+        held += usize::from(address.managed);
         managed_servers.push(lease);
     }
     drop(gate);
@@ -1257,7 +1264,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     let max_failures = opts.max_failures.or(cfg_meta.max_failures).filter(|&n| n > 0);
     let global_timeout_ms = opts.global_timeout.or(cfg_meta.global_timeout).filter(|&ms| ms > 0);
-    let stop = Arc::new(RunStopState::new(max_failures, global_timeout_ms));
+    // One deadline for the whole run: the wait for web-server slots counts against it.
+    let stop = Arc::new(RunStopState::new(max_failures, global_timeout_ms, lease_deadline));
 
     let mut failed_projects: HashSet<String> = HashSet::new();
     for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
@@ -1629,9 +1637,14 @@ struct RunStopState {
 }
 
 impl RunStopState {
-    fn new(max_failures: Option<usize>, global_timeout_ms: Option<u64>) -> Self {
-        let global_deadline =
-            global_timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+    fn new(
+        max_failures: Option<usize>,
+        global_timeout_ms: Option<u64>,
+        started_deadline: Option<tokio::time::Instant>,
+    ) -> Self {
+        let global_deadline = started_deadline.or_else(|| {
+            global_timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms))
+        });
         Self {
             max_failures,
             failures: AtomicUsize::new(0),

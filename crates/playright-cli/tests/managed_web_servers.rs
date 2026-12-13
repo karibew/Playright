@@ -555,6 +555,61 @@ fn a_killed_waiting_run_leaves_the_queue() {
     fs::remove_file(a.0.join("hold")).unwrap();
     first.finish();
     third.finish();
+    // The killed run never got a slot, so its server never started.
+    assert!(!b.0.join("starts").exists());
+}
+
+#[test]
+fn global_timeout_ends_a_queued_wait() {
+    let a = Env::new(60, "");
+    let b = Env::new(60, "");
+    single_slot(&a);
+    fs::write(a.0.join("hold"), "").unwrap();
+    let (first, _) = a.start(true);
+    let mut cmd = a.command();
+    cmd.current_dir(&b.0)
+        .args(["test", "--workers=1", "--grep", "no such test", "--global-timeout=1500"])
+        .stderr(fs::File::create(b.0.join("stderr")).unwrap());
+    let started = Instant::now();
+    let mut waiting = Runner(cmd.spawn().unwrap());
+    let deadline = started + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = waiting.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the wait ignored --global-timeout");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert!(!status.success());
+    let stderr = fs::read_to_string(b.0.join("stderr")).unwrap();
+    assert!(stderr.contains(WAITING), "{stderr}");
+    assert!(stderr.contains("global timeout reached while waiting"), "{stderr}");
+    fs::remove_file(a.0.join("hold")).unwrap();
+    first.finish();
+}
+
+#[test]
+fn a_run_cannot_wait_for_a_slot_it_holds_itself() {
+    let env = Env::new(60, "");
+    single_slot(&env);
+    fs::write(
+        env.0.join("playright.config.ts"),
+        r#"export default {
+  webServer: ['api', 'app'].map(tag => ({
+    command: 'node server.cjs', url: 'http://127.0.0.1:0/ready',
+    env: { SERVER_TAG: tag }, timeout: 10000,
+  })),
+};
+"#,
+    )
+    .unwrap();
+    let out = env
+        .command()
+        .args(["test", "--grep", "no such test"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("can never get another"));
 }
 
 #[test]

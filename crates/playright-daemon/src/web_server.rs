@@ -44,6 +44,7 @@ pub struct Request {
     pub reuse_existing: bool,
     pub timeout_ms: u64,
     /// Leases this run already holds. A run that holds every slot cannot wait for another.
+    #[serde(default)]
     pub held: usize,
 }
 
@@ -52,6 +53,10 @@ pub struct Address {
     pub origin: String,
     pub port: u16,
     pub dynamic: bool,
+    /// The daemon runs this server and it takes a pool slot. False for a user-started
+    /// server on a fixed port, which the daemon only borrows.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// `Queued` may precede the final `Ready` or `Failed`: every slot is leased and this
@@ -122,6 +127,7 @@ impl Endpoint {
             origin: format!("{scheme}://{}:{port}", self.host),
             port,
             dynamic: self.port == 0,
+            managed: false,
         }
     }
 
@@ -508,6 +514,7 @@ async fn acquire(
     state: &DaemonState,
     mut req: Request,
     stream: &mut UnixStream,
+    announced: &mut bool,
 ) -> anyhow::Result<Option<Acquired>> {
     let endpoint = Endpoint::parse(&req.url)?;
     if endpoint.port == 0 {
@@ -515,7 +522,7 @@ async fn acquire(
     }
     let changed = state.web_servers.lock().await.changed.clone();
     let mut ticket = None;
-    let result = acquire_in_turn(state, &req, &endpoint, stream, &changed, &mut ticket).await;
+    let result = acquire_in_turn(state, &req, &endpoint, stream, &changed, &mut ticket, announced).await;
     if let Some(t) = ticket {
         state.web_servers.lock().await.leave(t);
     }
@@ -529,10 +536,10 @@ async fn acquire_in_turn(
     stream: &mut UnixStream,
     changed: &Notify,
     ticket: &mut Option<u64>,
+    announced: &mut bool,
 ) -> anyhow::Result<Option<(Option<u64>, Address, bool)>> {
     let mut probed: Option<(u64, bool)> = None;
     let mut probes = 0;
-    let mut announced = false;
     loop {
         // Arm the wake-up before looking at the pool so a release cannot slip between.
         let wake = changed.notified();
@@ -567,8 +574,9 @@ async fn acquire_in_turn(
             }
             AcquireDecision::Full { ticket: t } => {
                 *ticket = Some(t);
-                if !announced {
-                    announced = true;
+                // The runner prints one wait notice; retries do not repeat the frame.
+                if !*announced {
+                    *announced = true;
                     if write_frame(&mut *stream, MsgPack, &Reply::Queued)
                         .await
                         .is_err()
@@ -639,10 +647,10 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         return;
     };
     state.touch_activity().await;
-    let mut started = Instant::now();
+    let mut announced = false;
     for attempt in 0..3 {
         let mut byte = [0];
-        let (endpoint, id, address, reused_idle) = match acquire(&state, req.clone(), &mut stream).await {
+        let (endpoint, id, mut address, reused_idle) = match acquire(&state, req.clone(), &mut stream, &mut announced).await {
             Ok(Some(acquired)) => acquired,
             Ok(None) => return,
             Err(err) => {
@@ -650,10 +658,9 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
                 return;
             }
         };
-        if attempt == 0 {
-            // Time spent queued does not count against the server's startup timeout.
-            started = Instant::now();
-        }
+        address.managed = id.is_some();
+        // Time spent queued does not count against the server's startup timeout.
+        let started = Instant::now();
         let ms = req
             .timeout_ms
             .saturating_sub(started.elapsed().as_millis() as u64);

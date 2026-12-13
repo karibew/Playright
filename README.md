@@ -229,7 +229,7 @@ The server runs in the directory of the config file, as in Playwright, and with 
 
 A fixed URL keeps its port. By default a user-started server there stays running and outside the daemon budget. Set `reuseExistingServer: false` to reject an external listener. A daemon-managed fixed port is released when the last run finishes. Different worktrees cannot borrow each other's managed ports.
 
-These defaults in `~/.playright/config.toml` allow two managed servers at once and keep dynamically allocated servers warm for 30 seconds after the last run. Set the delay to zero for immediate teardown. A new request evicts the oldest idle server if needed. When all slots are actively leased, the run waits in arrival order, says so on stderr, and starts once a slot frees. Killing a waiting run, or reaching `--global-timeout`, removes it from the queue. Time spent waiting does not count against the server's `timeout`.
+These defaults in `~/.playright/config.toml` allow two managed servers at once and keep dynamically allocated servers warm for 30 seconds after the last run. Set the delay to zero for immediate teardown. A new request evicts the oldest idle server if needed. When all slots are actively leased, the run waits in arrival order, says so on stderr, and starts once a slot frees. A run that needs several servers first waits on a lock that is polled, so it is not in that order. Killing a waiting run, or reaching `--global-timeout`, removes it from the queue. Time spent waiting does not count against the server's `timeout`.
 
 ```toml
 [daemon]
