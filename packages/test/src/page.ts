@@ -541,6 +541,35 @@ export class PageImpl implements Page {
           this.currentUrl = ack.message;
         }
       },
+      dblclick: async (
+        x: number,
+        y: number,
+        opts?: { button?: 'left' | 'right' | 'middle'; delay?: number }
+      ) => {
+        await this.waitDialogReady();
+        const button = opts?.button ?? 'left';
+        const delay = opts?.delay ?? 0;
+        if (delay > 0) {
+          await this.mouse.move(x, y);
+          await this.mouse.down({ button, clickCount: 1 });
+          await new Promise((r) => setTimeout(r, delay));
+          await this.mouse.up({ button, clickCount: 1 });
+          await this.mouse.down({ button, clickCount: 2 });
+          await new Promise((r) => setTimeout(r, delay));
+          await this.mouse.up({ button, clickCount: 2 });
+          return;
+        }
+        const resp = await this.client.send(this.sessionId, 'mouse_click_at', {
+          x,
+          y,
+          click_count: 2,
+          button,
+        });
+        const ack = resp.data?.payload as { message?: string } | undefined;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
+      },
     };
   }
 
