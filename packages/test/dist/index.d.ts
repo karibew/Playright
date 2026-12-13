@@ -179,6 +179,10 @@ export interface PlayRightConfig {
   /** Directory for failure artifacts (default: `test-results`). */
   outputDir?: string;
   timeout?: number;
+  /** Maximum time in milliseconds for the whole test suite (`0` disables). */
+  globalTimeout?: number;
+  /** Stop after this many test failures (`0` disables). */
+  maxFailures?: number;
   expect?: {
     timeout?: number;
     /** Defaults for `expect(fn).toPass()`. */
