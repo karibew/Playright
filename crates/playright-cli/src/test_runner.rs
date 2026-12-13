@@ -192,6 +192,10 @@ struct WorkerJobPayload {
     /// When non-empty (`--last-failed`), only run matching tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     include_tests: Vec<IncludeTestKey>,
+    /// Tests whose worker had to be killed (a blocked event loop): the replacement goes on with
+    /// their next attempt, so that `retries` still applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resume_attempts: Vec<ResumeAttempt>,
     /// Load the spec files and report what the filters select, without running anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     collect_only: bool,
@@ -204,6 +208,19 @@ struct WorkerJobPayload {
     /// CLI `--timeout` override (ms), superseding `config.timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeAttempt {
+    file: String,
+    line: u32,
+    title_path: Vec<String>,
+    /// The attempt (`testInfo.retry`) to start with.
+    attempt: usize,
+    /// How the killed attempt failed, reported as is when no retry is left.
+    error_message: String,
+    duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -652,6 +669,16 @@ impl TestBegin {
         self.failed(format!("Test timeout of {timeout_ms}ms exceeded."), duration_ms)
     }
 
+    /// The result of a test the run stopped under (`--max-failures`, `--global-timeout`).
+    fn interrupted(self) -> TestResultEvent {
+        let mut res = self.failed(
+            "Interrupted: the run was stopped (--max-failures or --global-timeout) while this test was running.".to_string(),
+            0,
+        );
+        res.status = "interrupted".to_string();
+        res
+    }
+
     fn failed(self, error_message: String, duration_ms: u64) -> TestResultEvent {
         TestResultEvent {
             event_type: "test_result".to_string(),
@@ -945,11 +972,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                     });
             }
             for run in &mut project_runs {
-                let proj_key = run.name.clone().unwrap_or_default();
-                let allowed: HashSet<String> = last_failed_by_project
-                    .get(&proj_key)
-                    .map(|v| v.iter().map(|e| e.file.clone()).collect())
-                    .unwrap_or_default();
+                let allowed: HashSet<String> = last_failed_for(&last_failed_by_project, run.name.as_deref())
+                    .iter()
+                    .map(|e| e.file.clone())
+                    .collect();
                 run.files.retain(|f| allowed.contains(&canonical_str(f)));
             }
         }
@@ -1019,6 +1045,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         parallel_index: 0,
         exclude_tests: Vec::new(),
         include_tests: Vec::new(),
+        resume_attempts: Vec::new(),
         collect_only: false,
         list_only: false,
         repeat_each_index: 0,
@@ -1238,7 +1265,6 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 } else {
                     None
                 };
-                let proj_key = run.name.clone().unwrap_or_default();
                 let mut job = WorkerJobPayload {
                     spec_files: chunk.clone(),
                     line_filter: single_line,
@@ -1247,7 +1273,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                     include_tests: if run.unfiltered {
                         Vec::new()
                     } else {
-                        last_failed_by_project.get(&proj_key).cloned().unwrap_or_default()
+                        last_failed_for(&last_failed_by_project, run.name.as_deref())
                     },
                     repeat_each_index,
                     ..job_template.clone()
@@ -1622,6 +1648,15 @@ fn canonical_str(p: &str) -> String {
         .to_string()
 }
 
+/// The tests that failed last time in a project. Without `projects` in the config the run has
+/// no name, while the worker saved its failures under the engine's name: every entry applies.
+fn last_failed_for(by_project: &HashMap<String, Vec<IncludeTestKey>>, project: Option<&str>) -> Vec<IncludeTestKey> {
+    match project {
+        Some(name) => by_project.get(name).cloned().unwrap_or_default(),
+        None => by_project.values().flatten().cloned().collect(),
+    }
+}
+
 fn load_last_run(results_dir: &Path) -> Option<LastRunState> {
     let raw = std::fs::read_to_string(results_dir.join(".last-run.json")).ok()?;
     serde_json::from_str::<LastRunState>(&raw).ok()
@@ -1630,7 +1665,7 @@ fn load_last_run(results_dir: &Path) -> Option<LastRunState> {
 fn save_last_run(results_dir: &Path, results: &[TestResultEvent]) {
     let failed_tests: Vec<LastFailedEntry> = results
         .iter()
-        .filter(|r| r.status == "failed" && !r.title_path.is_empty())
+        .filter(|r| (r.status == "failed" || r.status == "interrupted") && !r.title_path.is_empty())
         .map(|r| LastFailedEntry {
             file: r.file.clone(),
             title_path: r.title_path.clone(),
@@ -1673,7 +1708,7 @@ fn filter_specs_only_changed(cwd: &Path, git_ref: &str, specs: &[PathBuf]) -> an
         anyhow::bail!("git diff --name-only {git_ref} failed: {}", stderr.trim());
     }
     let untracked_out = std::process::Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard"])
+        .args(["ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/"])
         .current_dir(cwd)
         .output()?;
 
@@ -1853,10 +1888,28 @@ async fn run_worker_slot(
         results.extend(run.results);
         if let Some((timeout_ms, elapsed_ms)) = run.timed_out {
             if let Some(begun) = run.in_flight {
-                let res = begun.timed_out(timeout_ms, elapsed_ms);
-                job.exclude_tests.push(TestKey::of(&res));
-                results.push(res);
-                stop.record_failure();
+                if stop.is_stopped() {
+                    // Nobody is left to run the next attempt.
+                    let res = begun.timed_out(timeout_ms, elapsed_ms);
+                    job.exclude_tests.push(TestKey::of(&res));
+                    results.push(res);
+                } else {
+                    // As in Playwright, a timed-out test is retried in a new worker: that worker
+                    // goes on with the next attempt, and reports the failure itself when the
+                    // test has no retry left. The failure counts when it is reported.
+                    let res = begun.timed_out(timeout_ms, elapsed_ms);
+                    job.resume_attempts.retain(|r| {
+                        !(r.file == res.file && r.line == res.line && r.title_path == res.title_path)
+                    });
+                    job.resume_attempts.push(ResumeAttempt {
+                        file: res.file.clone(),
+                        line: res.line,
+                        title_path: res.title_path.clone(),
+                        attempt: run.timed_out_retry + 1,
+                        error_message: res.error_message.clone().unwrap_or_default(),
+                        duration_ms: res.duration_ms,
+                    });
+                }
             }
             job.spec_files.retain(|f| !run.done_files.contains(f));
             if job.spec_files.is_empty() || stop.is_stopped() {
@@ -1866,6 +1919,11 @@ async fn run_worker_slot(
             continue;
         }
         if stop.is_stopped() {
+            // The test the worker was running when the run stopped is not lost: it is reported
+            // as interrupted.
+            if let Some(begun) = run.in_flight {
+                results.push(begun.interrupted());
+            }
             break;
         }
         let Some(crash) = run.crash else { break };
@@ -1915,12 +1973,15 @@ struct WorkerRun {
     /// Set when the runner killed the worker because a test stayed blocked past its timeout
     /// (`(timeout_ms, elapsed_ms)`).
     timed_out: Option<(u64, u64)>,
+    /// The attempt (`testInfo.retry`) that was running when the watchdog struck.
+    timed_out_retry: usize,
 }
 
 /// Grace above a test's JS timeout before the runner kills a wedged worker: gives a normal async
 /// timeout time to fire in JS and emit `test_teardown`, while interrupting a synchronous loop.
 const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
-/// Upper bound for teardown after `test_teardown` is emitted, in case teardown itself wedges.
+/// Upper bound for the teardown of a test whose timeout already struck in JS, in case teardown
+/// itself wedges.
 const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
 
 async fn run_single_worker(
@@ -1962,6 +2023,7 @@ async fn run_single_worker(
     let mut lines = BufReader::new(stdout).lines();
     let mut test_started: Option<tokio::time::Instant> = None;
     let mut active_timeout_ms: u64 = 0;
+    let mut current_retry: usize = 0;
     let mut watchdog_deadline: Option<tokio::time::Instant> = None;
     let mut stopped_early = false;
 
@@ -2006,6 +2068,7 @@ async fn run_single_worker(
                 drop(untrack_worker.take());
                 let _ = stderr_task.await;
                 run.timed_out = Some((active_timeout_ms, elapsed_ms));
+                run.timed_out_retry = current_retry;
                 return Ok(run);
             }
             res = lines.next_line() => res,
@@ -2019,26 +2082,26 @@ async fn run_single_worker(
             match value["type"].as_str() {
                 Some("test_begin") => {
                     run.in_flight = serde_json::from_value::<TestBegin>(value).ok();
-                    let now = tokio::time::Instant::now();
-                    test_started = Some(now);
+                    test_started = Some(tokio::time::Instant::now());
+                    current_retry = 0;
                     active_timeout_ms = run
                         .in_flight
                         .as_ref()
                         .and_then(|b| b.timeout_ms)
                         .unwrap_or(0);
-                    watchdog_deadline = if active_timeout_ms > 0 {
-                        Some(now + std::time::Duration::from_millis(
-                            active_timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
-                        ))
-                    } else {
-                        None
-                    };
+                    // Not armed yet: the worker arms it (`test_timeout`) when a hook or an
+                    // attempt of this test starts, so the previous group's afterAll, this one's
+                    // beforeAll and the engine warm-up do not count against the test.
+                    watchdog_deadline = None;
                 }
-                Some("test_timeout") => {
+                Some("test_timeout") if run.in_flight.is_some() => {
                     let ms = value["timeoutMs"].as_u64().unwrap_or(0);
                     active_timeout_ms = ms;
                     if value["resetClock"].as_bool().unwrap_or(false) {
                         test_started = Some(tokio::time::Instant::now());
+                        if let Some(retry) = value["retry"].as_u64() {
+                            current_retry = retry as usize;
+                        }
                     }
                     let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
                     watchdog_deadline = if ms > 0 {
@@ -2049,7 +2112,10 @@ async fn run_single_worker(
                         None
                     };
                 }
-                Some("test_teardown") => {
+                // The body ending is not a reason to cut the test short: its afterEach hooks and
+                // fixture teardowns still count against the test timeout, and the deadline set
+                // above stays. Only a timeout that struck in JS gets the fixed teardown window.
+                Some("test_teardown") if value["timedOut"].as_bool().unwrap_or(false) => {
                     if active_timeout_ms > 0 {
                         watchdog_deadline = Some(
                             tokio::time::Instant::now()
@@ -2922,6 +2988,7 @@ fn render_report(
     let passed = results.iter().filter(|r| r.status == "passed").count();
     let failed = results.iter().filter(|r| r.status == "failed").count();
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
+    let interrupted = results.iter().filter(|r| r.status == "interrupted").count();
 
     match reporter.name.as_str() {
         // Playwright's `null` reporter prints nothing.
@@ -2947,6 +3014,7 @@ fn render_report(
                     "passed": passed,
                     "failed": failed,
                     "skipped": skipped,
+                    "interrupted": interrupted,
                     "durationMs": elapsed_ms,
                     "daemonTotalRssMb": total_rss_mb,
                 },
@@ -2962,7 +3030,7 @@ fn render_report(
                 "<testsuite tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.3}\">\n",
                 results.len(),
                 failed,
-                skipped,
+                skipped + interrupted,
                 elapsed_ms as f64 / 1000.0
             );
             for r in results {
@@ -2977,6 +3045,8 @@ fn render_report(
                     xml.push_str(&format!(">\n    <failure message=\"{msg}\" />\n  </testcase>\n"));
                 } else if r.status == "skipped" {
                     xml.push_str(">\n    <skipped />\n  </testcase>\n");
+                } else if r.status == "interrupted" {
+                    xml.push_str(">\n    <skipped message=\"interrupted\" />\n  </testcase>\n");
                 } else {
                     xml.push_str(" />\n");
                 }
@@ -3000,6 +3070,8 @@ fn render_report(
                     );
                 } else if r.status == "skipped" {
                     println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
+                } else if r.status == "interrupted" {
+                    println!("INTR  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else {
                     println!(
                         "FAIL  {}:{} > {}{} [{}] ({}ms)",
@@ -3079,7 +3151,8 @@ fn render_report(
                 .map(|m| format!(" | playrightd RAM: {m:.1} MB"))
                 .unwrap_or_default();
             println!(
-                "{passed} passed, {failed} failed, {skipped} skipped in {elapsed_ms}ms{ram_note}"
+                "{passed} passed, {failed} failed, {skipped} skipped{} in {elapsed_ms}ms{ram_note}",
+                if interrupted > 0 { format!(", {interrupted} interrupted") } else { String::new() }
             );
         }
         _ => {
@@ -3087,6 +3160,7 @@ fn render_report(
                 let tag = match r.status.as_str() {
                     "passed" => "PASS",
                     "skipped" => "SKIP",
+                    "interrupted" => "INTR",
                     _ => "FAIL",
                 };
                 println!(

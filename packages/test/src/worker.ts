@@ -72,6 +72,18 @@ interface WorkerJob {
   /** When non-empty (`--last-failed`), only run tests whose file + titlePath match an entry. */
   includeTests?: Array<{ file: string; titlePath: string[] }>;
   /**
+   * Tests whose previous worker the coordinator had to kill (a blocked event loop): the attempt to
+   * start with, and how the killed attempt failed, in case no retry is left.
+   */
+  resumeAttempts?: Array<{
+    file: string;
+    line: number;
+    titlePath: string[];
+    attempt: number;
+    errorMessage: string;
+    durationMs: number;
+  }>;
+  /**
    * Only load the spec files and report how many tests of each the filters select, without
    * running any: the coordinator needs it to tell which projects bring in their dependencies.
    */
@@ -122,8 +134,8 @@ type WorkerProgressEvent =
       engine: string;
       timeoutMs?: number;
     }
-  | { type: 'test_timeout'; timeoutMs: number }
-  | { type: 'test_teardown' }
+  | { type: 'test_timeout'; timeoutMs: number; resetClock?: boolean; retry?: number }
+  | { type: 'test_teardown'; timedOut?: boolean }
   | { type: 'file_loaded'; file: string }
   | { type: 'file_done'; file: string };
 
@@ -486,7 +498,11 @@ async function runWithFixtures(
     disarm();
     testInfo.timeout = ms;
     const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
-    emitEvent({ type: 'test_timeout', timeoutMs: effective, ...(resetClock ? { resetClock: true } : {}) });
+    emitEvent({
+      type: 'test_timeout',
+      timeoutMs: effective,
+      ...(resetClock ? { resetClock: true, retry: testInfo.retry } : {}),
+    });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
@@ -496,7 +512,7 @@ async function runWithFixtures(
         // Stop the body for real: its page refuses further calls and whatever it is waiting
         // on (daemon call, waitForTimeout, poll) rejects now.
         timedOut = true;
-        emitEvent({ type: 'test_teardown' });
+        emitEvent({ type: 'test_teardown', timedOut: true });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -981,9 +997,15 @@ async function main(): Promise<void> {
       const activeScopes: TestScopeHooks[] = [];
       const failedScopeErrors = new Map<number, unknown>();
 
+      // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. While
+      // one runs, the coordinator's watchdog is armed for that budget instead of the test's.
       const runHook = async (
-        h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void
+        h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void,
+        hookTimeoutMs?: number
       ): Promise<void> => {
+        if (hookTimeoutMs !== undefined) {
+          emitEvent({ type: 'test_timeout', timeoutMs: hookTimeoutMs, resetClock: true });
+        }
         const wanted = fixtureParamNames(h);
         if (!hookRequest && (wanted === null || wanted.includes('request'))) {
           hookRequest = await newHookRequestContext();
@@ -999,12 +1021,12 @@ async function main(): Promise<void> {
         }
       };
 
-      const closeScopesDownTo = async (targetLen: number): Promise<void> => {
+      const closeScopesDownTo = async (targetLen: number, hookTimeoutMs?: number): Promise<void> => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop()!;
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h);
+              await runHook(h, hookTimeoutMs);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -1043,6 +1065,39 @@ async function main(): Promise<void> {
             continue;
           }
 
+          const testTimeoutMs = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          // The coordinator killed the worker that was running this test (blocked event loop): go
+          // on with the next attempt, or report the failure when no retry is left.
+          const resumed = (job.resumeAttempts ?? []).find(
+            (r) =>
+              r.file === absFile &&
+              r.line === t.line &&
+              r.titlePath.length === t.titlePath.length &&
+              r.titlePath.every((part, i) => part === t.titlePath[i])
+          );
+          if (resumed && resumed.attempt >= maxAttempts) {
+            emitEvent({
+              type: 'test_result',
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: 'failed',
+              retry: resumed.attempt - 1,
+              durationMs: resumed.durationMs,
+              errorMessage: resumed.errorMessage,
+              telemetryEvents: [],
+            });
+            if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
+            continue;
+          }
+
+          // No watchdog yet: it is armed by the `test_timeout` events of each hook and attempt, so
+          // the previous group's afterAll, this one's beforeAll and the engine warm-up do not count
+          // against the test.
           emitEvent({
             type: 'test_begin',
             file: absFile,
@@ -1051,7 +1106,7 @@ async function main(): Promise<void> {
             titlePath: t.titlePath,
             projectName,
             engine,
-            timeoutMs: (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1),
+            timeoutMs: testTimeoutMs,
           });
 
           let commonLen = 0;
@@ -1062,7 +1117,7 @@ async function main(): Promise<void> {
           ) {
             commonLen++;
           }
-          await closeScopesDownTo(commonLen);
+          await closeScopesDownTo(commonLen, testTimeoutMs);
 
           let scopeBeforeAllErr: unknown = null;
           // As in Playwright, a failed `beforeAll` fails the test that ran it; the other tests
@@ -1081,7 +1136,7 @@ async function main(): Promise<void> {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h);
+                  await runHook(h, testTimeoutMs);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -1133,30 +1188,63 @@ async function main(): Promise<void> {
 
           if (!warmedEngines.has(engine)) {
             warmedEngines.add(engine);
+            // The warm-up gets the test timeout, so a daemon that stalls fails this test clearly
+            // instead of hanging the worker before any test timeout applies.
+            emitEvent({ type: 'test_timeout', timeoutMs: testTimeoutMs, resetClock: true });
             const warmClient = new DaemonSocketClient(job.socketPath);
+            let warmTimer: ReturnType<typeof setTimeout> | undefined;
+            let warmStalled = false;
             try {
-              const warmResp = await warmClient.send(
-                'default',
-                'lease_test_context',
-                { engine },
-                { privileged: true }
-              );
-              const warmSid = (warmResp.data?.payload as { session_id?: string } | undefined)
-                ?.session_id;
-              if (warmSid) {
-                await warmClient.send(warmSid, 'release_test_context', {}, { privileged: true });
-              }
-            } catch {
-              // Let the test body's own fixture lease report any engine launch failure.
+              const warm = (async () => {
+                try {
+                  const warmResp = await warmClient.send(
+                    'default',
+                    'lease_test_context',
+                    { engine },
+                    { privileged: true }
+                  );
+                  const warmSid = (warmResp.data?.payload as { session_id?: string } | undefined)
+                    ?.session_id;
+                  if (warmSid) {
+                    await warmClient.send(warmSid, 'release_test_context', {}, { privileged: true });
+                  }
+                } catch {
+                  // Let the test body's own fixture lease report any engine launch failure.
+                }
+              })();
+              const stalled = new Promise<void>((resolve) => {
+                warmTimer = setTimeout(() => {
+                  warmStalled = true;
+                  resolve();
+                }, testTimeoutMs);
+              });
+              await Promise.race([warm, stalled]);
             } finally {
+              if (warmTimer) clearTimeout(warmTimer);
               warmClient.close();
+            }
+            if (warmStalled) {
+              if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
+              emitEvent({
+                type: 'test_result',
+                file: absFile,
+                line: t.line,
+                title: t.title,
+                titlePath: t.titlePath,
+                projectName,
+                engine,
+                status: 'failed',
+                durationMs: testTimeoutMs,
+                errorMessage: `Browser engine ${engine} did not become ready within ${testTimeoutMs}ms: the daemon did not answer the warm-up lease.`,
+                telemetryEvents: [],
+              });
+              continue;
             }
           }
 
-          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
           let finalEvent: TestResultEvent | null = null;
 
-          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          for (let attempt = resumed?.attempt ?? 0; attempt < maxAttempts; attempt++) {
             const started = Date.now();
             const slugParts = [path.basename(absFile, '.ts'), ...t.titlePath, projectName];
             if (attempt > 0) slugParts.push(`retry${attempt}`);

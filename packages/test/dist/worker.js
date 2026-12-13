@@ -6945,14 +6945,18 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     disarm();
     testInfo.timeout = ms;
     const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
-    emitEvent({ type: "test_timeout", timeoutMs: effective, ...resetClock ? { resetClock: true } : {} });
+    emitEvent({
+      type: "test_timeout",
+      timeoutMs: effective,
+      ...resetClock ? { resetClock: true, retry: testInfo.retry } : {}
+    });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
         const err = testTimeoutError(ms);
         timedOut = true;
-        emitEvent({ type: "test_teardown" });
+        emitEvent({ type: "test_teardown", timedOut: true });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -7338,7 +7342,10 @@ async function main() {
       };
       const activeScopes = [];
       const failedScopeErrors = new Map;
-      const runHook = async (h) => {
+      const runHook = async (h, hookTimeoutMs) => {
+        if (hookTimeoutMs !== undefined) {
+          emitEvent({ type: "test_timeout", timeoutMs: hookTimeoutMs, resetClock: true });
+        }
         const wanted = fixtureParamNames(h);
         if (!hookRequest && (wanted === null || wanted.includes("request"))) {
           hookRequest = await newHookRequestContext();
@@ -7353,12 +7360,12 @@ async function main() {
           selectors.setTestIdAttribute(prevAttr);
         }
       };
-      const closeScopesDownTo = async (targetLen) => {
+      const closeScopesDownTo = async (targetLen, hookTimeoutMs) => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop();
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h);
+              await runHook(h, hookTimeoutMs);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -7393,6 +7400,28 @@ async function main() {
             });
             continue;
           }
+          const testTimeoutMs = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          const resumed = (job.resumeAttempts ?? []).find((r) => r.file === absFile && r.line === t.line && r.titlePath.length === t.titlePath.length && r.titlePath.every((part, i) => part === t.titlePath[i]));
+          if (resumed && resumed.attempt >= maxAttempts) {
+            emitEvent({
+              type: "test_result",
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: "failed",
+              retry: resumed.attempt - 1,
+              durationMs: resumed.durationMs,
+              errorMessage: resumed.errorMessage,
+              telemetryEvents: []
+            });
+            if (t.serialScopeId !== undefined)
+              failedSerial.add(t.serialScopeId);
+            continue;
+          }
           emitEvent({
             type: "test_begin",
             file: absFile,
@@ -7401,13 +7430,13 @@ async function main() {
             titlePath: t.titlePath,
             projectName,
             engine,
-            timeoutMs: (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1)
+            timeoutMs: testTimeoutMs
           });
           let commonLen = 0;
           while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
             commonLen++;
           }
-          await closeScopesDownTo(commonLen);
+          await closeScopesDownTo(commonLen, testTimeoutMs);
           let scopeBeforeAllErr = null;
           let beforeAllFailedHere = false;
           for (let i = 0;i < commonLen; i++) {
@@ -7422,7 +7451,7 @@ async function main() {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h);
+                  await runHook(h, testTimeoutMs);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -7470,20 +7499,53 @@ async function main() {
           }
           if (!warmedEngines.has(engine)) {
             warmedEngines.add(engine);
+            emitEvent({ type: "test_timeout", timeoutMs: testTimeoutMs, resetClock: true });
             const warmClient = new DaemonSocketClient(job.socketPath);
+            let warmTimer;
+            let warmStalled = false;
             try {
-              const warmResp = await warmClient.send("default", "lease_test_context", { engine }, { privileged: true });
-              const warmSid = warmResp.data?.payload?.session_id;
-              if (warmSid) {
-                await warmClient.send(warmSid, "release_test_context", {}, { privileged: true });
-              }
-            } catch {} finally {
+              const warm = (async () => {
+                try {
+                  const warmResp = await warmClient.send("default", "lease_test_context", { engine }, { privileged: true });
+                  const warmSid = warmResp.data?.payload?.session_id;
+                  if (warmSid) {
+                    await warmClient.send(warmSid, "release_test_context", {}, { privileged: true });
+                  }
+                } catch {}
+              })();
+              const stalled = new Promise((resolve) => {
+                warmTimer = setTimeout(() => {
+                  warmStalled = true;
+                  resolve();
+                }, testTimeoutMs);
+              });
+              await Promise.race([warm, stalled]);
+            } finally {
+              if (warmTimer)
+                clearTimeout(warmTimer);
               warmClient.close();
             }
+            if (warmStalled) {
+              if (t.serialScopeId !== undefined)
+                failedSerial.add(t.serialScopeId);
+              emitEvent({
+                type: "test_result",
+                file: absFile,
+                line: t.line,
+                title: t.title,
+                titlePath: t.titlePath,
+                projectName,
+                engine,
+                status: "failed",
+                durationMs: testTimeoutMs,
+                errorMessage: `Browser engine ${engine} did not become ready within ${testTimeoutMs}ms: the daemon did not answer the warm-up lease.`,
+                telemetryEvents: []
+              });
+              continue;
+            }
           }
-          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
           let finalEvent = null;
-          for (let attempt = 0;attempt < maxAttempts; attempt++) {
+          for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
             const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
