@@ -1129,6 +1129,16 @@ impl DaemonState {
             }
         }
 
+        // The popup context was created by the parent's engine: it belongs to the epoch the
+        // parent's context was claimed in, whatever the engine has been restarted into since.
+        let parent_epoch = {
+            let parent = { self.sessions.lock().await.get(parent_sid).cloned() };
+            match parent {
+                Some(arc) => arc.lock().await.live.as_ref().map(|l| l.engine_epoch),
+                None => None,
+            }
+        };
+
         let (inherited_emulation, worker_pid) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
@@ -1161,7 +1171,7 @@ impl DaemonState {
             return Err(e);
         }
 
-        let engine_epoch = self.engine_epoch_for(engine);
+        let engine_epoch = parent_epoch.unwrap_or_else(|| self.engine_epoch_for(engine));
         let mut entry = arc.lock().await;
         entry.parent_session_id = Some(root_parent_sid.clone());
         if let Ok(mut meta) = entry.meta.write() {
@@ -3745,7 +3755,9 @@ mod engine_recovery_tests {
         let _ = std::fs::remove_dir_all(&state.paths.runtime_dir);
     }
 
-    // R-PR-12b: the per-command liveness check must not run `ps` (health_check measures
+    // R-PR-12b: (Detects the regression on macOS only, where health_check measures memory
+    // through `ps`; on Linux it reads /proc, which this fake `ps` does not see.)
+    // The per-command liveness check must not run `ps` (health_check measures
     // the process tree's memory through it, while holding the engine lock).
     #[tokio::test]
     async fn hot_path_liveness_check_spawns_no_process() {
@@ -3816,6 +3828,37 @@ mod engine_recovery_tests {
     // R-PR-7: the epoch is read in the same lock acquisition as the engine, so it always
     // names the engine returned (a restart in between used to pair the new epoch with the old
     // engine, or the reverse).
+    // R-daemon-1: a popup belongs to the epoch of the context that opened it, even if the
+    // engine epoch moved on before the child was installed.
+    #[tokio::test]
+    async fn popup_keeps_the_epoch_of_its_parent_context() {
+        let st = state("popup");
+        let arc = st.get_or_create_session("p").await;
+        let parent_epoch = {
+            let mut entry = arc.lock().await;
+            st.ensure_session_hot(&mut entry, None, None, None, false).await.unwrap();
+            entry.live.as_ref().unwrap().engine_epoch
+        };
+        st.chromium_epoch.fetch_add(1, Ordering::AcqRel);
+        let (eng, _) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        let ctx = eng
+            .claim_context(ContextOptions {
+                viewport: ViewportConfig::default(),
+                extra_headers: BTreeMap::new(),
+                ignore_https_errors: false,
+            })
+            .await
+            .unwrap();
+        let child = st
+            .install_child_context("p", EngineKind::Chromium, ViewportConfig::default(), None, ctx)
+            .await
+            .unwrap();
+        let child_arc = st.get_or_create_session(&child).await;
+        let child_epoch = child_arc.lock().await.live.as_ref().unwrap().engine_epoch;
+        cleanup(&st).await;
+        assert_eq!(child_epoch, parent_epoch);
+    }
+
     #[tokio::test]
     async fn engine_comes_with_its_own_epoch() {
         let st = state("epoch");

@@ -354,6 +354,21 @@ pub fn write_report(paths: &RuntimePaths, kind: Kind, path: &Path, bytes: &[u8])
     write_inner(paths, kind, path, bytes, true)
 }
 
+// Remember the directory before the first temporary file lands in it: a writer killed
+// mid-write leaves no record, and a directory whose records were all collected is no
+// longer reachable through one.
+fn remember_dir(index: &Path, path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else { return Ok(()) };
+    let marker = index.join(format!("dir-{:x}.dir", Sha256::digest(parent.as_os_str().as_bytes())));
+    if marker.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let tmp = marker.with_extension(format!("{}.new", nonce()));
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(parent.as_os_str().as_bytes())?;
+    fs::rename(tmp, marker)
+}
+
 fn write_inner(
     paths: &RuntimePaths,
     kind: Kind,
@@ -364,6 +379,7 @@ fn write_inner(
     let path = absolute(path)?;
     let _lock = lock_index(paths, true)?;
     let dir = index(paths);
+    remember_dir(&dir, &path)?;
     let forced = force && path.symlink_metadata().is_ok_and(|m| !m.is_dir());
     let replace = forced || owned(&dir, &path, kind);
     let tmp = path.with_file_name(format!(".playright-{}-{}.tmp", std::process::id(), nonce()));
@@ -750,6 +766,17 @@ fn sweep(
             continue;
         }
         let file = item.path();
+        if file.extension().is_some_and(|s| s == "dir") {
+            if let Ok(bytes) = fs::read(&file) {
+                let known = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+                if known.is_absolute() && known.is_dir() {
+                    written_dirs.insert(known);
+                } else if known.is_absolute() && !dry_run {
+                    let _ = fs::remove_file(&file);
+                }
+            }
+            continue;
+        }
         if file.extension().is_none_or(|s| s != "json") {
             continue;
         }
@@ -933,6 +960,17 @@ fn reclaim_legacy_profile(
     dry_run: bool,
     report: &mut Report,
 ) {
+    // Chromium's SingletonLock is a symlink to `host-<pid>`. A live pid (or one we may
+    // not signal) means a browser from an older daemon may still be using the folder.
+    if let Ok(target) = fs::read_link(paths.chrome_profile_dir.join("SingletonLock")) {
+        let pid = target
+            .to_string_lossy()
+            .rsplit_once('-')
+            .and_then(|(_, p)| p.parse::<u32>().ok());
+        if pid.is_none_or(alive) {
+            return;
+        }
+    }
     let Ok(items) = fs::read_dir(&paths.chrome_profile_dir) else {
         return;
     };
@@ -1090,6 +1128,45 @@ mod tests {
         let busy = collect(&paths, &cfg, false).unwrap();
         assert_eq!(busy.kinds[&Kind::Profiles].reclaimed_bytes, 0);
         assert!(again.exists());
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_profile_is_kept_while_its_browser_lives() {
+        // R-daemon-2: a Chromium that outlived a SIGKILLed daemon still uses the folder.
+        let paths = test_paths("singleton");
+        let legacy = paths.chrome_profile_dir.join("Default");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("History"), b"1").unwrap();
+        let lock = paths.chrome_profile_dir.join("SingletonLock");
+        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), &lock).unwrap();
+        let mut cfg = PlayRightConfig::default();
+        cfg.retention.entry(Kind::Profiles).or_default().max_age_days = Some(0);
+        write(&paths, Kind::Results, &paths.runtime_dir.join("results.json"), b"x").unwrap();
+        assert_eq!(collect(&paths, &cfg, false).unwrap().kinds[&Kind::Profiles].removed, 0);
+        assert!(legacy.exists());
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(format!("host-{}", dead_pid()), &lock).unwrap();
+        assert!(collect(&paths, &cfg, false).unwrap().kinds[&Kind::Profiles].removed >= 1);
+        assert!(!legacy.exists());
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn stale_temp_files_are_found_in_dirs_whose_records_are_gone() {
+        // R-daemon-4: the directory is remembered from the first write, not from a live record.
+        let paths = test_paths("tmpdir");
+        let out = paths.runtime_dir.join("elsewhere");
+        fs::create_dir_all(&out).unwrap();
+        write(&paths, Kind::Results, &out.join("results.json"), b"x").unwrap();
+        let mut cfg = PlayRightConfig::default();
+        cfg.retention.entry(Kind::Results).or_default().max_age_days = Some(0);
+        assert_eq!(collect(&paths, &cfg, false).unwrap().kinds[&Kind::Results].removed, 1);
+        assert!(!out.join("results.json").exists());
+        let dead = out.join(format!(".playright-{}-9.tmp", dead_pid()));
+        fs::write(&dead, b"partial").unwrap();
+        collect(&paths, &cfg, false).unwrap();
+        assert!(!dead.exists());
         fs::remove_dir_all(paths.runtime_dir).unwrap();
     }
 
