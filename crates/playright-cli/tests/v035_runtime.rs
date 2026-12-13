@@ -1070,3 +1070,54 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+const NETWORK_EVENTS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('page.on request, response, requestfinished, requestfailed', async ({ page }) => {
+  await page.goto('/items-page');
+
+  const requests: string[] = [];
+  const responses: Array<{ url: string; status: number }> = [];
+  const finished: string[] = [];
+  const failed: Array<{ url: string; err: string | undefined }> = [];
+
+  const onReq = (r: { url(): string; method(): string }) => requests.push(`${r.method()} ${r.url()}`);
+  page.on('request', onReq);
+  page.on('response', (res) => responses.push({ url: res.url(), status: res.status() }));
+  page.on('requestfinished', (r) => finished.push(r.url()));
+  page.on('requestfailed', (r) => failed.push({ url: r.url(), err: r.failure()?.errorText }));
+
+  await page.evaluate(() => fetch('/api/items').then((r) => r.text()));
+  await expect.poll(() => responses.some((r) => r.url.endsWith('/api/items') && r.status === 200)).toBe(true);
+  expect(requests.some((r) => r.includes('GET') && r.endsWith('/api/items'))).toBe(true);
+  expect(finished.some((u) => u.endsWith('/api/items'))).toBe(true);
+
+  await page.route('**/api/abort-me', (route) => route.abort('internetdisconnected'));
+  await page.evaluate(() => fetch('/api/abort-me').catch(() => {}));
+  await expect.poll(() => failed.some((f) => f.url.endsWith('/api/abort-me'))).toBe(true);
+  const failedEntry = failed.find((f) => f.url.endsWith('/api/abort-me'))!;
+  expect(failedEntry.err).toBeTruthy();
+
+  // `off` stops delivering to the removed listener.
+  page.off('request', onReq);
+  const countBefore = requests.length;
+  const resPromise = page.waitForEvent('response');
+  await page.evaluate(() => fetch('/api/items').then((r) => r.text()));
+  const waited = await resPromise;
+  expect(waited.status()).toBe(200);
+  expect(requests.length).toBe(countBefore);
+});
+"#;
+
+/// Issue #43: `page.on('request' | 'response' | 'requestfinished' | 'requestfailed')` on Chromium & WebKit.
+#[test]
+fn test_v035_page_network_events() {
+    let base = start_server();
+    let env = RunnerEnv::new("netev43", &base);
+    env.write("tests/net-events.spec.ts", NETWORK_EVENTS_SPEC);
+    let report = env.test_json(&["tests/net-events.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&["page.on request, response, requestfinished, requestfailed"]),
+    );
+}

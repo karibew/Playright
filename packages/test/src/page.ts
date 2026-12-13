@@ -77,6 +77,7 @@ function makeRequest(parts: {
   postData: () => string | null;
   resourceType: () => string;
   response?: () => Promise<Response | null>;
+  failure?: () => { errorText: string } | null;
 }): Request {
   return {
     url: parts.url,
@@ -95,6 +96,7 @@ function makeRequest(parts: {
     },
     resourceType: parts.resourceType,
     response: parts.response ?? (async () => null),
+    failure: parts.failure ?? (() => null),
   };
 }
 
@@ -773,6 +775,13 @@ export class PageImpl implements Page {
   private consolePump: Promise<void> = Promise.resolve();
   private consoleTimer: ReturnType<typeof setInterval> | null = null;
   private consoleFlushing = false;
+  // --- page.on('request' | 'response' | 'requestfinished' | 'requestfailed') ------------
+  private networkClient: DaemonSocketClient | null = null;
+  private networkSeq = 0;
+  private networkReady: Promise<void> = Promise.resolve();
+  private networkPump: Promise<void> = Promise.resolve();
+  private networkTimer: ReturnType<typeof setInterval> | null = null;
+  private networkFlushing = false;
   private downloadFeed: DownloadFeed | null = null;
 
   private hasDownloadConsumers(): boolean {
@@ -808,6 +817,25 @@ export class PageImpl implements Page {
     return [...list].sort((a, b) => a.seq - b.seq);
   }
 
+  private syncSessionHook(): void {
+    const hasConsole = this.consoleClient !== null;
+    const hasNetwork = this.networkClient !== null;
+    if (!hasConsole && !hasNetwork) {
+      this.client.setSessionHook(this.sessionId, null);
+      return;
+    }
+    this.client.setSessionHook(this.sessionId, {
+      before: async () => {
+        if (this.consoleClient) await this.consoleReady;
+        if (this.networkClient) await this.networkReady;
+      },
+      after: async () => {
+        if (this.consoleClient) await this.flushConsole();
+        if (this.networkClient) await this.flushNetwork();
+      },
+    });
+  }
+
   private ensureConsoleFeed(): void {
     if (this.consoleClient || this.closed) return;
     const feed = new DaemonSocketClient(this.socketPath);
@@ -818,10 +846,7 @@ export class PageImpl implements Page {
         for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
       })
       .catch(() => undefined);
-    this.client.setSessionHook(this.sessionId, {
-      before: () => this.consoleReady,
-      after: () => this.flushConsole(),
-    });
+    this.syncSessionHook();
     this.consoleTimer = setInterval(() => {
       // Never queue a read behind one that is still running.
       if (!this.consoleFlushing) void this.flushConsole();
@@ -885,9 +910,106 @@ export class PageImpl implements Page {
   private stopConsoleFeed(): void {
     if (this.consoleTimer) clearInterval(this.consoleTimer);
     this.consoleTimer = null;
-    this.client.setSessionHook(this.sessionId, null);
     const feed = this.consoleClient;
     this.consoleClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
+
+  private async readNetwork(
+    feed: DaemonSocketClient
+  ): Promise<Array<{ seq: number; kind: Record<string, unknown> }>> {
+    const resp = await feed.send(
+      this.sessionId,
+      'get_network',
+      { errors_only: false, clear: false, limit: 1000 },
+      { privileged: true }
+    );
+    const list = (resp.data?.payload ?? []) as Array<{
+      seq: number;
+      kind: Record<string, unknown>;
+    }>;
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+
+  private ensureNetworkFeed(): void {
+    if (this.networkClient || this.closed) return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.networkClient = feed;
+    this.networkReady = this.readNetwork(feed)
+      .then((list) => {
+        for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
+      })
+      .catch(() => undefined);
+    this.syncSessionHook();
+    this.networkTimer = setInterval(() => {
+      if (!this.networkFlushing) void this.flushNetwork();
+    }, 100);
+    (this.networkTimer as { unref?: () => void }).unref?.();
+  }
+
+  private flushNetwork(): Promise<void> {
+    const run = async () => {
+      const feed = this.networkClient;
+      if (!feed || this.closed) return;
+      this.networkFlushing = true;
+      try {
+        await this.networkReady;
+        await this.deliverNetwork(feed);
+      } finally {
+        this.networkFlushing = false;
+      }
+    };
+    this.networkPump = this.networkPump.then(run, run).catch(() => undefined);
+    return this.networkPump;
+  }
+
+  private async deliverNetwork(feed: DaemonSocketClient): Promise<void> {
+    const list = await this.readNetwork(feed);
+    for (const ev of list) {
+      if (ev.seq <= this.networkSeq) continue;
+      this.networkSeq = ev.seq;
+      const k = ev.kind;
+      const reqUrl = String(k.url ?? '');
+      if (!reqUrl) continue;
+      if (k.type === 'http_request' || k.type === 'http_failure') {
+        const status = Number(k.status ?? 0);
+        const resObj = this.makeNetworkResponse(reqUrl, status, k);
+        const reqObj = resObj.request();
+        this.emit('request', reqObj);
+        this.emit('response', resObj);
+        this.emit('requestfinished', reqObj);
+      } else if (k.type === 'request_failed') {
+        const method = String(k.method ?? 'GET');
+        const reqHeaders = headerRecord(k.request_headers);
+        const errorText = String(k.error_text ?? 'failed');
+        const reqObj = makeRequest({
+          url: () => reqUrl,
+          method: () => method,
+          headers: () => reqHeaders,
+          postData: () => (typeof k.post_data === 'string' ? k.post_data : null),
+          resourceType: () => 'fetch',
+          response: async () => null,
+          failure: () => ({ errorText }),
+        });
+        this.emit('request', reqObj);
+        this.emit('requestfailed', reqObj);
+      }
+    }
+  }
+
+  private hasNetworkListeners(): boolean {
+    return ['request', 'response', 'requestfinished', 'requestfailed'].some(
+      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
+    );
+  }
+
+  private stopNetworkFeed(): void {
+    if (this.networkTimer) clearInterval(this.networkTimer);
+    this.networkTimer = null;
+    const feed = this.networkClient;
+    this.networkClient = null;
+    this.syncSessionHook();
     feed?.close();
   }
 
@@ -897,6 +1019,15 @@ export class PageImpl implements Page {
       this.onceListeners.delete(event);
       if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
         this.stopConsoleFeed();
+      }
+      if (
+        (event === 'request' ||
+          event === 'response' ||
+          event === 'requestfinished' ||
+          event === 'requestfailed') &&
+        !this.hasNetworkListeners()
+      ) {
+        this.stopNetworkFeed();
       }
     }
     const persistentFns = [...(this.listeners.get(event) ?? [])];
@@ -1345,9 +1476,11 @@ export class PageImpl implements Page {
           resourceType: () => 'fetch',
           // The engine reports a request once answered, with its status: failed ones have none.
           response: async () =>
-            k.type === 'http_request' && k.status != null
+            (k.type === 'http_request' || k.type === 'http_failure') && k.status != null
               ? this.makeNetworkResponse(reqUrl, Number(k.status), k)
               : null,
+          failure: () =>
+            k.type === 'request_failed' ? { errorText: String(k.error_text ?? 'failed') } : null,
         });
         const matched =
           typeof predicate === 'function'
@@ -1641,6 +1774,7 @@ export class PageImpl implements Page {
     this.dialogPollClient = null;
     dp?.close();
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -1655,6 +1789,7 @@ export class PageImpl implements Page {
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit('close');
@@ -1703,6 +1838,10 @@ export class PageImpl implements Page {
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   on(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event) ?? [];
@@ -1714,6 +1853,13 @@ export class PageImpl implements Page {
       this.ensurePopupLoop();
     } else if (event === 'console' || event === 'pageerror') {
       this.ensureConsoleFeed();
+    } else if (
+      event === 'request' ||
+      event === 'response' ||
+      event === 'requestfinished' ||
+      event === 'requestfailed'
+    ) {
+      this.ensureNetworkFeed();
     } else if (event === 'download') {
       this.ensureDownloadFeed();
     }
@@ -1724,6 +1870,10 @@ export class PageImpl implements Page {
   once(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.onceListeners.get(event) ?? [];
@@ -1735,6 +1885,13 @@ export class PageImpl implements Page {
       this.ensurePopupLoop();
     } else if (event === 'console' || event === 'pageerror') {
       this.ensureConsoleFeed();
+    } else if (
+      event === 'request' ||
+      event === 'response' ||
+      event === 'requestfinished' ||
+      event === 'requestfailed'
+    ) {
+      this.ensureNetworkFeed();
     } else if (event === 'download') {
       this.ensureDownloadFeed();
     }
@@ -1745,6 +1902,10 @@ export class PageImpl implements Page {
   off(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   off(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event);
@@ -1763,6 +1924,15 @@ export class PageImpl implements Page {
     }
     if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
+    }
+    if (
+      (event === 'request' ||
+        event === 'response' ||
+        event === 'requestfinished' ||
+        event === 'requestfailed') &&
+      !this.hasNetworkListeners()
+    ) {
+      this.stopNetworkFeed();
     }
     if (event === 'download' && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
@@ -1789,6 +1959,10 @@ export class PageImpl implements Page {
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(event: 'request', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
+  waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   async waitForEvent(event: string, options?: TimeoutOption): Promise<any> {
     const timeout = options?.timeout ?? this.defaultTimeout;
