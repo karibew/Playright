@@ -1070,3 +1070,35 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+const MOUSE_DBLCLICK_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('mouse.dblclick fires dblclick with and without delay', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="target" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">dbl</button>';
+    const el = document.getElementById('target')!;
+    (window as any).__dbl = 0;
+    (window as any).__clicks = 0;
+    el.addEventListener('click', () => { (window as any).__clicks++; });
+    el.addEventListener('dblclick', () => { (window as any).__dbl++; });
+  });
+
+  await page.mouse.dblclick(100, 70);
+  await expect.poll(() => page.evaluate(() => (window as any).__dbl)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__clicks)).toBe(2);
+
+  await page.mouse.dblclick(100, 70, { delay: 20 });
+  await expect.poll(() => page.evaluate(() => (window as any).__dbl)).toBe(2);
+});
+"#;
+
+/// Issue #42: `mouse.dblclick(x, y, options?)` on Chromium & WebKit.
+#[test]
+fn test_v035_mouse_dblclick() {
+    let base = start_server();
+    let env = RunnerEnv::new("dblclk", &base);
+    env.write("tests/dblclick.spec.ts", MOUSE_DBLCLICK_SPEC);
+    let report = env.test_json(&["tests/dblclick.spec.ts"]);
+    assert_statuses(&report, &passed(&["mouse.dblclick fires dblclick with and without delay"]));
+}

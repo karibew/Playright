@@ -536,6 +536,7 @@ export interface Mouse {
    */
   wheel(deltaX: number, deltaY: number): Promise<void>;
   click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  dblclick(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; delay?: number }): Promise<void>;
 }
 
 export interface ViewportSize {
