@@ -2,10 +2,11 @@
 //! when a runner is killed. Never log a request: it carries the runner's environment.
 pub(crate) mod recovery;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,12 +15,25 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::Notify;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
 use crate::{config::DaemonConfig, reaper, session::DaemonState};
 
 pub const SOCKET: &str = "servers.sock";
+
+/// How often a queued request rechecks the pool even without a wake-up (a server can die
+/// or go idle without any lease being released).
+const QUEUE_POLL: Duration = Duration::from_millis(200);
+
+/// The umask the daemon had before it tightened its own to 0o077. Web servers get this
+/// one back, so the files they write keep the user's usual modes.
+static SPAWN_UMASK: AtomicU32 = AtomicU32::new(0o022);
+
+pub fn set_spawn_umask(mask: u32) {
+    SPAWN_UMASK.store(mask, Ordering::Relaxed);
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -29,6 +43,8 @@ pub struct Request {
     pub url: String,
     pub reuse_existing: bool,
     pub timeout_ms: u64,
+    /// Leases this run already holds. A run that holds every slot cannot wait for another.
+    pub held: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +54,14 @@ pub struct Address {
     pub dynamic: bool,
 }
 
-pub type Reply = Result<Address, String>;
+/// `Queued` may precede the final `Ready` or `Failed`: every slot is leased and this
+/// request waits its turn.
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Queued,
+    Ready(Address),
+    Failed(String),
+}
 
 struct Endpoint {
     host: String,
@@ -175,6 +198,7 @@ impl Server {
         endpoint: &Endpoint,
         port: u16,
     ) -> anyhow::Result<Self> {
+        let umask = SPAWN_UMASK.load(Ordering::Relaxed) as libc::mode_t;
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", &request.command])
@@ -200,6 +224,7 @@ impl Server {
             };
             unsafe {
                 command.pre_exec(move || {
+                    libc::umask(umask);
                     for fd in 3..max_fd {
                         let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                     }
@@ -247,6 +272,10 @@ pub(crate) struct Pool {
     limit: usize,
     idle: Duration,
     closed: bool,
+    /// Requests waiting for a slot, in arrival order. Only the head may start a server.
+    queue: VecDeque<u64>,
+    next_ticket: u64,
+    changed: Arc<Notify>,
 }
 
 enum AcquireDecision {
@@ -257,6 +286,10 @@ enum AcquireDecision {
     },
     NeedsFixedPortProbe {
         epoch: u64,
+    },
+    /// Every slot is leased (or an earlier request is queued): wait with this ticket.
+    Full {
+        ticket: u64,
     },
 }
 
@@ -270,7 +303,16 @@ impl Pool {
             limit: config.max_web_servers,
             idle: Duration::from_secs(config.web_server_idle_secs),
             closed: false,
+            queue: VecDeque::new(),
+            next_ticket: 0,
+            changed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Drop a request from the queue (granted, failed, or its runner went away).
+    fn leave(&mut self, ticket: u64) {
+        self.queue.retain(|t| *t != ticket);
+        self.changed.notify_waiters();
     }
 
     async fn remove(&mut self, index: usize) {
@@ -278,6 +320,7 @@ impl Pool {
         let mut server = self.servers.swap_remove(index);
         server.kill_group();
         let _ = server.child.wait().await;
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn snapshot(&self) -> Vec<crate::top::Server> {
@@ -338,6 +381,7 @@ impl Pool {
         request: Request,
         endpoint: &Endpoint,
         probed: Option<(u64, bool)>,
+        ticket: Option<u64>,
     ) -> anyhow::Result<AcquireDecision> {
         anyhow::ensure!(!self.closed, "daemon shutting down");
         self.sweep().await;
@@ -386,20 +430,37 @@ impl Pool {
                 });
             }
         }
+        // First come, first served: only the head of the queue may take a free slot.
+        let behind_others = match ticket {
+            Some(t) => self.queue.front() != Some(&t),
+            None => !self.queue.is_empty(),
+        };
+        let oldest_idle = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((s.idle_since?, i)))
+            .min();
+        if behind_others || (self.servers.len() >= self.limit && oldest_idle.is_none()) {
+            anyhow::ensure!(
+                request.held < self.limit,
+                "this run holds {} webServers and daemon.max_web_servers is {}: it can never get another",
+                request.held,
+                self.limit
+            );
+            let ticket = ticket.unwrap_or_else(|| {
+                self.next_ticket += 1;
+                self.queue.push_back(self.next_ticket);
+                self.next_ticket
+            });
+            return Ok(AcquireDecision::Full { ticket });
+        }
         if self.servers.len() >= self.limit {
-            let oldest = self
-                .servers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| Some((s.idle_since?, i)))
-                .min();
-            let Some((_, i)) = oldest else {
-                anyhow::bail!(
-                    "all {} webServer slots are busy (daemon.max_web_servers)",
-                    self.limit
-                );
-            };
+            let (_, i) = oldest_idle.expect("checked above");
             self.remove(i).await;
+        }
+        if let Some(t) = ticket {
+            self.leave(t);
         }
         let port = if endpoint.port == 0 {
             self.allocate(endpoint)?
@@ -436,43 +497,97 @@ impl Pool {
                 self.remove(i).await;
             }
         }
+        self.changed.notify_waiters();
     }
 }
 
+type Acquired = (Endpoint, Option<u64>, Address, bool);
+
+/// `Ok(None)`: the runner went away while queued.
 async fn acquire(
     state: &DaemonState,
     mut req: Request,
-) -> anyhow::Result<(Endpoint, Option<u64>, Address, bool)> {
+    stream: &mut UnixStream,
+) -> anyhow::Result<Option<Acquired>> {
     let endpoint = Endpoint::parse(&req.url)?;
     if endpoint.port == 0 {
         req.env.remove(std::ffi::OsStr::new("PORT"));
     }
-    // Check managed entries under the lock first so a releasing managed server on a
-    // fixed port cannot race with an unlocked TCP occupancy probe.
+    let changed = state.web_servers.lock().await.changed.clone();
+    let mut ticket = None;
+    let result = acquire_in_turn(state, &req, &endpoint, stream, &changed, &mut ticket).await;
+    if let Some(t) = ticket {
+        state.web_servers.lock().await.leave(t);
+    }
+    Ok(result?.map(|(id, address, reused_idle)| (endpoint, id, address, reused_idle)))
+}
+
+async fn acquire_in_turn(
+    state: &DaemonState,
+    req: &Request,
+    endpoint: &Endpoint,
+    stream: &mut UnixStream,
+    changed: &Notify,
+    ticket: &mut Option<u64>,
+) -> anyhow::Result<Option<(Option<u64>, Address, bool)>> {
     let mut probed: Option<(u64, bool)> = None;
-    for _ in 0..4 {
+    let mut probes = 0;
+    let mut announced = false;
+    loop {
+        // Arm the wake-up before looking at the pool so a release cannot slip between.
+        let wake = changed.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        // Check managed entries under the lock first so a releasing managed server on a
+        // fixed port cannot race with an unlocked TCP occupancy probe.
         let decision = state
             .web_servers
             .lock()
             .await
-            .acquire(req.clone(), &endpoint, probed)
+            .acquire(req.clone(), endpoint, probed, *ticket)
             .await?;
         match decision {
             AcquireDecision::Granted {
                 id,
                 address,
                 reused_idle,
-            } => return Ok((endpoint, id, address, reused_idle)),
+            } => return Ok(Some((id, address, reused_idle))),
             AcquireDecision::NeedsFixedPortProbe { epoch } => {
+                probes += 1;
+                anyhow::ensure!(
+                    probes <= 4,
+                    "webServer port {} state kept changing during startup",
+                    endpoint.port
+                );
                 let occupied = matches!(
                     timeout(Duration::from_millis(500), endpoint.connect(endpoint.port)).await,
                     Ok(Ok(_))
                 );
                 probed = Some((epoch, occupied));
             }
+            AcquireDecision::Full { ticket: t } => {
+                *ticket = Some(t);
+                if !announced {
+                    announced = true;
+                    if write_frame(&mut *stream, MsgPack, &Reply::Queued)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                }
+                probes = 0;
+                probed = None;
+                let mut byte = [0];
+                tokio::select! {
+                    _ = &mut wake => {}
+                    _ = tokio::time::sleep(QUEUE_POLL) => {}
+                    // The runner never writes after its request: EOF (or anything) means it left.
+                    _ = stream.read(&mut byte) => return Ok(None),
+                }
+            }
         }
     }
-    anyhow::bail!("webServer port {} state kept changing during startup", endpoint.port)
 }
 
 async fn wait_ready(
@@ -524,35 +639,40 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         return;
     };
     state.touch_activity().await;
-    let started = Instant::now();
+    let mut started = Instant::now();
     for attempt in 0..3 {
-        let ms = req
-            .timeout_ms
-            .saturating_sub(started.elapsed().as_millis() as u64);
         let mut byte = [0];
-        let (endpoint, id, address, reused_idle) = match acquire(&state, req.clone()).await {
-            Ok(acquired) => acquired,
+        let (endpoint, id, address, reused_idle) = match acquire(&state, req.clone(), &mut stream).await {
+            Ok(Some(acquired)) => acquired,
+            Ok(None) => return,
             Err(err) => {
-                let _ = write_frame(&mut stream, MsgPack, &Reply::Err(err.to_string())).await;
+                let _ = write_frame(&mut stream, MsgPack, &Reply::Failed(err.to_string())).await;
                 return;
             }
         };
+        if attempt == 0 {
+            // Time spent queued does not count against the server's startup timeout.
+            started = Instant::now();
+        }
+        let ms = req
+            .timeout_ms
+            .saturating_sub(started.elapsed().as_millis() as u64);
         let dynamic = address.dynamic;
         let port = address.port;
         let ready = tokio::select! {
             _ = stream.read(&mut byte) => None,
             res = timeout(Duration::from_millis(ms), wait_ready(&state, id, &endpoint, address.port)) => {
                 Some(match res {
-                    Ok(Ok(())) => Ok(address),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(_) => Err(format!("webServer did not become reachable at {} within {ms}ms", address.origin)),
+                    Ok(Ok(())) => Reply::Ready(address),
+                    Ok(Err(err)) => Reply::Failed(err.to_string()),
+                    Err(_) => Reply::Failed(format!("webServer did not become reachable at {} within {ms}ms", address.origin)),
                 })
             }
         };
         // Retry if a warm-idle server died right as we reused it, or if a dynamic launch lost
         // its port to another listener. Concurrent waiters rejoin through normal pool lookup.
         if attempt < 2
-            && matches!(&ready, Some(Err(_)))
+            && matches!(&ready, Some(Reply::Failed(_)))
             && started.elapsed() < Duration::from_millis(req.timeout_ms)
             && (reused_idle
                 || (dynamic
@@ -568,7 +688,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         }
         let mut keep_warm = false;
         if let Some(reply) = ready {
-            if write_frame(&mut stream, MsgPack, &reply).await.is_ok() && reply.is_ok() {
+            if write_frame(&mut stream, MsgPack, &reply).await.is_ok() && matches!(reply, Reply::Ready(_)) {
                 keep_warm = dynamic;
                 let _ = stream.read(&mut byte).await;
             }

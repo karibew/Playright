@@ -225,11 +225,11 @@ export default defineConfig({
 
 With one dynamic server, hooks and workers get `PORT` and the server origin as the default `baseURL`. A matching `use.baseURL` such as `http://127.0.0.1:0/app/` keeps its path. Other explicit URLs stay unchanged. With multiple servers, global setup can read each resolved `config.webServer[i].url` and export the addresses tests need. For an already built Next.js app, use `next start --hostname 127.0.0.1` when hot reload is unnecessary. PlayRight never runs a build automatically.
 
-The server inherits the runner environment except for the per-agent `AGENT_INDEX`. Set it explicitly in `webServer.env` if it changes application behavior. Readiness accepts HTTP 200–403 and retries transient failures such as 503. HTTPS probes require `/usr/bin/curl` and a trusted certificate.
+The server runs in the directory of the config file, as in Playwright, and with the umask the daemon was started with. It inherits the runner environment except for eleven per-agent or per-terminal variables: `AGENT_INDEX`, `PLAYRIGHT_SESSION`, `AGENT_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE`, `SHLVL`, `OLDPWD` and `_`. They would split sharing between agents in one worktree. Set one explicitly in `webServer.env` if it changes application behavior. Readiness accepts HTTP 200–403 and retries transient failures such as 503. HTTPS probes require `/usr/bin/curl` and a trusted certificate.
 
 A fixed URL keeps its port. By default a user-started server there stays running and outside the daemon budget. Set `reuseExistingServer: false` to reject an external listener. A daemon-managed fixed port is released when the last run finishes. Different worktrees cannot borrow each other's managed ports.
 
-These defaults in `~/.playright/config.toml` allow two managed servers at once and keep dynamically allocated servers warm for 30 seconds after the last run. Set the delay to zero for immediate teardown. A new request evicts the oldest idle server if needed and fails with a capacity error when all slots are active.
+These defaults in `~/.playright/config.toml` allow two managed servers at once and keep dynamically allocated servers warm for 30 seconds after the last run. Set the delay to zero for immediate teardown. A new request evicts the oldest idle server if needed. When all slots are actively leased, the run waits in arrival order, says so on stderr, and starts once a slot frees. Killing a waiting run, or reaching `--global-timeout`, removes it from the queue. Time spent waiting does not count against the server's `timeout`.
 
 ```toml
 [daemon]

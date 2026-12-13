@@ -23,7 +23,8 @@ pub async fn run_daemon() -> anyhow::Result<()> {
     #[cfg(unix)]
     unsafe {
         // Ensure sockets, vaults, hibernated states, and frame caches are owner-only (0600/0700).
-        libc::umask(0o077);
+        // Web servers get the previous mask back: it is the user's.
+        web_server::set_spawn_umask(libc::umask(0o077) as u32);
     }
 
     let paths = RuntimePaths::resolve()?;

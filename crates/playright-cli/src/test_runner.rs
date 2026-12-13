@@ -513,10 +513,43 @@ impl GlobalHooksProcess {
     }
 }
 
+/// Runs with several webServers take this lock while they lease them all, so two such runs
+/// cannot each hold part of the pool and wait for the rest. Released when the file closes
+/// (including when the runner dies).
+async fn lock_server_gate(
+    paths: &RuntimePaths,
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(paths.runtime_dir.join("web-server-gate.lock"))?;
+    let mut announced = false;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        if !announced {
+            announced = true;
+            eprintln!("[playright] waiting for a webServer slot (another run is starting several servers)");
+        }
+        anyhow::ensure!(
+            deadline.is_none_or(|at| tokio::time::Instant::now() < at),
+            "global timeout reached while waiting for a webServer slot"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 async fn lease_server(
     paths: &RuntimePaths,
     cwd: &Path,
     ws: LoadedWebServerMeta,
+    held: usize,
+    deadline: Option<tokio::time::Instant>,
 ) -> anyhow::Result<(UnixStream, Address)> {
     let mut stream = UnixStream::connect(paths.runtime_dir.join(web_server::SOCKET)).await
         .map_err(|e| anyhow::anyhow!("cannot connect to the webServer manager ({e}). Restart playrightd with `playright daemon stop` and retry"))?;
@@ -550,11 +583,28 @@ async fn lease_server(
         url: ws.url,
         reuse_existing: ws.reuse_existing_server,
         timeout_ms: ws.timeout,
+        held,
     };
     write_frame(&mut stream, MsgPack, &request).await?;
-    let reply: Reply = read_frame(&mut stream, MsgPack).await?
+    let mut reply: Reply = read_frame(&mut stream, MsgPack).await?
         .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected during startup"))?;
-    Ok((stream, reply.map_err(anyhow::Error::msg)?))
+    if matches!(reply, Reply::Queued) {
+        eprintln!("[playright] waiting for a webServer slot (daemon.max_web_servers)");
+        // Dropping the stream (deadline, Ctrl+C, kill) leaves the daemon's queue.
+        let queued = read_frame(&mut stream, MsgPack);
+        reply = match deadline {
+            Some(at) => tokio::time::timeout_at(at, queued).await.map_err(|_| {
+                anyhow::anyhow!("global timeout reached while waiting for a webServer slot")
+            })?,
+            None => queued.await,
+        }?
+        .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected while queued"))?;
+    }
+    match reply {
+        Reply::Ready(address) => Ok((stream, address)),
+        Reply::Failed(err) => Err(anyhow::anyhow!(err)),
+        Reply::Queued => Err(anyhow::anyhow!("unexpected webServer manager reply")),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -747,8 +797,22 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
     };
     let single = web_servers.len() == 1;
+    // Every run takes its server leases first and worker slots later, and keeps the leases
+    // until it ends: a run waiting for workers never waits for a server.
+    // A wait for a slot is bounded by --global-timeout.
+    let lease_deadline = opts
+        .global_timeout
+        .or(cfg_meta.global_timeout)
+        .filter(|&ms| ms > 0)
+        .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let gate = if web_servers.len() > 1 {
+        Some(lock_server_gate(paths, lease_deadline).await?)
+    } else {
+        None
+    };
     for ws in web_servers {
-        let (lease, address) = match lease_server(paths, &config_dir, ws).await {
+        let held = managed_servers.len();
+        let (lease, address) = match lease_server(paths, &config_dir, ws, held, lease_deadline).await {
             Ok(v) => v,
             Err(err) => {
                 shutdown_servers(managed_servers).await;
@@ -761,6 +825,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         web_server_origins.push(address.dynamic.then_some(address.origin));
         managed_servers.push(lease);
     }
+    drop(gate);
 
     let (mut spec_files, line_filters) = match discover_specs(
         &cwd,
