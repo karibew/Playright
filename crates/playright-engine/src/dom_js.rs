@@ -1154,9 +1154,15 @@ macro_rules! secret_field_fn_js {
   // Remember every password input of the page (light DOM and open shadow roots), and any
   // that later stops being one ("show password" toggles), from the first time this predicate
   // runs in the document.
-  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
-  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
-  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
+  // The sets of the window that OWNS the element: a same-origin frame tracks its own inputs
+  // (its bootstrap hooks run in the frame), so the top window's sets know nothing about them.
+  let win = window;
+  try {
+    const own = el && el.ownerDocument && el.ownerDocument.defaultView;
+    if (own) win = own;
+  } catch (_) {}
+  const seen = (win.__prSecretSeen = win.__prSecretSeen || new WeakSet());
+  const roots = (win.__prSecretRoots = win.__prSecretRoots || new WeakSet());
   const watchRoot = (root) => {
     if (!root) return;
     const isNew = !roots.has(root);
@@ -1192,7 +1198,7 @@ macro_rules! secret_field_fn_js {
       }
     } catch (_) {}
   };
-  watchRoot(document);
+  watchRoot((el && el.ownerDocument) || document);
   if (el && el.getRootNode) {
     for (let r = el.getRootNode(); r && r.nodeType === 11; r = r.host && r.host.getRootNode ? r.host.getRootNode() : null) {
       watchRoot(r);
@@ -1247,14 +1253,18 @@ pub fn focused_field_is_secret_js() -> String {
   }}
   if (steps >= 12) return true;
   if (el) {{
-    if (window.__prClosedShadowHosts && window.__prClosedShadowHosts.has(el)) return true;
-    if (!window.__prClosedShadowHosts) {{
-      const doc = el.ownerDocument || document;
-      if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
-        const customEl = typeof el.tagName === 'string' && el.tagName.includes('-') && !el.isContentEditable;
-        const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary,[tabindex]'));
-        if (customEl || !nativeFocusable) return true;
-      }}
+    // Closed hosts are recorded by the window that owns them (a frame has its own set), and
+    // only when script attached the root. A declarative root or an unseen frame leaves no
+    // trace, so any focused element that is neither a native control nor shows an open root
+    // is a host whose inner focus cannot be seen: fail closed, whatever the set says.
+    const doc = el.ownerDocument || document;
+    let owner = window;
+    try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+    if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+    if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
+      const customEl = typeof el.tagName === 'string' && el.tagName.includes('-') && !el.isContentEditable;
+      const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary,[tabindex]'));
+      if (customEl || !nativeFocusable) return true;
     }}
   }}
   return isSecret(el);

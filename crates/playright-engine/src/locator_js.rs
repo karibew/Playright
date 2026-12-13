@@ -2560,7 +2560,8 @@ pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
 pub fn extract_resilient_selector_fn_js() -> &'static str {
     static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "function(fallbackCss) {{\n{LOCATOR_RUNTIME_CORE}\n{EXTRACT_RESILIENT_SELECTOR_BODY}\n}}"
+            "function(fallbackCss) {{\n{LOCATOR_RUNTIME_CORE}\nconst __prSecretFieldFn = {};\n{EXTRACT_RESILIENT_SELECTOR_BODY}\n}}",
+            crate::secret_field_fn_js!()
         )
     });
     JS.as_str()
@@ -2591,8 +2592,14 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
     return `page.getByTestId(${esc(testId)})`;
   }
 
+  // What a secret field holds is never allowed into its locator: an editable region is named
+  // by its own content, so for a secret one the name and the text are skipped.
+  let secretField = false;
+  try { secretField = !!__prSecretFieldFn(el); } catch (_) { secretField = true; }
+  const contentNamed = secretField && !!el.isContentEditable;
+
   const role = __prGetRole(el);
-  const name = role ? norm(__prAccName(el)) : '';
+  const name = role && !contentNamed ? norm(__prAccName(el)) : '';
   if (role && name && name.length <= 120) {
     const code = pick((exact) => ({
       steps: [{ kind: 'role', role, name: { match_kind: 'substring', value: name }, exact }],
@@ -2622,7 +2629,7 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
   }
 
   const txt = norm(el.innerText || '');
-  if (txt && txt.length <= 60
+  if (txt && !secretField && txt.length <= 60
       && resolvesToEl([{ kind: 'text', matcher: { match_kind: 'substring', value: txt }, exact: true }])) {
     return `page.getByText(${esc(txt)}, { exact: true })`;
   }

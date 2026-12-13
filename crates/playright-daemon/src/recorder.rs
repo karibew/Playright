@@ -316,6 +316,22 @@ pub fn redact_url_credentials(url: &str, placeholder: &str) -> String {
     rewrite_url_credentials(url, &|text| text.to_string(), &mut |_, _| placeholder.to_string()).0
 }
 
+/// Where the authority (`[userinfo@]host`) of `url` starts: after `://` for any scheme, and
+/// for http(s), ws(s) and ftp after the scheme colon and any run of `/` and `\`, which is how
+/// a browser reads `https:/u:p@host`, `https:u:p@host` and `https:\\u:p@host`.
+fn authority_start(url: &str) -> Option<usize> {
+    let lead = url.len() - url.trim_start().len();
+    let body = &url[lead..];
+    let colon = body.find(':')?;
+    let scheme = &body[..colon];
+    let special = ["http", "https", "ws", "wss", "ftp"].iter().any(|s| scheme.eq_ignore_ascii_case(s));
+    if special {
+        let slashes = body[colon + 1..].chars().take_while(|c| matches!(c, '/' | '\\')).count();
+        return Some(lead + colon + 1 + slashes);
+    }
+    url.find("://").map(|pos| pos + 3)
+}
+
 /// Copies `url` through `escape`, replacing every credential by `on_secret(NAME, value)`.
 /// Returns the rewritten text and whether anything was replaced.
 fn rewrite_url_credentials(
@@ -352,13 +368,14 @@ fn rewrite_url_credentials(
         }
     }
 
-    // scheme://[userinfo@]host
+    // scheme://[userinfo@]host, and the spellings a browser reads the same way for http(s),
+    // ws(s) and ftp (`https:/u:p@host`, `https:u:p@host`, `https:\\u:p@host`).
     let mut rest = url;
-    if let Some(pos) = url.find("://") {
-        let after = &url[pos + 3..];
-        let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    if let Some(auth_start) = authority_start(url) {
+        let after = &url[auth_start..];
+        let authority_end = after.find(['/', '\\', '?', '#']).unwrap_or(after.len());
         let authority = &after[..authority_end];
-        out.push_str(&escape(&url[..pos + 3]));
+        out.push_str(&escape(&url[..auth_start]));
         match authority.rsplit_once('@') {
             Some((userinfo, host)) => {
                 found = true;
@@ -373,7 +390,7 @@ fn rewrite_url_credentials(
 
     // /path/segments;matrix=params
     let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    let mut prev_seg: Option<&str> = None;
+    let mut credential_context = false;
     for (i, segment) in rest[..path_end].split('/').enumerate() {
         if i > 0 {
             out.push('/');
@@ -386,16 +403,14 @@ fn rewrite_url_credentials(
             if j > 0 {
                 out.push(';');
                 param(&mut out, &mut found, part, escape, on_secret);
-            } else if path_segment_is_credential(prev_seg, part) {
+            } else if path_segment_is_credential(credential_context, part) {
                 found = true;
                 out.push_str(&on_secret("PATH", part));
             } else {
                 out.push_str(&escape(part));
             }
         }
-        if !head_part.is_empty() {
-            prev_seg = Some(head_part);
-        }
+        credential_context |= is_credential_route_segment(head_part);
     }
     rest = &rest[path_end..];
 
@@ -422,12 +437,12 @@ fn rewrite_url_credentials(
             in_fragment && (piece.starts_with('/') || piece.starts_with("!/") || looks_like_rel_route);
         let is_bare_fragment = in_fragment && !is_hash_route && unpadded.split_once('=').is_none();
         if is_hash_route {
-            let mut frag_prev: Option<&str> = None;
+            let mut frag_context = false;
             for (i, segment) in piece.split('/').enumerate() {
                 if i > 0 {
                     out.push('/');
                 }
-                if path_segment_is_credential(frag_prev, segment) {
+                if path_segment_is_credential(frag_context, segment) {
                     found = true;
                     out.push_str(&on_secret("FRAGMENT", segment));
                 } else if trim_base64_padding(segment).contains('=') {
@@ -437,7 +452,7 @@ fn rewrite_url_credentials(
                     out.push_str(&escape(segment));
                 }
                 if !segment.is_empty() && segment != "!" {
-                    frag_prev = Some(segment);
+                    frag_context |= is_credential_route_segment(segment);
                 }
             }
         } else if is_bare_fragment {
@@ -556,11 +571,12 @@ fn is_prefixed_entity_id(text: &str) -> bool {
 /// Route segments that introduce a capability/verification/reset token in the next segment.
 fn is_credential_route_segment(segment: &str) -> bool {
     const CREDENTIAL_ROUTE_WORDS: &[&str] = &[
-        "activate", "activation", "auth", "callback", "cb", "confirm", "confirmation", "coupon",
-        "forgot", "gift", "gifts", "invitation", "invitations", "invite", "invites", "join",
-        "key", "keys", "login", "magic", "oauth", "onetime", "optout", "otp", "passcode",
-        "password", "recover", "recovery", "redeem", "reset", "secret", "signin", "sso", "token",
-        "tokens", "unlock", "unsubscribe", "verify", "verification", "voucher",
+        "accept", "activate", "activation", "approve", "auth", "callback", "cb", "claim",
+        "confirm", "confirmation", "coupon", "download", "forgot", "gift", "gifts", "invitation",
+        "invitations", "invite", "invites", "join", "key", "keys", "login", "magic", "oauth",
+        "onetime", "optout", "otp", "passcode", "password", "recover", "recovery", "redeem",
+        "reset", "secret", "share", "shared", "sign", "signin", "sso", "token", "tokens",
+        "unlock", "unsubscribe", "verify", "verification", "voucher",
     ];
     let parts: Vec<String> = segment
         .split(['-', '_'])
@@ -811,7 +827,9 @@ fn is_plain_route_step(trimmed: &str) -> bool {
     false
 }
 
-fn path_segment_is_credential(prev_segment: Option<&str>, segment: &str) -> bool {
+/// `credential_context`: some EARLIER segment of the path names a capability route
+/// (`/invitations/accept/<id>`, `/share/<id>`), not only the one right before this segment.
+fn path_segment_is_credential(credential_context: bool, segment: &str) -> bool {
     if segment.is_empty() {
         return false;
     }
@@ -819,7 +837,7 @@ fn path_segment_is_credential(prev_segment: Option<&str>, segment: &str) -> bool
         return true;
     }
     let trimmed = trim_base64_padding(segment);
-    let under_credential_route = prev_segment.is_some_and(is_credential_route_segment);
+    let under_credential_route = credential_context;
     if under_credential_route {
         if is_plain_route_step(trimmed) || is_slug(trimmed) {
             return false;
@@ -1054,6 +1072,21 @@ fn url_param_is_credential(key: &str, value: &str) -> bool {
         if bare_value_is_credential(value) {
             return true;
         }
+        // A key that names a capability (`invite_id`, `shareId`, `download-id`) makes an ID-shaped
+        // value a credential too, unlike `?customer=cus_…` or `?cursor=…`.
+        let trimmed = trim_base64_padding(value);
+        let kebab_key = key.chars().fold(String::new(), |mut acc, c| {
+            if c.is_ascii_uppercase() && acc.chars().last().is_some_and(|p| p.is_ascii_lowercase()) {
+                acc.push('-');
+            }
+            acc.push(c);
+            acc
+        });
+        if is_credential_route_segment(&kebab_key)
+            && (is_uuid(trimmed) || is_cuid(trimmed) || is_ulid(trimmed) || is_prefixed_entity_id(trimmed))
+        {
+            return true;
+        }
         let decoded = percent_decode_lossy(value);
         return decoded != value
             && decoded.contains('=')
@@ -1091,7 +1124,7 @@ fn url_path_regex(url: &str) -> Option<String> {
         return None;
     }
     // A token in the path (reset or invitation link) is matched, not written down.
-    let mut prev_seg: Option<&str> = None;
+    let mut credential_context = false;
     let escaped = path
         .split('/')
         .map(|segment| {
@@ -1099,16 +1132,14 @@ fn url_path_regex(url: &str) -> Option<String> {
                 Some((n, _)) => (n, true),
                 None => (segment, false),
             };
-            let pat = if path_segment_is_credential(prev_seg, name) {
+            let pat = if path_segment_is_credential(credential_context, name) {
                 "[^/]+".to_string()
             } else if has_matrix {
                 format!("{};[^/]*", escape_regex_slashes(name))
             } else {
                 escape_regex_slashes(name)
             };
-            if !name.is_empty() {
-                prev_seg = Some(name);
-            }
+            credential_context |= is_credential_route_segment(name);
             pat
         })
         .collect::<Vec<_>>()
@@ -1441,6 +1472,47 @@ mod tests {
             "https://blog.test/archive/20240115-Weekly-Digest",
         ] {
             assert_eq!(goto_arg(url), ts_str(url), "over-redacted non-secret URL {url}");
+        }
+
+        // Review of #82: an opaque ID is a credential when ANY earlier segment (or a query key)
+        // names a capability route, not only the single segment before it.
+        for (url, leaked) in [
+            ("https://app.test/invitations/accept/cjld2cjxh0000qzrmn831i7rn", "cjld2cjxh0000qzrmn831i7rn"),
+            ("https://app.test/share/01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            ("https://app.test/shared/documents/cjld2cjxh0000qzrmn831i7rn/view", "cjld2cjxh0000qzrmn831i7rn"),
+            ("https://app.test/invite/teams/cus_NffrFeUfNV2Hib", "cus_NffrFeUfNV2Hib"),
+            ("https://app.test/download/files/cjld2cjxh0000qzrmn831i7rn", "cjld2cjxh0000qzrmn831i7rn"),
+            ("https://app.test/claim/01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            ("https://app.test/approve/cjld2cjxh0000qzrmn831i7rn", "cjld2cjxh0000qzrmn831i7rn"),
+            ("https://app.test/accept?invite_id=cjld2cjxh0000qzrmn831i7rn", "cjld2cjxh0000qzrmn831i7rn"),
+            ("https://app.test/open?shareId=01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            ("https://app.test/go?download-id=cus_NffrFeUfNV2Hib", "cus_NffrFeUfNV2Hib"),
+        ] {
+            let arg = goto_arg(url);
+            assert!(
+                arg.starts_with('`') && !arg.contains(leaked),
+                "expected capability-route ID redaction for {url}, got {arg}"
+            );
+        }
+
+        // Userinfo spelled without the literal `://` is still userinfo to the browser.
+        for url in [
+            "https:/u1:pw-S3cret@host.test/path",
+            "https:u1:pw-S3cret@host.test/path",
+            "https:\\\\u1:pw-S3cret@host.test/path",
+            "HTTPS:///u1:pw-S3cret@host.test/path",
+            "http:\\/u1:pw-S3cret@host.test",
+        ] {
+            let arg = goto_arg(url);
+            assert!(
+                arg.starts_with('`') && !arg.contains("pw-S3cret"),
+                "userinfo leaked for {url}, got {arg}"
+            );
+            assert!(!redact_url_credentials(url, "[R]").contains("pw-S3cret"), "display leak for {url}");
+        }
+        // Not userinfo: no scheme authority, or an at-sign past the authority.
+        for url in ["mailto:a@b.test", "https://host.test/a@b", "https://host.test/?e=a@b.co"] {
+            assert_eq!(goto_arg(url), ts_str(url), "{url}");
         }
 
         // Matrix params in `url_path_regex` and partially wildcarded secrets in `wait --url`.

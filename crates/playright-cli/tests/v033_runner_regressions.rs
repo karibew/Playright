@@ -112,6 +112,31 @@ const PAGE_LOGIN: &str = r#"<!doctype html><html><head><title>Login</title></hea
   <button onclick="document.title='signed-in'">Sign in</button>
 </body></html>"#;
 
+/// Closed shadow roots the page script never attaches (declarative shadow DOM), and a
+/// same-origin frame holding a closed root and a revealed password field (#82).
+const PAGE_SECRETS2: &str = r#"<!doctype html><html><body>
+  <div id="decl-host"><template shadowrootmode="closed" shadowrootdelegatesfocus><input type="password" placeholder="Declarative inner"></template></div>
+  <iframe id="fr" src="/secrets2-frame" width="320" height="120"></iframe>
+  <button id="focus-frame-vault" onclick="document.getElementById('fr').contentDocument.getElementById('fvault').focus()">Focus frame vault</button>
+  <button id="focus-frame-pw" onclick="const d = document.getElementById('fr').contentDocument; d.getElementById('fpw').focus()">Focus frame field</button>
+  <input id="plain-box" placeholder="Plain box">
+</body></html>"#;
+
+const PAGE_SECRETS2_FRAME: &str = r#"<!doctype html><html><body>
+  <closed-vault id="fvault" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Frame vault</closed-vault>
+  <input id="fpw" type="password" placeholder="Frame hidden">
+  <script>
+    (() => {
+      // Revealed during load, before any PlayRight call can look at it as a password input.
+      document.getElementById('fpw').type = 'text';
+      const host = document.getElementById('fvault');
+      const csr = host.attachShadow({ mode: 'closed' });
+      csr.innerHTML = `<input type="password" placeholder="Frame closed inner">`;
+      host.addEventListener('focus', () => csr.querySelector('input').focus());
+    })();
+  </script>
+</body></html>"#;
+
 const AUTOFILL_SCRIPT: &str = r#"<script>
   setTimeout(() => {
     const set = (sel, v) => { const el = document.querySelector(sel); el.focus(); el.value = v;
@@ -158,6 +183,8 @@ fn start_server() -> String {
                 match path {
                     "/page" => respond(&mut socket, "200 OK", html, "", PAGE),
                     "/login" => respond(&mut socket, "200 OK", html, "", PAGE_LOGIN),
+                    "/secrets2" => respond(&mut socket, "200 OK", html, "", PAGE_SECRETS2),
+                    "/secrets2-frame" => respond(&mut socket, "200 OK", html, "", PAGE_SECRETS2_FRAME),
                     // The login page, filled in by a script the way a person would.
                     "/login-typed" => {
                         let body = PAGE_LOGIN.replace("</body>", AUTOFILL_SCRIPT);
@@ -1293,6 +1320,61 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     );
     let css_report = env.test_json(&["tests/shadow-css.spec.ts"]);
     assert_passed(&css_report, "comma and deep css parity");
+}
+
+/// Review of #82: a closed shadow root the page script never attached (declarative shadow
+/// DOM), a closed root inside a same-origin frame and a revealed password field inside a frame
+/// must all stay out of the exported spec, as must content-derived locators, Alt chords and
+/// `Intl*` keys typed into secret fields.
+#[test]
+fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
+    let base = start_server();
+    let env = RunnerEnv::new("secrets2");
+    let json_ok = |args: &[&str]| {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let out = env.run(&full);
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}\n{}", RunnerEnv::text(&out)));
+        assert_eq!(v["status"], "ok", "{args:?}: {v:#}");
+        v
+    };
+    json_ok(&["open", &format!("{base}/secrets2")]);
+    // (a) declarative closed shadow root, text typed into the host.
+    json_ok(&["type", "#decl-host", "declpw-S3cret!"]);
+    // (b) closed root inside a same-origin frame, then an untargeted key.
+    json_ok(&["click", "#focus-frame-vault"]);
+    json_ok(&["press", "q"]);
+    // (c) password field revealed as text inside a frame, then an untargeted key.
+    json_ok(&["click", "#focus-frame-pw"]);
+    json_ok(&["press", "r"]);
+    json_ok(&["press", "x", "--target", "#plain-box"]);
+    json_ok(&["open", &format!("{base}/login")]);
+    // A contenteditable named secret: its content must not become the locator.
+    json_ok(&["type", "#secret-note", "note2-S3cret!"]);
+    json_ok(&["press", "Enter", "--target", "#secret-note"]);
+    // Alt chords and international keys typed into a secret field.
+    json_ok(&["press", "Alt+3", "--target", "#pin"]);
+    json_ok(&["press", "Alt+KeyA", "--target", "#pin"]);
+    json_ok(&["press", "IntlBackslash", "--target", "#pin"]);
+    json_ok(&["press", "ArrowLeft", "--target", "#pin"]);
+
+    let spec_path = env.project_dir.join("tests/closed.spec.ts");
+    json_ok(&["export-test", spec_path.to_str().unwrap(), "--name", "closed flow"]);
+    let code = std::fs::read_to_string(&spec_path).unwrap();
+    for leaked in [
+        "declpw-S3cret!",
+        ".press(\"q\")",
+        ".press(\"r\")",
+        "note2-S3cret!",
+        "Alt+3",
+        "Alt+KeyA",
+        "IntlBackslash",
+    ] {
+        assert!(!code.contains(leaked), "{leaked:?} leaked into the spec:\n{code}");
+    }
+    assert!(code.contains(r#".press("x")"#), "a plain key lost its value:\n{code}");
+    assert!(code.contains("ArrowLeft"), "a navigation key in a secret field should stay:\n{code}");
 }
 
 /// The headed recorder injects its own script into the page. Assemble it the way `record`

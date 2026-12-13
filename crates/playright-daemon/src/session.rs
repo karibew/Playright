@@ -3178,12 +3178,15 @@ pub async fn focused_field_is_secret(page: &dyn playright_engine::EnginePage) ->
         .unwrap_or(false)
 }
 
-/// A key press that types one character (as opposed to Enter, Tab, shortcuts…).
+/// A key press that may type a character, asked only about a secret field: there everything
+/// that is not plainly navigation or editing counts as typing (fail closed). `Shift+A`,
+/// `Shift++`, `Alt+3` (Option / AltGr layers type characters), `Numpad4`, `IntlBackslash`
+/// and any key name this list does not know are typing; `Control+A` / `Meta+V` shortcuts,
+/// arrows, Enter, Tab, Escape, Backspace, Delete, Home / End / Page keys and F-keys are not.
 pub fn is_character_key(key: &str) -> bool {
     if key.chars().count() == 1 {
         return true;
     }
-    // `Shift+A` / `Shift++` still type a character; `Control+A` / `Meta+V` do not.
     let (mods_raw, last) = if let Some(prefix) = key.strip_suffix("++") {
         (prefix, "+")
     } else if let Some((prefix, tail)) = key.rsplit_once('+') {
@@ -3191,40 +3194,49 @@ pub fn is_character_key(key: &str) -> bool {
     } else {
         ("", key)
     };
-    let typing_modifiers_only = mods_raw
-        .split('+')
-        .filter(|m| !m.is_empty())
-        .all(|m| m.eq_ignore_ascii_case("shift"));
-    if !typing_modifiers_only {
+    // Only Shift and the Alt family reach the character layer: Control / Meta make a shortcut.
+    let types_with_modifiers = mods_raw.split('+').filter(|m| !m.is_empty()).all(|m| {
+        ["shift", "alt", "option", "altgraph", "altgr"].iter().any(|ok| m.eq_ignore_ascii_case(ok))
+    });
+    if !types_with_modifiers {
         return false;
     }
-    if last.chars().count() == 1 || last.eq_ignore_ascii_case("space") {
+    if last.chars().count() == 1 {
         return true;
     }
-    // Physical key codes that type a character (`KeyA`, `Digit1`, `Numpad0`..`9`, punctuation).
-    let key_letter = last.len() == 4 && last.starts_with("Key") && last.as_bytes()[3].is_ascii_uppercase();
-    let digit_code = last.len() == 6 && last.starts_with("Digit") && last.as_bytes()[5].is_ascii_digit();
-    let numpad_digit = last.len() == 7 && last.starts_with("Numpad") && last.as_bytes()[6].is_ascii_digit();
-    let punct_code = matches!(
+    let non_typing = matches!(
         last,
-        "NumpadDecimal"
-            | "NumpadAdd"
-            | "NumpadSubtract"
-            | "NumpadMultiply"
-            | "NumpadDivide"
-            | "Minus"
-            | "Equal"
-            | "BracketLeft"
-            | "BracketRight"
-            | "Backslash"
-            | "Semicolon"
-            | "Quote"
-            | "Backquote"
-            | "Comma"
-            | "Period"
-            | "Slash"
-    );
-    key_letter || digit_code || numpad_digit || punct_code
+        "Enter"
+            | "Tab"
+            | "Escape"
+            | "Esc"
+            | "Backspace"
+            | "Delete"
+            | "Insert"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Shift"
+            | "Control"
+            | "Alt"
+            | "AltGraph"
+            | "Meta"
+            | "ControlOrMeta"
+            | "CapsLock"
+            | "NumLock"
+            | "ScrollLock"
+            | "ContextMenu"
+            | "Pause"
+            | "PrintScreen"
+    ) || (last.len() >= 2
+        && last.starts_with('F')
+        && last[1..].chars().all(|c| c.is_ascii_digit()));
+    !non_typing
 }
 
 /// Up to three elements that plausibly are what `query` meant. Elements sharing nothing with

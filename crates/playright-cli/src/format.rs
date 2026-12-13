@@ -5,6 +5,31 @@ use playright_protocol::{
 
 use playright_protocol::is_sensitive_query_key;
 
+/// Offset just past the next scheme separator that opens an authority: `://` for any scheme, and
+/// for http(s), ws(s) and ftp the colon plus any run of `/` and `\`, the way a browser reads
+/// `https:/u:p@host`, `https:u:p@host` and `https:\\u:p@host`.
+fn next_authority_start(text: &str) -> Option<usize> {
+    for (colon, _) in text.match_indices(':') {
+        let before = &text[..colon];
+        let scheme_start = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric())
+            .last()
+            .map_or(colon, |(i, _)| i);
+        let scheme = &before[scheme_start..];
+        let after = &text[colon + 1..];
+        if ["http", "https", "ws", "wss", "ftp"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+            let slashes = after.chars().take_while(|c| matches!(c, '/' | '\\')).count();
+            return Some(colon + 1 + slashes);
+        }
+        if after.starts_with("//") {
+            return Some(colon + 3);
+        }
+    }
+    None
+}
+
 /// Replaces the value of secret-bearing query parameters (`?token=…`, `&code=…`, `*_key=…`)
 /// with `[REDACTED]`, in a URL or in any text that embeds URLs. Host, path and harmless
 /// parameters are left untouched.
@@ -12,11 +37,11 @@ pub fn redact_url_secrets(text: &str) -> String {
     // `scheme://user:password@host` first: the user info is a credential as a whole.
     let mut without_userinfo = String::with_capacity(text.len());
     let mut remaining = text;
-    while let Some(pos) = remaining.find("://") {
-        let (head, tail) = remaining.split_at(pos + 3);
+    while let Some(start) = next_authority_start(remaining) {
+        let (head, tail) = remaining.split_at(start);
         without_userinfo.push_str(head);
         let authority_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | '`'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | '`'))
             .unwrap_or(tail.len());
         match tail[..authority_end].rfind('@') {
             Some(at) => {
@@ -414,6 +439,17 @@ mod tests {
     #[test]
     fn display_redaction_covers_user_info_and_odd_keys() {
         assert_eq!(redact_url_secrets("GET https://admin:S3cret@host.test/x ok"), "GET https://[REDACTED]@host.test/x ok");
+        // Spellings without the literal `://` are still userinfo to a browser.
+        for text in [
+            "https:/u1:pw-S3cret@host.test/x",
+            "https:u1:pw-S3cret@host.test/x",
+            "see HTTPS:\\\\u1:pw-S3cret@host.test/x now",
+            "ws:///u1:pw-S3cret@host.test",
+        ] {
+            let out = redact_url_secrets(text);
+            assert!(!out.contains("pw-S3cret") && out.contains("[REDACTED]@host.test"), "{text} -> {out}");
+        }
+        assert_eq!(redact_url_secrets("note: http: is a scheme, mail a@b.test"), "note: http: is a scheme, mail a@b.test");
         assert_eq!(redact_url_secrets("mail me@host.test about https://host.test/x"), "mail me@host.test about https://host.test/x");
         assert!(!redact_url_secrets("https://h.test/cb?user[token]=abc123").contains("abc123"));
         assert_eq!(redact_url_secrets("https://alice:s3cr,et@example.com/"), "https://[REDACTED]@example.com/");

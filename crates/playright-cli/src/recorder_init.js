@@ -182,7 +182,7 @@
       if (hit) return hit;
     }
     const role = inferNativeRole(el);
-    const accNameOf = (n) => getLabelText(n) || norm(n.getAttribute('placeholder')) || (!['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName) ? norm(n.innerText) : '');
+    const accNameOf = (n) => getLabelText(n) || norm(n.getAttribute('placeholder')) || (!['INPUT', 'TEXTAREA', 'SELECT'].includes(n.tagName) && !isSecretField(n) ? norm(n.innerText) : '');
     const accText = accNameOf(el);
     if (role && accText && accText.length < 60) {
       const accLc = accText.toLowerCase();
@@ -201,7 +201,7 @@
       );
       if (hit) return hit;
     }
-    if (!isControl) {
+    if (!isControl && !isSecretField(el)) {
       const text = norm(el.innerText);
       if (text && text.length < 60) {
         const textLc = text.toLowerCase();
