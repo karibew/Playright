@@ -975,6 +975,23 @@ function parseAriaTemplate(text) {
 // src/locator.ts
 import fs from "node:fs/promises";
 import path from "node:path";
+
+// src/selectors.ts
+var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
+function getTestIdAttribute() {
+  const val = globalThis[TEST_ID_ATTR_KEY];
+  return typeof val === "string" && val.length > 0 ? val : "data-testid";
+}
+var selectors = {
+  setTestIdAttribute(attributeName) {
+    if (!attributeName || typeof attributeName !== "string") {
+      throw new Error("selectors.setTestIdAttribute: attributeName must be a non-empty string");
+    }
+    globalThis[TEST_ID_ATTR_KEY] = attributeName;
+  }
+};
+
+// src/locator.ts
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -1138,9 +1155,11 @@ class LocatorImpl {
     });
   }
   getByTestId(testId) {
+    const attr = getTestIdAttribute();
     return this.append({
       kind: "test_id",
-      matcher: toStringMatcher(testId, true)
+      matcher: toStringMatcher(testId, true),
+      ...attr !== "data-testid" ? { attribute: attr } : {}
     });
   }
   relativeChainIfSharedFrame(sub) {
@@ -7035,7 +7054,7 @@ async function main() {
       let hookRequest = null;
       const hookFixtures = {
         browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext } },
+        playwright: { request: { newContext: newHookRequestContext }, selectors },
         browserName: job.engineOverride ?? fileUse.engine ?? "chromium",
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
@@ -7058,7 +7077,15 @@ async function main() {
         if (!hookRequest && (wanted === null || wanted.includes("request"))) {
           hookRequest = await newHookRequestContext();
         }
-        await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+        const prevAttr = getTestIdAttribute();
+        if (fileUse.testIdAttribute) {
+          selectors.setTestIdAttribute(fileUse.testIdAttribute);
+        }
+        try {
+          await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+        } finally {
+          selectors.setTestIdAttribute(prevAttr);
+        }
       };
       const closeScopesDownTo = async (targetLen) => {
         while (activeScopes.length > targetLen) {
@@ -7233,6 +7260,10 @@ async function main() {
               }
             };
             beginTestAbortScope();
+            const prevTestIdAttr = getTestIdAttribute();
+            if (useOpts.testIdAttribute) {
+              selectors.setTestIdAttribute(useOpts.testIdAttribute);
+            }
             if (engine === "webkit" && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error("[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, Intl, Date); the Accept-Language request header keeps the system value.");
@@ -7321,7 +7352,7 @@ async function main() {
                 baseURL: useOpts.baseURL,
                 browserName: engine,
                 browser,
-                playwright: { request: { newContext: newRequestContext } },
+                playwright: { request: { newContext: newRequestContext }, selectors },
                 storageState: useOpts.storageState,
                 extraHTTPHeaders: useOpts.extraHTTPHeaders,
                 viewport: useOpts.viewport,
@@ -7346,6 +7377,7 @@ async function main() {
                 failedErr = err;
               }
             } finally {
+              selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras)
                 await cleanupExtras();

@@ -919,6 +919,23 @@ function parseAriaTemplate(text) {
 // src/locator.ts
 import fs from "node:fs/promises";
 import path from "node:path";
+
+// src/selectors.ts
+var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
+function getTestIdAttribute() {
+  const val = globalThis[TEST_ID_ATTR_KEY];
+  return typeof val === "string" && val.length > 0 ? val : "data-testid";
+}
+var selectors = {
+  setTestIdAttribute(attributeName) {
+    if (!attributeName || typeof attributeName !== "string") {
+      throw new Error("selectors.setTestIdAttribute: attributeName must be a non-empty string");
+    }
+    globalThis[TEST_ID_ATTR_KEY] = attributeName;
+  }
+};
+
+// src/locator.ts
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -1082,9 +1099,11 @@ class LocatorImpl {
     });
   }
   getByTestId(testId) {
+    const attr = getTestIdAttribute();
     return this.append({
       kind: "test_id",
-      matcher: toStringMatcher(testId, true)
+      matcher: toStringMatcher(testId, true),
+      ...attr !== "data-testid" ? { attribute: attr } : {}
     });
   }
   relativeChainIfSharedFrame(sub) {
@@ -6394,6 +6413,7 @@ function defineConfig(config) {
 }
 export {
   test,
+  selectors,
   expect,
   devices,
   defineConfig

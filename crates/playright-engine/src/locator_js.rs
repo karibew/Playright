@@ -1473,8 +1473,9 @@ function __prEvalStep(roots, step, scopeRoots) {
       });
     }
     case 'test_id': {
+      const attr = step.attribute || 'data-testid';
       return candidatesFromRoots(roots).filter(el => {
-        const tid = el.getAttribute('data-testid');
+        const tid = el.getAttribute(attr);
         return tid !== null && __prMatches(tid, step.matcher, true, false);
       });
     }

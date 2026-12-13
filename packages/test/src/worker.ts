@@ -34,6 +34,7 @@ import {
   type TestScopeHooks,
   type RegisteredFixture,
 } from './runner.ts';
+import { getTestIdAttribute, selectors } from './selectors.ts';
 import type {
   AddCookieInput,
   APIRequestNewContextOptions,
@@ -891,7 +892,7 @@ async function main(): Promise<void> {
       let hookRequest: APIRequestContextImpl | null = null;
       const hookFixtures: Record<string, unknown> = {
         browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext } },
+        playwright: { request: { newContext: newHookRequestContext }, selectors },
         browserName: job.engineOverride ?? fileUse.engine ?? 'chromium',
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
@@ -917,7 +918,15 @@ async function main(): Promise<void> {
         if (!hookRequest && (wanted === null || wanted.includes('request'))) {
           hookRequest = await newHookRequestContext();
         }
-        await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+        const prevAttr = getTestIdAttribute();
+        if (fileUse.testIdAttribute) {
+          selectors.setTestIdAttribute(fileUse.testIdAttribute);
+        }
+        try {
+          await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+        } finally {
+          selectors.setTestIdAttribute(prevAttr);
+        }
       };
 
       const closeScopesDownTo = async (targetLen: number): Promise<void> => {
@@ -1129,6 +1138,10 @@ async function main(): Promise<void> {
               },
             };
             beginTestAbortScope();
+            const prevTestIdAttr = getTestIdAttribute();
+            if (useOpts.testIdAttribute) {
+              selectors.setTestIdAttribute(useOpts.testIdAttribute);
+            }
             if (engine === 'webkit' && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error(
@@ -1228,7 +1241,7 @@ async function main(): Promise<void> {
                   baseURL: useOpts.baseURL,
                   browserName: engine,
                   browser,
-                  playwright: { request: { newContext: newRequestContext } },
+                  playwright: { request: { newContext: newRequestContext }, selectors },
                   storageState: useOpts.storageState,
                   extraHTTPHeaders: useOpts.extraHTTPHeaders,
                   viewport: useOpts.viewport,
@@ -1256,6 +1269,7 @@ async function main(): Promise<void> {
                 failedErr = err;
               }
             } finally {
+              selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras) await cleanupExtras();
               // Set from the fixture step (a closure), which narrowing cannot see.

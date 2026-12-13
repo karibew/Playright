@@ -101,6 +101,8 @@ export interface PlayRightUseOptions {
    */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
+  /** Custom attribute name used by `getByTestId()` (defaults to `'data-testid'`). */
+  testIdAttribute?: string;
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
@@ -839,9 +841,14 @@ export interface Browser {
   isConnected(): boolean;
 }
 
+export interface Selectors {
+  setTestIdAttribute(attributeName: string): void;
+}
+
 /** The `playwright` fixture: the parts a test suite uses. */
 export interface PlaywrightFixture {
   request: { newContext(options?: APIRequestNewContextOptions): Promise<APIRequestContext> };
+  selectors: Selectors;
 }
 
 export interface BuiltinFixtures {

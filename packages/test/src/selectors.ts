@@ -1,0 +1,25 @@
+// Stored on `globalThis` via `Symbol.for` because `@crewkit/playright` ships separate entry
+// (`dist/index.js`) and worker (`dist/worker.js`) bundles that must share the active attribute.
+const TEST_ID_ATTR_KEY = Symbol.for('playright.testIdAttribute');
+
+export function getTestIdAttribute(): string {
+  const val = (globalThis as Record<symbol, unknown>)[TEST_ID_ATTR_KEY];
+  return typeof val === 'string' && val.length > 0 ? val : 'data-testid';
+}
+
+export interface Selectors {
+  /**
+   * Defines custom attribute name to be used in `page.getByTestId()`.
+   * `data-testid` is used by default.
+   */
+  setTestIdAttribute(attributeName: string): void;
+}
+
+export const selectors: Selectors = {
+  setTestIdAttribute(attributeName: string): void {
+    if (!attributeName || typeof attributeName !== 'string') {
+      throw new Error('selectors.setTestIdAttribute: attributeName must be a non-empty string');
+    }
+    (globalThis as Record<symbol, unknown>)[TEST_ID_ATTR_KEY] = attributeName;
+  },
+};
