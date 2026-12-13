@@ -29,6 +29,10 @@ pub struct TestCmdOpts {
     pub repeat_each: Option<usize>,
     pub forbid_only: bool,
     pub engine_override: Option<EngineKind>,
+    /// `--timeout`: per-test timeout in ms (overrides `timeout` in config).
+    pub timeout_ms: Option<u64>,
+    /// `--output`: folder for output artifacts (overrides `outputDir` in config).
+    pub output_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +174,9 @@ struct WorkerJobPayload {
     /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
     #[serde(default)]
     repeat_each_index: usize,
+    /// CLI `--timeout` override (ms), superseding `config.timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
 }
 
 /// Identifies a test of a spec file across worker processes.
@@ -678,9 +685,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
     let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
-    let results_dir = match cfg_meta.output_dir.as_deref() {
-        Some(dir) => config_dir.join(dir),
-        None => cwd.join("test-results"),
+    let results_dir = match opts.output_dir.as_deref() {
+        Some(dir) => cwd.join(dir),
+        None => match cfg_meta.output_dir.as_deref() {
+            Some(dir) => config_dir.join(dir),
+            None => cwd.join("test-results"),
+        },
     };
 
     let mut launcher = JsLauncher {
@@ -810,6 +820,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         exclude_tests: Vec::new(),
         collect_only: false,
         repeat_each_index: 0,
+        timeout_ms: opts.timeout_ms,
     };
     // Shared with the worker slots: a crashed worker's replacement takes the next index.
     let next_worker_index = Arc::new(AtomicUsize::new(0));
