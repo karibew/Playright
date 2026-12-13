@@ -1344,7 +1344,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         Err(_) => None,
     };
 
-    save_last_run(&results_dir, &all_results);
+    save_last_run(&results_dir, &all_results, stop.is_stopped());
 
     for reporter_kind in &reporters {
         render_report(
@@ -1662,7 +1662,7 @@ fn load_last_run(results_dir: &Path) -> Option<LastRunState> {
     serde_json::from_str::<LastRunState>(&raw).ok()
 }
 
-fn save_last_run(results_dir: &Path, results: &[TestResultEvent]) {
+fn save_last_run(results_dir: &Path, results: &[TestResultEvent], stopped: bool) {
     let failed_tests: Vec<LastFailedEntry> = results
         .iter()
         .filter(|r| (r.status == "failed" || r.status == "interrupted") && !r.title_path.is_empty())
@@ -1673,10 +1673,13 @@ fn save_last_run(results_dir: &Path, results: &[TestResultEvent]) {
         })
         .collect();
     let state = LastRunState {
-        status: if failed_tests.is_empty() {
-            "passed".to_string()
-        } else {
+        status: if !failed_tests.is_empty() {
             "failed".to_string()
+        } else if stopped {
+            // The run stopped (`--max-failures`, `--global-timeout`) before it could say "passed".
+            "interrupted".to_string()
+        } else {
+            "passed".to_string()
         },
         failed_tests,
     };
@@ -1711,6 +1714,10 @@ fn filter_specs_only_changed(cwd: &Path, git_ref: &str, specs: &[PathBuf]) -> an
         .args(["ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/"])
         .current_dir(cwd)
         .output()?;
+    if !untracked_out.status.success() {
+        let stderr = String::from_utf8_lossy(&untracked_out.stderr);
+        anyhow::bail!("git ls-files --others failed: {}", stderr.trim());
+    }
 
     let mut changed_paths: HashSet<PathBuf> = HashSet::new();
     for buf in [diff_out.stdout, untracked_out.stdout] {
@@ -1879,7 +1886,7 @@ async fn run_worker_slot(
         if stop.is_stopped() {
             break;
         }
-        let run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop).await {
+        let mut run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop).await {
             Ok(run) => run,
             Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
         };
@@ -1887,7 +1894,8 @@ async fn run_worker_slot(
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
         if let Some((timeout_ms, elapsed_ms)) = run.timed_out {
-            if let Some(begun) = run.in_flight {
+            let had_test = run.in_flight.is_some();
+            if let Some(begun) = run.in_flight.take() {
                 if stop.is_stopped() {
                     // Nobody is left to run the next attempt.
                     let res = begun.timed_out(timeout_ms, elapsed_ms);
@@ -1898,25 +1906,43 @@ async fn run_worker_slot(
                     // goes on with the next attempt, and reports the failure itself when the
                     // test has no retry left. The failure counts when it is reported.
                     let res = begun.timed_out(timeout_ms, elapsed_ms);
-                    job.resume_attempts.retain(|r| {
-                        !(r.file == res.file && r.line == res.line && r.title_path == res.title_path)
-                    });
+                    // The attempt always moves on, whatever the worker reported: a worker killed
+                    // in a hook before its first attempt armed has no retry of its own to give.
+                    let same = |r: &ResumeAttempt| {
+                        r.file == res.file && r.line == res.line && r.title_path == res.title_path
+                    };
+                    let attempt = job
+                        .resume_attempts
+                        .iter()
+                        .filter(|r| same(r))
+                        .map(|r| r.attempt + 1)
+                        .max()
+                        .unwrap_or(0)
+                        .max(run.timed_out_retry + 1);
+                    job.resume_attempts.retain(|r| !same(r));
                     job.resume_attempts.push(ResumeAttempt {
                         file: res.file.clone(),
                         line: res.line,
                         title_path: res.title_path.clone(),
-                        attempt: run.timed_out_retry + 1,
+                        attempt,
                         error_message: res.error_message.clone().unwrap_or_default(),
                         duration_ms: res.duration_ms,
                     });
                 }
             }
-            job.spec_files.retain(|f| !run.done_files.contains(f));
-            if job.spec_files.is_empty() || stop.is_stopped() {
-                break;
+            if had_test || stop.is_stopped() {
+                job.spec_files.retain(|f| !run.done_files.contains(f));
+                if job.spec_files.is_empty() || stop.is_stopped() {
+                    break;
+                }
+                job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
-            job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
-            continue;
+            // Killed with no test in flight: a hook (a file's last afterAll) blocked the event
+            // loop. Respawning would run it again, so it goes the way of a worker crash.
+            run.crash = Some(format!(
+                "A beforeAll / afterAll hook blocked the test worker past its timeout of {timeout_ms}ms: worker killed."
+            ));
         }
         if stop.is_stopped() {
             // The test the worker was running when the run stopped is not lost: it is reported
@@ -1983,6 +2009,8 @@ const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
 /// Upper bound for the teardown of a test whose timeout already struck in JS, in case teardown
 /// itself wedges.
 const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
+/// What the watchdog leaves, at least, for the harness's own work once a test body has ended.
+const POST_BODY_ALLOWANCE_MS: u64 = 5_000;
 
 async fn run_single_worker(
     launcher: &JsLauncher,
@@ -2094,7 +2122,9 @@ async fn run_single_worker(
                     // beforeAll and the engine warm-up do not count against the test.
                     watchdog_deadline = None;
                 }
-                Some("test_timeout") if run.in_flight.is_some() => {
+                // Also without a test in flight: a beforeAll / afterAll hook arms it too (and
+                // `timeoutMs: 0` disarms it).
+                Some("test_timeout") => {
                     let ms = value["timeoutMs"].as_u64().unwrap_or(0);
                     active_timeout_ms = ms;
                     if value["resetClock"].as_bool().unwrap_or(false) {
@@ -2115,12 +2145,20 @@ async fn run_single_worker(
                 // The body ending is not a reason to cut the test short: its afterEach hooks and
                 // fixture teardowns still count against the test timeout, and the deadline set
                 // above stays. Only a timeout that struck in JS gets the fixed teardown window.
-                Some("test_teardown") if value["timedOut"].as_bool().unwrap_or(false) => {
-                    if active_timeout_ms > 0 {
-                        watchdog_deadline = Some(
-                            tokio::time::Instant::now()
-                                + std::time::Duration::from_millis(TEARDOWN_WATCHDOG_GRACE_MS),
-                        );
+                Some("test_teardown") => {
+                    let now = tokio::time::Instant::now();
+                    if value["timedOut"].as_bool().unwrap_or(false) {
+                        if active_timeout_ms > 0 {
+                            watchdog_deadline = Some(
+                                now + std::time::Duration::from_millis(TEARDOWN_WATCHDOG_GRACE_MS),
+                            );
+                        }
+                    } else if let Some(deadline) = watchdog_deadline {
+                        // The harness's own work after the body (failure snapshot, context
+                        // release) gets an allowance, so a test that fails just before its timeout
+                        // keeps its error instead of being replaced by the watchdog's.
+                        let allowance = now + std::time::Duration::from_millis(POST_BODY_ALLOWANCE_MS);
+                        watchdog_deadline = Some(deadline.max(allowance));
                     }
                 }
                 Some("file_loaded") => {
@@ -3212,7 +3250,8 @@ fn render_report(
                 .map(|m| format!(" | playrightd RAM: {m:.1} MB"))
                 .unwrap_or_default();
             println!(
-                "\n{passed} passed, {failed} failed, {skipped} skipped in {elapsed_ms}ms{ram_note}"
+                "\n{passed} passed, {failed} failed, {skipped} skipped{} in {elapsed_ms}ms{ram_note}",
+                if interrupted > 0 { format!(", {interrupted} interrupted") } else { String::new() }
             );
         }
     }

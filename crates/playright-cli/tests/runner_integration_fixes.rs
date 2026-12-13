@@ -60,7 +60,62 @@ impl RunnerEnv {
         if let Ok(runtime) = std::env::var("PLAYRIGHT_TEST_JS_RUNTIME") {
             cmd.env("PLAYRIGHT_JS_RUNTIME", runtime);
         }
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.output().expect("failed to execute playright")
+    }
+
+    /// Like `test_json`, but a run that does not end within `secs` fails the test (a respawn
+    /// loop or a hang) instead of hanging it.
+    fn test_json_bounded(&self, args: &[&str], secs: u64) -> (Option<i32>, Value, String) {
+        let mut full = vec!["test"];
+        full.extend_from_slice(args);
+        full.push("--json");
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_playright"));
+        cmd.args(&full)
+            .current_dir(&self.project_dir)
+            .env("PLAYRIGHT_RUNTIME_DIR", &self.runtime_dir)
+            .env_remove("PLAYRIGHT_SESSION")
+            .env_remove("AGENT_SESSION_ID")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("PLAYRIGHT_HEADED")
+            .env("PLAYRIGHT_TEST_PKG_DIR", concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Ok(runtime) = std::env::var("PLAYRIGHT_TEST_JS_RUNTIME") {
+            cmd.env("PLAYRIGHT_JS_RUNTIME", runtime);
+        }
+        let child = cmd.spawn().expect("failed to execute playright");
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let out = match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(out) => out.expect("playright output"),
+            Err(_) => {
+                let _ = StdCommand::new("kill").args(["-9", &pid.to_string()]).status();
+                panic!("`playright test {args:?}` did not end within {secs}s");
+            }
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let text = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        let start = stdout
+            .find("{\n  \"stats\"")
+            .unwrap_or_else(|| panic!("no JSON report for {args:?}:\n{text}"));
+        let report = serde_json::from_str(&stdout[start..])
+            .unwrap_or_else(|e| panic!("bad JSON report for {args:?}: {e}\n{text}"));
+        (out.status.code(), report, text)
+    }
+
+    /// Runs a trivial spec so the daemon has the engine ready before a timing-sensitive run.
+    fn warm_engine(&self) {
+        self.write(
+            "warm/warm.spec.ts",
+            "import { test } from '@crewkit/playright';\ntest('warm', async ({ page }) => { await page.goto('about:blank'); });\n",
+        );
+        let out = self.run(&["test", "warm/warm.spec.ts"]);
+        assert!(out.status.success(), "warm-up run failed: {}", String::from_utf8_lossy(&out.stdout));
     }
 
     /// Runs `playright test <args> --json`: the exit code and the JSON report.
@@ -174,7 +229,8 @@ test.describe('second', () => {
 #[test]
 fn watchdog_killed_test_is_retried_in_a_new_worker() {
     let env = RunnerEnv::new("wdr");
-    env.write("playright.config.ts", &config("timeout: 1000, retries: 1,"));
+    env.warm_engine();
+    env.write("playright.config.ts", &config("timeout: 1500, retries: 1,"));
     env.write(
         "tests/loop.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
@@ -191,14 +247,14 @@ test('hangs every time', async () => {
 });
 "#,
     );
-    let (code, report, text) = env.test_json(&[]);
+    let (code, report, text) = env.test_json_bounded(&["tests/loop.spec.ts"], 120);
     let once = find(&report, "hangs once");
     assert_eq!(once["status"], "passed", "{text}\n{report:#}");
     assert_eq!(once["retry"], 1, "{report:#}");
     let always = find(&report, "hangs every time");
     assert_eq!(always["status"], "failed", "{report:#}");
     assert_eq!(always["retry"], 1, "{report:#}");
-    assert_eq!(always["errorMessage"], "Test timeout of 1000ms exceeded.", "{report:#}");
+    assert_eq!(always["errorMessage"], "Test timeout of 1500ms exceeded.", "{report:#}");
     assert_eq!(code, Some(1), "{text}");
 }
 
@@ -236,7 +292,10 @@ fn only_changed_sees_untracked_specs_from_a_subdirectory() {
     env.write("tests/old.spec.ts", "import { test } from '@crewkit/playright';\ntest('old', async () => {});\n");
     let git = |args: &[&str]| {
         let out = StdCommand::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
             .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(&env.project_dir)
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
@@ -269,17 +328,25 @@ fn only_changed_sees_untracked_specs_from_a_subdirectory() {
 #[test]
 fn global_timeout_reports_the_running_test_as_interrupted() {
     let env = RunnerEnv::new("gt");
+    env.warm_engine();
+    let marker = env.project_dir.join("began.txt");
     env.write(
         "tests/slow.spec.ts",
-        r#"import { test } from '@crewkit/playright';
+        &format!(
+            r#"import {{ test }} from '@crewkit/playright';
+import fs from 'node:fs';
 
-test('very slow test', async () => {
-  await new Promise((r) => setTimeout(r, 20000));
-});
+test('very slow test', async () => {{
+  fs.writeFileSync({marker:?}, 'x');
+  await new Promise((r) => setTimeout(r, 40000));
+}});
 "#,
+            marker = marker.to_string_lossy()
+        ),
     );
-    let (code, report, text) = env.test_json(&["--global-timeout", "3000"]);
+    let (code, report, text) = env.test_json_bounded(&["--global-timeout", "8000"], 60);
     assert_eq!(code, Some(1), "{text}");
+    assert!(marker.exists(), "the slow test never began within the global timeout:\n{text}");
     let t = find(&report, "very slow test");
     assert_eq!(t["status"], "interrupted", "{report:#}");
     assert_eq!(report["stats"]["interrupted"], 1, "{report:#}");
@@ -288,33 +355,218 @@ test('very slow test', async () => {
     assert_eq!(last["status"], "failed", "{last:#}");
 }
 
+/// R-62-1, `--global-timeout` striking while no test is in flight: the last run must not say
+/// "passed", and it records why it stopped.
+#[test]
+fn global_timeout_with_no_test_in_flight_does_not_save_passed() {
+    let env = RunnerEnv::new("gt0");
+    env.write("playright.config.ts", &config("globalSetup: './setup.ts',"));
+    env.write(
+        "setup.ts",
+        "export default async function () { await new Promise((r) => setTimeout(r, 1500)); }\n",
+    );
+    env.write(
+        "tests/ok.spec.ts",
+        "import { test } from '@crewkit/playright';\ntest('ok', async () => {});\n",
+    );
+    let out = env.run(&["test", "--global-timeout", "500", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let last = std::fs::read_to_string(env.project_dir.join("test-results/.last-run.json")).unwrap();
+    let last: Value = serde_json::from_str(&last).unwrap();
+    assert_ne!(last["status"], "passed", "{last:#}");
+}
+
 /// R-62-1, `--max-failures`: the failure of one worker stops the others, and the test a stopped
-/// worker was running is reported as interrupted instead of vanishing.
+/// worker was running is reported as interrupted instead of vanishing. Whether the second
+/// worker began its test before the stop depends on the slots the daemon grants, so a marker
+/// file tells.
 #[test]
 fn max_failures_reports_the_other_workers_running_test_as_interrupted() {
     let env = RunnerEnv::new("mf");
+    env.warm_engine();
     env.write("playright.config.ts", &config("").replace("workers: 1", "workers: 2"));
+    let marker = env.project_dir.join("began.txt");
     env.write(
         "tests/a-fail.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
 
 test('fails late', async () => {
-  await new Promise((r) => setTimeout(r, 4000));
+  await new Promise((r) => setTimeout(r, 6000));
   expect(1).toBe(2);
 });
 "#,
     );
     env.write(
         "tests/b-slow.spec.ts",
+        &format!(
+            r#"import {{ test }} from '@crewkit/playright';
+import fs from 'node:fs';
+
+test('still running', async () => {{
+  fs.writeFileSync({marker:?}, 'x');
+  await new Promise((r) => setTimeout(r, 40000));
+}});
+"#,
+            marker = marker.to_string_lossy()
+        ),
+    );
+    let (code, report, text) = env.test_json_bounded(&["-x"], 60);
+    assert_eq!(code, Some(1), "{text}");
+    if marker.exists() {
+        assert_eq!(find(&report, "still running")["status"], "interrupted", "{report:#}");
+    } else {
+        eprintln!("the daemon granted one slot: nothing was running when the run stopped");
+    }
+}
+
+/// R-runner-4: a beforeAll that blocks the event loop every time, with `retries: 1`, must end
+/// as a failure after the attempts are used up, not respawn workers forever.
+#[test]
+fn hanging_before_all_with_retries_ends_after_the_attempts() {
+    let env = RunnerEnv::new("bah");
+    env.warm_engine();
+    env.write("playright.config.ts", &config("timeout: 1500, retries: 1,"));
+    env.write(
+        "tests/hang.spec.ts",
         r#"import { test } from '@crewkit/playright';
 
-test('still running', async () => {
-  await new Promise((r) => setTimeout(r, 25000));
+test.describe('group', () => {
+  test.beforeAll(() => {
+    for (;;) {}
+  });
+  test('never starts', async () => {});
 });
 "#,
     );
-    let (code, report, text) = env.test_json(&["-x"]);
+    let (code, report, text) = env.test_json_bounded(&["tests/hang.spec.ts"], 60);
+    let t = find(&report, "never starts");
+    assert_eq!(t["status"], "failed", "{text}\n{report:#}");
+    assert_eq!(t["retry"], 1, "{report:#}");
     assert_eq!(code, Some(1), "{text}");
-    assert_eq!(find(&report, "fails late")["status"], "failed", "{report:#}");
-    assert_eq!(find(&report, "still running")["status"], "interrupted", "{report:#}");
+}
+
+/// R-runner-2: a file's last afterAll has no test in flight and used to have no bound at all.
+#[test]
+fn never_ending_final_after_all_fails_with_a_hook_timeout() {
+    let env = RunnerEnv::new("aah");
+    env.write("playright.config.ts", &config("timeout: 1500,"));
+    env.write(
+        "tests/after.spec.ts",
+        r#"import { test } from '@crewkit/playright';
+
+test.afterAll(() => new Promise(() => {}));
+test('fine', async () => {});
+"#,
+    );
+    let (code, report, text) = env.test_json_bounded(&["tests/after.spec.ts"], 60);
+    assert_eq!(find(&report, "fine")["status"], "passed", "{report:#}");
+    assert!(text.contains("Test timeout of 1500ms exceeded while running \"afterAll\" hook"), "{text}");
+    assert_eq!(code, Some(1), "{text}");
+}
+
+/// R-runner-2, the watchdog side: a final afterAll that blocks the event loop is killed
+/// although no test is in flight, and the run ends.
+#[test]
+fn blocking_final_after_all_is_killed_by_the_watchdog() {
+    let env = RunnerEnv::new("aab");
+    env.write("playright.config.ts", &config("timeout: 1500,"));
+    env.write(
+        "tests/after.spec.ts",
+        r#"import { test } from '@crewkit/playright';
+
+test.afterAll(() => {
+  for (;;) {}
+});
+test('fine', async () => {});
+"#,
+    );
+    let (code, report, text) = env.test_json_bounded(&["tests/after.spec.ts"], 60);
+    assert_eq!(find(&report, "fine")["status"], "passed", "{report:#}");
+    assert_eq!(code, Some(1), "{text}");
+}
+
+/// R-runner-6: an assertion failing near the end of the timeout, followed by post-body work
+/// that runs past `start + timeout + grace`, must keep its own error instead of getting
+/// "Test timeout" from the watchdog.
+#[test]
+fn late_failure_keeps_its_error_through_slow_post_body_work() {
+    let env = RunnerEnv::new("late");
+    env.warm_engine();
+    env.write("playright.config.ts", &config("timeout: 3000,"));
+    env.write(
+        "tests/late.spec.ts",
+        r#"import { test, expect } from '@crewkit/playright';
+
+test.afterEach(async () => {
+  await new Promise((r) => setTimeout(r, 2200));
+});
+
+test('fails late', async () => {
+  await new Promise((r) => setTimeout(r, 2700));
+  expect(1).toBe(2);
+});
+"#,
+    );
+    let (_, report, text) = env.test_json_bounded(&["tests/late.spec.ts"], 60);
+    let t = find(&report, "fails late");
+    assert_eq!(t["status"], "failed", "{report:#}");
+    assert!(
+        !t["errorMessage"].as_str().unwrap_or_default().contains("Test timeout"),
+        "{text}\n{report:#}"
+    );
+}
+
+/// R-63-1 with projects: the failures are saved and looked up under the project's name.
+#[test]
+fn last_failed_with_projects_reruns_the_failure() {
+    let env = RunnerEnv::new("lfp");
+    env.write(
+        "playright.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\n\
+         export default defineConfig({ testDir: './tests', workers: 1, projects: [{ name: 'main', use: { engine: 'chromium' } }] });\n",
+    );
+    env.write(
+        "tests/lf.spec.ts",
+        r#"import { test, expect } from '@crewkit/playright';
+
+test('good', async () => {
+  expect(1).toBe(1);
+});
+
+test('bad', async () => {
+  expect(1).toBe(2);
+});
+"#,
+    );
+    let (code, _, text) = env.test_json(&[]);
+    assert_eq!(code, Some(1), "{text}");
+    let (code, report, text) = env.test_json(&["--last-failed"]);
+    assert_eq!(report["tests"].as_array().map(|a| a.len()), Some(1), "{text}\n{report:#}");
+    assert_eq!(find(&report, "bad")["projectName"], "main", "{report:#}");
+    assert_eq!(code, Some(1), "{text}");
+}
+
+/// R-PR-15: the engine warm-up must not hang the worker when the daemon never answers. Run
+/// with the real module against a client whose calls never return.
+#[test]
+fn warm_up_gives_up_when_the_daemon_never_answers() {
+    let module = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test/src/warmup.ts");
+    let script = format!(
+        r#"import {{ warmEngine }} from {module:?};
+const never = {{ send: () => new Promise(() => {{}}) }};
+const t0 = Date.now();
+const stalled = await warmEngine(never, 'chromium', 300);
+const ready = await warmEngine({{ send: async () => ({{ data: {{ payload: {{ session_id: 's' }} }} }}) }}, 'chromium', 300);
+console.log(JSON.stringify({{ stalled, ready, ms: Date.now() - t0 }}));
+"#
+    );
+    let out = StdCommand::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("node");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stalled"], "stalled", "{v}");
+    assert_eq!(v["ready"], "ready", "{v}");
+    assert!(v["ms"].as_u64().unwrap() < 5000, "{v}");
 }

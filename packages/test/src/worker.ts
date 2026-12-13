@@ -18,6 +18,7 @@ import {
   isTestAbortedError,
 } from './ipc.ts';
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
+import { warmEngine } from './warmup.ts';
 import {
   APIRequestContextImpl,
   BrowserContextImpl,
@@ -138,6 +139,9 @@ type WorkerProgressEvent =
   | { type: 'test_teardown'; timedOut?: boolean }
   | { type: 'file_loaded'; file: string }
   | { type: 'file_done'; file: string };
+
+/** Lower bound of the engine warm-up: a cold Chromium or WebKit can take a while to start. */
+const WARMUP_MIN_BOUND_MS = 60_000;
 
 function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
@@ -997,36 +1001,59 @@ async function main(): Promise<void> {
       const activeScopes: TestScopeHooks[] = [];
       const failedScopeErrors = new Map<number, unknown>();
 
-      // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. While
-      // one runs, the coordinator's watchdog is armed for that budget instead of the test's.
+      // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. A hook
+      // that outlasts it fails with a clear error; one that blocks the event loop is killed by the
+      // coordinator's watchdog, which is armed for the hook whether a test is in flight or not.
       const runHook = async (
         h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void,
-        hookTimeoutMs?: number
+        kind: 'beforeAll' | 'afterAll',
+        hookTimeoutMs: number
       ): Promise<void> => {
-        if (hookTimeoutMs !== undefined) {
+        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
+        if (bounded) {
           emitEvent({ type: 'test_timeout', timeoutMs: hookTimeoutMs, resetClock: true });
         }
-        const wanted = fixtureParamNames(h);
-        if (!hookRequest && (wanted === null || wanted.includes('request'))) {
-          hookRequest = await newHookRequestContext();
-        }
-        const prevAttr = getTestIdAttribute();
-        if (fileUse.testIdAttribute) {
-          selectors.setTestIdAttribute(fileUse.testIdAttribute);
-        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+          const running = (async () => {
+            const wanted = fixtureParamNames(h);
+            if (!hookRequest && (wanted === null || wanted.includes('request'))) {
+              hookRequest = await newHookRequestContext();
+            }
+            const prevAttr = getTestIdAttribute();
+            if (fileUse.testIdAttribute) {
+              selectors.setTestIdAttribute(fileUse.testIdAttribute);
+            }
+            try {
+              await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+            } finally {
+              selectors.setTestIdAttribute(prevAttr);
+            }
+          })();
+          if (!bounded) return await running;
+          running.catch(() => {});
+          const expired = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)
+                ),
+              hookTimeoutMs
+            );
+          });
+          await Promise.race([running, expired]);
         } finally {
-          selectors.setTestIdAttribute(prevAttr);
+          if (timer) clearTimeout(timer);
+          if (bounded) emitEvent({ type: 'test_timeout', timeoutMs: 0 });
         }
       };
 
-      const closeScopesDownTo = async (targetLen: number, hookTimeoutMs?: number): Promise<void> => {
+      const closeScopesDownTo = async (targetLen: number, hookTimeoutMs: number): Promise<void> => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop()!;
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h, hookTimeoutMs);
+              await runHook(h, 'afterAll', hookTimeoutMs);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -1095,9 +1122,20 @@ async function main(): Promise<void> {
             continue;
           }
 
+          // The previous group's afterAll runs before this test begins, so that a hook that hangs
+          // is not blamed on this test, nor takes one of its attempts.
+          let commonLen = 0;
+          while (
+            commonLen < activeScopes.length &&
+            commonLen < t.scopes.length &&
+            activeScopes[commonLen].id === t.scopes[commonLen].id
+          ) {
+            commonLen++;
+          }
+          await closeScopesDownTo(commonLen, testTimeoutMs);
+
           // No watchdog yet: it is armed by the `test_timeout` events of each hook and attempt, so
-          // the previous group's afterAll, this one's beforeAll and the engine warm-up do not count
-          // against the test.
+          // this group's beforeAll and the engine warm-up do not count against the test.
           emitEvent({
             type: 'test_begin',
             file: absFile,
@@ -1108,16 +1146,6 @@ async function main(): Promise<void> {
             engine,
             timeoutMs: testTimeoutMs,
           });
-
-          let commonLen = 0;
-          while (
-            commonLen < activeScopes.length &&
-            commonLen < t.scopes.length &&
-            activeScopes[commonLen].id === t.scopes[commonLen].id
-          ) {
-            commonLen++;
-          }
-          await closeScopesDownTo(commonLen, testTimeoutMs);
 
           let scopeBeforeAllErr: unknown = null;
           // As in Playwright, a failed `beforeAll` fails the test that ran it; the other tests
@@ -1136,7 +1164,7 @@ async function main(): Promise<void> {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h, testTimeoutMs);
+                  await runHook(h, 'beforeAll', testTimeoutMs);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -1187,59 +1215,26 @@ async function main(): Promise<void> {
           }
 
           if (!warmedEngines.has(engine)) {
-            warmedEngines.add(engine);
-            // The warm-up gets the test timeout, so a daemon that stalls fails this test clearly
-            // instead of hanging the worker before any test timeout applies.
-            emitEvent({ type: 'test_timeout', timeoutMs: testTimeoutMs, resetClock: true });
+            // A cold engine can take long to start, so the warm-up has its own generous bound,
+            // not the test's. A daemon that stalls does not hang the worker: the test goes on,
+            // its own lease fails through the test timeout and its retries, and the next test
+            // tries the warm-up again.
+            const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
+            emitEvent({ type: 'test_timeout', timeoutMs: warmBoundMs, resetClock: true });
             const warmClient = new DaemonSocketClient(job.socketPath);
-            let warmTimer: ReturnType<typeof setTimeout> | undefined;
-            let warmStalled = false;
             try {
-              const warm = (async () => {
-                try {
-                  const warmResp = await warmClient.send(
-                    'default',
-                    'lease_test_context',
-                    { engine },
-                    { privileged: true }
-                  );
-                  const warmSid = (warmResp.data?.payload as { session_id?: string } | undefined)
-                    ?.session_id;
-                  if (warmSid) {
-                    await warmClient.send(warmSid, 'release_test_context', {}, { privileged: true });
-                  }
-                } catch {
-                  // Let the test body's own fixture lease report any engine launch failure.
-                }
-              })();
-              const stalled = new Promise<void>((resolve) => {
-                warmTimer = setTimeout(() => {
-                  warmStalled = true;
-                  resolve();
-                }, testTimeoutMs);
-              });
-              await Promise.race([warm, stalled]);
+              const outcome = await warmEngine(warmClient, engine, warmBoundMs);
+              if (outcome === 'ready') {
+                warmedEngines.add(engine);
+              } else {
+                console.error(
+                  `[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`
+                );
+              }
             } finally {
-              if (warmTimer) clearTimeout(warmTimer);
               warmClient.close();
             }
-            if (warmStalled) {
-              if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
-              emitEvent({
-                type: 'test_result',
-                file: absFile,
-                line: t.line,
-                title: t.title,
-                titlePath: t.titlePath,
-                projectName,
-                engine,
-                status: 'failed',
-                durationMs: testTimeoutMs,
-                errorMessage: `Browser engine ${engine} did not become ready within ${testTimeoutMs}ms: the daemon did not answer the warm-up lease.`,
-                telemetryEvents: [],
-              });
-              continue;
-            }
+            emitEvent({ type: 'test_timeout', timeoutMs: 0 });
           }
 
           let finalEvent: TestResultEvent | null = null;
@@ -1576,7 +1571,7 @@ async function main(): Promise<void> {
           }
         }
       } finally {
-        await closeScopesDownTo(0);
+        await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30_000);
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts) await rc.dispose();
       }
