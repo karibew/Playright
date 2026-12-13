@@ -1070,3 +1070,147 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+const SELECTION_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('alpha @fast', async () => {
+  expect(1).toBe(1);
+});
+
+test('beta @slow', async () => {
+  expect(1).toBe(1);
+});
+"#;
+
+const FLAKY_AND_LAST_FAILED_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('stable pass', async () => {
+  expect(1).toBe(1);
+});
+
+test('flaky once', async ({}, testInfo) => {
+  if (testInfo.retry === 0) {
+    expect(1).toBe(2);
+  }
+});
+"#;
+
+/// Issue #63: `--grep-invert`, `grepInvert`, `--list`, `--pass-with-no-tests`,
+/// `--fail-on-flaky-tests`, `--last-failed`, and `--only-changed`.
+#[test]
+fn test_v035_selection_and_lifecycle_flags() {
+    let env = RunnerEnv::new("select", "http://127.0.0.1:9");
+    env.write("tests/sel.spec.ts", SELECTION_SPEC);
+
+    // 1. `--grep-invert` excludes matching tests.
+    let rep = env.test_json(&["--project", "chromium", "--grep-invert", "@slow", "tests/sel.spec.ts"]);
+    assert_eq!(rep["stats"]["passed"], 1, "{rep:#}");
+    assert_eq!(rep["tests"][0]["title"], "alpha @fast");
+
+    // 2. Config `grepInvert` excludes matching tests.
+    env.write(
+        "invert.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\n\
+         export default defineConfig({ testDir: './tests', grepInvert: /@fast/, use: { engine: 'chromium' } });\n",
+    );
+    let out_inv = env.run(&["test", "--config", "invert.config.ts", "--json", "tests/sel.spec.ts"]);
+    assert!(out_inv.status.success(), "{}", RunnerEnv::text(&out_inv));
+    let s_inv = String::from_utf8_lossy(&out_inv.stdout);
+    let rep_inv: Value = serde_json::from_str(&s_inv[s_inv.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_inv["stats"]["passed"], 1, "{rep_inv:#}");
+    assert_eq!(rep_inv["tests"][0]["title"], "beta @slow");
+
+    // 3. `--list` lists tests without running them (text and --json).
+    let out_list = env.run(&["test", "--project", "chromium", "--list", "tests/sel.spec.ts"]);
+    assert!(out_list.status.success(), "{}", RunnerEnv::text(&out_list));
+    let list_text = String::from_utf8_lossy(&out_list.stdout);
+    assert!(list_text.contains("alpha @fast") && list_text.contains("beta @slow"), "{list_text}");
+    assert!(list_text.contains("Total: 2 tests in 1 file"), "{list_text}");
+
+    let out_list_json = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--list",
+        "--grep-invert",
+        "@slow",
+        "--json",
+        "tests/sel.spec.ts",
+    ]);
+    assert!(out_list_json.status.success(), "{}", RunnerEnv::text(&out_list_json));
+    let listed: Value = serde_json::from_slice(&out_list_json.stdout).unwrap();
+    assert_eq!(listed["total"], 1, "{listed:#}");
+    assert_eq!(listed["tests"][0]["title"], "alpha @fast");
+
+    // 4. `--pass-with-no-tests` on an empty directory.
+    std::fs::create_dir_all(env.project_dir.join("empty-specs")).unwrap();
+    let out_empty_fail = env.run(&["test", "--project", "chromium", "empty-specs"]);
+    assert_eq!(out_empty_fail.status.code(), Some(1), "{}", RunnerEnv::text(&out_empty_fail));
+    let out_empty_ok = env.run(&["test", "--project", "chromium", "--pass-with-no-tests", "empty-specs"]);
+    assert!(out_empty_ok.status.success(), "{}", RunnerEnv::text(&out_empty_ok));
+
+    // 5. `--fail-on-flaky-tests` and `--last-failed`.
+    env.write("tests/flaky.spec.ts", FLAKY_AND_LAST_FAILED_SPEC);
+    let out_fail = env.run(&["test", "--project", "chromium", "--json", "tests/flaky.spec.ts"]);
+    assert_eq!(out_fail.status.code(), Some(1), "{}", RunnerEnv::text(&out_fail));
+
+    // `--last-failed` re-runs only `flaky once`, not `stable pass`.
+    let out_lf = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--last-failed",
+        "--retries",
+        "1",
+        "--json",
+    ]);
+    assert!(out_lf.status.success(), "{}", RunnerEnv::text(&out_lf));
+    let s_lf = String::from_utf8_lossy(&out_lf.stdout);
+    let rep_lf: Value = serde_json::from_str(&s_lf[s_lf.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_lf["stats"]["passed"], 1, "{rep_lf:#}");
+    assert_eq!(rep_lf["tests"][0]["title"], "flaky once");
+
+    // `--fail-on-flaky-tests` exits 1 when `flaky once` passes on retry 1.
+    let out_flaky = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--retries",
+        "1",
+        "--fail-on-flaky-tests",
+        "tests/flaky.spec.ts",
+    ]);
+    assert_eq!(out_flaky.status.code(), Some(1), "{}", RunnerEnv::text(&out_flaky));
+    assert!(
+        String::from_utf8_lossy(&out_flaky.stderr).contains("flaky"),
+        "{}",
+        RunnerEnv::text(&out_flaky)
+    );
+
+    // 6. `--only-changed`: initialize git repo, commit both specs, touch only `tests/sel.spec.ts`.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&env.project_dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "tests/sel.spec.ts", "tests/flaky.spec.ts"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    // Modify only `tests/sel.spec.ts`.
+    env.write("tests/sel.spec.ts", &format!("{SELECTION_SPEC}\n// touched\n"));
+    let out_oc = env.run(&["test", "--project", "chromium", "--only-changed", "--list", "--json"]);
+    assert!(out_oc.status.success(), "{}", RunnerEnv::text(&out_oc));
+    let oc: Value = serde_json::from_slice(&out_oc.stdout).unwrap();
+    assert_eq!(oc["total"], 2, "expected only sel.spec.ts (2 tests): {oc:#}");
+    for t in oc["tests"].as_array().unwrap() {
+        assert!(t["file"].as_str().unwrap().ends_with("sel.spec.ts"), "{t:#}");
+    }
+}

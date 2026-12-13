@@ -175,6 +175,10 @@ export interface PlayRightProject {
   dependencies?: string[];
   /** Runs each test this many times (overrides the config's `repeatEach`). */
   repeatEach?: number;
+  /** Filter tests to run by title (overrides the config's `grep`). */
+  grep?: RegExp | RegExp[];
+  /** Filter out tests matching this pattern (overrides the config's `grepInvert`). */
+  grepInvert?: RegExp | RegExp[];
   use?: PlayRightUseOptions;
 }
 
@@ -206,6 +210,10 @@ export interface PlayRightConfig {
   testDir?: string;
   testMatch?: string | RegExp | Array<string | RegExp>;
   testIgnore?: string | RegExp | Array<string | RegExp>;
+  /** Filter tests to run by title; `--grep` overrides it. */
+  grep?: RegExp | RegExp[];
+  /** Filter out tests matching this pattern; `--grep-invert` overrides it. */
+  grepInvert?: RegExp | RegExp[];
   /** Module whose default export runs once before all tests (may return a teardown function). */
   globalSetup?: string;
   /** Module whose default export runs once after all tests. */
