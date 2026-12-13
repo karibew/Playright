@@ -283,6 +283,9 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         "--disable-ipc-flooding-protection".to_string(),
         "--metrics-recording-only".to_string(),
         "--mute-audio".to_string(),
+        // Never touch the OS password store or keychain: without a login keychain (an isolated
+        // HOME, a parallel agent), macOS would show a "Keychain Not Found" dialog per launch.
+        "--password-store=basic".to_string(),
         format!("--renderer-process-limit={}", cfg.renderer_process_limit),
         format!("--js-flags=--max-old-space-size={}", cfg.js_max_old_space_mb),
         format!("--force-gpu-mem-available-mb={}", cfg.gpu_mem_available_mb),
@@ -295,6 +298,8 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         args.push("--disable-gpu".to_string());
         args.push("--enable-unsafe-swiftshader".to_string());
     }
+    #[cfg(target_os = "macos")]
+    args.push("--use-mock-keychain".to_string());
     #[cfg(target_os = "linux")]
     {
         args.push("--disable-dev-shm-usage".to_string());
@@ -374,6 +379,26 @@ mod tests {
         cfg.gpu = true;
         let args = build_chromium_args(&cfg);
         assert!(!args.iter().any(|a| a == "--disable-gpu" || a == "--enable-unsafe-swiftshader"), "{args:?}");
+    }
+
+    #[test]
+    fn chromium_never_touches_the_os_keychain() {
+        let cfg = ChromiumLaunchConfig {
+            binary_path: PathBuf::from("/x/Google Chrome"),
+            user_data_dir: PathBuf::from("/tmp/p"),
+            headless: true,
+            renderer_process_limit: 6,
+            js_max_old_space_mb: 256,
+            gpu_mem_available_mb: 256,
+            gpu: false,
+        };
+        let args = build_chromium_args(&cfg);
+        assert!(args.iter().any(|a| a == "--password-store=basic"), "{args:?}");
+        assert_eq!(
+            args.iter().any(|a| a == "--use-mock-keychain"),
+            cfg!(target_os = "macos"),
+            "{args:?}"
+        );
     }
 
     #[test]
