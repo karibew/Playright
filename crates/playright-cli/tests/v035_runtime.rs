@@ -1070,3 +1070,113 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+/// Issue #39: `use.ignoreHTTPSErrors: true` allows navigating and sending `request` calls to a
+/// self-signed HTTPS server on both Chromium and WebKit, while the default (`false`) refuses it.
+#[test]
+fn test_ignore_https_errors_self_signed() {
+    let base = start_server();
+    let env = RunnerEnv::new("https-err", &base);
+    let cert = env.project_dir.join("cert.pem");
+    let key = env.project_dir.join("key.pem");
+    let gen = StdCommand::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ])
+        .output()
+        .expect("invoke openssl for self-signed test cert");
+    assert!(gen.status.success(), "openssl failed: {}", String::from_utf8_lossy(&gen.stderr));
+
+    env.write(
+        "tests/https.spec.ts",
+        r#"import fs from 'node:fs';
+import https from 'node:https';
+import path from 'node:path';
+import { test, expect } from '@crewkit/playright';
+
+let server: https.Server;
+let httpsUrl = '';
+
+test.beforeAll(async () => {
+  const dir = path.resolve(process.cwd());
+  server = https.createServer(
+    {
+      key: fs.readFileSync(path.join(dir, 'key.pem')),
+      cert: fs.readFileSync(path.join(dir, 'cert.pem')),
+    },
+    (req, res) => {
+      if (req.url === '/api') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('secure-ok');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><h1>Self-Signed OK</h1>');
+    }
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  httpsUrl = `https://127.0.0.1:${addr.port}`;
+});
+
+test.afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+test('default rejects self-signed HTTPS certificate', async ({ page, request }) => {
+  let navFailed = false;
+  try {
+    await page.goto(httpsUrl);
+  } catch {
+    navFailed = true;
+  }
+  expect(navFailed).toBe(true);
+
+  let reqFailed = false;
+  try {
+    await request.get(httpsUrl + '/api');
+  } catch {
+    reqFailed = true;
+  }
+  expect(reqFailed).toBe(true);
+});
+
+test.describe('with ignoreHTTPSErrors', () => {
+  test.use({ ignoreHTTPSErrors: true });
+
+  test('ignoreHTTPSErrors accepts self-signed HTTPS in page and request', async ({ page, request }) => {
+    await page.goto(httpsUrl);
+    await expect(page.locator('h1')).toHaveText('Self-Signed OK');
+    const fetched = await page.evaluate(() => fetch('/api').then((r) => r.text()));
+    expect(fetched).toBe('secure-ok');
+    const resp = await request.get(httpsUrl + '/api');
+    expect(resp.status()).toBe(200);
+    expect(await resp.text()).toBe('secure-ok');
+  });
+});
+"#,
+    );
+
+    let report = env.test_json(&["tests/https.spec.ts", "--workers", "1"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "default rejects self-signed HTTPS certificate",
+            "ignoreHTTPSErrors accepts self-signed HTTPS in page and request",
+        ]),
+    );
+}

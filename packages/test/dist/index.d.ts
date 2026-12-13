@@ -101,6 +101,8 @@ export interface PlayRightUseOptions {
    */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
+  /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
+  ignoreHTTPSErrors?: boolean;
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
@@ -772,6 +774,7 @@ export interface APIRequestContext {
 export interface APIRequestNewContextOptions {
   baseURL?: string;
   extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
   storageState?: string | StorageState;
   timeout?: number;
 }
@@ -819,6 +822,7 @@ export interface NewContextOptions {
   baseURL?: string;
   storageState?: string | StorageState;
   extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
   viewport?: { width: number; height: number } | null;
   deviceScaleFactor?: number;
   colorScheme?: 'light' | 'dark' | 'no-preference';
@@ -851,6 +855,7 @@ export interface BuiltinFixtures {
   playwright: PlaywrightFixture;
   storageState: string | StorageState | undefined;
   extraHTTPHeaders: Record<string, string> | undefined;
+  ignoreHTTPSErrors: boolean | undefined;
   viewport: { width: number; height: number } | null | undefined;
   locale: string | undefined;
   timezoneId: string | undefined;

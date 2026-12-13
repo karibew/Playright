@@ -427,6 +427,8 @@ pub struct LeaseContextOpts {
     pub extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub as_profile: Option<String>,
+    #[serde(default)]
+    pub ignore_https_errors: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
