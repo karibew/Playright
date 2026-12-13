@@ -75,6 +75,8 @@ interface WorkerJob {
   collectOnly?: boolean;
   /** Which repetition of its tests this worker runs (`--repeat-each`). */
   repeatEachIndex?: number;
+  /** CLI `--timeout` override (ms), superseding `config.timeout`. */
+  timeoutMs?: number | null;
 }
 
 interface TestResultEvent {
@@ -1124,7 +1126,7 @@ async function main(): Promise<void> {
                   path.basename(absFile),
                   ...segments
                 ),
-              timeout: t.timeoutMs ?? config.timeout ?? 30_000,
+              timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000,
               expectedStatus: 'passed',
               annotations: [...t.annotations],
               tags: [...t.tags],
@@ -1232,7 +1234,7 @@ async function main(): Promise<void> {
                 for (const rc of requestContexts) await rc.dispose();
               };
 
-              const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
+              const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
               // A `test.slow()` inside the body must not triple it a second time.
               if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
               const createBrowserFixtures = async (resolvedOpts: Record<string, unknown>) => {

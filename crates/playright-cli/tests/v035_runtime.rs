@@ -1256,3 +1256,61 @@ test.describe('with ignoreHTTPSErrors', () => {
         ]),
     );
 }
+
+const CLI_FLAGS_SPEC: &str = r#"import fs from 'node:fs';
+import path from 'node:path';
+import { test, expect } from '@crewkit/playright';
+
+test('checks timeout and output dir', async ({}, testInfo) => {
+  expect(testInfo.timeout).toBe(500);
+  const outPath = testInfo.outputPath('marker.txt');
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, 'written');
+});
+
+test('slow test hits cli timeout', async () => {
+  await new Promise((r) => setTimeout(r, 3000));
+});
+"#;
+
+/// Issue #64: `playright test` supports `--timeout`, `--output`, and `--headed`.
+#[test]
+fn test_v035_cli_timeout_output_and_headed_flags() {
+    let env = RunnerEnv::new("cliflags", "http://127.0.0.1:9");
+    let help = env.run(&["test", "--help"]);
+    assert!(help.status.success(), "{}", RunnerEnv::text(&help));
+    let help_text = RunnerEnv::text(&help);
+    for flag in ["--timeout", "--headed", "--output"] {
+        assert!(help_text.contains(flag), "expected {flag} in `playright test --help`:\n{help_text}");
+    }
+
+    env.write("tests/flags.spec.ts", CLI_FLAGS_SPEC);
+    let report = env.test_json(&[
+        "--project",
+        "chromium",
+        "--timeout",
+        "500",
+        "--output",
+        "custom-artifacts",
+        "tests/flags.spec.ts",
+    ]);
+    assert_eq!(report["stats"]["passed"], 1, "{report:#}");
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
+
+    let slow = report["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "slow test hits cli timeout")
+        .expect("slow test entry");
+    let err = slow["errorMessage"].as_str().unwrap_or("");
+    assert!(err.contains("500ms"), "expected 500ms timeout error, got: {err} ({slow:#})");
+
+    let custom_dir = env.project_dir.join("custom-artifacts");
+    assert!(custom_dir.is_dir(), "expected custom-artifacts dir to be created");
+    let has_marker = std::fs::read_dir(&custom_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("marker.txt").is_file());
+    assert!(has_marker, "expected marker.txt inside custom-artifacts");
+}

@@ -7302,7 +7302,7 @@ async function main() {
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
-              timeout: t.timeoutMs ?? config.timeout ?? 30000,
+              timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
               tags: [...t.tags],
@@ -7398,7 +7398,7 @@ async function main() {
                 for (const rc of requestContexts)
                   await rc.dispose();
               };
-              const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
+              const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
               if (t.slow)
                 testInfo.__slowApplied = true;
               const createBrowserFixtures = async (resolvedOpts) => {

@@ -320,6 +320,9 @@ enum Subcommands {
         repeat_each: Option<usize>,
         #[arg(long)]
         forbid_only: bool,
+        /// Folder for output artifacts (overrides `outputDir` in config)
+        #[arg(long, value_name = "DIR")]
+        output: Option<String>,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -900,6 +903,7 @@ async fn real_main() -> anyhow::Result<()> {
         retries,
         repeat_each,
         forbid_only,
+        output,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -922,6 +926,8 @@ async fn real_main() -> anyhow::Result<()> {
                 repeat_each,
                 forbid_only,
                 engine_override,
+                timeout_ms: cli.timeout,
+                output_dir: output,
             },
         )
         .await?;
