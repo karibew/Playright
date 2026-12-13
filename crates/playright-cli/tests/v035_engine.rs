@@ -401,6 +401,20 @@ fn start_server() -> String {
                         let _ = socket.write_all(head.as_bytes());
                         let _ = socket.write_all(&body);
                     }
+                    "/big-chunked" => {
+                        // 9 MB streamed in chunks with no declared length: the bridge has to
+                        // notice the size while reading.
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(head.as_bytes());
+                        let chunk = vec![b'a'; 64 * 1024];
+                        for _ in 0..(9 * 16) {
+                            let framed = [format!("{:x}\r\n", chunk.len()).as_bytes(), &chunk, b"\r\n"].concat();
+                            if socket.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = socket.write_all(b"0\r\n\r\n");
+                    }
                     "/slow" => {
                         // An attachment that keeps trickling bytes: a download that can be canceled.
                         let _open = SlowGuard::new();
@@ -1392,6 +1406,17 @@ test('b1c a body over 8 MB is not kept: fetch and XHR both work, body() says so 
   }
 });
 
+test('b1d a streamed body over 8 MB with no declared length is not kept on WebKit', async ({ page, browserName }) => {
+  await page.goto(B + '/blank');
+  const [r] = await Promise.all([
+    page.waitForResponse('**/big-chunked'),
+    page.evaluate(() => fetch('/big-chunked').then((r) => r.text()).then((t) => t.length)),
+  ]);
+  const got = await r.body().then((b) => b.length, (e: Error) => String(e.message));
+  if (browserName === 'webkit') expect(got).toContain('too large');
+  else expect(got).toBe(9 * 1024 * 1024);
+});
+
 test('b2 a body id from a previous document never yields another response', async ({ page }) => {
   await page.goto(B + '/blank');
   const [first] = await Promise.all([
@@ -1508,6 +1533,7 @@ fn test_v035_page_bridge_review_fixes() {
             "b1 fetch() resolves at once on the headers of a 500 whose body never ends, and a cancelled reader frees it",
             "b1b an event stream is not captured: cancelling the page reader releases it at once",
             "b1c a body over 8 MB is not kept: fetch and XHR both work, body() says so on WebKit",
+            "b1d a streamed body over 8 MB with no declared length is not kept on WebKit",
             "b2 a body id from a previous document never yields another response",
             "b3 a fragment link keeps the document: one hashchange, scrolled, no reload",
             "b4 cookies in one batch apply in order, an expired one deletes only its own",
