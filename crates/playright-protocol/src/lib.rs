@@ -374,6 +374,12 @@ pub enum Command {
         #[serde(default)]
         delay_ms: u64,
     },
+    /// Dispatch a `keydown` event for a single key (or modifier).
+    KeyboardDown { key: String },
+    /// Dispatch a `keyup` event for a single key (or modifier).
+    KeyboardUp { key: String },
+    /// Insert text directly into the focused editable element (like IME / paste) without key events.
+    KeyboardInsertText { text: String },
     SetNetworkRoutes {
         patterns: Vec<String>,
     },

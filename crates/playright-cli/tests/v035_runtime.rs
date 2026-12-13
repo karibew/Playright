@@ -1070,3 +1070,46 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+const KEYBOARD_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('keyboard down, up, and insertText', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input id="in" type="text" />';
+    const el = document.getElementById('in') as HTMLInputElement;
+    (window as any).__events = [];
+    el.addEventListener('keydown', (e) => (window as any).__events.push(`down:${e.key}:${e.shiftKey}`));
+    el.addEventListener('keyup', (e) => (window as any).__events.push(`up:${e.key}:${e.shiftKey}`));
+    el.focus();
+  });
+
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('a');
+  await page.keyboard.up('Shift');
+  await page.keyboard.down('b');
+  await page.keyboard.up('b');
+
+  await expect(page.locator('#in')).toHaveValue('Ab');
+  const events: string[] = await page.evaluate(() => (window as any).__events);
+  expect(events.some((e) => e === 'down:A:true' || e === 'down:a:true')).toBe(true);
+  expect(events).toContain('down:b:false');
+  expect(events).toContain('up:b:false');
+
+  await page.evaluate(() => { (window as any).__events = []; });
+  await page.keyboard.insertText(' café 🚀');
+  await expect(page.locator('#in')).toHaveValue('Ab café 🚀');
+  const afterInsert: string[] = await page.evaluate(() => (window as any).__events);
+  expect(afterInsert).toEqual([]);
+});
+"#;
+
+/// Issue #41: `keyboard.down()`, `keyboard.up()`, and `keyboard.insertText()` on Chromium & WebKit.
+#[test]
+fn test_v035_keyboard_down_up_insert_text() {
+    let base = start_server();
+    let env = RunnerEnv::new("kbd41", &base);
+    env.write("tests/kbd.spec.ts", KEYBOARD_SPEC);
+    let report = env.test_json(&["tests/kbd.spec.ts"]);
+    assert_statuses(&report, &passed(&["keyboard down, up, and insertText"]));
+}

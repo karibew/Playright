@@ -585,6 +585,9 @@ pub trait EnginePage: Send + Sync {
 
     async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
+    async fn key_down(&self, key: &str) -> Result<(), EngineError>;
+    async fn key_up(&self, key: &str) -> Result<(), EngineError>;
+    async fn insert_text(&self, text: &str) -> Result<(), EngineError>;
 
     async fn select_options(
         &self,
