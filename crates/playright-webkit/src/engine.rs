@@ -100,6 +100,7 @@ impl BrowserEngine for WebKitEngine {
                     "height": opts.viewport.height,
                     "device_scale_factor": opts.viewport.device_scale_factor,
                     "extra_headers": opts.extra_headers,
+                    "ignore_https_errors": opts.ignore_https_errors,
                 }),
             )
             .await?;

@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import https from 'node:https';
 import path from 'node:path';
 import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
@@ -2264,6 +2265,7 @@ export function contextCookieStore(context: BrowserContextImpl): RequestCookieSt
 export interface APIRequestContextInit {
   baseURL?: string;
   extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
   cookies?: RequestCookieStore;
   /** Default timeout of each request, in ms (0: none). */
   timeout?: number;
@@ -2272,6 +2274,7 @@ export interface APIRequestContextInit {
 export class APIRequestContextImpl implements APIRequestContext {
   private baseURL?: string;
   private extraHeaders: Record<string, string>;
+  private ignoreHTTPSErrors: boolean;
   private cookieStore: RequestCookieStore;
   private timeout: number;
   private disposed: string | null = null;
@@ -2283,6 +2286,7 @@ export class APIRequestContextImpl implements APIRequestContext {
         : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
     this.baseURL = init.baseURL;
     this.extraHeaders = init.extraHTTPHeaders ?? {};
+    this.ignoreHTTPSErrors = !!init.ignoreHTTPSErrors;
     this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar());
     // Playwright's default: 30 s per request (0 disables it).
     this.timeout = init.timeout ?? 30_000;
@@ -2421,13 +2425,23 @@ export class APIRequestContextImpl implements APIRequestContext {
         hopHeaders.cookie = cookieHeader;
       }
       try {
-        res = await globalThis.fetch(target, {
-          redirect: 'manual',
-          method: currentMethod,
-          headers: hopHeaders,
-          body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : payload,
-          signal,
-        });
+        if (this.ignoreHTTPSErrors && target.startsWith('https:')) {
+          res = await insecureHttpsFetch(
+            target,
+            currentMethod,
+            hopHeaders,
+            currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : payload,
+            signal
+          );
+        } else {
+          res = await globalThis.fetch(target, {
+            redirect: 'manual',
+            method: currentMethod,
+            headers: hopHeaders,
+            body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : payload,
+            signal,
+          });
+        }
       } catch (err) {
         if (signal?.aborted) throw new Error(`Request timed out after ${timeout}ms`);
         throw err;
@@ -2507,6 +2521,65 @@ export class APIRequestContextImpl implements APIRequestContext {
     }
     return response;
   }
+}
+
+async function insecureHttpsFetch(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body: string | Uint8Array | FormData | undefined,
+  signal?: AbortSignal
+): Promise<globalThis.Response> {
+  const reqHeaders: Record<string, string> = { ...headers };
+  let bodyBuf: Buffer | undefined;
+  if (body instanceof FormData) {
+    const tmp = new globalThis.Response(body);
+    const ct = tmp.headers.get('content-type');
+    if (ct && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+      reqHeaders['content-type'] = ct;
+    }
+    bodyBuf = Buffer.from(await tmp.arrayBuffer());
+  } else if (typeof body === 'string') {
+    bodyBuf = Buffer.from(body, 'utf8');
+  } else if (body instanceof Uint8Array) {
+    bodyBuf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  return new Promise<globalThis.Response>((resolve, reject) => {
+    const req = https.request(
+      url,
+      { method, headers: reqHeaders, rejectUnauthorized: false, signal },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const hdrs = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (v === undefined) continue;
+            if (Array.isArray(v)) {
+              for (const item of v) hdrs.append(k, item);
+            } else {
+              hdrs.append(k, v);
+            }
+          }
+          const status = res.statusCode ?? 200;
+          const raw = Buffer.concat(chunks);
+          // 204/205/304 responses cannot carry a body in the Fetch Response constructor.
+          const respBody = status === 204 || status === 205 || status === 304 ? null : raw;
+          resolve(
+            new globalThis.Response(respBody, {
+              status,
+              statusText: res.statusMessage ?? '',
+              headers: hdrs,
+            })
+          );
+        });
+        res.on('error', reject);
+      }
+    );
+    req.on('error', reject);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
 }
 
 // A test timeout names the call it interrupted (`page.goto`, `apiRequestContext.get`…). The

@@ -1874,6 +1874,7 @@ async fn dispatch_command(
             }
             entry.pinned = true;
             entry.allow_popups = true;
+            entry.ignore_https_errors = opts.ignore_https_errors;
             entry.sync_meta();
             let res = async {
                 let _ = state

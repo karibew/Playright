@@ -211,6 +211,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var navStartingAt: Date? = nil
     /// A popup (a fresh realm cannot be proven for its first document): no header state in it.
     let isPopup: Bool
+    let ignoreHttpsErrors: Bool
     static func newToken() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
@@ -280,7 +281,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         extraHeaders: [String: String],
         server: WebKitServer,
         sharedDataStore: WKWebsiteDataStore? = nil,
-        injectedConfiguration: WKWebViewConfiguration? = nil
+        injectedConfiguration: WKWebViewConfiguration? = nil,
+        ignoreHttpsErrors: Bool = false
     ) {
         self.contextId = contextId
         self.rootContextId = contextId
@@ -290,6 +292,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.deviceScaleFactor = max(1.0, deviceScaleFactor)
         self.extraHeaders = extraHeaders
         self.isPopup = injectedConfiguration != nil
+        self.ignoreHttpsErrors = ignoreHttpsErrors
         self.server = server
 
         if let injected = injectedConfiguration {
@@ -1819,6 +1822,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if ignoreHttpsErrors,
+           challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
     // MARK: - WKUIDelegate
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -3087,7 +3100,8 @@ final class WebKitServer {
             extraHeaders: parent.extraHeaders,
             server: self,
             sharedDataStore: parent.dataStore,
-            injectedConfiguration: configuration
+            injectedConfiguration: configuration,
+            ignoreHttpsErrors: parent.ignoreHttpsErrors
         )
         if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
             host.userInitScripts = parent.userInitScripts
@@ -3164,6 +3178,7 @@ final class WebKitServer {
             let h = (params["height"] as? NSNumber)?.intValue ?? 800
             let dpr = (params["device_scale_factor"] as? NSNumber)?.doubleValue ?? 1.0
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
+            let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false
             let host = WebKitPageHost(
                 contextId: ctxId,
                 pageId: pageId,
@@ -3171,7 +3186,8 @@ final class WebKitServer {
                 height: h,
                 deviceScaleFactor: dpr,
                 extraHeaders: hdrs,
-                server: self
+                server: self,
+                ignoreHttpsErrors: ignoreHttps
             )
             contexts[ctxId] = host
             pages[pageId] = host
@@ -3318,7 +3334,8 @@ final class WebKitServer {
                 deviceScaleFactor: parent.deviceScaleFactor,
                 extraHeaders: parent.extraHeaders,
                 server: self,
-                sharedDataStore: parent.dataStore
+                sharedDataStore: parent.dataStore,
+                ignoreHttpsErrors: parent.ignoreHttpsErrors
             )
             if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
                 childHost.userInitScripts = parent.userInitScripts

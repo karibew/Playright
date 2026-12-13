@@ -52,6 +52,8 @@ pub struct EngineHealth {
 pub struct ContextOptions {
     pub viewport: ViewportConfig,
     pub extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ignore_https_errors: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

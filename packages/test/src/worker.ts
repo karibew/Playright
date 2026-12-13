@@ -160,6 +160,7 @@ async function leaseBrowserContext(
       timezone_id: useOpts.timezoneId,
       extra_headers: useOpts.extraHTTPHeaders ?? {},
       as_profile: useOpts.as,
+      ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
     },
     { privileged: true }
   );
@@ -196,6 +197,7 @@ async function leaseBrowserContext(
   context.request = new APIRequestContextImpl({
     baseURL: useOpts.baseURL,
     extraHTTPHeaders: useOpts.extraHTTPHeaders,
+    ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
     cookies: contextCookieStore(context),
   });
   try {
@@ -351,6 +353,7 @@ const CONTEXT_OPTION_KEYS = [
   'baseURL',
   'storageState',
   'extraHTTPHeaders',
+  'ignoreHTTPSErrors',
   'viewport',
   'deviceScaleFactor',
   'locale',
@@ -877,6 +880,7 @@ async function main(): Promise<void> {
         const rc = new APIRequestContextImpl({
           baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
           extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+          ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
           cookies: jarCookieStore(jar),
           timeout: o.timeout,
         });
@@ -904,6 +908,7 @@ async function main(): Promise<void> {
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
         extraHTTPHeaders: fileUse.extraHTTPHeaders,
+        ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
         viewport: fileUse.viewport,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
@@ -1197,6 +1202,7 @@ async function main(): Promise<void> {
                 const merged = {
                   baseURL: 'baseURL' in o ? o.baseURL : effectiveUse.baseURL,
                   extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
+                  ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : effectiveUse.ignoreHTTPSErrors,
                   storageState: 'storageState' in o ? o.storageState : effectiveUse.storageState,
                 };
                 const jar = new CookieJar();
@@ -1205,6 +1211,7 @@ async function main(): Promise<void> {
                 const rc = new APIRequestContextImpl({
                   baseURL: merged.baseURL,
                   extraHTTPHeaders: merged.extraHTTPHeaders,
+                  ignoreHTTPSErrors: merged.ignoreHTTPSErrors,
                   cookies: jarCookieStore(jar),
                   timeout: o.timeout,
                 });
@@ -1252,6 +1259,7 @@ async function main(): Promise<void> {
                   playwright: { request: { newContext: newRequestContext }, selectors },
                   storageState: useOpts.storageState,
                   extraHTTPHeaders: useOpts.extraHTTPHeaders,
+                  ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
                   viewport: useOpts.viewport,
                   deviceScaleFactor: useOpts.deviceScaleFactor,
                   locale: useOpts.locale,

@@ -192,6 +192,7 @@ pub struct SessionEntry {
     pub test_emulation: Option<(Option<String>, Option<String>, Option<String>)>,
     pub child_sessions: Vec<String>,
     pub allow_popups: bool,
+    pub ignore_https_errors: bool,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -313,6 +314,7 @@ impl SessionEntry {
             test_emulation: None,
             child_sessions: Vec::new(),
             allow_popups: false,
+            ignore_https_errors: false,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -1261,6 +1263,7 @@ impl DaemonState {
                     .claim_context(ContextOptions {
                         viewport: entry.viewport.clone(),
                         extra_headers: BTreeMap::new(),
+                        ignore_https_errors: entry.ignore_https_errors,
                     })
                     .await
                 {
@@ -3321,6 +3324,7 @@ async fn capture_engine_for_diff(
         .claim_context(ContextOptions {
             viewport: viewport.clone(),
             extra_headers: BTreeMap::new(),
+            ignore_https_errors: false,
         })
         .await
         .map_err(CodedAppError::from_engine)?;

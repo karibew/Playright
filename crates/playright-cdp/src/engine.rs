@@ -534,6 +534,15 @@ impl BrowserEngine for ChromiumEngine {
         if !opts.extra_headers.is_empty() {
             ctx.set_extra_headers(opts.extra_headers).await?;
         }
+        if opts.ignore_https_errors {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Security.setIgnoreCertificateErrors",
+                    Some(json!({ "ignore": true })),
+                )
+                .await?;
+        }
 
         Ok(Box::new(ctx))
     }

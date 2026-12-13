@@ -1473,6 +1473,7 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fs3 from "node:fs/promises";
+import https from "node:https";
 import path3 from "node:path";
 
 // src/cdpSession.ts
@@ -4646,6 +4647,7 @@ function contextCookieStore(context) {
 class APIRequestContextImpl {
   baseURL;
   extraHeaders;
+  ignoreHTTPSErrors;
   cookieStore;
   timeout;
   disposed = null;
@@ -4653,6 +4655,7 @@ class APIRequestContextImpl {
     const init = typeof baseURLOrInit === "object" && baseURLOrInit !== null ? baseURLOrInit : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
     this.baseURL = init.baseURL;
     this.extraHeaders = init.extraHTTPHeaders ?? {};
+    this.ignoreHTTPSErrors = !!init.ignoreHTTPSErrors;
     this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar);
     this.timeout = init.timeout ?? 30000;
   }
@@ -4767,13 +4770,17 @@ class APIRequestContextImpl {
         hopHeaders.cookie = cookieHeader;
       }
       try {
-        res = await globalThis.fetch(target, {
-          redirect: "manual",
-          method: currentMethod,
-          headers: hopHeaders,
-          body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
-          signal
-        });
+        if (this.ignoreHTTPSErrors && target.startsWith("https:")) {
+          res = await insecureHttpsFetch(target, currentMethod, hopHeaders, currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload, signal);
+        } else {
+          res = await globalThis.fetch(target, {
+            redirect: "manual",
+            method: currentMethod,
+            headers: hopHeaders,
+            body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
+            signal
+          });
+        }
       } catch (err) {
         if (signal?.aborted)
           throw new Error(`Request timed out after ${timeout}ms`);
@@ -4855,6 +4862,54 @@ ${text}` : ""}`);
     }
     return response;
   }
+}
+async function insecureHttpsFetch(url, method, headers, body, signal) {
+  const reqHeaders = { ...headers };
+  let bodyBuf;
+  if (body instanceof FormData) {
+    const tmp = new globalThis.Response(body);
+    const ct = tmp.headers.get("content-type");
+    if (ct && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-type")) {
+      reqHeaders["content-type"] = ct;
+    }
+    bodyBuf = Buffer.from(await tmp.arrayBuffer());
+  } else if (typeof body === "string") {
+    bodyBuf = Buffer.from(body, "utf8");
+  } else if (body instanceof Uint8Array) {
+    bodyBuf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, headers: reqHeaders, rejectUnauthorized: false, signal }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const hdrs = new Headers;
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined)
+            continue;
+          if (Array.isArray(v)) {
+            for (const item of v)
+              hdrs.append(k, item);
+          } else {
+            hdrs.append(k, v);
+          }
+        }
+        const status = res.statusCode ?? 200;
+        const raw = Buffer.concat(chunks);
+        const respBody = status === 204 || status === 205 || status === 304 ? null : raw;
+        resolve(new globalThis.Response(respBody, {
+          status,
+          statusText: res.statusMessage ?? "",
+          headers: hdrs
+        }));
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    if (bodyBuf)
+      req.write(bodyBuf);
+    req.end();
+  });
 }
 instrumentApi(PageImpl.prototype, "page", undefined, [
   "refreshFramesAfterNavigation",

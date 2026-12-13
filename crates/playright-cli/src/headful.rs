@@ -51,6 +51,7 @@ pub async fn run_auth_login(
             .claim_context(ContextOptions {
                 viewport: Default::default(),
                 extra_headers: BTreeMap::new(),
+                ignore_https_errors: false,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -255,6 +256,7 @@ pub async fn run_record(
             .claim_context(ContextOptions {
                 viewport: Default::default(),
                 extra_headers: BTreeMap::new(),
+                ignore_https_errors: false,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
