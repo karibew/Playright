@@ -2380,7 +2380,11 @@ impl EnginePage for ChromiumPage {
                 )
                 .await?;
             // Recorded only once the browser took the event.
-            self.mouse.lock().unwrap().modifiers = after;
+            // Only this key's bit: a `keyboard.down()` that ran during the await stays held.
+            {
+                let mut m = self.mouse.lock().unwrap();
+                m.modifiers = (m.modifiers & !bit) | (after & bit);
+            }
         }
         Ok(())
     }
@@ -2697,18 +2701,14 @@ impl EnginePage for ChromiumPage {
                 })),
             )
             .await?;
+        // Playwright: press = down + up, so a modifier pressed this way ends released.
+        self.mouse.lock().unwrap().modifiers &= !modifier_bit_for_token(key_token);
         Ok(())
     }
 
     async fn key_down(&self, key_token: &str) -> Result<(), EngineError> {
         let mod_bit = modifier_bit_for_token(key_token);
-        let modifiers = if mod_bit != 0 {
-            let mut m = self.mouse.lock().unwrap();
-            m.modifiers |= mod_bit;
-            m.modifiers
-        } else {
-            self.mouse.lock().unwrap().modifiers
-        };
+        let modifiers = self.mouse.lock().unwrap().modifiers | mod_bit;
         let (key, code, vk, text) = map_key_descriptor(key_token);
         let text = if modifiers & 8 != 0 {
             text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
@@ -2734,18 +2734,14 @@ impl EnginePage for ChromiumPage {
                 Some(down_params),
             )
             .await?;
+        // Recorded only once the browser took the event.
+        self.mouse.lock().unwrap().modifiers |= mod_bit;
         Ok(())
     }
 
     async fn key_up(&self, key_token: &str) -> Result<(), EngineError> {
         let mod_bit = modifier_bit_for_token(key_token);
-        let modifiers = if mod_bit != 0 {
-            let mut m = self.mouse.lock().unwrap();
-            m.modifiers &= !mod_bit;
-            m.modifiers
-        } else {
-            self.mouse.lock().unwrap().modifiers
-        };
+        let modifiers = self.mouse.lock().unwrap().modifiers & !mod_bit;
         let (key, code, vk, _text) = map_key_descriptor(key_token);
         self.conn
             .call(
@@ -2761,6 +2757,7 @@ impl EnginePage for ChromiumPage {
                 })),
             )
             .await?;
+        self.mouse.lock().unwrap().modifiers &= !mod_bit;
         Ok(())
     }
 
@@ -4804,8 +4801,8 @@ fn derive_platform_version(user_agent: &str, platform: &str, host_ver: Option<&s
             match (ua_ver.as_deref(), host_ver) {
                 (None | Some("10.15.7"), Some(hv)) if cfg!(target_os = "macos") => hv.to_string(),
                 (Some(uv), _) => uv.to_string(),
-                (None, Some(hv)) => hv.to_string(),
-                (None, None) => String::new(),
+                (None, Some(hv)) if cfg!(target_os = "macos") => hv.to_string(),
+                (None, _) => String::new(),
             }
         }
         "Windows" => {
@@ -5082,6 +5079,12 @@ mod router_tests {
             states.push((state, path.is_some()));
         }
         assert_eq!(states, vec![("started".to_string(), false), ("completed".to_string(), true)]);
+    }
+
+    #[test]
+    fn mac_user_agent_without_a_version_never_gets_a_non_mac_host_version() {
+        let got = derive_platform_version("Mozilla/5.0 (Macintosh)", "macOS", Some("6.8.0"));
+        assert_eq!(got, if cfg!(target_os = "macos") { "6.8.0" } else { "" });
     }
 
     #[test]

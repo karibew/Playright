@@ -1599,6 +1599,20 @@ fn test_v035_keyboard_down_up_insert_text() {
 
 const KEYBOARD_MOUSE_MODIFIERS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
 
+test('keyboard.press of a held modifier releases it', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="t" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">b</button>';
+    const w = window as any;
+    w.__clicks = [];
+    document.getElementById('t')!.addEventListener('click', (e) => w.__clicks.push(e.shiftKey));
+  });
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('Shift');
+  await page.mouse.click(100, 70);
+  expect(await page.evaluate(() => (window as any).__clicks)).toEqual([false]);
+});
+
 const setup = async (page: any) => {
   await page.goto('/');
   await page.evaluate(() => {
@@ -1654,6 +1668,7 @@ fn test_v035_keyboard_modifiers_reach_mouse() {
     assert_statuses(
         &report,
         &passed(&[
+            "keyboard.press of a held modifier releases it",
             "keyboard-held Shift reaches mouse.click",
             "keyboard-held Shift reaches locator.click",
             "click({modifiers}) does not release a Shift the keyboard holds",

@@ -2350,7 +2350,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var mouseX: Double = 0
     var mouseY: Double = 0
     var heldMouseButtons: [String] = []
-    /// Modifier keys held by `set_modifiers`; mouse events carry them.
+    /// Modifier keys held, by `keyboard.down` or `set_modifiers`; key and mouse events carry them.
     var heldModifiers: NSEvent.ModifierFlags = []
 
     /// Press and release modifier keys so that `heldModifiers` becomes exactly `names`. Like
@@ -2780,6 +2780,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         ) {
             webView.keyUp(with: up)
         }
+        // Playwright: press = down + up, so a modifier pressed this way ends released.
+        if let (flag, _) = modifierFlagForKey(base) { heldModifiers.remove(flag) }
     }
 
     /// Runs `done` once WebKit handed every queued mouse and key event to the page: it sends

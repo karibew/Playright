@@ -387,11 +387,12 @@ test.describe('locale', () => {{
     }});
     expect(derivedHints).not.toBeNull();
     expect(derivedHints.platformVersion).toMatch(/^\d+\.\d+\.\d+$/);
-    // The browser's real hints, read here from a context without locale emulation (no state
-    // shared with another test).
-    const plainContext = await browser.newContext();
+    // The browser's real hints, read from a context without locale emulation: `newContext`
+    // starts from this describe's `use` options, so the locale is cleared explicitly.
+    const plainContext = await browser.newContext({{ locale: undefined }});
     const plainPage = await plainContext.newPage();
     await plainPage.goto(B + '/page');
+    expect(await plainPage.evaluate(() => navigator.language)).not.toBe('fr-FR');
     const nativeHints = await plainPage.evaluate(async () => {{
       const d = (navigator as any).userAgentData;
       if (!d || !d.getHighEntropyValues) return null;
