@@ -584,6 +584,9 @@ export type LoadState = 'load' | 'domcontentloaded' | 'networkidle';
 export interface Keyboard {
   press(key: string): Promise<void>;
   type(text: string, options?: { delay?: number }): Promise<void>;
+  down(key: string): Promise<void>;
+  up(key: string): Promise<void>;
+  insertText(text: string): Promise<void>;
 }
 
 export interface Mouse {

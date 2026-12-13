@@ -3283,6 +3283,18 @@ class PageImpl {
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
           this.currentUrl = ack.message;
         }
+      },
+      down: async (key) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_down", { key });
+      },
+      up: async (key) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_up", { key });
+      },
+      insertText: async (text) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_insert_text", { text });
       }
     };
     this.mouse = {

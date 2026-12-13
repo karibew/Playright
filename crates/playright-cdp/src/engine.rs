@@ -870,6 +870,7 @@ impl EngineContext for ChromiumContext {
             headless: self.headless,
             binary_path: Arc::clone(&self.binary_path),
             mouse: std::sync::Mutex::new(MouseState::default()),
+            held_modifiers: std::sync::atomic::AtomicU32::new(0),
             browser_context_id: self.browser_context_id.clone(),
             raw_sessions: Mutex::new(HashMap::new()),
         }))
@@ -1454,6 +1455,8 @@ pub struct ChromiumPage {
     /// Pointer position and held buttons, shared by `mouse.move/down/up` and every action that
     /// moves the pointer (as Playwright's `Mouse` does).
     mouse: std::sync::Mutex<MouseState>,
+    /// Bitmask of currently held keyboard modifiers from `keyboard.down()` (1=Alt, 2=Ctrl, 4=Meta, 8=Shift).
+    held_modifiers: std::sync::atomic::AtomicU32,
     browser_context_id: String,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
     raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
@@ -2649,19 +2652,18 @@ impl EnginePage for ChromiumPage {
 
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
         let parts: Vec<&str> = key_chord.split('+').collect();
-        let mut modifiers = 0u32;
+        let mut modifiers = self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed);
         let key_token = *parts.last().unwrap_or(&"");
         for &m in &parts[..parts.len().saturating_sub(1)] {
-            match m.to_lowercase().as_str() {
-                "alt" | "option" => modifiers |= 1,
-                "control" | "ctrl" => modifiers |= 2,
-                "meta" | "cmd" | "command" => modifiers |= 4,
-                "shift" => modifiers |= 8,
-                _ => {}
-            }
+            modifiers |= modifier_bit_for_token(m);
         }
 
         let (key, code, vk, text) = map_key_descriptor(key_token);
+        let text = if modifiers & 8 != 0 {
+            text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
+        } else {
+            text
+        };
         let mut down_params = json!({
             "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
             "modifiers": modifiers,
@@ -2695,6 +2697,77 @@ impl EnginePage for ChromiumPage {
                     "windowsVirtualKeyCode": vk,
                     "nativeVirtualKeyCode": vk,
                 })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn key_down(&self, key_token: &str) -> Result<(), EngineError> {
+        let mod_bit = modifier_bit_for_token(key_token);
+        let modifiers = if mod_bit != 0 {
+            self.held_modifiers.fetch_or(mod_bit, std::sync::atomic::Ordering::Relaxed) | mod_bit
+        } else {
+            self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (key, code, vk, text) = map_key_descriptor(key_token);
+        let text = if modifiers & 8 != 0 {
+            text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
+        } else {
+            text
+        };
+        let mut down_params = json!({
+            "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "modifiers": modifiers,
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        });
+        if let Some(t) = text {
+            down_params["text"] = json!(t);
+            down_params["unmodifiedText"] = json!(t);
+        }
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchKeyEvent",
+                Some(down_params),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn key_up(&self, key_token: &str) -> Result<(), EngineError> {
+        let mod_bit = modifier_bit_for_token(key_token);
+        let modifiers = if mod_bit != 0 {
+            self.held_modifiers.fetch_and(!mod_bit, std::sync::atomic::Ordering::Relaxed) & !mod_bit
+        } else {
+            self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (key, code, vk, _text) = map_key_descriptor(key_token);
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchKeyEvent",
+                Some(json!({
+                    "type": "keyUp",
+                    "modifiers": modifiers,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_text(&self, text: &str) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.insertText",
+                Some(json!({ "text": text })),
             )
             .await?;
         Ok(())
@@ -4504,8 +4577,40 @@ async fn cdp_event_router(
     }
 }
 
+fn modifier_bit_for_token(token: &str) -> u32 {
+    match token.to_lowercase().as_str() {
+        "alt" | "altleft" | "altright" | "option" => 1,
+        "control" | "controlleft" | "controlright" | "ctrl" => 2,
+        "meta" | "metaleft" | "metaright" | "cmd" | "command" => 4,
+        "shift" | "shiftleft" | "shiftright" => 8,
+        "controlormeta" => {
+            if cfg!(target_os = "macos") {
+                4
+            } else {
+                2
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
     match token {
+        "Shift" | "ShiftLeft" => ("Shift".into(), "ShiftLeft".into(), 16, None),
+        "ShiftRight" => ("Shift".into(), "ShiftRight".into(), 16, None),
+        "Control" | "ControlLeft" => ("Control".into(), "ControlLeft".into(), 17, None),
+        "ControlRight" => ("Control".into(), "ControlRight".into(), 17, None),
+        "Alt" | "AltLeft" => ("Alt".into(), "AltLeft".into(), 18, None),
+        "AltRight" => ("Alt".into(), "AltRight".into(), 18, None),
+        "Meta" | "MetaLeft" => ("Meta".into(), "MetaLeft".into(), 91, None),
+        "MetaRight" => ("Meta".into(), "MetaRight".into(), 93, None),
+        "ControlOrMeta" => {
+            if cfg!(target_os = "macos") {
+                ("Meta".into(), "MetaLeft".into(), 91, None)
+            } else {
+                ("Control".into(), "ControlLeft".into(), 17, None)
+            }
+        }
         "Enter" => ("Enter".into(), "Enter".into(), 13, Some("\r".into())),
         "Tab" => ("Tab".into(), "Tab".into(), 9, None),
         "Escape" | "Esc" => ("Escape".into(), "Escape".into(), 27, None),

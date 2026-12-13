@@ -2622,15 +2622,119 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         webView.insertText(text)
     }
 
+    private func modifierFlagForKey(_ key: String) -> (NSEvent.ModifierFlags, UInt16)? {
+        switch key.lowercased() {
+        case "shift", "shiftleft": return (.shift, UInt16(kVK_Shift))
+        case "shiftright": return (.shift, UInt16(kVK_RightShift))
+        case "control", "ctrl", "controlleft": return (.control, UInt16(kVK_Control))
+        case "controlright": return (.control, UInt16(kVK_RightControl))
+        case "alt", "option", "altleft": return (.option, UInt16(kVK_Option))
+        case "altright": return (.option, UInt16(kVK_RightOption))
+        case "meta", "cmd", "command", "metaleft", "controlormeta": return (.command, UInt16(kVK_Command))
+        case "metaright": return (.command, UInt16(kVK_RightCommand))
+        default: return nil
+        }
+    }
+
+    func keyDown(_ key: String) {
+        window.makeFirstResponder(webView)
+        let ts = ProcessInfo.processInfo.systemUptime
+        let pt = NSPoint(x: Double(viewportWidth) * 0.5, y: Double(viewportHeight) * 0.5)
+        if let (flag, modKeyCode) = modifierFlagForKey(key) {
+            heldModifiers.insert(flag)
+            if let ev = NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: pt,
+                modifierFlags: heldModifiers,
+                timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: modKeyCode
+            ) {
+                webView.flagsChanged(with: ev)
+            }
+            return
+        }
+        var mods = heldModifiers
+        var (keyCode, chars, unmod) = mapMacKey(key)
+        if mods.contains(.shift) && chars.count == 1 && chars == chars.lowercased() {
+            chars = chars.uppercased()
+        } else if chars == key.lowercased() && key.count == 1 && key.first?.isUppercase == true {
+            mods.insert(.shift)
+        }
+        if let down = NSEvent.keyEvent(
+            with: .keyDown,
+            location: pt,
+            modifierFlags: mods,
+            timestamp: ts,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: chars,
+            charactersIgnoringModifiers: unmod,
+            isARepeat: false,
+            keyCode: keyCode
+        ) {
+            webView.keyDown(with: down)
+        }
+    }
+
+    func keyUp(_ key: String) {
+        window.makeFirstResponder(webView)
+        let ts = ProcessInfo.processInfo.systemUptime
+        let pt = NSPoint(x: Double(viewportWidth) * 0.5, y: Double(viewportHeight) * 0.5)
+        if let (flag, modKeyCode) = modifierFlagForKey(key) {
+            heldModifiers.remove(flag)
+            if let ev = NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: pt,
+                modifierFlags: heldModifiers,
+                timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: modKeyCode
+            ) {
+                webView.flagsChanged(with: ev)
+            }
+            return
+        }
+        var mods = heldModifiers
+        var (keyCode, chars, unmod) = mapMacKey(key)
+        if mods.contains(.shift) && chars.count == 1 && chars == chars.lowercased() {
+            chars = chars.uppercased()
+        } else if chars == key.lowercased() && key.count == 1 && key.first?.isUppercase == true {
+            mods.insert(.shift)
+        }
+        if let up = NSEvent.keyEvent(
+            with: .keyUp,
+            location: pt,
+            modifierFlags: mods,
+            timestamp: ts,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: chars,
+            charactersIgnoringModifiers: unmod,
+            isARepeat: false,
+            keyCode: keyCode
+        ) {
+            webView.keyUp(with: up)
+        }
+    }
+
     func keyPress(_ chord: String) {
         window.makeFirstResponder(webView)
         let parts = chord.split(separator: "+").map(String.init)
-        var mods: NSEvent.ModifierFlags = []
+        var mods: NSEvent.ModifierFlags = heldModifiers
         let base = parts.last ?? chord
         if parts.count > 1 {
             for mod in parts.dropLast() {
                 switch mod.lowercased() {
-                case "meta", "cmd", "command": mods.insert(.command)
+                case "meta", "cmd", "command", "controlormeta": mods.insert(.command)
                 case "control", "ctrl": mods.insert(.control)
                 case "alt", "option": mods.insert(.option)
                 case "shift": mods.insert(.shift)
@@ -2639,8 +2743,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
         }
 
-        let (keyCode, chars, unmod) = mapMacKey(base)
-        if chars == base.lowercased() && base.count == 1 && base.first?.isUppercase == true {
+        var (keyCode, chars, unmod) = mapMacKey(base)
+        if mods.contains(.shift) && chars.count == 1 && chars == chars.lowercased() {
+            chars = chars.uppercased()
+        } else if chars == base.lowercased() && base.count == 1 && base.first?.isUppercase == true {
             mods.insert(.shift)
         }
         let ts = ProcessInfo.processInfo.systemUptime
@@ -3647,6 +3753,18 @@ final class WebKitServer {
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let key = params["key_chord"] as? String ?? ""
             page.keyPress(key)
+            page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "key_down":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let key = params["key"] as? String ?? ""
+            page.keyDown(key)
+            page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "key_up":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let key = params["key"] as? String ?? ""
+            page.keyUp(key)
             page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
 
         case "input_epilogue":

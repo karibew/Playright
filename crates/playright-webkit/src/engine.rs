@@ -1296,6 +1296,27 @@ impl EnginePage for WebKitPage {
         Ok(())
     }
 
+    async fn key_down(&self, key: &str) -> Result<(), EngineError> {
+        self.transport
+            .call("key_down", json!({ "page_id": self.page_id, "key": key }))
+            .await?;
+        Ok(())
+    }
+
+    async fn key_up(&self, key: &str) -> Result<(), EngineError> {
+        self.transport
+            .call("key_up", json!({ "page_id": self.page_id, "key": key }))
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_text(&self, text: &str) -> Result<(), EngineError> {
+        self.transport
+            .call("insert_text", json!({ "page_id": self.page_id, "text": text }))
+            .await?;
+        Ok(())
+    }
+
     async fn select_options(
         &self,
         _backend_node_id: Option<i64>,

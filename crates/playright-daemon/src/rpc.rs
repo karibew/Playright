@@ -3632,6 +3632,72 @@ async fn dispatch_command(
             let delta = drain_session_telemetry(state, &session_id).await;
             (res, delta)
         }
+        Command::KeyboardDown { key } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .key_down(&key)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::KeyboardUp { key } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .key_up(&key)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::KeyboardInsertText { text } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .insert_text(&text)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
         Command::SetEngine { engine } => {
             let arc = match state.get_or_create_session_checked(&session_id).await {
                 Ok(a) => a,

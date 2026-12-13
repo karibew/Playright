@@ -488,6 +488,18 @@ export class PageImpl implements Page {
           this.currentUrl = ack.message;
         }
       },
+      down: async (key: string) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'keyboard_down', { key });
+      },
+      up: async (key: string) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'keyboard_up', { key });
+      },
+      insertText: async (text: string) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, 'keyboard_insert_text', { text });
+      },
     };
 
     this.mouse = {
