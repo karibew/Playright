@@ -553,6 +553,7 @@ export interface Request {
   postDataJSON(): any;
   resourceType(): string;
   response(): Promise<Response | null>;
+  failure(): { errorText: string } | null;
 }
 
 export interface Response {
@@ -672,20 +673,36 @@ export interface Page {
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(event: 'request', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
+  waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   close(): Promise<void>;
   isClosed(): boolean;

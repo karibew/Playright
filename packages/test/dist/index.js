@@ -2928,7 +2928,8 @@ function makeRequest(parts) {
       }
     },
     resourceType: parts.resourceType,
-    response: parts.response ?? (async () => null)
+    response: parts.response ?? (async () => null),
+    failure: parts.failure ?? (() => null)
   };
 }
 var ABORT_REASONS = {
@@ -3482,6 +3483,12 @@ class PageImpl {
   consolePump = Promise.resolve();
   consoleTimer = null;
   consoleFlushing = false;
+  networkClient = null;
+  networkSeq = 0;
+  networkReady = Promise.resolve();
+  networkPump = Promise.resolve();
+  networkTimer = null;
+  networkFlushing = false;
   downloadFeed = null;
   hasDownloadConsumers() {
     return (this.listeners.get("download")?.length ?? 0) + (this.onceListeners.get("download")?.length ?? 0) > 0;
@@ -3504,6 +3511,28 @@ class PageImpl {
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
+  syncSessionHook() {
+    const hasConsole = this.consoleClient !== null;
+    const hasNetwork = this.networkClient !== null;
+    if (!hasConsole && !hasNetwork) {
+      this.client.setSessionHook(this.sessionId, null);
+      return;
+    }
+    this.client.setSessionHook(this.sessionId, {
+      before: async () => {
+        if (this.consoleClient)
+          await this.consoleReady;
+        if (this.networkClient)
+          await this.networkReady;
+      },
+      after: async () => {
+        if (this.consoleClient)
+          await this.flushConsole();
+        if (this.networkClient)
+          await this.flushNetwork();
+      }
+    });
+  }
   ensureConsoleFeed() {
     if (this.consoleClient || this.closed)
       return;
@@ -3515,10 +3544,7 @@ class PageImpl {
     }).catch(() => {
       return;
     });
-    this.client.setSessionHook(this.sessionId, {
-      before: () => this.consoleReady,
-      after: () => this.flushConsole()
-    });
+    this.syncSessionHook();
     this.consoleTimer = setInterval(() => {
       if (!this.consoleFlushing)
         this.flushConsole();
@@ -3574,9 +3600,97 @@ class PageImpl {
     if (this.consoleTimer)
       clearInterval(this.consoleTimer);
     this.consoleTimer = null;
-    this.client.setSessionHook(this.sessionId, null);
     const feed = this.consoleClient;
     this.consoleClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
+  async readNetwork(feed) {
+    const resp = await feed.send(this.sessionId, "get_network", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
+    const list = resp.data?.payload ?? [];
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+  ensureNetworkFeed() {
+    if (this.networkClient || this.closed)
+      return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.networkClient = feed;
+    this.networkReady = this.readNetwork(feed).then((list) => {
+      for (const ev of list)
+        this.networkSeq = Math.max(this.networkSeq, ev.seq);
+    }).catch(() => {
+      return;
+    });
+    this.syncSessionHook();
+    this.networkTimer = setInterval(() => {
+      if (!this.networkFlushing)
+        this.flushNetwork();
+    }, 100);
+    this.networkTimer.unref?.();
+  }
+  flushNetwork() {
+    const run = async () => {
+      const feed = this.networkClient;
+      if (!feed || this.closed)
+        return;
+      this.networkFlushing = true;
+      try {
+        await this.networkReady;
+        await this.deliverNetwork(feed);
+      } finally {
+        this.networkFlushing = false;
+      }
+    };
+    this.networkPump = this.networkPump.then(run, run).catch(() => {
+      return;
+    });
+    return this.networkPump;
+  }
+  async deliverNetwork(feed) {
+    const list = await this.readNetwork(feed);
+    for (const ev of list) {
+      if (ev.seq <= this.networkSeq)
+        continue;
+      this.networkSeq = ev.seq;
+      const k = ev.kind;
+      const reqUrl = String(k.url ?? "");
+      if (!reqUrl)
+        continue;
+      if (k.type === "http_request" || k.type === "http_failure") {
+        const status = Number(k.status ?? 0);
+        const resObj = this.makeNetworkResponse(reqUrl, status, k);
+        const reqObj = resObj.request();
+        this.emit("request", reqObj);
+        this.emit("response", resObj);
+        this.emit("requestfinished", reqObj);
+      } else if (k.type === "request_failed") {
+        const method = String(k.method ?? "GET");
+        const reqHeaders = headerRecord(k.request_headers);
+        const errorText = String(k.error_text ?? "failed");
+        const reqObj = makeRequest({
+          url: () => reqUrl,
+          method: () => method,
+          headers: () => reqHeaders,
+          postData: () => typeof k.post_data === "string" ? k.post_data : null,
+          resourceType: () => "fetch",
+          response: async () => null,
+          failure: () => ({ errorText })
+        });
+        this.emit("request", reqObj);
+        this.emit("requestfailed", reqObj);
+      }
+    }
+  }
+  hasNetworkListeners() {
+    return ["request", "response", "requestfinished", "requestfailed"].some((e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0);
+  }
+  stopNetworkFeed() {
+    if (this.networkTimer)
+      clearInterval(this.networkTimer);
+    this.networkTimer = null;
+    const feed = this.networkClient;
+    this.networkClient = null;
+    this.syncSessionHook();
     feed?.close();
   }
   emit(event, ...args) {
@@ -3585,6 +3699,9 @@ class PageImpl {
       this.onceListeners.delete(event);
       if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
         this.stopConsoleFeed();
+      }
+      if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
+        this.stopNetworkFeed();
       }
     }
     const persistentFns = [...this.listeners.get(event) ?? []];
@@ -3950,7 +4067,8 @@ class PageImpl {
           headers: () => reqHeaders,
           postData: () => typeof k.post_data === "string" ? k.post_data : null,
           resourceType: () => "fetch",
-          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null
+          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null,
+          failure: () => k.type === "request_failed" ? { errorText: String(k.error_text ?? "failed") } : null
         });
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {
@@ -4192,6 +4310,7 @@ class PageImpl {
     this.dialogPollClient = null;
     dp?.close();
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -4206,6 +4325,7 @@ class PageImpl {
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit("close");
@@ -4255,6 +4375,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -4269,6 +4391,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -4284,6 +4408,9 @@ class PageImpl {
     }
     if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
+    }
+    if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
+      this.stopNetworkFeed();
     }
     if (event === "download" && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
