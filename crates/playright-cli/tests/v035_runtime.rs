@@ -1070,3 +1070,79 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+#[test]
+fn test_testid_attribute_config_and_selectors() {
+    let base = start_server();
+    let env = RunnerEnv::new("testid-attr", &base);
+    let projects: String = PROJECTS
+        .iter()
+        .map(|e| format!("    {{ name: '{e}', use: {{ engine: '{e}' }} }},\n"))
+        .collect();
+    env.write(
+        "playright.config.ts",
+        &format!(
+            "import {{ defineConfig }} from '@crewkit/playright';\n\
+             export default defineConfig({{\n  testDir: './tests',\n  use: {{ testIdAttribute: 'data-qa' }},\n  projects: [\n{projects}  ],\n}});\n"
+        ),
+    );
+    env.write(
+        "tests/testid.spec.ts",
+        &format!(
+            r#"import {{ test, expect, selectors }} from '@crewkit/playright';
+const B = '{base}';
+
+const HTML = `
+  <button data-qa="qa-btn">QA Button</button>
+  <button data-testid="default-btn">Default Button</button>
+  <button data-cy="cy-btn">Cypress Button</button>
+  <button data-custom="custom-btn">Custom Button</button>
+  <iframe id="fr" srcdoc="<span data-qa='in-frame'>Frame QA</span>"></iframe>
+`;
+const load = async (page: any) => {{
+  await page.goto(B + '/blank');
+  await page.evaluate((h: string) => {{ document.body.innerHTML = h; }}, HTML);
+}};
+
+test('config use.testIdAttribute is honoured by getByTestId including iframes', async ({{ page }}) => {{
+  await load(page);
+  await expect(page.getByTestId('qa-btn')).toHaveText('QA Button');
+  await expect(page.getByTestId('default-btn')).toHaveCount(0);
+  await expect(page.frameLocator('#fr').getByTestId('in-frame')).toHaveText('Frame QA');
+}});
+
+test.describe('scoped test.use override', () => {{
+  test.use({{ testIdAttribute: 'data-cy' }});
+  test('test.use overrides config testIdAttribute', async ({{ page }}) => {{
+    await load(page);
+    await expect(page.getByTestId('cy-btn')).toHaveText('Cypress Button');
+    await expect(page.getByTestId('qa-btn')).toHaveCount(0);
+  }});
+}});
+
+test('selectors.setTestIdAttribute and playwright.selectors update dynamically and restore', async ({{ page, playwright }}) => {{
+  await load(page);
+  selectors.setTestIdAttribute('data-custom');
+  await expect(page.getByTestId('custom-btn')).toHaveText('Custom Button');
+  playwright.selectors.setTestIdAttribute('data-testid');
+  await expect(page.getByTestId('default-btn')).toHaveText('Default Button');
+}});
+
+test('previous test dynamic setTestIdAttribute does not leak', async ({{ page }}) => {{
+  await load(page);
+  await expect(page.getByTestId('qa-btn')).toHaveText('QA Button');
+}});
+"#
+        ),
+    );
+    let report = env.test_json(&["tests/testid.spec.ts", "--workers", "1"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "config use.testIdAttribute is honoured by getByTestId including iframes",
+            "test.use overrides config testIdAttribute",
+            "selectors.setTestIdAttribute and playwright.selectors update dynamically and restore",
+            "previous test dynamic setTestIdAttribute does not leak",
+        ]),
+    );
+}

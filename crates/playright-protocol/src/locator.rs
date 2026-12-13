@@ -62,7 +62,7 @@ impl LocatorChain {
                 }
                 LocatorStep::AltText { matcher, .. } => format!("getByAltText({})", matcher.describe()),
                 LocatorStep::Title { matcher, .. } => format!("getByTitle({})", matcher.describe()),
-                LocatorStep::TestId { matcher } => format!("getByTestId({})", matcher.describe()),
+                LocatorStep::TestId { matcher, .. } => format!("getByTestId({})", matcher.describe()),
                 LocatorStep::Filter { has_text, has_not_text, has, has_not } => {
                     let mut opts = Vec::new();
                     if let Some(m) = has_text {
@@ -111,7 +111,7 @@ impl LocatorChain {
                 | LocatorStep::Placeholder { matcher, .. }
                 | LocatorStep::AltText { matcher, .. }
                 | LocatorStep::Title { matcher, .. }
-                | LocatorStep::TestId { matcher } => {
+                | LocatorStep::TestId { matcher, .. } => {
                     if let Some(text) = matcher.literal() {
                         words.push(text.to_string());
                     }
@@ -187,6 +187,8 @@ pub enum LocatorStep {
     },
     TestId {
         matcher: StringMatcher,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attribute: Option<String>,
     },
     Filter {
         #[serde(default)]

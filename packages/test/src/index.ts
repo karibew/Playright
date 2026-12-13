@@ -2,6 +2,8 @@ import type { PlayRightConfig, PlayRightUseOptions } from './types.ts';
 
 export { expect } from './expect.ts';
 export { test } from './runner.ts';
+export { selectors } from './selectors.ts';
+export type { Selectors } from './selectors.ts';
 export type {
   AddCookieInput,
   APIRequestContext,

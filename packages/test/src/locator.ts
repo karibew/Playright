@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
+import { getTestIdAttribute } from './selectors.ts';
 import type {
   AriaRole,
   ByRoleOptions,
@@ -214,9 +215,11 @@ export class LocatorImpl implements Locator {
   }
 
   getByTestId(testId: string | RegExp): Locator {
+    const attr = getTestIdAttribute();
     return this.append({
       kind: 'test_id',
       matcher: toStringMatcher(testId, true),
+      ...(attr !== 'data-testid' ? { attribute: attr } : {}),
     });
   }
 
