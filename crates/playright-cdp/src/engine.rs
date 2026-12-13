@@ -870,7 +870,6 @@ impl EngineContext for ChromiumContext {
             headless: self.headless,
             binary_path: Arc::clone(&self.binary_path),
             mouse: std::sync::Mutex::new(MouseState::default()),
-            held_modifiers: std::sync::atomic::AtomicU32::new(0),
             browser_context_id: self.browser_context_id.clone(),
             raw_sessions: Mutex::new(HashMap::new()),
         }))
@@ -1455,8 +1454,6 @@ pub struct ChromiumPage {
     /// Pointer position and held buttons, shared by `mouse.move/down/up` and every action that
     /// moves the pointer (as Playwright's `Mouse` does).
     mouse: std::sync::Mutex<MouseState>,
-    /// Bitmask of currently held keyboard modifiers from `keyboard.down()` (1=Alt, 2=Ctrl, 4=Meta, 8=Shift).
-    held_modifiers: std::sync::atomic::AtomicU32,
     browser_context_id: String,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
     raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
@@ -1544,7 +1541,8 @@ struct MouseState {
     x: f64,
     y: f64,
     buttons: u8,
-    /// Modifier keys held by `set_modifiers` (CDP bits).
+    /// Modifier keys held, by `keyboard.down()` or `set_modifiers` (CDP bits): the one source
+    /// for keyboard and mouse events.
     modifiers: u32,
 }
 
@@ -2652,7 +2650,7 @@ impl EnginePage for ChromiumPage {
 
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
         let parts: Vec<&str> = key_chord.split('+').collect();
-        let mut modifiers = self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed);
+        let mut modifiers = self.mouse.lock().unwrap().modifiers;
         let key_token = *parts.last().unwrap_or(&"");
         for &m in &parts[..parts.len().saturating_sub(1)] {
             modifiers |= modifier_bit_for_token(m);
@@ -2705,9 +2703,11 @@ impl EnginePage for ChromiumPage {
     async fn key_down(&self, key_token: &str) -> Result<(), EngineError> {
         let mod_bit = modifier_bit_for_token(key_token);
         let modifiers = if mod_bit != 0 {
-            self.held_modifiers.fetch_or(mod_bit, std::sync::atomic::Ordering::Relaxed) | mod_bit
+            let mut m = self.mouse.lock().unwrap();
+            m.modifiers |= mod_bit;
+            m.modifiers
         } else {
-            self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed)
+            self.mouse.lock().unwrap().modifiers
         };
         let (key, code, vk, text) = map_key_descriptor(key_token);
         let text = if modifiers & 8 != 0 {
@@ -2740,9 +2740,11 @@ impl EnginePage for ChromiumPage {
     async fn key_up(&self, key_token: &str) -> Result<(), EngineError> {
         let mod_bit = modifier_bit_for_token(key_token);
         let modifiers = if mod_bit != 0 {
-            self.held_modifiers.fetch_and(!mod_bit, std::sync::atomic::Ordering::Relaxed) & !mod_bit
+            let mut m = self.mouse.lock().unwrap();
+            m.modifiers &= !mod_bit;
+            m.modifiers
         } else {
-            self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed)
+            self.mouse.lock().unwrap().modifiers
         };
         let (key, code, vk, _text) = map_key_descriptor(key_token);
         self.conn
@@ -4842,9 +4844,8 @@ fn derive_platform_version(user_agent: &str, platform: &str, host_ver: Option<&s
             if cfg!(target_os = "linux") {
                 host_ver.unwrap_or("").to_string()
             } else {
-                host_ver.filter(|_| !user_agent.contains("Mac") && !user_agent.contains("Windows"))
-                    .unwrap_or("")
-                    .to_string()
+                // A host version only describes the host's own OS.
+                String::new()
             }
         }
         _ => String::new(),
@@ -5084,6 +5085,13 @@ mod router_tests {
     }
 
     #[test]
+    fn linux_user_agent_never_gets_a_non_linux_host_version() {
+        let linux_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+        let got = derive_platform_version(linux_ua, "Linux", Some("26.2.0"));
+        assert_eq!(got, if cfg!(target_os = "linux") { "26.2.0" } else { "" });
+    }
+
+    #[test]
     fn derive_ua_metadata_populates_vendor_brand_and_platform_version() {
         let mac_chrome = derive_ua_metadata(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.7499.41 Safari/537.36",
@@ -5148,7 +5156,11 @@ mod router_tests {
         assert!(hl_brands.contains(&"Chromium"));
         assert!(hl_brands.contains(&"HeadlessChrome"), "brands={hl_brands:?}");
         assert_eq!(headless_linux["platform"], "Linux");
-        assert_eq!(headless_linux["platformVersion"], "6.8.0");
+        // Only a Linux host knows a Linux version; any other host's version is never borrowed.
+        assert_eq!(
+            headless_linux["platformVersion"],
+            if cfg!(target_os = "linux") { "6.8.0" } else { "" }
+        );
 
         let unbranded = derive_ua_metadata(
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
