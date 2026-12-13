@@ -52,6 +52,7 @@ interface WorkerJob {
   configPath?: string | null;
   specFiles: string[];
   grep?: string | null;
+  grepInvert?: string | null;
   lineFilter?: number | null;
   lineFilters?: Record<string, number> | null;
   projectName?: string | null;
@@ -68,11 +69,15 @@ interface WorkerJob {
   parallelIndex?: number;
   /** Tests a crashed worker already reported: its replacement must not run them again. */
   excludeTests?: Array<{ file: string; line: number; titlePath: string[] }>;
+  /** When non-empty (`--last-failed`), only run tests whose file + titlePath match an entry. */
+  includeTests?: Array<{ file: string; titlePath: string[] }>;
   /**
    * Only load the spec files and report how many tests of each the filters select, without
    * running any: the coordinator needs it to tell which projects bring in their dependencies.
    */
   collectOnly?: boolean;
+  /** When true together with `collectOnly`, also emit full test descriptors for `--list`. */
+  listOnly?: boolean;
   /** Which repetition of its tests this worker runs (`--repeat-each`). */
   repeatEachIndex?: number;
   /** CLI `--timeout` override (ms), superseding `config.timeout`. */
@@ -88,6 +93,7 @@ interface TestResultEvent {
   projectName: string;
   engine: string;
   status: 'passed' | 'failed' | 'skipped';
+  retry?: number;
   durationMs: number;
   errorMessage?: string;
   /** `file:line:column` of the failing statement inside the spec. */
@@ -697,12 +703,33 @@ async function runGlobalHooks(
   }
 }
 
-/** The tests of a loaded spec file that this job runs: `.only`, `--grep`, `file:line`. */
-function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFile: string): RegisteredTest[] {
-  const grepRe = job.grep ? new RegExp(job.grep) : null;
+function toRegexList(val: RegExp | RegExp[] | string | null | undefined): RegExp[] {
+  if (!val) return [];
+  if (typeof val === 'string') return [new RegExp(val)];
+  return Array.isArray(val) ? val : [val];
+}
+
+/** The tests of a loaded spec file that this job runs: `.only`, `--grep`, `--grep-invert`, `file:line`, `--last-failed`. */
+function selectTests(
+  job: WorkerJob,
+  config: PlayRightConfig,
+  reg: SuiteRegistry,
+  absFile: string,
+  rawFile: string
+): RegisteredTest[] {
+  const projectCfg = job.projectName
+    ? config.projects?.find((p) => p.name === job.projectName)
+    : undefined;
+  const grepList = job.grep
+    ? [new RegExp(job.grep)]
+    : toRegexList(projectCfg?.grep ?? config.grep);
+  const grepInvertList = job.grepInvert
+    ? [new RegExp(job.grepInvert)]
+    : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
   const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
+  const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
   return reg.tests.filter((t) => {
     if (hasOnly && !t.only) return false;
     if (
@@ -715,7 +742,20 @@ function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFil
     ) {
       return false;
     }
-    if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
+    if (
+      included &&
+      !included.some(
+        (inc) =>
+          path.resolve(inc.file) === absFile &&
+          inc.titlePath.length === t.titlePath.length &&
+          inc.titlePath.every((part, i) => part === t.titlePath[i])
+      )
+    ) {
+      return false;
+    }
+    const fullTitle = t.titlePath.join(' ');
+    if (grepList.length > 0 && !grepList.some((re) => re.test(fullTitle))) return false;
+    if (grepInvertList.length > 0 && grepInvertList.some((re) => re.test(fullTitle))) return false;
     if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
       return false;
     }
@@ -727,19 +767,35 @@ function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFil
  * Prints, for each spec file of the job, how many of its tests the filters select. A file
  * that cannot load counts as selected: running it is what reports the error.
  */
-async function collectTests(job: WorkerJob): Promise<void> {
+async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<void> {
   // A spec that rejects at import fails when it runs; it must not discard the other files.
   process.on('unhandledRejection', () => {});
   const counts: Record<string, number> = {};
+  const listed: Array<{ file: string; line: number; title: string; titlePath: string[]; projectName: string }> = [];
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
-      counts[file] = selectTests(job, reg, absFile, file).length;
+      const selected = selectTests(job, config, reg, absFile, file);
+      counts[file] = selected.length;
+      if (job.listOnly) {
+        for (const t of selected) {
+          listed.push({
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName: job.projectName ?? '',
+          });
+        }
+      }
     } catch {
       counts[file] = 1;
     }
+  }
+  if (job.listOnly) {
+    process.stdout.write(`\n__PR_COLLECT_TESTS__:${JSON.stringify(listed)}\n`);
   }
   process.stdout.write(`\n__PR_COLLECT__:${JSON.stringify(counts)}\n`);
 }
@@ -799,7 +855,7 @@ async function main(): Promise<void> {
   }
 
   if (job.collectOnly) {
-    await collectTests(job);
+    await collectTests(job, config);
     return;
   }
 
@@ -860,7 +916,7 @@ async function main(): Promise<void> {
     }
 
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
-      const selected = selectTests(job, reg, absFile, file);
+      const selected = selectTests(job, config, reg, absFile, file);
 
       if (selected.length === 0) {
         emitEvent({ type: 'file_done', file });
@@ -1381,6 +1437,7 @@ async function main(): Promise<void> {
                 projectName,
                 engine,
                 status: 'passed',
+                retry: attempt,
                 durationMs,
                 telemetryEvents: [],
               };
@@ -1406,6 +1463,7 @@ async function main(): Promise<void> {
               projectName,
               engine,
               status: 'failed',
+              retry: attempt,
               durationMs,
               errorMessage: errMsg,
               errorLocation: errorLocationInSpec(failedErr, absFile),

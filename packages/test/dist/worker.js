@@ -6954,18 +6954,34 @@ __PR_GLOBAL_READY__:${JSON.stringify({ env: envDelta })}
     await (await loadDefault(hooks.teardown))(config);
   }
 }
-function selectTests(job, reg, absFile, rawFile) {
-  const grepRe = job.grep ? new RegExp(job.grep) : null;
+function toRegexList(val) {
+  if (!val)
+    return [];
+  if (typeof val === "string")
+    return [new RegExp(val)];
+  return Array.isArray(val) ? val : [val];
+}
+function selectTests(job, config, reg, absFile, rawFile) {
+  const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+  const grepList = job.grep ? [new RegExp(job.grep)] : toRegexList(projectCfg?.grep ?? config.grep);
+  const grepInvertList = job.grepInvert ? [new RegExp(job.grepInvert)] : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
   const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
+  const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
   return reg.tests.filter((t) => {
     if (hasOnly && !t.only)
       return false;
     if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
-    if (grepRe && !grepRe.test(t.titlePath.join(" ")))
+    if (included && !included.some((inc) => path5.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
+      return false;
+    }
+    const fullTitle = t.titlePath.join(" ");
+    if (grepList.length > 0 && !grepList.some((re) => re.test(fullTitle)))
+      return false;
+    if (grepInvertList.length > 0 && grepInvertList.some((re) => re.test(fullTitle)))
       return false;
     if (typeof fileLineFilter === "number" && Math.abs(t.line - fileLineFilter) > 3) {
       return false;
@@ -6973,18 +6989,36 @@ function selectTests(job, reg, absFile, rawFile) {
     return true;
   });
 }
-async function collectTests(job) {
+async function collectTests(job, config) {
   process.on("unhandledRejection", () => {});
   const counts = {};
+  const listed = [];
   for (const file of job.specFiles) {
     const absFile = path5.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
-      counts[file] = selectTests(job, reg, absFile, file).length;
+      const selected = selectTests(job, config, reg, absFile, file);
+      counts[file] = selected.length;
+      if (job.listOnly) {
+        for (const t of selected) {
+          listed.push({
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName: job.projectName ?? ""
+          });
+        }
+      }
     } catch {
       counts[file] = 1;
     }
+  }
+  if (job.listOnly) {
+    process.stdout.write(`
+__PR_COLLECT_TESTS__:${JSON.stringify(listed)}
+`);
   }
   process.stdout.write(`
 __PR_COLLECT__:${JSON.stringify(counts)}
@@ -7037,7 +7071,7 @@ async function main() {
     return;
   }
   if (job.collectOnly) {
-    await collectTests(job);
+    await collectTests(job, config);
     return;
   }
   process.on("unhandledRejection", (reason) => {
@@ -7083,7 +7117,7 @@ async function main() {
       emitEvent({ type: "file_loaded", file });
     }
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
-      const selected = selectTests(job, reg, absFile, file);
+      const selected = selectTests(job, config, reg, absFile, file);
       if (selected.length === 0) {
         emitEvent({ type: "file_done", file });
         continue;
@@ -7522,6 +7556,7 @@ ${softSummary}`);
                 projectName,
                 engine,
                 status: "passed",
+                retry: attempt,
                 durationMs,
                 telemetryEvents: []
               };
@@ -7538,6 +7573,7 @@ ${softSummary}`);
               projectName,
               engine,
               status: "failed",
+              retry: attempt,
               durationMs,
               errorMessage: errMsg,
               errorLocation: errorLocationInSpec(failedErr, absFile),

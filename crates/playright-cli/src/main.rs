@@ -332,6 +332,24 @@ enum Subcommands {
         /// Maximum time in milliseconds for the whole test run (0 disables)
         #[arg(long, value_name = "MS")]
         global_timeout: Option<u64>,
+        /// Only run tests not matching this regular expression
+        #[arg(long, value_name = "PATTERN")]
+        grep_invert: Option<String>,
+        /// Collect all tests and print them without running
+        #[arg(long)]
+        list: bool,
+        /// Exit with code 0 when no tests are found
+        #[arg(long)]
+        pass_with_no_tests: bool,
+        /// Exit with code 1 if any test is flaky (passed on retry)
+        #[arg(long)]
+        fail_on_flaky_tests: bool,
+        /// Only re-run the tests that failed in the last run
+        #[arg(long)]
+        last_failed: bool,
+        /// Only run test files changed since the given git ref (defaults to HEAD)
+        #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", value_name = "REF")]
+        only_changed: Option<String>,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -916,6 +934,12 @@ async fn real_main() -> anyhow::Result<()> {
         max_failures,
         fail_fast,
         global_timeout,
+        grep_invert,
+        list,
+        pass_with_no_tests,
+        fail_on_flaky_tests,
+        last_failed,
+        only_changed,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -943,6 +967,12 @@ async fn real_main() -> anyhow::Result<()> {
                 output_dir: output,
                 max_failures,
                 global_timeout,
+                grep_invert,
+                list,
+                pass_with_no_tests,
+                fail_on_flaky_tests,
+                last_failed,
+                only_changed,
             },
         )
         .await?;

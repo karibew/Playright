@@ -39,6 +39,12 @@ pub struct TestCmdOpts {
     pub output_dir: Option<String>,
     pub max_failures: Option<usize>,
     pub global_timeout: Option<u64>,
+    pub grep_invert: Option<String>,
+    pub list: bool,
+    pub pass_with_no_tests: bool,
+    pub fail_on_flaky_tests: bool,
+    pub last_failed: bool,
+    pub only_changed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +166,8 @@ struct WorkerJobPayload {
     config_path: Option<String>,
     spec_files: Vec<String>,
     grep: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grep_invert: Option<String>,
     line_filter: Option<u32>,
     line_filters: HashMap<String, u32>,
     project_name: Option<String>,
@@ -181,15 +189,55 @@ struct WorkerJobPayload {
     /// Tests a crashed worker already reported: its replacement does not run them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_tests: Vec<TestKey>,
+    /// When non-empty (`--last-failed`), only run matching tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    include_tests: Vec<IncludeTestKey>,
     /// Load the spec files and report what the filters select, without running anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     collect_only: bool,
+    /// When true together with `collect_only`, also emit full test descriptors for `--list`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    list_only: bool,
     /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
     #[serde(default)]
     repeat_each_index: usize,
     /// CLI `--timeout` override (ms), superseding `config.timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct IncludeTestKey {
+    file: String,
+    title_path: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastFailedEntry {
+    file: String,
+    title_path: Vec<String>,
+    #[serde(default)]
+    project_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastRunState {
+    status: String,
+    failed_tests: Vec<LastFailedEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedTest {
+    file: String,
+    line: u32,
+    title: String,
+    title_path: Vec<String>,
+    #[serde(default)]
+    project_name: String,
 }
 
 /// Identifies a test of a spec file across worker processes.
@@ -521,6 +569,8 @@ struct TestResultEvent {
     project_name: String,
     engine: String,
     status: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    retry: usize,
     duration_ms: u64,
     error_message: Option<String>,
     /// `file:line:column` of the statement that failed inside the spec, when known.
@@ -560,6 +610,7 @@ impl TestResultEvent {
             project_name,
             engine: String::new(),
             status: status.to_string(),
+            retry: 0,
             duration_ms: 0,
             error_message: Some(message),
             error_location: None,
@@ -611,6 +662,7 @@ impl TestBegin {
             project_name: self.project_name,
             engine: self.engine,
             status: "failed".to_string(),
+            retry: 0,
             duration_ms,
             error_message: Some(error_message),
             error_location: None,
@@ -670,7 +722,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
 
     // Ensure warm playrightd is already running before spawning worker processes
-    let _ = connect(paths, true).await?;
+    // (`--list` only loads spec files and never touches a browser or webServer).
+    if !opts.list {
+        let _ = connect(paths, true).await?;
+    }
 
     use playright_daemon::top::{Phase, Reporter as RunReporter};
     let monitor = RunReporter::start(paths);
@@ -682,10 +737,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut managed_servers = Vec::new();
     let mut web_server_origins = Vec::new();
     let mut extra_env = HashMap::new();
-    let web_servers: Vec<LoadedWebServerMeta> = match cfg_meta.web_server {
-        Some(LoadedWebServerField::Single(ws)) => vec![ws],
-        Some(LoadedWebServerField::Multiple(list)) => list,
-        None => Vec::new(),
+    let web_servers: Vec<LoadedWebServerMeta> = if opts.list {
+        Vec::new()
+    } else {
+        match cfg_meta.web_server {
+            Some(LoadedWebServerField::Single(ws)) => vec![ws],
+            Some(LoadedWebServerField::Multiple(list)) => list,
+            None => Vec::new(),
+        }
     };
     let single = web_servers.len() == 1;
     for ws in web_servers {
@@ -703,7 +762,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         managed_servers.push(lease);
     }
 
-    let (spec_files, line_filters) = match discover_specs(
+    let (mut spec_files, line_filters) = match discover_specs(
         &cwd,
         &config_dir,
         &opts.targets,
@@ -716,6 +775,17 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             return Err(err);
         }
     };
+
+    if let Some(ref git_ref) = opts.only_changed {
+        match filter_specs_only_changed(&cwd, git_ref, &spec_files) {
+            Ok(filtered) => spec_files = filtered,
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        }
+    }
 
     let reporters = if opts.json {
         vec![Reporter { name: "json".to_string(), output_file: None }]
@@ -769,9 +839,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         },
         _ => None,
     };
-    // File targets, `file:line` and `--grep` narrow what the user asked to run. A project
-    // that is only there because another one depends on it (auth setup…) still runs whole.
-    let narrowed = !opts.targets.is_empty() || opts.grep.is_some();
+    // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, and `--only-changed`
+    // narrow what the user asked to run. A project that is only there because another one depends
+    // on it (auth setup…) still runs whole.
+    let narrowed = !opts.targets.is_empty()
+        || opts.grep.is_some()
+        || opts.grep_invert.is_some()
+        || opts.last_failed
+        || opts.only_changed.is_some();
     let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
     let (all_spec_files, all_project_files) = if narrowed && has_dependencies && !opts.targets.is_empty() {
         let (all, _) = match discover_specs(
@@ -848,11 +923,69 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             })
             .collect()
     };
+    // `--last-failed`: narrow projects and files to tests that failed on the previous run.
+    let mut last_failed_by_project: HashMap<String, Vec<IncludeTestKey>> = HashMap::new();
+    if opts.last_failed {
+        let last_run = load_last_run(&results_dir);
+        let failed_entries = last_run.map(|lr| lr.failed_tests).unwrap_or_default();
+        if failed_entries.is_empty() {
+            for run in &mut project_runs {
+                run.files.clear();
+            }
+        } else {
+            for entry in failed_entries {
+                let canon_file = canonical_str(&entry.file);
+                last_failed_by_project
+                    .entry(entry.project_name.clone())
+                    .or_default()
+                    .push(IncludeTestKey {
+                        file: canon_file,
+                        title_path: entry.title_path,
+                    });
+            }
+            for run in &mut project_runs {
+                let proj_key = run.name.clone().unwrap_or_default();
+                let allowed: HashSet<String> = last_failed_by_project
+                    .get(&proj_key)
+                    .map(|v| v.iter().map(|e| e.file.clone()).collect())
+                    .unwrap_or_default();
+                run.files.retain(|f| allowed.contains(&canonical_str(f)));
+            }
+        }
+    }
+
     if project_runs.iter().all(|p| p.files.is_empty()) {
-        if project_files.is_some() {
+        if project_files.is_some() && !opts.last_failed && opts.only_changed.is_none() {
             for name in project_runs.iter().filter_map(|p| p.name.as_deref()) {
                 eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
             }
+        }
+        if opts.list {
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "tests": [], "total": 0 }))?
+                );
+            } else {
+                println!("Total: 0 tests in 0 files");
+            }
+            return Ok(0);
+        }
+        if opts.pass_with_no_tests {
+            if machine_stdout {
+                for reporter_kind in &reporters {
+                    render_report(
+                        reporter_kind,
+                        &[],
+                        suite_started.elapsed().as_millis() as u64,
+                        None,
+                        &results_dir,
+                        machine_stdout,
+                    )?;
+                }
+            }
+            shutdown_servers(managed_servers).await;
+            return Ok(0);
         }
         eprintln!("No test files found matching *.spec.ts / *.test.ts (or the configured testMatch)");
         shutdown_servers(managed_servers).await;
@@ -868,6 +1001,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         config_path: config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         spec_files: Vec::new(),
         grep: opts.grep.clone(),
+        grep_invert: opts.grep_invert.clone(),
         line_filter: None,
         line_filters: line_filters.clone(),
         project_name: None,
@@ -882,10 +1016,68 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         worker_index: 0,
         parallel_index: 0,
         exclude_tests: Vec::new(),
+        include_tests: Vec::new(),
         collect_only: false,
+        list_only: false,
         repeat_each_index: 0,
         timeout_ms: opts.timeout_ms,
     };
+
+    if opts.list {
+        let mut listed_all: Vec<ListedTest> = Vec::new();
+        let mut unique_files: HashSet<String> = HashSet::new();
+        for run in &project_runs {
+            if run.files.is_empty() {
+                continue;
+            }
+            let proj_key = run.name.clone().unwrap_or_default();
+            let job = WorkerJobPayload {
+                spec_files: run.files.clone(),
+                project_name: run.name.clone(),
+                project_use: run.r#use.clone(),
+                include_tests: last_failed_by_project.get(&proj_key).cloned().unwrap_or_default(),
+                collect_only: true,
+                list_only: true,
+                ..job_template.clone()
+            };
+            let items = collect_listed_tests(&launcher, &worker_script, &job).await?;
+            for item in items {
+                unique_files.insert(item.file.clone());
+                listed_all.push(item);
+            }
+        }
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "tests": listed_all,
+                    "total": listed_all.len(),
+                }))?
+            );
+        } else {
+            println!("Listing tests:");
+            for t in &listed_all {
+                let rel = Path::new(&t.file)
+                    .strip_prefix(&cwd)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| t.file.clone());
+                let title_str = t.title_path.join(" › ");
+                if t.project_name.is_empty() {
+                    println!("  {rel}:{} › {title_str}", t.line);
+                } else {
+                    println!("  [{}] › {rel}:{} › {title_str}", t.project_name, t.line);
+                }
+            }
+            let n = listed_all.len();
+            let f = unique_files.len();
+            println!(
+                "Total: {n} {} in {f} {}",
+                if n == 1 { "test" } else { "tests" },
+                if f == 1 { "file" } else { "files" },
+            );
+        }
+        return Ok(0);
+    }
     // Shared with the worker slots: a crashed worker's replacement takes the next index.
     let next_worker_index = Arc::new(AtomicUsize::new(0));
 
@@ -925,7 +1117,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         // As in Playwright, a project brings in its dependencies only when the filters leave
         // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
         // need the files loaded (after globalSetup, whose env they may read at import).
-        let selected_files = if opts.grep.is_some() || !line_filters.is_empty() {
+        let selected_files = if opts.grep.is_some()
+            || opts.grep_invert.is_some()
+            || !line_filters.is_empty()
+        {
             let files: Vec<String> = project_runs
                 .iter()
                 .filter(|p| !p.dependencies.is_empty())
@@ -1041,16 +1236,23 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 } else {
                     None
                 };
+                let proj_key = run.name.clone().unwrap_or_default();
                 let mut job = WorkerJobPayload {
                     spec_files: chunk.clone(),
                     line_filter: single_line,
                     project_name: run.name.clone(),
                     project_use: run.r#use.clone(),
+                    include_tests: if run.unfiltered {
+                        Vec::new()
+                    } else {
+                        last_failed_by_project.get(&proj_key).cloned().unwrap_or_default()
+                    },
                     repeat_each_index,
                     ..job_template.clone()
                 };
                 if run.unfiltered {
                     job.grep = None;
+                    job.grep_invert = None;
                     job.line_filter = None;
                     job.line_filters = HashMap::new();
                 }
@@ -1114,6 +1316,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         Err(_) => None,
     };
 
+    save_last_run(&results_dir, &all_results);
+
     for reporter_kind in &reporters {
         render_report(
             paths,
@@ -1137,10 +1341,22 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         None => {}
     }
 
+    let flaky_count = all_results
+        .iter()
+        .filter(|r| r.status == "passed" && r.retry > 0)
+        .count();
+    if opts.fail_on_flaky_tests && flaky_count > 0 {
+        eprintln!(
+            "Failed due to {flaky_count} flaky {} (--fail-on-flaky-tests).",
+            if flaky_count == 1 { "test" } else { "tests" }
+        );
+    }
+
     let any_failed = worker_crashed
         || global_teardown_failed
         || failed_or_skipped_projects > 0
         || stop_reason.is_some()
+        || (opts.fail_on_flaky_tests && flaky_count > 0)
         || all_results.iter().any(|r| r.status == "failed");
     Ok(if any_failed { 1 } else { 0 })
 }
@@ -1394,6 +1610,140 @@ impl RunStopState {
 
     fn is_stopped(&self) -> bool {
         self.reason().is_some()
+    }
+}
+
+fn canonical_str(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .unwrap_or_else(|_| PathBuf::from(p))
+        .to_string_lossy()
+        .to_string()
+}
+
+fn load_last_run(results_dir: &Path) -> Option<LastRunState> {
+    let raw = std::fs::read_to_string(results_dir.join(".last-run.json")).ok()?;
+    serde_json::from_str::<LastRunState>(&raw).ok()
+}
+
+fn save_last_run(results_dir: &Path, results: &[TestResultEvent]) {
+    let failed_tests: Vec<LastFailedEntry> = results
+        .iter()
+        .filter(|r| r.status == "failed" && !r.title_path.is_empty())
+        .map(|r| LastFailedEntry {
+            file: r.file.clone(),
+            title_path: r.title_path.clone(),
+            project_name: r.project_name.clone(),
+        })
+        .collect();
+    let state = LastRunState {
+        status: if failed_tests.is_empty() {
+            "passed".to_string()
+        } else {
+            "failed".to_string()
+        },
+        failed_tests,
+    };
+    if std::fs::create_dir_all(results_dir).is_ok() {
+        if let Ok(json) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(results_dir.join(".last-run.json"), json);
+        }
+    }
+}
+
+fn filter_specs_only_changed(cwd: &Path, git_ref: &str, specs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let root_out = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| anyhow::anyhow!("--only-changed requires git: {e}"))?;
+    if !root_out.status.success() {
+        anyhow::bail!("--only-changed requires a git repository");
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
+
+    let diff_out = std::process::Command::new("git")
+        .args(["diff", "--name-only", git_ref])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to run git diff for --only-changed: {e}"))?;
+    if !diff_out.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_out.stderr);
+        anyhow::bail!("git diff --name-only {git_ref} failed: {}", stderr.trim());
+    }
+    let untracked_out = std::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(cwd)
+        .output()?;
+
+    let mut changed_paths: HashSet<PathBuf> = HashSet::new();
+    for buf in [diff_out.stdout, untracked_out.stdout] {
+        for line in String::from_utf8_lossy(&buf).lines() {
+            let rel = line.trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let abs = repo_root.join(rel);
+            changed_paths.insert(std::fs::canonicalize(&abs).unwrap_or(abs));
+        }
+    }
+
+    let changed_stems: Vec<String> = changed_paths
+        .iter()
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()))
+        .collect();
+
+    let mut kept = Vec::new();
+    for spec in specs {
+        let canon = std::fs::canonicalize(spec).unwrap_or_else(|_| spec.clone());
+        if changed_paths.contains(&canon) {
+            kept.push(spec.clone());
+            continue;
+        }
+        // Also keep specs that statically import a changed helper file.
+        if !changed_stems.is_empty() {
+            if let Ok(content) = std::fs::read_to_string(spec) {
+                let imports_changed = changed_stems.iter().any(|stem| {
+                    content.contains(&format!("/{stem}'"))
+                        || content.contains(&format!("/{stem}\""))
+                        || content.contains(&format!("/{stem}."))
+                });
+                if imports_changed {
+                    kept.push(spec.clone());
+                }
+            }
+        }
+    }
+    Ok(kept)
+}
+
+async fn collect_listed_tests(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+) -> anyhow::Result<Vec<ListedTest>> {
+    if job.spec_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = launcher.command();
+    cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
+    cmd.arg(worker_script);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(COLLECT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("listing tests timed out after {}s", COLLECT_TIMEOUT.as_secs()))??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let items = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("__PR_COLLECT_TESTS__:"))
+        .and_then(|json| serde_json::from_str::<Vec<ListedTest>>(json).ok());
+    match items {
+        Some(list) if out.status.success() => Ok(list),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("failed to list tests ({}): {}", out.status, stderr.trim());
+        }
     }
 }
 
@@ -2927,6 +3277,7 @@ mod tests {
             project_name: "chromium".to_string(),
             engine: "chromium".to_string(),
             status: "failed".to_string(),
+            retry: 0,
             duration_ms: 5,
             error_message: Some(msg.to_string()),
             error_location: at.map(str::to_string),
