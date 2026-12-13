@@ -1656,3 +1656,51 @@ test('webkit colour scheme emulation', async ({{ page }}) => {{
         assert_passed(&report, title);
     }
 }
+
+/// Issue #72: a test stuck in a synchronous infinite loop (`while (true) {}`) blocks the JS event
+/// loop so its in-process timer never fires. The runner's watchdog must kill the wedged worker,
+/// report the test as timed out, and respawn a fresh worker for the remaining tests.
+#[test]
+fn test_sync_loop_hits_test_timeout_and_respawns_worker() {
+    let base = start_server();
+    let env = RunnerEnv::new("syncloop");
+    env.write(
+        "tests/sync_loop.spec.ts",
+        &format!(
+            r#"import {{ test, expect }} from '@crewkit/playright';
+const B = '{base}';
+
+test('before sync loop passes', async ({{ page }}) => {{
+  await page.goto(B + '/page');
+  await expect(page.locator('#h')).toHaveText('Fixture');
+}});
+
+test('stuck in a synchronous infinite loop', async ({{ page }}) => {{
+  test.setTimeout(800);
+  await page.goto(B + '/page');
+  for (;;) {{}}
+}});
+
+test('after sync loop runs in respawned worker', async ({{ page }}) => {{
+  await page.goto(B + '/page');
+  await expect(page.locator('#h')).toHaveText('Fixture');
+}});
+"#
+        ),
+    );
+    let started = Instant::now();
+    let report = env.test_json(&["tests/sync_loop.spec.ts", "--workers", "1"]);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(20), "sync-loop run took {elapsed:?}:\n{report:#}");
+    assert_passed(&report, "before sync loop passes");
+    let stuck = result(&report, "stuck in a synchronous infinite loop");
+    assert_eq!(stuck["status"], "failed", "{stuck:#}");
+    assert_eq!(
+        stuck["errorMessage"],
+        "Test timeout of 800ms exceeded.",
+        "{stuck:#}"
+    );
+    assert_passed(&report, "after sync loop runs in respawned worker");
+    assert_eq!(report["stats"]["passed"], 2, "{report:#}");
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
+}
