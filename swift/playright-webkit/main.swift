@@ -3657,11 +3657,9 @@ final class WebKitServer {
                     case .success(let jsonStr):
                         self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
                     case .failure:
-                        // The page did not answer: never report it as quiet (last 0, now 0) and
-                        // keep the settle going; the Rust side retries and times out.
-                        var unanswered = pending
-                        unanswered.append("PROBE page script did not answer")
-                        self.sendOk(id: reqId, result: ["pending": unanswered, "timing_json": "{\"last\":0,\"now\":0}"], to: clientFd)
+                        // The page did not answer: the Rust side reports it not settled (after the
+                        // user's ignore patterns, which must not hide it) and retries.
+                        self.sendOk(id: reqId, result: ["pending": pending, "probe_failed": true, "timing_json": "{\"last\":0,\"now\":0}"], to: clientFd)
                     }
                 }
             }

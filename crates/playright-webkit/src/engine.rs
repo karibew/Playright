@@ -1534,19 +1534,13 @@ impl EnginePage for WebKitPage {
         let fallback_at = started_at + Duration::from_millis(250);
         let mut fallback_clicked = !(w >= 1.0 && h >= 1.0);
         let mut panel_triggered = false;
+        let mut triggered_at: Option<tokio::time::Instant> = None;
         let probe_js = format!(
             "({{ len: window.__pr_wk_upload_el?.files?.length ?? 0, done: window.__pr_wk_upload_done === {gen} }})"
         );
         let applied_ok = loop {
-            let st = self
-                .eval_in_world("playright", &probe_js, false)
-                .await
-                .unwrap_or(Value::Null);
-            let applied = st["len"].as_u64().unwrap_or(0);
-            let change_done = st["done"].as_bool().unwrap_or(false);
-            if change_done && applied == expected_len as u64 {
-                break true;
-            }
+            // Ask whether the panel fired BEFORE sampling the files, so the same-path shortcut
+            // below only ever uses a file state read after the panel had run.
             if !panel_triggered {
                 panel_triggered = self
                     .transport
@@ -1555,13 +1549,23 @@ impl EnginePage for WebKitPage {
                     .ok()
                     .and_then(|v| v["triggered"].as_bool())
                     .unwrap_or(false);
+                if panel_triggered {
+                    triggered_at = Some(tokio::time::Instant::now());
+                }
+            }
+            let st = self
+                .eval_in_world("playright", &probe_js, false)
+                .await
+                .unwrap_or(Value::Null);
+            let sampled_at = tokio::time::Instant::now();
+            let applied = st["len"].as_u64().unwrap_or(0);
+            let change_done = st["done"].as_bool().unwrap_or(false);
+            if change_done && applied == expected_len as u64 {
+                break true;
             }
             // Re-selecting the exact same path on WebKit triggers `runOpenPanelWith` without a
             // second `change` event once the FileList is already populated.
-            if panel_triggered
-                && applied == expected_len as u64
-                && started_at.elapsed() >= Duration::from_millis(80)
-            {
+            if reselect_done(triggered_at, sampled_at, applied, expected_len as u64) {
                 break true;
             }
             if tokio::time::Instant::now() >= upload_deadline {
@@ -1698,41 +1702,17 @@ impl EnginePage for WebKitPage {
         }
         let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
 
-        // The helper's answer is bounded (800 ms) and retried: a loaded machine can miss one
-        // deadline. When it never answers, the page is NOT reported quiet: a pending entry
-        // keeps the settle going until its own deadline, which then reports a warning.
-        let answer = probe_with_retry(|| {
+        // The helper's answer is bounded and retried within `PROBE_BUDGET`: a loaded machine can
+        // miss one deadline. Only a timeout counts as "did not answer"; a closed page is done.
+        let outcome = probe_with_retry(PROBE_BUDGET, |limit| {
             self.transport.call_with_timeout(
                 "settle_probe",
                 json!({ "page_id": self.page_id }),
-                Duration::from_millis(800),
+                limit,
             )
         })
-        .await;
-        let probe_failed = answer.is_none();
-        let res = answer.unwrap_or_else(|| json!({ "pending": [], "timing_json": "{\"last\":0,\"now\":0}" }));
-
-        let mut pending_descriptions: Vec<String> = res["pending"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|desc| {
-                        let url_part = desc.split_once(' ').map(|x| x.1).unwrap_or(desc);
-                        !globset.is_match(url_part)
-                    })
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if probe_failed {
-            pending_descriptions.push(PROBE_UNAVAILABLE.to_string());
-        }
-
-        let timing: Value = res["timing_json"]
-            .as_str()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
+        .await?;
+        let (pending_descriptions, last_dom_mutation_ms, now_ms) = probe_state(&outcome, &globset);
 
         // The host's `settle_probe` RPC predates animation tracking; ask the page directly.
         let finite_animations_running = self
@@ -1749,8 +1729,8 @@ impl EnginePage for WebKitPage {
 
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
-            last_dom_mutation_ms: timing["last"].as_f64().unwrap_or(0.0),
-            now_ms: timing["now"].as_f64().unwrap_or(1000.0),
+            last_dom_mutation_ms,
+            now_ms,
             pending_descriptions,
             finite_animations_running,
         })
@@ -2356,21 +2336,106 @@ impl EnginePage for WebKitPage {
     }
 }
 
-/// Reported as pending when the helper's settle probe never answered.
-const PROBE_UNAVAILABLE: &str = "PROBE settle probe did not answer";
+/// Reported as pending when the settle probe never answered. The daemon words it as the probe.
+pub(crate) const PROBE_UNAVAILABLE: &str = "PROBE settle probe did not answer";
+/// Total time the settle probe may spend on its attempts (one call may take up to 500 ms).
+const PROBE_BUDGET: Duration = Duration::from_millis(1000);
 
-/// Run the settle probe up to three times; `None` when none of them answered.
-async fn probe_with_retry<F, Fut>(mut call: F) -> Option<Value>
+#[derive(Debug)]
+enum ProbeOutcome {
+    Answer(Value),
+    /// Every attempt timed out.
+    Unanswered,
+    /// The page (or the helper) is gone: nothing is pending any more.
+    PageGone,
+}
+
+fn is_page_gone(e: &EngineError) -> bool {
+    match e {
+        EngineError::Disconnected(_) => true,
+        EngineError::Coded { code: ErrorCode::ScriptEvaluationError, message, .. } => {
+            message.contains("page not found")
+        }
+        _ => false,
+    }
+}
+
+fn is_timeout(e: &EngineError) -> bool {
+    matches!(e, EngineError::Coded { code: ErrorCode::NavigationTimeout, .. })
+}
+
+/// Run the settle probe, retrying timeouts within `budget`. A closed page is `PageGone`; any
+/// other error propagates.
+async fn probe_with_retry<F, Fut>(budget: Duration, mut call: F) -> Result<ProbeOutcome, EngineError>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Value, EngineError>>,
 {
-    for _ in 0..3 {
-        if let Ok(v) = call().await {
-            return Some(v);
+    let started = tokio::time::Instant::now();
+    loop {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(ProbeOutcome::Unanswered);
+        }
+        match call(left.min(Duration::from_millis(500))).await {
+            Ok(v) => {
+                // The helper's own fallback when the page script failed.
+                return Ok(if v["probe_failed"].as_bool().unwrap_or(false) {
+                    ProbeOutcome::Unanswered
+                } else {
+                    ProbeOutcome::Answer(v)
+                });
+            }
+            Err(e) if is_page_gone(&e) => return Ok(ProbeOutcome::PageGone),
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e),
         }
     }
-    None
+}
+
+/// (pending descriptions, last DOM mutation, now): a probe that did not answer is pending and
+/// never quiet, whatever the ignore patterns say; a closed page has nothing pending.
+fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, f64) {
+    match outcome {
+        ProbeOutcome::PageGone => (Vec::new(), 0.0, 1000.0),
+        ProbeOutcome::Unanswered => (vec![PROBE_UNAVAILABLE.to_string()], 0.0, 0.0),
+        ProbeOutcome::Answer(res) => {
+            let pending = res["pending"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|desc| {
+                            let url_part = desc.split_once(' ').map(|x| x.1).unwrap_or(desc);
+                            !globset.is_match(url_part)
+                        })
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timing: Value = res["timing_json"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
+            (
+                pending,
+                timing["last"].as_f64().unwrap_or(0.0),
+                timing["now"].as_f64().unwrap_or(1000.0),
+            )
+        }
+    }
+}
+
+/// A same-path re-selection fires the panel without a `change` event. It is done only when the
+/// file state was sampled at least 80 ms after the panel was seen to fire, never before.
+fn reselect_done(
+    triggered_at: Option<tokio::time::Instant>,
+    sampled_at: tokio::time::Instant,
+    applied: u64,
+    expected: u64,
+) -> bool {
+    applied == expected
+        && triggered_at.is_some_and(|t| sampled_at >= t + Duration::from_millis(80))
 }
 
 #[cfg(test)]
@@ -2388,38 +2453,97 @@ mod shim_tests {
 
 #[cfg(test)]
 mod settle_probe_tests {
-    use super::{probe_with_retry, PROBE_UNAVAILABLE};
-    use playright_engine::EngineError;
-    use serde_json::json;
+    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[tokio::test]
-    async fn a_probe_that_keeps_failing_is_not_reported_quiet() {
-        let calls = AtomicUsize::new(0);
-        let res = probe_with_retry(|| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Err(EngineError::Internal("probe timed out".into())) }
-        })
-        .await;
-        assert!(calls.load(Ordering::SeqCst) > 1, "the probe is retried");
-        assert!(res.is_none(), "no answer must not look like an empty, quiet page");
-        assert!(PROBE_UNAVAILABLE.contains("probe"));
+    fn timeout() -> EngineError {
+        EngineError::coded(ErrorCode::NavigationTimeout, "playright-webkit RPC 'settle_probe' timed out", true)
+    }
+    fn gone() -> EngineError {
+        EngineError::coded(ErrorCode::ScriptEvaluationError, "page not found", false)
     }
 
     #[tokio::test]
-    async fn a_probe_that_answers_on_retry_uses_the_answer() {
+    async fn timeouts_are_retried_then_unanswered() {
         let calls = AtomicUsize::new(0);
-        let res = probe_with_retry(|| {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if n == 0 {
-                    Err(EngineError::Internal("probe timed out".into()))
-                } else {
-                    Ok(json!({ "pending": ["GET http://x/"], "timing_json": "{}" }))
-                }
+        let out = probe_with_retry(Duration::from_millis(60), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err(timeout())
             }
         })
+        .await
+        .unwrap();
+        assert!(calls.load(Ordering::SeqCst) > 1, "retried");
+        assert!(matches!(out, ProbeOutcome::Unanswered));
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_capped_by_the_budget() {
+        let started = tokio::time::Instant::now();
+        let out = probe_with_retry(Duration::from_millis(100), |limit| async move {
+            tokio::time::sleep(limit).await;
+            Err(timeout())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, ProbeOutcome::Unanswered));
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn a_closed_page_is_done_at_once_not_pending() {
+        for err in [gone as fn() -> EngineError, || EngineError::Disconnected("helper gone".into())] {
+            let calls = AtomicUsize::new(0);
+            let out = probe_with_retry(PROBE_BUDGET, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { Err(err()) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry on a closed page");
+            let (pending, last, now) = probe_state(&out, &GlobSet::empty());
+            assert!(pending.is_empty());
+            assert!(now - last >= 1000.0, "quiet");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_errors_propagate() {
+        let r = probe_with_retry(PROBE_BUDGET, |_| async {
+            Err(EngineError::coded(ErrorCode::ScriptEvaluationError, "boom", false))
+        })
         .await;
-        assert_eq!(res.unwrap()["pending"][0], "GET http://x/");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn an_unanswered_probe_is_pending_and_never_quiet_even_with_ignore_globs() {
+        let all = GlobSetBuilder::new().add(Glob::new("**").unwrap()).build().unwrap();
+        let (pending, last, now) = probe_state(&ProbeOutcome::Unanswered, &all);
+        assert_eq!(pending, vec![PROBE_UNAVAILABLE.to_string()]);
+        assert!(now - last < 1.0);
+    }
+
+    #[tokio::test]
+    async fn the_page_script_failure_flag_means_unanswered() {
+        let out = probe_with_retry(PROBE_BUDGET, |_| async { Ok(json!({ "pending": [], "probe_failed": true })) })
+            .await
+            .unwrap();
+        assert!(matches!(out, ProbeOutcome::Unanswered));
+    }
+
+    #[test]
+    fn a_reselect_needs_a_file_sample_taken_after_the_panel_fired() {
+        let t0 = tokio::time::Instant::now();
+        let ms = Duration::from_millis;
+        // Panel not seen yet: never done, whatever the count says.
+        assert!(!reselect_done(None, t0 + ms(500), 1, 1));
+        // Sampled right as the panel was seen: the list may not be applied yet.
+        assert!(!reselect_done(Some(t0), t0 + ms(10), 1, 1));
+        assert!(!reselect_done(Some(t0 + ms(100)), t0, 1, 1));
+        assert!(!reselect_done(Some(t0), t0 + ms(100), 2, 1));
+        assert!(reselect_done(Some(t0), t0 + ms(100), 1, 1));
     }
 }

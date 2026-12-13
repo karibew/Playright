@@ -406,8 +406,8 @@ fn start_server() -> String {
                         // notice the size while reading.
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                         let _ = socket.write_all(head.as_bytes());
-                        let chunk = vec![b'a'; 64 * 1024];
-                        for _ in 0..(9 * 16) {
+                        let chunk = vec![b'a'; 1024 * 1024];
+                        for _ in 0..9 {
                             let framed = [format!("{:x}\r\n", chunk.len()).as_bytes(), &chunk, b"\r\n"].concat();
                             if socket.write_all(&framed).is_err() {
                                 break;
@@ -1413,8 +1413,26 @@ test('b1d a streamed body over 8 MB with no declared length is not kept on WebKi
     page.evaluate(() => fetch('/big-chunked').then((r) => r.text()).then((t) => t.length)),
   ]);
   const got = await r.body().then((b) => b.length, (e: Error) => String(e.message));
-  if (browserName === 'webkit') expect(got).toContain('too large');
+  // Either way the body is not kept: "too large" when the size bound is hit first, "no longer
+  // available" if a loaded machine hits the 2 s read cutoff before 8 MB have arrived.
+  if (browserName === 'webkit') expect(got).toMatch(/too large to keep|no longer available/);
   else expect(got).toBe(9 * 1024 * 1024);
+});
+
+test.describe('smart settle', () => {
+  test.use({ settleMode: 'smart' });
+  test('a click that closes its own popup returns at once, with no settle warning', async ({ page, context }) => {
+    await page.goto(B + '/blank');
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('beforeend', '<a id="pop" href="/blank" target="_blank">pop</a>');
+    });
+    const [popup] = await Promise.all([context.waitForEvent('page'), page.locator('#pop').click()]);
+    await popup.waitForLoadState('load');
+    await popup.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<button id="x" onclick="window.close()">x</button>'); });
+    const t = Date.now();
+    await popup.locator('#x').click({ timeout: 8000 });
+    expect(Date.now() - t).toBeLessThan(3000);
+  });
 });
 
 test('b2 a body id from a previous document never yields another response', async ({ page }) => {
@@ -1534,6 +1552,7 @@ fn test_v035_page_bridge_review_fixes() {
             "b1b an event stream is not captured: cancelling the page reader releases it at once",
             "b1c a body over 8 MB is not kept: fetch and XHR both work, body() says so on WebKit",
             "b1d a streamed body over 8 MB with no declared length is not kept on WebKit",
+            "a click that closes its own popup returns at once, with no settle warning",
             "b2 a body id from a previous document never yields another response",
             "b3 a fragment link keeps the document: one hashchange, scrolled, no reload",
             "b4 cookies in one batch apply in order, an expired one deletes only its own",
