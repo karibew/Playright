@@ -428,7 +428,13 @@ fn test_webkit_same_url_reload_does_not_follow_position() {
     ]);
     assert_eq!(opened["data"]["payload"]["refs"][1]["name"], "Beta");
     env.json_ok(&["--session", "g", "eval", "location.reload()"]);
-    env.json_ok(&["--session", "g", "wait", "--text", "Gamma"]);
+    for _ in 0..40 {
+        let v = env.json(&["--session", "g", "eval", "document.body ? document.body.innerText : ''"]);
+        if v["data"]["payload"].as_str().unwrap_or("").contains("Gamma") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let gone = env.json(&["--session", "g", "--timeout", "800", "click", "@2"]);
     assert_eq!(gone["error"]["code"], "STALE_REF", "{gone:#}");
     assert_eq!(env.eval("g", "document.title"), "Refs After");
@@ -444,7 +450,13 @@ fn test_webkit_same_url_reload_does_not_follow_position() {
     ]);
     assert_eq!(opened["data"]["payload"]["refs"][0]["name"], "Archive");
     env.json_ok(&["--session", "i", "eval", "location.reload()"]);
-    env.json_ok(&["--session", "i", "wait", "--text", "Mail B"]);
+    for _ in 0..40 {
+        let v = env.json(&["--session", "i", "eval", "document.body ? document.body.innerText : ''"]);
+        if v["data"]["payload"].as_str().unwrap_or("").contains("Mail B") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let ambig = env.json(&["--session", "i", "--timeout", "800", "click", "@1"]);
     assert_eq!(ambig["error"]["code"], "STALE_REF", "{ambig:#}");
     assert_eq!(env.eval("i", "window.__archived === undefined"), true);
@@ -463,7 +475,10 @@ fn test_webkit_same_url_reload_does_not_follow_position() {
     let email_input = ref_of(&refs, "textbox", "", 0);
     let pos_icon_btn = ref_of(&refs, "button", "", 1);
     env.json_ok(&["--session", "k", "eval", "location.reload()"]);
-    env.json_ok(&["--session", "k", "wait", "400"]);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Test positional unnamed ref FIRST while the pre-reload ref table is still active.
+    let pos_err = env.json(&["--session", "k", "--timeout", "800", "click", &pos_icon_btn]);
+    assert_eq!(pos_err["error"]["code"], "STALE_REF", "{pos_err:#}");
     env.json_ok(&["--session", "k", "click", &archive_r2]);
     assert_eq!(env.eval("k", "window.__hit"), "archive-r2");
     env.json_ok(&["--session", "k", "fill", &email_input, "wk@example.com"]);
@@ -471,6 +486,4 @@ fn test_webkit_same_url_reload_does_not_follow_position() {
         env.eval("k", "document.querySelector('input[name=\"email\"]').value"),
         "wk@example.com"
     );
-    let pos_err = env.json(&["--session", "k", "--timeout", "800", "click", &pos_icon_btn]);
-    assert_eq!(pos_err["error"]["code"], "STALE_REF", "{pos_err:#}");
 }

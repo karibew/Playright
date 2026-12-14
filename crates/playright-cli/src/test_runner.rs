@@ -1213,10 +1213,38 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         },
     };
 
+    // Bun's `--tsconfig-override` does not inherit `baseUrl` across `extends`, so when a custom
+    // `tsconfig` is configured (and the user did not force Bun via `PLAYRIGHT_JS_RUNTIME`),
+    // prefer Node's `registerHooks` resolver if Node >= 22.18.0 is available.
+    let (worker_runtime_bin, worker_is_bun) = if tsconfig_path.is_some()
+        && is_bun
+        && std::env::var("PLAYRIGHT_JS_RUNTIME")
+            .ok()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+    {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let node_opt = std::env::split_paths(&path_var).find_map(|dir| {
+            let p = dir.join("node");
+            if p.is_file() {
+                let s = p.to_string_lossy().to_string();
+                if node_meets_min_version(&s).is_ok() {
+                    return Some(s);
+                }
+            }
+            None
+        });
+        match node_opt {
+            Some(node_bin) => (node_bin, false),
+            None => (runtime_bin.clone(), is_bun),
+        }
+    } else {
+        (runtime_bin.clone(), is_bun)
+    };
     let mut launcher = JsLauncher {
         monitor: monitor.clone(),
-        runtime_bin: runtime_bin.clone(),
-        is_bun,
+        runtime_bin: worker_runtime_bin,
+        is_bun: worker_is_bun,
         node_modules_root: node_modules_root.clone(),
         pkg_dir: pkg_dir.clone(),
         tsconfig_path,

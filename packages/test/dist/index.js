@@ -4361,15 +4361,20 @@ class WorkerImpl {
   client;
   sessionId;
   defaultTimeout;
+  onListen;
   closed = false;
   listeners = new Map;
   onceListeners = new Map;
-  constructor(client, sessionId, workerId, url, defaultTimeout) {
+  constructor(client, sessionId, workerId, url, defaultTimeout, onListen) {
     this.client = client;
     this.sessionId = sessionId;
     this.workerId = workerId;
     this.workerUrl = url;
     this.defaultTimeout = defaultTimeout;
+    this.onListen = onListen;
+  }
+  hasCloseListeners() {
+    return !this.closed && ((this.listeners.get("close")?.length ?? 0) > 0 || (this.onceListeners.get("close")?.length ?? 0) > 0);
   }
   url() {
     return this.workerUrl;
@@ -4405,12 +4410,16 @@ class WorkerImpl {
     const list = this.listeners.get(event) ?? [];
     list.push(listener);
     this.listeners.set(event, list);
+    if (event === "close" && !this.closed)
+      this.onListen?.();
     return this;
   }
   once(event, listener) {
     const list = this.onceListeners.get(event) ?? [];
     list.push(listener);
     this.onceListeners.set(event, list);
+    if (event === "close" && !this.closed)
+      this.onListen?.();
     return this;
   }
   off(event, listener) {
@@ -4822,7 +4831,14 @@ class PageImpl {
     }
   }
   hasWorkerListeners() {
-    return (this.listeners.get("worker")?.length ?? 0) > 0 || (this.onceListeners.get("worker")?.length ?? 0) > 0;
+    if ((this.listeners.get("worker")?.length ?? 0) > 0 || (this.onceListeners.get("worker")?.length ?? 0) > 0) {
+      return true;
+    }
+    for (const w of this.knownWorkers.values()) {
+      if (w.hasCloseListeners())
+        return true;
+    }
+    return false;
   }
   ensureWorkerFeed() {
     if (this.workerClient || this.closed)
@@ -4881,7 +4897,7 @@ class PageImpl {
         continue;
       liveIds.add(item.worker_id);
       if (!this.knownWorkers.has(item.worker_id)) {
-        const w = new WorkerImpl(this.client, this.sessionId, item.worker_id, typeof item.url === "string" ? item.url : "", () => this.defaultTimeout);
+        const w = new WorkerImpl(this.client, this.sessionId, item.worker_id, typeof item.url === "string" ? item.url : "", () => this.defaultTimeout, () => this.ensureWorkerFeed());
         this.knownWorkers.set(item.worker_id, w);
         newlyAdded.push(w);
       }
@@ -6387,7 +6403,6 @@ ${rawExpr}
     const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
     const timeout = this.resolveActionTimeout(rawTimeout);
     if (event === "filechooser") {
-      await this.ensureFileChooserLoop();
       return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
         const finish = (fc) => {
@@ -6427,6 +6442,7 @@ ${rawExpr}
           }
         };
         this.fileChooserWaiters.push(waiter);
+        this.ensureFileChooserLoop();
       }));
     }
     if (event === "dialog") {

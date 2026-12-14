@@ -604,6 +604,7 @@ class WorkerImpl implements Worker {
   private readonly client: DaemonSocketClient;
   private readonly sessionId: string;
   private readonly defaultTimeout: () => number;
+  private readonly onListen?: () => void;
   private closed = false;
   private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
@@ -613,13 +614,23 @@ class WorkerImpl implements Worker {
     sessionId: string,
     workerId: string,
     url: string,
-    defaultTimeout: () => number
+    defaultTimeout: () => number,
+    onListen?: () => void
   ) {
     this.client = client;
     this.sessionId = sessionId;
     this.workerId = workerId;
     this.workerUrl = url;
     this.defaultTimeout = defaultTimeout;
+    this.onListen = onListen;
+  }
+
+  hasCloseListeners(): boolean {
+    return (
+      !this.closed &&
+      ((this.listeners.get('close')?.length ?? 0) > 0 ||
+        (this.onceListeners.get('close')?.length ?? 0) > 0)
+    );
   }
 
   url(): string {
@@ -674,6 +685,7 @@ class WorkerImpl implements Worker {
     const list = this.listeners.get(event) ?? [];
     list.push(listener);
     this.listeners.set(event, list);
+    if (event === 'close' && !this.closed) this.onListen?.();
     return this;
   }
 
@@ -683,6 +695,7 @@ class WorkerImpl implements Worker {
     const list = this.onceListeners.get(event) ?? [];
     list.push(listener);
     this.onceListeners.set(event, list);
+    if (event === 'close' && !this.closed) this.onListen?.();
     return this;
   }
 
@@ -1232,10 +1245,16 @@ export class PageImpl implements Page {
   }
 
   private hasWorkerListeners(): boolean {
-    return (
+    if (
       (this.listeners.get('worker')?.length ?? 0) > 0 ||
       (this.onceListeners.get('worker')?.length ?? 0) > 0
-    );
+    ) {
+      return true;
+    }
+    for (const w of this.knownWorkers.values()) {
+      if (w.hasCloseListeners()) return true;
+    }
+    return false;
   }
 
   private ensureWorkerFeed(): void {
@@ -1301,7 +1320,8 @@ export class PageImpl implements Page {
           this.sessionId,
           item.worker_id,
           typeof item.url === 'string' ? item.url : '',
-          () => this.defaultTimeout
+          () => this.defaultTimeout,
+          () => this.ensureWorkerFeed()
         );
         this.knownWorkers.set(item.worker_id, w);
         newlyAdded.push(w);
@@ -3222,7 +3242,6 @@ ${rawExpr}
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
     const timeout = this.resolveActionTimeout(rawTimeout);
     if (event === 'filechooser') {
-      await this.ensureFileChooserLoop();
       return await raceTestAbort(
         new Promise<FileChooser>((resolve, reject) => {
           let settled = false;
@@ -3260,6 +3279,7 @@ ${rawExpr}
             }
           };
           this.fileChooserWaiters.push(waiter);
+          void this.ensureFileChooserLoop();
         })
       );
     }

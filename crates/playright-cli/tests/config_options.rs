@@ -17,9 +17,9 @@ struct RunnerEnv {
 }
 
 impl RunnerEnv {
-    fn new(name: &str) -> Self {
+    fn new(_name: &str) -> Self {
         let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("pr-cfg71-{name}-{}-{id}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("c71-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let runtime_dir = base.join("runtime");
         let project_dir = base.join("project");
@@ -120,7 +120,7 @@ fn git(dir: &Path, args: &[&str]) {
 fn snapshot_path_template_expands_placeholders_and_supports_project_override() {
     let env = RunnerEnv::new("snapshot-template");
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -223,7 +223,7 @@ test('failing test', async ({}, testInfo) => {
 
     // 1. preserveOutput: 'always'
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -244,7 +244,7 @@ export default defineConfig({
 
     // 2. preserveOutput: 'failures-only'
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -263,7 +263,7 @@ export default defineConfig({
 
     // 3. preserveOutput: 'never'
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -294,7 +294,7 @@ fn metadata_and_capture_git_info_in_json_report_and_worker_config() {
     env.write("README.md", "hello\nmodified line\n");
 
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -340,7 +340,7 @@ test('sees config metadata and git info', async () => {
 
     // Explicit `commit: false, diff: false` suppresses git capture even under CI=1.
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -363,7 +363,7 @@ test('plain', async () => { expect(1).toBe(1); });
 
     // Omitted `captureGitInfo`: captures commit when CI=1, omits when CI is unset.
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -423,7 +423,7 @@ fn tsconfig_resolves_paths_baseurl_extends_and_rejects_missing_file() {
         "export const add = (a: number, b: number): number => a + b;\n",
     );
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',
@@ -452,7 +452,7 @@ test('resolves tsconfig paths and baseUrl', async () => {
 
     // Non-existent tsconfig fails cleanly with an explicit error.
     env.write(
-        "playwright.config.ts",
+        "playright.config.ts",
         r#"import { defineConfig } from '@crewkit/playright';
 export default defineConfig({
   testDir: './e2e',

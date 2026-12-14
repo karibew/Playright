@@ -1525,13 +1525,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           }
 
           window.addEventListener('error', (e) => {
-            const msg = e.error ? (e.error.stack || e.error.message || e.message) : (e.message || 'Uncaught error');
+            const err = e.error;
+            const msg = err
+              ? (err.message ? `${err.name || 'Error'}: ${err.message}` : (e.message || err.stack || 'Uncaught error'))
+              : (e.message || 'Uncaught error');
             postTel({ type: 'uncaught_error', message: String(msg) });
           });
 
           window.addEventListener('unhandledrejection', (e) => {
             const r = e.reason;
-            const msg = r instanceof Error ? (r.stack || r.message) : String(r ?? 'Unhandled rejection');
+            const msg = r instanceof Error
+              ? (r.message ? `${r.name || 'Error'}: ${r.message}` : (r.stack || 'Unhandled rejection'))
+              : String(r ?? 'Unhandled rejection');
             postTel({ type: 'uncaught_error', message: msg });
           });
 

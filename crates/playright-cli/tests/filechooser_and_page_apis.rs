@@ -282,7 +282,7 @@ test('filechooser waitForEvent and on with paths, buffers, and dynamic input', a
     const fcPromise = page.waitForEvent('filechooser');
     await page.locator('#single').click();
     const fc = await fcPromise;
-    expect(fc.page()).toBe(page);
+    expect(fc.page() === page).toBe(true);
     expect(fc.isMultiple()).toBe(false);
     expect(await fc.element().getAttribute('id')).toBe('single');
 
@@ -352,7 +352,7 @@ test('page.bringToFront and page.opener', async ({ page, context, browserName })
   const popupPromise = page.waitForEvent('popup');
   await page.locator('#open-popup').click();
   const popup = await popupPromise;
-  expect(await popup.opener()).toBe(page);
+  expect((await popup.opener()) === page).toBe(true);
   await popup.close();
 
   // Popup opened with noopener has opener === null

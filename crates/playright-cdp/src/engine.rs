@@ -400,7 +400,7 @@ fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
     }
     json!({
         "handleAuthRequests": true,
-        "patterns": [],
+        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
     })
 }
 
@@ -4395,10 +4395,13 @@ impl EnginePage for ChromiumPage {
                 merged_patterns.push(auth_pattern);
             }
         }
-        let cdp_patterns: Vec<Value> = merged_patterns
+        let mut cdp_patterns: Vec<Value> = merged_patterns
             .into_iter()
             .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
             .collect();
+        if cdp_patterns.is_empty() && self.http_credentials.is_some() {
+            cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
+        }
         self.conn
             .call(
                 Some(&self.cdp_session_id),
