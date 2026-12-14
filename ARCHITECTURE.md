@@ -344,6 +344,7 @@ When an agent sends a command targeting a `COLD` tab:
 ├── daemon-instance.lock        # Held by the running daemon; a second daemon exits
 ├── workers.sock                # Worker budget (#94), 0600
 ├── servers.sock                # webServer leases (#96), 0600
+├── top.sock                    # Live resource monitor (#95), 0600
 ├── web-server-gate.lock        # `flock` taken by runs that lease several webServers
 ├── web-servers/                # Private identity records (leader PID, start time) of live servers, for reaping after a daemon crash
 ├── playrightd.log              # Append-only while running, truncated at the configured limit
