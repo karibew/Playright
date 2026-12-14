@@ -54,6 +54,44 @@ enum LoadedWebServerField {
     Multiple(Vec<LoadedWebServerMeta>),
 }
 
+/// Default threshold (5 minutes, matching Playwright) for `reportSlowTests`.
+const DEFAULT_SLOW_TEST_THRESHOLD_MS: u64 = 300_000;
+/// Default maximum number of slow tests reported (matching Playwright).
+const DEFAULT_SLOW_TEST_MAX: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReportSlowTestsConfig {
+    max: usize,
+    threshold_ms: u64,
+}
+
+impl Default for ReportSlowTestsConfig {
+    fn default() -> Self {
+        Self {
+            max: DEFAULT_SLOW_TEST_MAX,
+            threshold_ms: DEFAULT_SLOW_TEST_THRESHOLD_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReportSlowTests {
+    max: Option<usize>,
+    threshold: Option<u64>,
+}
+
+/// Distinguishes omitted `reportSlowTests` (`None` -> default) from explicit `reportSlowTests: null`
+/// (`Some(None)` -> disabled) and `reportSlowTests: { ... }` (`Some(Some(raw))`).
+fn deserialize_report_slow_tests<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<RawReportSlowTests>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<RawReportSlowTests>::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LoadedConfigMeta {
@@ -62,6 +100,8 @@ struct LoadedConfigMeta {
     retries: Option<usize>,
     repeat_each: Option<usize>,
     reporter: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_report_slow_tests")]
+    report_slow_tests: Option<Option<RawReportSlowTests>>,
     projects: Option<Vec<LoadedProjectMeta>>,
     web_server: Option<LoadedWebServerField>,
     global_setup: Option<String>,
@@ -72,6 +112,26 @@ struct LoadedConfigMeta {
     /// Set by the loader when the config or a project declares `testMatch` / `testIgnore`.
     #[serde(rename = "__hasMatchers", default)]
     has_matchers: bool,
+}
+
+fn resolve_slow_tests_config(
+    raw: Option<&Option<RawReportSlowTests>>,
+) -> Option<ReportSlowTestsConfig> {
+    match raw {
+        None => Some(ReportSlowTestsConfig::default()),
+        Some(None) => None,
+        Some(Some(raw)) => Some(ReportSlowTestsConfig {
+            max: raw.max.unwrap_or(DEFAULT_SLOW_TEST_MAX),
+            threshold_ms: raw.threshold.unwrap_or(DEFAULT_SLOW_TEST_THRESHOLD_MS),
+        }),
+    }
+}
+
+impl LoadedConfigMeta {
+    #[cfg(test)]
+    fn slow_tests_config(&self) -> Option<ReportSlowTestsConfig> {
+        resolve_slow_tests_config(self.report_slow_tests.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,9 +392,11 @@ impl Drop for UntrackOnDrop {
 fn forward_line(machine_stdout: bool, line: &str) {
     use std::io::Write;
     let _ = if machine_stdout {
-        writeln!(std::io::stderr(), "{line}")
+        let mut err = std::io::stderr();
+        writeln!(err, "{line}").and_then(|()| err.flush())
     } else {
-        writeln!(std::io::stdout(), "{line}")
+        let mut out = std::io::stdout();
+        writeln!(out, "{line}").and_then(|()| out.flush())
     };
 }
 
@@ -898,6 +960,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         )
     };
     let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
+    let slow_tests_cfg = resolve_slow_tests_config(cfg_meta.report_slow_tests.as_ref());
+    let list_base = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+    let live_list: Option<Arc<LiveListReporter>> = reporters
+        .iter()
+        .any(|r| r.name == "list")
+        .then(|| Arc::new(LiveListReporter::new(list_base.clone(), machine_stdout)));
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
     let results_dir = match opts.output_dir.as_deref() {
         Some(dir) => cwd.join(dir),
@@ -1080,7 +1148,9 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                         suite_started.elapsed().as_millis() as u64,
                         None,
                         &results_dir,
+                        &list_base,
                         machine_stdout,
+                        slow_tests_cfg.as_ref(),
                     )?;
                 }
             }
@@ -1311,14 +1381,18 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             eprintln!("Project '{name}' skipped: its dependency '{dep}' failed.");
             // Reports must show that these files did not run: one skipped entry per file.
             for file in &run.files {
-                all_results.push(TestResultEvent::file_entry(
+                let entry = TestResultEvent::file_entry(
                     &cwd,
                     file,
                     &format!("project skipped: dependency '{dep}' failed"),
                     name.clone(),
                     "skipped",
                     format!("Project '{name}' did not run because its dependency '{dep}' failed."),
-                ));
+                );
+                if let Some(ref ll) = live_list {
+                    ll.on_result(&entry);
+                }
+                all_results.push(entry);
             }
             failed_projects.insert(name);
             continue;
@@ -1382,6 +1456,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             machine_stdout,
             &next_worker_index,
             &stop,
+            live_list.as_ref(),
         )
         .await;
         drop(lease);
@@ -1427,7 +1502,9 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             elapsed_ms,
             total_rss_mb,
             &results_dir,
+            &list_base,
             machine_stdout,
+            slow_tests_cfg.as_ref(),
         )?;
     }
 
@@ -1882,6 +1959,7 @@ async fn run_jobs_on_worker_slots(
     machine_stdout: bool,
     next_worker_index: &Arc<AtomicUsize>,
     stop: &Arc<RunStopState>,
+    live_list: Option<&Arc<LiveListReporter>>,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
     type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
@@ -1902,6 +1980,7 @@ async fn run_jobs_on_worker_slots(
         let Some(first) = take(&queue, next_worker_index, parallel_index) else { break };
         let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
         let (queue, next_worker_index, stop) = (queue.clone(), next_worker_index.clone(), stop.clone());
+        let live_list = live_list.cloned();
         join_handles.push(tokio::spawn(async move {
             let mut outcomes: Vec<JobOutcome> = Vec::new();
             let mut next = Some(first);
@@ -1910,9 +1989,17 @@ async fn run_jobs_on_worker_slots(
                     break;
                 }
                 let repeat_each_index = job.repeat_each_index;
-                let (mut results, crashes) =
-                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index, &stop)
-                        .await;
+                let (mut results, crashes) = run_worker_slot(
+                    &launcher,
+                    &worker_script,
+                    &cwd,
+                    job,
+                    machine_stdout,
+                    &next_worker_index,
+                    &stop,
+                    live_list.as_deref(),
+                )
+                .await;
                 for r in &mut results {
                     r.repeat_each_index = repeat_each_index;
                 }
@@ -1949,6 +2036,7 @@ async fn run_jobs_on_worker_slots(
 /// worker that dies before its first test is blamed on the first file it had not loaded: that
 /// file is reported as not run (it would kill the next worker too) and the others go on.
 /// Returns every result and the message of each crash.
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_slot(
     launcher: &JsLauncher,
     worker_script: &Path,
@@ -1957,14 +2045,16 @@ async fn run_worker_slot(
     machine_stdout: bool,
     next_worker_index: &AtomicUsize,
     stop: &RunStopState,
+    live_list: Option<&LiveListReporter>,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     let mut results: Vec<TestResultEvent> = Vec::new();
     let mut crash_msgs: Vec<String> = Vec::new();
+    let repeat_each_index = job.repeat_each_index;
     loop {
         if stop.is_stopped() {
             break;
         }
-        let mut run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop).await {
+        let mut run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop, live_list).await {
             Ok(run) => run,
             Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
         };
@@ -1976,7 +2066,11 @@ async fn run_worker_slot(
             if let Some(begun) = run.in_flight.take() {
                 if stop.is_stopped() {
                     // Nobody is left to run the next attempt.
-                    let res = begun.timed_out(timeout_ms, elapsed_ms);
+                    let mut res = begun.timed_out(timeout_ms, elapsed_ms);
+                    res.repeat_each_index = repeat_each_index;
+                    if let Some(ll) = live_list {
+                        ll.on_result(&res);
+                    }
                     job.exclude_tests.push(TestKey::of(&res));
                     results.push(res);
                 } else {
@@ -2026,13 +2120,22 @@ async fn run_worker_slot(
             // The test the worker was running when the run stopped is not lost: it is reported
             // as interrupted.
             if let Some(begun) = run.in_flight {
-                results.push(begun.interrupted());
+                let mut res = begun.interrupted();
+                res.repeat_each_index = repeat_each_index;
+                if let Some(ll) = live_list {
+                    ll.on_result(&res);
+                }
+                results.push(res);
             }
             break;
         }
         let Some(crash) = run.crash else { break };
         if let Some(begun) = run.in_flight {
-            let crashed = begun.crashed(&crash);
+            let mut crashed = begun.crashed(&crash);
+            crashed.repeat_each_index = repeat_each_index;
+            if let Some(ll) = live_list {
+                ll.on_result(&crashed);
+            }
             job.exclude_tests.push(TestKey::of(&crashed));
             results.push(crashed);
             stop.record_failure();
@@ -2042,14 +2145,19 @@ async fn run_worker_slot(
             let culprit = job.spec_files.iter().position(|f| !run.loaded_files.contains(f)).unwrap_or(0);
             if culprit < job.spec_files.len() {
                 let file = job.spec_files.remove(culprit);
-                results.push(TestResultEvent::file_entry(
+                let mut entry = TestResultEvent::file_entry(
                     cwd,
                     &file,
                     "not run: the test worker exited",
                     job.project_name.clone().unwrap_or_default(),
                     "failed",
                     crash.clone(),
-                ));
+                );
+                entry.repeat_each_index = repeat_each_index;
+                if let Some(ll) = live_list {
+                    ll.on_result(&entry);
+                }
+                results.push(entry);
                 stop.record_failure();
             }
         }
@@ -2096,6 +2204,7 @@ async fn run_single_worker(
     job: &WorkerJobPayload,
     machine_stdout: bool,
     stop: &RunStopState,
+    live_list: Option<&LiveListReporter>,
 ) -> anyhow::Result<WorkerRun> {
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
@@ -2250,11 +2359,15 @@ async fn run_single_worker(
                     }
                 }
                 _ => {
-                    if let Ok(ev) = serde_json::from_value::<TestResultEvent>(value) {
+                    if let Ok(mut ev) = serde_json::from_value::<TestResultEvent>(value) {
                         run.in_flight = None;
                         test_started = None;
                         active_timeout_ms = 0;
                         watchdog_deadline = None;
+                        ev.repeat_each_index = job.repeat_each_index;
+                        if let Some(ll) = live_list {
+                            ll.on_result(&ev);
+                        }
                         let failed = ev.status == "failed";
                         run.results.push(ev);
                         if failed {
@@ -2898,7 +3011,7 @@ fn is_spec_file(name: &str) -> bool {
 fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         // Playwright reporters without an equivalent here fall back to the terminal reporter.
-        "html" | "list" | "line" | "dot" => "terminal".to_string(),
+        "html" | "line" | "dot" => "terminal".to_string(),
         "blob" => {
             eprintln!("Warning: the 'blob' reporter is not supported; using the terminal reporter (no blob report is written).");
             "terminal".to_string()
@@ -2943,7 +3056,9 @@ fn choose_reporters(
     // (name, `outputFile` option) as written by the user.
     let mut raw: Vec<(String, Option<String>)> = Vec::new();
     if let Some(r) = cli_arg {
-        raw.push((r.to_string(), None));
+        for part in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            raw.push((part.to_string(), None));
+        }
     } else if let Some(v) = cfg_val {
         if let Some(s) = v.as_str() {
             raw.push((s.to_string(), None));
@@ -2978,9 +3093,9 @@ fn choose_reporters(
         list.push(Reporter { name, output_file });
     }
     // `github` only adds the workflow-command annotations; the terminal list is kept next to
-    // it so choosing `github` loses none of the output `list` gave.
+    // it so choosing `github` alone loses none of the human-readable output.
     if let Some(pos) = list.iter().position(|r| r.name == "github") {
-        if !list.iter().any(|r| r.name == "terminal") {
+        if !list.iter().any(|r| r.name == "terminal" || r.name == "list") {
             list.insert(pos, Reporter { name: "terminal".to_string(), output_file: None });
         }
     }
@@ -3033,34 +3148,99 @@ fn parse_error_location(at: &str) -> Option<(String, u32, Option<u32>)> {
     Some((rest.to_string(), last, None))
 }
 
+/// Formats a duration in milliseconds concisely, matching Playwright's reporter style.
+fn format_duration_short(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{:.1}m", ms as f64 / 60_000.0)
+    }
+}
+
+/// Relative POSIX-style path for reporters (relative to `base`, falling back to the raw path).
+fn reporter_rel_path(file: &str, base: &Path) -> String {
+    let p = Path::new(file);
+    p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
+}
+
+/// Playwright-style test title (`[project] › rel/file.spec.ts:line › suite › test (repeat #N)`).
+fn format_test_title(r: &TestResultEvent, base: &Path) -> String {
+    let test_file = reporter_rel_path(&r.file, base);
+    let mut parts: Vec<String> = Vec::new();
+    if !r.project_name.is_empty() {
+        parts.push(format!("[{}]", r.project_name));
+    }
+    if r.line == 0 && r.title_path.is_empty() {
+        parts.push(r.title.clone());
+    } else {
+        parts.push(if r.line > 0 { format!("{test_file}:{}", r.line) } else { test_file });
+        if r.title_path.is_empty() {
+            parts.push(r.title.clone());
+        } else {
+            parts.extend(r.title_path.iter().cloned());
+        }
+    }
+    parts.join(" › ") + &r.repeat_suffix()
+}
+
+/// Formats one streaming line for Playwright's `list` reporter as a test finishes.
+fn format_list_line(index: usize, r: &TestResultEvent, base: &Path) -> String {
+    let symbol = match r.status.as_str() {
+        "passed" => "✓",
+        "skipped" => "-",
+        _ => "✘",
+    };
+    let mut line = format!("  {symbol}  {index} {}", format_test_title(r, base));
+    if r.retry > 0 {
+        line.push_str(&format!(" (retry #{})", r.retry));
+    }
+    if r.status != "skipped" {
+        line.push_str(&format!(" ({})", format_duration_short(r.duration_ms)));
+    }
+    line
+}
+
+/// Thread-safe live state for the `list` reporter, printing one line per test as it finishes.
+struct LiveListReporter {
+    counter: AtomicUsize,
+    base: PathBuf,
+    machine_stdout: bool,
+    write_lock: Mutex<()>,
+}
+
+impl LiveListReporter {
+    fn new(base: PathBuf, machine_stdout: bool) -> Self {
+        Self {
+            counter: AtomicUsize::new(1),
+            base,
+            machine_stdout,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn on_result(&self, r: &TestResultEvent) {
+        let idx = self.counter.fetch_add(1, Ordering::Relaxed);
+        let line = format_list_line(idx, r, &self.base);
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        forward_line(self.machine_stdout, &line);
+    }
+}
+
 /// The `::error` workflow command GitHub turns into an annotation for a failed test, as
 /// Playwright's `github` reporter prints it. Paths are made relative to `base` (the workspace).
 fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
     if r.status != "failed" {
         return None;
     }
-    let rel = |file: &str| -> String {
-        let p = Path::new(file);
-        p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
-    };
     let (file, line, col) = r
         .error_location
         .as_deref()
         .and_then(parse_error_location)
         .unwrap_or_else(|| (r.file.clone(), r.line, None));
 
-    let test_file = rel(&r.file);
-    let mut title_parts: Vec<String> = Vec::new();
-    if !r.project_name.is_empty() {
-        title_parts.push(format!("[{}]", r.project_name));
-    }
-    title_parts.push(if r.line > 0 { format!("{test_file}:{}", r.line) } else { test_file });
-    if r.title_path.is_empty() {
-        title_parts.push(r.title.clone());
-    } else {
-        title_parts.extend(r.title_path.iter().cloned());
-    }
-    let title = title_parts.join(" › ") + &r.repeat_suffix();
+    let title = format_test_title(r, base);
 
     let mut message = r.error_message.clone().unwrap_or_else(|| "failed".to_string());
     for (label, value) in [("Locator", &r.locator), ("Expected", &r.expected), ("Received", &r.actual)] {
@@ -3073,7 +3253,7 @@ fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
         }
     }
 
-    let mut props = vec![format!("file={}", github_escape_property(&rel(&file)))];
+    let mut props = vec![format!("file={}", github_escape_property(&reporter_rel_path(&file, base)))];
     if line > 0 {
         props.push(format!("line={line}"));
     }
@@ -3084,6 +3264,75 @@ fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
     Some(format!("::error {}::{}", props.join(","), github_escape_data(&message)))
 }
 
+/// The `::warning` workflow command for a flaky test (passed on a retry).
+fn github_flaky_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
+    if r.status != "passed" || r.retry == 0 {
+        return None;
+    }
+    let title = format_test_title(r, base);
+    let mut props = vec![format!("file={}", github_escape_property(&reporter_rel_path(&r.file, base)))];
+    if r.line > 0 {
+        props.push(format!("line={}", r.line));
+    }
+    props.push(format!("title={}", github_escape_property(&title)));
+    let msg = format!(
+        "Flaky test: passed on retry #{} ({})",
+        r.retry,
+        format_duration_short(r.duration_ms)
+    );
+    Some(format!("::warning {}::{}", props.join(","), github_escape_data(&msg)))
+}
+
+/// `::notice` workflow commands for tests slower than `slow_cfg.threshold_ms`, slowest first,
+/// capped at `slow_cfg.max` (when `max > 0`).
+fn github_slow_annotations(
+    results: &[TestResultEvent],
+    base: &Path,
+    slow_cfg: Option<&ReportSlowTestsConfig>,
+) -> Vec<String> {
+    let Some(cfg) = slow_cfg else {
+        return Vec::new();
+    };
+    let mut slow: Vec<&TestResultEvent> = results
+        .iter()
+        .filter(|r| (r.status == "passed" || r.status == "failed") && r.duration_ms > cfg.threshold_ms)
+        .collect();
+    slow.sort_by_key(|b| std::cmp::Reverse(b.duration_ms));
+    if cfg.max > 0 {
+        slow.truncate(cfg.max);
+    }
+    slow.into_iter()
+        .map(|r| {
+            let title = format_test_title(r, base);
+            let mut props = vec![format!("file={}", github_escape_property(&reporter_rel_path(&r.file, base)))];
+            if r.line > 0 {
+                props.push(format!("line={}", r.line));
+            }
+            props.push(format!("title={}", github_escape_property(&title)));
+            let msg = format!(
+                "Slow test took {} (threshold {})",
+                format_duration_short(r.duration_ms),
+                format_duration_short(cfg.threshold_ms),
+            );
+            format!("::notice {}::{}", props.join(","), github_escape_data(&msg))
+        })
+        .collect()
+}
+
+/// All GitHub Actions workflow commands for a suite run: `::error` for failed tests,
+/// `::warning` for flaky tests, and `::notice` for slow tests.
+fn github_annotations(
+    results: &[TestResultEvent],
+    base: &Path,
+    slow_cfg: Option<&ReportSlowTestsConfig>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = results.iter().filter_map(|r| github_annotation(r, base)).collect();
+    lines.extend(results.iter().filter_map(|r| github_flaky_annotation(r, base)));
+    lines.extend(github_slow_annotations(results, base, slow_cfg));
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_report(
     paths: &RuntimePaths,
     reporter: &Reporter,
@@ -3091,7 +3340,9 @@ fn render_report(
     elapsed_ms: u64,
     total_rss_mb: Option<f64>,
     results_dir: &Path,
+    list_base: &Path,
     machine_stdout: bool,
+    slow_tests_cfg: Option<&ReportSlowTestsConfig>,
 ) -> anyhow::Result<()> {
     let save_report = |name: &str, data: &[u8]| {
         let path = results_dir.join(name);
@@ -3118,10 +3369,102 @@ fn render_report(
                 .or_else(|| std::env::current_dir().ok())
                 .map(|b| b.canonicalize().unwrap_or(b))
                 .unwrap_or_default();
-            for line in results.iter().filter_map(|r| github_annotation(r, &base)) {
+            for line in github_annotations(results, &base, slow_tests_cfg) {
                 // The runner reads workflow commands from stderr too, so a JSON / JUnit
                 // report sharing stdout stays parseable.
                 forward_line(machine_stdout, &line);
+            }
+        }
+        "list" => {
+            // Per-test lines were already streamed live as each test finished. Print failure
+            // details and the Playwright-style summary here.
+            let failed_results: Vec<&TestResultEvent> =
+                results.iter().filter(|r| r.status == "failed").collect();
+            let flaky_results: Vec<&TestResultEvent> =
+                results.iter().filter(|r| r.status == "passed" && r.retry > 0).collect();
+            let clean_passed = results
+                .iter()
+                .filter(|r| r.status == "passed" && r.retry == 0)
+                .count();
+
+            if !failed_results.is_empty() {
+                forward_line(machine_stdout, "");
+                for (i, r) in failed_results.iter().enumerate() {
+                    forward_line(
+                        machine_stdout,
+                        &format!("  {}) {}", i + 1, format_test_title(r, list_base)),
+                    );
+                    match r.error_location {
+                        Some(ref at) => forward_line(machine_stdout, &format!("        at {at}")),
+                        None if r.line > 0 => forward_line(
+                            machine_stdout,
+                            &format!("        at {}:{}", reporter_rel_path(&r.file, list_base), r.line),
+                        ),
+                        None => {}
+                    }
+                    if let Some(ref msg) = r.error_message {
+                        for line in msg.lines() {
+                            forward_line(machine_stdout, &format!("        {line}"));
+                        }
+                    }
+                    if let Some(ref loc) = r.locator {
+                        forward_line(machine_stdout, &format!("        Locator:  {loc}"));
+                    }
+                    if let Some(ref exp) = r.expected {
+                        forward_line(machine_stdout, &format!("        Expected: {exp}"));
+                    }
+                    if let Some(ref act) = r.actual {
+                        forward_line(machine_stdout, &format!("        Received: {act}"));
+                    }
+                    if let Some(near) = r.near_matches.as_ref().filter(|n| !n.is_empty()) {
+                        let listed: Vec<String> = near
+                            .iter()
+                            .map(|m| format!("[{}] {:?}", m.role, m.name))
+                            .collect();
+                        forward_line(machine_stdout, &format!("        Near matches: {}", listed.join(", ")));
+                    }
+                    if let Some(ref dp) = r.diff_paths {
+                        forward_line(machine_stdout, &format!("        expected: {}", dp.expected));
+                        forward_line(machine_stdout, &format!("        actual:   {}", dp.actual));
+                        if let Some(ref d) = dp.diff {
+                            forward_line(machine_stdout, &format!("        diff:     {d}"));
+                        }
+                    }
+                    if let Some(ref som) = r.failure_som_path {
+                        forward_line(machine_stdout, &format!("        frame: {som}"));
+                    }
+                }
+            }
+
+            let ram_note = total_rss_mb
+                .map(|m| format!(" | playrightd RAM: {m:.1} MB"))
+                .unwrap_or_default();
+            let dur = format_duration_short(elapsed_ms);
+            forward_line(machine_stdout, "");
+            if !failed_results.is_empty() {
+                forward_line(machine_stdout, &format!("  {} failed", failed_results.len()));
+                for r in &failed_results {
+                    forward_line(machine_stdout, &format!("    {}", format_test_title(r, list_base)));
+                }
+            }
+            if !flaky_results.is_empty() {
+                forward_line(machine_stdout, &format!("  {} flaky", flaky_results.len()));
+                for r in &flaky_results {
+                    forward_line(machine_stdout, &format!("    {}", format_test_title(r, list_base)));
+                }
+            }
+            if interrupted > 0 {
+                forward_line(machine_stdout, &format!("  {interrupted} interrupted"));
+            }
+            if skipped > 0 {
+                forward_line(machine_stdout, &format!("  {skipped} skipped"));
+            }
+            if clean_passed > 0 || (failed_results.is_empty() && flaky_results.is_empty() && skipped == 0 && interrupted == 0) {
+                forward_line(machine_stdout, &format!("  {clean_passed} passed ({dur}){ram_note}"));
+            } else if !ram_note.is_empty() {
+                forward_line(machine_stdout, &format!("  ({dur}){ram_note}"));
+            } else {
+                forward_line(machine_stdout, &format!("  ({dur})"));
             }
         }
         "json" => {
@@ -3535,9 +3878,136 @@ mod tests {
         assert_eq!(names(None, Some(&cfg)), ["terminal", "github"]);
         assert_eq!(names(Some("github"), None), ["terminal", "github"]);
         let both = serde_json::json!([["list"], ["github"]]);
-        assert_eq!(names(None, Some(&both)), ["terminal", "github"]);
+        assert_eq!(names(None, Some(&both)), ["list", "github"]);
+        assert_eq!(names(Some("list,github"), None), ["list", "github"]);
         let with_json = serde_json::json!([["github"], ["json"]]);
         assert_eq!(names(None, Some(&with_json)), ["terminal", "github", "json"]);
+        assert_eq!(names(Some("list"), None), ["list"]);
+    }
+
+    #[test]
+    fn github_flaky_and_slow_annotations() {
+        let base = Path::new("/repo");
+        let mut flaky = failed_result("/repo/a, b.spec.ts", 12, None, "");
+        flaky.status = "passed".to_string();
+        flaky.retry = 2;
+        flaky.duration_ms = 1_500;
+        flaky.title_path = vec!["suite: s".to_string(), "flaky, test".to_string()];
+        flaky.error_message = None;
+        assert_eq!(
+            github_flaky_annotation(&flaky, base).unwrap(),
+            "::warning file=a%2C b.spec.ts,line=12,title=[chromium] › a%2C b.spec.ts%3A12 › suite%3A s › flaky%2C test\
+             ::Flaky test: passed on retry #2 (1.5s)"
+        );
+
+        let mut clean = flaky.clone();
+        clean.retry = 0;
+        assert!(github_flaky_annotation(&clean, base).is_none());
+
+        let mut slow1 = clean.clone();
+        slow1.file = "/repo/slow1.spec.ts".to_string();
+        slow1.line = 5;
+        slow1.title_path = vec!["slow one".to_string()];
+        slow1.duration_ms = 2_500;
+
+        let mut slow2 = clean.clone();
+        slow2.file = "/repo/slow2.spec.ts".to_string();
+        slow2.line = 9;
+        slow2.title_path = vec!["slow two".to_string()];
+        slow2.duration_ms = 4_000;
+
+        let mut fast = clean.clone();
+        fast.duration_ms = 50;
+
+        let mut skipped = clean.clone();
+        skipped.status = "skipped".to_string();
+        skipped.duration_ms = 9_999;
+
+        let all = [slow1, fast, slow2, skipped, flaky];
+        let cfg = ReportSlowTestsConfig { max: 2, threshold_ms: 1_000 };
+        let notices = github_slow_annotations(&all, base, Some(&cfg));
+        assert_eq!(notices.len(), 2);
+        // Slowest first, capped at `max = 2`.
+        assert_eq!(
+            notices[0],
+            "::notice file=slow2.spec.ts,line=9,title=[chromium] › slow2.spec.ts%3A9 › slow two::Slow test took 4.0s (threshold 1.0s)"
+        );
+        assert_eq!(
+            notices[1],
+            "::notice file=slow1.spec.ts,line=5,title=[chromium] › slow1.spec.ts%3A5 › slow one::Slow test took 2.5s (threshold 1.0s)"
+        );
+
+        // `max: 0` means unlimited (reports all 3 tests > 1000ms: slow2, slow1, flaky).
+        let unlimited = ReportSlowTestsConfig { max: 0, threshold_ms: 1_000 };
+        assert_eq!(github_slow_annotations(&all, base, Some(&unlimited)).len(), 3);
+
+        // `None` (`reportSlowTests: null`) disables slow notices.
+        assert!(github_slow_annotations(&all, base, None).is_empty());
+
+        // Combined `github_annotations` emits ::error, then ::warning, then ::notice.
+        let mut failing = failed_result("/repo/fail.spec.ts", 3, None, "boom");
+        failing.duration_ms = 10;
+        let combined = github_annotations(&[all[0].clone(), failing, all[4].clone()], base, Some(&cfg));
+        assert_eq!(combined.len(), 4);
+        assert!(combined[0].starts_with("::error "));
+        assert!(combined[1].starts_with("::warning "));
+        assert!(combined[2].starts_with("::notice "));
+        assert!(combined[3].starts_with("::notice "));
+    }
+
+    #[test]
+    fn report_slow_tests_config_deserialization() {
+        let omitted: LoadedConfigMeta = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            omitted.slow_tests_config(),
+            Some(ReportSlowTestsConfig { max: 5, threshold_ms: 300_000 })
+        );
+
+        let disabled: LoadedConfigMeta = serde_json::from_str(r#"{"reportSlowTests": null}"#).unwrap();
+        assert_eq!(disabled.slow_tests_config(), None);
+
+        let custom: LoadedConfigMeta =
+            serde_json::from_str(r#"{"reportSlowTests": {"max": 3, "threshold": 500}}"#).unwrap();
+        assert_eq!(
+            custom.slow_tests_config(),
+            Some(ReportSlowTestsConfig { max: 3, threshold_ms: 500 })
+        );
+
+        let partial: LoadedConfigMeta =
+            serde_json::from_str(r#"{"reportSlowTests": {"threshold": 250}}"#).unwrap();
+        assert_eq!(
+            partial.slow_tests_config(),
+            Some(ReportSlowTestsConfig { max: 5, threshold_ms: 250 })
+        );
+    }
+
+    #[test]
+    fn list_reporter_formats_lines_like_playwright() {
+        let base = Path::new("/repo");
+        let mut r = failed_result("/repo/e2e/login.spec.ts", 12, None, "nope");
+        r.title_path = vec!["auth".to_string(), "logs in".to_string()];
+        r.duration_ms = 142;
+        assert_eq!(
+            format_list_line(1, &r, base),
+            "  ✘  1 [chromium] › e2e/login.spec.ts:12 › auth › logs in (142ms)"
+        );
+
+        r.status = "passed".to_string();
+        r.retry = 1;
+        r.repeat_each_index = 2;
+        r.duration_ms = 1_250;
+        assert_eq!(
+            format_list_line(2, &r, base),
+            "  ✓  2 [chromium] › e2e/login.spec.ts:12 › auth › logs in (repeat #2) (retry #1) (1.2s)"
+        );
+
+        r.status = "skipped".to_string();
+        r.retry = 0;
+        r.repeat_each_index = 0;
+        assert_eq!(
+            format_list_line(3, &r, base),
+            "  -  3 [chromium] › e2e/login.spec.ts:12 › auth › logs in"
+        );
     }
 
     #[test]
@@ -3556,7 +4026,7 @@ mod tests {
         assert_eq!(
             files,
             [
-                ("terminal", None),
+                ("list", None),
                 ("json", Some(Path::new("/proj/conf/out/results.json"))),
                 ("junit", Some(Path::new("/abs/junit.xml"))),
             ]

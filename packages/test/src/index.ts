@@ -37,6 +37,7 @@ export type {
   PlayRightWebServer,
   ReporterDescription,
   ReporterName,
+  ReportSlowTestsConfig,
   Request,
   Response,
   Route,

@@ -203,6 +203,13 @@ export type ReporterDescription =
   | ReporterName
   | [ReporterName, Record<string, unknown>?];
 
+export interface ReportSlowTestsConfig {
+  /** Maximum number of slow tests to report (`0` reports all; default `5`). */
+  max?: number;
+  /** Duration in milliseconds above which a test is considered slow (default `300_000`). */
+  threshold?: number;
+}
+
 export interface PlayRightWebServer {
   command: string;
   /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
@@ -253,6 +260,8 @@ export interface PlayRightConfig {
   fullyParallel?: boolean;
   forbidOnly?: boolean;
   reporter?: ReporterName | ReporterDescription[];
+  /** Report tests slower than `threshold` ms (default `{ max: 5, threshold: 300_000 }`; `null` disables). */
+  reportSlowTests?: ReportSlowTestsConfig | null;
   webServer?: PlayRightWebServer | PlayRightWebServer[];
   use?: PlayRightUseOptions;
   projects?: PlayRightProject[];
