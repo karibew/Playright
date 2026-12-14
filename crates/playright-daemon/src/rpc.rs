@@ -220,10 +220,15 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             }
             _ => None,
         };
+        let is_ping = matches!(req.command, Command::Ping);
         let has_session_target = target_for_access.is_some();
         let (result, telemetry_delta) = dispatch_command(&state, req, started, peer_pid).await;
         // A released, closed, or session-less command has no page left to report.
-        let page_url = if has_session_target && closed_target.is_none() && !is_shutdown {
+        // `Ping` is used by `expect.poll(() => page.url())` to refresh a session's URL stamp;
+        // report it only when `peer_pid` is authorized for `session_id` (no cross-PID leak).
+        let can_report_page_url = has_session_target
+            || (is_ping && state.check_lease_access(&session_id, peer_pid).await.is_ok());
+        let page_url = if can_report_page_url && closed_target.is_none() && !is_shutdown {
             session_page_url(&state, &session_id).await
         } else {
             None
