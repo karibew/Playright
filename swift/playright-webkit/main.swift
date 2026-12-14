@@ -1113,9 +1113,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     finish(decodeBody(all), total * 2);
                     return;
                   }
-                  total += u8ByteLength(r.value);
+                  const got = u8ByteLength(r.value);
+                  total += got;
                   if (total > MAX_BODY) { cancel(); finish(mkRes(null, false, 'tooLarge'), 0); return; }
                   chunks[n++] = r.value;
+                  // A body still being read counts against the budget as its bytes arrive (the
+                  // entry may be evicted by this very call, which cancels the read).
+                  if (mapGet(bodies, id) === entry) { entry.size += got; bodyBytes += got; evictBodies(); }
                   rearm();
                   pump();
                 }, () => finish(mkRes(null, false, 'unavailable'), 0));
@@ -3655,7 +3659,9 @@ final class WebKitServer {
                     case .success(let jsonStr):
                         self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
                     case .failure:
-                        self.sendOk(id: reqId, result: ["pending": pending, "timing_json": "{\"last\":0,\"now\":1000}"], to: clientFd)
+                        // The page did not answer: the Rust side reports it not settled (after the
+                        // user's ignore patterns, which must not hide it) and retries.
+                        self.sendOk(id: reqId, result: ["pending": pending, "probe_failed": true, "timing_json": "{\"last\":0,\"now\":0}"], to: clientFd)
                     }
                 }
             }

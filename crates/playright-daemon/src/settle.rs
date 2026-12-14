@@ -104,7 +104,9 @@ pub async fn wait_for_smart_settle(
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let reason = if !probe.pending_descriptions.is_empty() {
+            let reason = if probe.pending_descriptions.iter().any(|d| d.starts_with("PROBE ")) {
+                format!("Settle timeout ({timeout_ms}ms): the page did not answer the settle probe")
+            } else if !probe.pending_descriptions.is_empty() {
                 format!(
                     "Settle timeout ({timeout_ms}ms): {} pending request(s): {}",
                     probe.pending_descriptions.len(),
