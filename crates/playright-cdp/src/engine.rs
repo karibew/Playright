@@ -14,11 +14,11 @@ use playright_engine::{
     HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
-    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
-    WorkerTargetInfo,
+    ConsoleArg, ConsoleLocation, EngineKind, ErrorCode, FileChooserPayloadFile, GeolocationSpec,
+    HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
+    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
+    NetworkDetail, PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind,
+    ViewportConfig, WorkerTargetInfo,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -5123,6 +5123,218 @@ async fn route_download_begin(
     true
 }
 
+const MAX_CONSOLE_ARGS: usize = 64;
+const MAX_CONSOLE_ARG_JSON_BYTES: usize = 65_536;
+const MAX_CONSOLE_PREVIEW_CHARS: usize = 1024;
+
+fn clip_preview(s: &str) -> String {
+    s.chars().take(MAX_CONSOLE_PREVIEW_CHARS).collect()
+}
+
+fn parse_cdp_property_preview(prop: &Value) -> Option<Value> {
+    match prop["type"].as_str()? {
+        "string" => prop["value"].as_str().map(|s| Value::String(s.to_string())),
+        "boolean" => match prop["value"].as_str() {
+            Some("true") => Some(Value::Bool(true)),
+            Some("false") => Some(Value::Bool(false)),
+            _ => None,
+        },
+        "number" => {
+            let raw = prop["value"].as_str()?;
+            if let Ok(n) = raw.parse::<i64>() {
+                Some(Value::Number(n.into()))
+            } else if let Ok(f) = raw.parse::<f64>() {
+                serde_json::Number::from_f64(f).map(Value::Number)
+            } else {
+                None
+            }
+        }
+        "object" => {
+            if prop["subtype"].as_str() == Some("null") {
+                Some(Value::Null)
+            } else {
+                prop.get("valuePreview").and_then(parse_cdp_preview_value)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_cdp_preview_value(preview: &Value) -> Option<Value> {
+    if preview["overflow"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let props = preview["properties"].as_array()?;
+    match preview["subtype"].as_str() {
+        Some("array") => {
+            let mut items = Vec::with_capacity(props.len());
+            for (idx, prop) in props.iter().enumerate() {
+                if prop["name"].as_str().and_then(|n| n.parse::<usize>().ok()) != Some(idx) {
+                    return None;
+                }
+                items.push(parse_cdp_property_preview(prop)?);
+            }
+            Some(Value::Array(items))
+        }
+        None => {
+            let mut map = serde_json::Map::with_capacity(props.len());
+            for prop in props {
+                let name = prop["name"].as_str()?.to_string();
+                let val = parse_cdp_property_preview(prop)?;
+                map.insert(name, val);
+            }
+            Some(Value::Object(map))
+        }
+        Some(_) => None,
+    }
+}
+
+fn extract_cdp_console_location(params: &Value) -> Option<ConsoleLocation> {
+    let frame = params["stackTrace"]["callFrames"]
+        .as_array()
+        .and_then(|frames| frames.first())?;
+    Some(ConsoleLocation {
+        url: frame["url"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(4096)
+            .collect(),
+        line_number: frame["lineNumber"].as_u64().unwrap_or(0) as u32,
+        column_number: frame["columnNumber"].as_u64().unwrap_or(0) as u32,
+    })
+}
+
+async fn extract_cdp_console_arg(conn: &CdpConnection, sid: &str, arg: &Value) -> ConsoleArg {
+    let arg_type = arg["type"].as_str().unwrap_or("");
+    let subtype = arg["subtype"].as_str();
+    let preview = arg["value"]
+        .as_str()
+        .map(clip_preview)
+        .or_else(|| arg["description"].as_str().map(clip_preview))
+        .or_else(|| arg["unserializableValue"].as_str().map(clip_preview))
+        .or_else(|| {
+            arg.get("value")
+                .filter(|v| !v.is_null() || subtype == Some("null"))
+                .map(|v| clip_preview(&v.to_string()))
+        })
+        .or_else(|| (!arg_type.is_empty()).then(|| clip_preview(arg_type)));
+
+    match arg_type {
+        "undefined" => ConsoleArg {
+            value: None,
+            preview: Some("undefined".to_string()),
+            unserializable: false,
+        },
+        "string" | "boolean" => ConsoleArg {
+            value: arg.get("value").cloned(),
+            preview,
+            unserializable: false,
+        },
+        "number" => {
+            if let Some(unser) = arg["unserializableValue"].as_str() {
+                if unser == "-0" {
+                    ConsoleArg {
+                        value: Some(json!(0)),
+                        preview,
+                        unserializable: false,
+                    }
+                } else {
+                    ConsoleArg {
+                        value: None,
+                        preview,
+                        unserializable: true,
+                    }
+                }
+            } else {
+                ConsoleArg {
+                    value: arg.get("value").cloned(),
+                    preview,
+                    unserializable: false,
+                }
+            }
+        }
+        "object" => {
+            if subtype == Some("null") {
+                return ConsoleArg {
+                    value: Some(Value::Null),
+                    preview: Some("null".to_string()),
+                    unserializable: false,
+                };
+            }
+            if matches!(
+                subtype,
+                Some(
+                    "node"
+                        | "proxy"
+                        | "promise"
+                        | "weakmap"
+                        | "weakset"
+                        | "iterator"
+                        | "generator"
+                        | "wasmvalue"
+                        | "error"
+                )
+            ) {
+                return ConsoleArg {
+                    value: None,
+                    preview,
+                    unserializable: true,
+                };
+            }
+            if let Some(val) = arg.get("preview").and_then(parse_cdp_preview_value) {
+                return ConsoleArg {
+                    value: Some(val),
+                    preview,
+                    unserializable: false,
+                };
+            }
+            if let Some(object_id) = arg["objectId"].as_str() {
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    conn.call(
+                        Some(sid),
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": object_id,
+                            "functionDeclaration": "function() { return this; }",
+                            "returnByValue": true,
+                            "silent": true
+                        })),
+                    ),
+                )
+                .await
+                {
+                    if resp["exceptionDetails"].is_null() {
+                        if let Some(val) = resp["result"].get("value") {
+                            let within_limit = serde_json::to_string(val)
+                                .map(|s| s.len() <= MAX_CONSOLE_ARG_JSON_BYTES)
+                                .unwrap_or(false);
+                            if within_limit {
+                                return ConsoleArg {
+                                    value: Some(val.clone()),
+                                    preview,
+                                    unserializable: false,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            ConsoleArg {
+                value: None,
+                preview,
+                unserializable: true,
+            }
+        }
+        _ => ConsoleArg {
+            value: None,
+            preview,
+            unserializable: true,
+        },
+    }
+}
+
 async fn cdp_event_router(
     conn: Arc<CdpConnection>,
     dispatchers: TelemetryMap,
@@ -5433,8 +5645,8 @@ async fn cdp_event_router(
             }
             "Runtime.consoleAPICalled" => {
                 let level = ev.params["type"].as_str().unwrap_or("log").to_string();
-                let args_txt = ev.params["args"]
-                    .as_array()
+                let raw_args = ev.params["args"].as_array();
+                let args_txt = raw_args
                     .map(|arr| {
                         arr.iter()
                             .map(|a| {
@@ -5452,13 +5664,33 @@ async fn cdp_event_router(
                             .join(" ")
                     })
                     .unwrap_or_default();
+                let mut args = Vec::new();
+                if let Some(arr) = raw_args {
+                    args.reserve(arr.len().min(MAX_CONSOLE_ARGS));
+                    for a in arr.iter().take(MAX_CONSOLE_ARGS) {
+                        args.push(extract_cdp_console_arg(&conn, &sid, a).await);
+                    }
+                }
+                let location = extract_cdp_console_location(&ev.params);
                 let kind = match level.as_str() {
-                    "error" => TelemetryEventKind::ConsoleError { message: args_txt, frame_origin: None },
-                    "warning" => TelemetryEventKind::ConsoleWarn { message: args_txt, frame_origin: None },
+                    "error" => TelemetryEventKind::ConsoleError {
+                        message: args_txt,
+                        frame_origin: None,
+                        args,
+                        location,
+                    },
+                    "warning" => TelemetryEventKind::ConsoleWarn {
+                        message: args_txt,
+                        frame_origin: None,
+                        args,
+                        location,
+                    },
                     _ => TelemetryEventKind::ConsoleInfo {
                         level,
                         message: args_txt,
                         frame_origin: None,
+                        args,
+                        location,
                     },
                 };
                 let _ = state_arc
@@ -6812,5 +7044,67 @@ mod router_tests {
                 "patterns": [{ "urlPattern": "http://example.com*", "requestStage": "Request" }],
             })
         );
+    }
+
+    #[test]
+    fn cdp_console_preview_and_location_extraction() {
+        let obj_preview = json!({
+            "type": "object",
+            "description": "Object",
+            "overflow": false,
+            "properties": [
+                { "name": "a", "type": "number", "value": "42" },
+                { "name": "b", "type": "string", "value": "hello" },
+                { "name": "c", "type": "boolean", "value": "true" },
+                { "name": "d", "type": "object", "subtype": "null", "value": "null" }
+            ]
+        });
+        assert_eq!(
+            parse_cdp_preview_value(&obj_preview),
+            Some(json!({ "a": 42, "b": "hello", "c": true, "d": null }))
+        );
+
+        let arr_preview = json!({
+            "type": "object",
+            "subtype": "array",
+            "overflow": false,
+            "properties": [
+                { "name": "0", "type": "number", "value": "1" },
+                { "name": "1", "type": "string", "value": "two" }
+            ]
+        });
+        assert_eq!(
+            parse_cdp_preview_value(&arr_preview),
+            Some(json!([1, "two"]))
+        );
+
+        let overflow_preview = json!({
+            "type": "object",
+            "overflow": true,
+            "properties": [{ "name": "a", "type": "number", "value": "1" }]
+        });
+        assert_eq!(parse_cdp_preview_value(&overflow_preview), None);
+
+        let params = json!({
+            "stackTrace": {
+                "callFrames": [
+                    {
+                        "functionName": "logIt",
+                        "url": "http://127.0.0.1:8080/script.js",
+                        "lineNumber": 9,
+                        "columnNumber": 14
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_cdp_console_location(&params),
+            Some(ConsoleLocation {
+                url: "http://127.0.0.1:8080/script.js".to_string(),
+                line_number: 9,
+                column_number: 14,
+            })
+        );
+        assert_eq!(extract_cdp_console_location(&json!({})), None);
     }
 }

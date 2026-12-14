@@ -4123,11 +4123,13 @@ class JSHandleImpl {
   page;
   value;
   unserializable;
+  preview;
   disposed = false;
-  constructor(page, value, unserializable = false) {
+  constructor(page, value, unserializable = false, preview) {
     this.page = page;
     this.value = value;
     this.unserializable = unserializable;
+    this.preview = preview;
   }
   assertNotDisposed() {
     if (this.disposed) {
@@ -4180,6 +4182,8 @@ class JSHandleImpl {
   toString() {
     if (this.disposed)
       return "JSHandle@disposed";
+    if (this.preview !== undefined)
+      return this.preview;
     if (this.unserializable)
       return "JSHandle@object";
     return `JSHandle@${String(this.value)}`;
@@ -5174,11 +5178,19 @@ class PageImpl {
         const text = ev.kind.message ?? "";
         const type = ev.kind.type === "console_error" ? "error" : ev.kind.type === "console_warn" ? "warning" : ev.kind.type === "console_info" ? ev.kind.level || "log" : null;
         if (type) {
+          const rawArgs = Array.isArray(ev.kind.args) ? ev.kind.args : [];
+          const argHandles = rawArgs.map((a) => new JSHandleImpl(this, a.value, Boolean(a.unserializable), a.preview));
+          const loc = ev.kind.location;
+          const location = {
+            url: typeof loc?.url === "string" ? loc.url : "",
+            lineNumber: typeof loc?.line_number === "number" ? loc.line_number : 0,
+            columnNumber: typeof loc?.column_number === "number" ? loc.column_number : 0
+          };
           const message = {
             type: () => type,
             text: () => text,
-            args: () => [],
-            location: () => ({ url: "", lineNumber: 0, columnNumber: 0 }),
+            args: () => argHandles,
+            location: () => ({ ...location }),
             page: () => this
           };
           this.emit("console", message);

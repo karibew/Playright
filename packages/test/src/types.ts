@@ -378,6 +378,8 @@ export interface JSHandle<T = unknown> {
   getProperties(): Promise<Map<string, JSHandle<unknown>>>;
   /** Always `null` (element handles are not exposed). */
   asElement(): null;
+  /** Returns a string representation of the handle. */
+  toString(): string;
 }
 
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
@@ -649,9 +651,9 @@ export interface ConsoleMessage {
   /** `'log'`, `'info'`, `'debug'`, `'warning'`, `'error'`, or another console method (`'dir'`, `'table'`, `'trace'`, `'assert'`…). */
   type(): string;
   text(): string;
-  /** Always empty: argument handles are not available. */
-  args(): unknown[];
-  /** Source location is not recorded: the URL is empty and the positions are 0. */
+  /** List of arguments passed to a `console` function call as JSHandles. */
+  args(): JSHandle[];
+  /** Source location of the console call (`url`, 0-based `lineNumber` and `columnNumber`). */
   location(): { url: string; lineNumber: number; columnNumber: number };
   page(): Page;
 }

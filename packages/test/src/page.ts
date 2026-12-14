@@ -302,12 +302,14 @@ export class JSHandleImpl<T = unknown> implements JSHandle<T> {
   private readonly page: EvaluateHost;
   private readonly value: T;
   private readonly unserializable: boolean;
+  private readonly preview?: string;
   private disposed = false;
 
-  constructor(page: EvaluateHost, value: T, unserializable = false) {
+  constructor(page: EvaluateHost, value: T, unserializable = false, preview?: string) {
     this.page = page;
     this.value = value;
     this.unserializable = unserializable;
+    this.preview = preview;
   }
 
   private assertNotDisposed(): void {
@@ -379,6 +381,7 @@ export class JSHandleImpl<T = unknown> implements JSHandle<T> {
 
   toString(): string {
     if (this.disposed) return 'JSHandle@disposed';
+    if (this.preview !== undefined) return this.preview;
     if (this.unserializable) return 'JSHandle@object';
     return `JSHandle@${String(this.value)}`;
   }
@@ -1565,9 +1568,18 @@ export class PageImpl implements Page {
     this.downloadFeed = null;
   }
 
-  private async readConsole(
-    feed: DaemonSocketClient
-  ): Promise<Array<{ seq: number; kind: { type: string; message?: string; level?: string } }>> {
+  private async readConsole(feed: DaemonSocketClient): Promise<
+    Array<{
+      seq: number;
+      kind: {
+        type: string;
+        message?: string;
+        level?: string;
+        args?: Array<{ value?: unknown; preview?: string; unserializable?: boolean }>;
+        location?: { url?: string; line_number?: number; column_number?: number };
+      };
+    }>
+  > {
     const resp = await feed.send(
       this.sessionId,
       'get_console',
@@ -1576,7 +1588,13 @@ export class PageImpl implements Page {
     );
     const list = (resp.data?.payload ?? []) as Array<{
       seq: number;
-      kind: { type: string; message?: string; level?: string };
+      kind: {
+        type: string;
+        message?: string;
+        level?: string;
+        args?: Array<{ value?: unknown; preview?: string; unserializable?: boolean }>;
+        location?: { url?: string; line_number?: number; column_number?: number };
+      };
     }>;
     return [...list].sort((a, b) => a.seq - b.seq);
   }
@@ -1658,11 +1676,21 @@ export class PageImpl implements Page {
                 ? ev.kind.level || 'log'
                 : null;
         if (type) {
+          const rawArgs = Array.isArray(ev.kind.args) ? ev.kind.args : [];
+          const argHandles: JSHandle[] = rawArgs.map(
+            (a) => new JSHandleImpl(this, a.value, Boolean(a.unserializable), a.preview)
+          );
+          const loc = ev.kind.location;
+          const location = {
+            url: typeof loc?.url === 'string' ? loc.url : '',
+            lineNumber: typeof loc?.line_number === 'number' ? loc.line_number : 0,
+            columnNumber: typeof loc?.column_number === 'number' ? loc.column_number : 0,
+          };
           const message: ConsoleMessage = {
             type: () => type,
             text: () => text,
-            args: () => [],
-            location: () => ({ url: '', lineNumber: 0, columnNumber: 0 }),
+            args: () => argHandles,
+            location: () => ({ ...location }),
             page: () => this,
           };
           this.emit('console', message);
