@@ -14,7 +14,8 @@ use playright_engine::{
     HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    ConsoleArg, ConsoleLocation, EngineKind, ErrorCode, FileChooserPayloadFile, GeolocationSpec,
+    ConsoleArg, ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
+    FileChooserPayloadFile, GeolocationSpec,
     HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
     NetworkDetail, PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind,
@@ -40,6 +41,80 @@ use crate::transport::{CdpConnection, CdpEvent};
 type TelemetryMap = Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>;
 
 type OriginSeedMap = Arc<Mutex<HashMap<String, PendingOriginSeed>>>;
+
+const CDP_INTERNAL_BINDING_NAME: &str = "__playright_binding";
+
+fn cdp_expose_binding_wrapper_js(name: &str) -> String {
+    let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
+    let internal_json = serde_json::to_string(CDP_INTERNAL_BINDING_NAME)
+        .unwrap_or_else(|_| "\"__playright_binding\"".to_string());
+    format!(
+        r#"(() => {{
+  const __name = {name_json};
+  const __internal = {internal_json};
+  if (!globalThis.__playright_binding_state) {{
+    Object.defineProperty(globalThis, '__playright_binding_state', {{
+      value: {{ seq: 0, callbacks: new Map() }},
+      configurable: true,
+      enumerable: false,
+      writable: false,
+    }});
+  }}
+  if (!globalThis.__playright_binding_resolve) {{
+    Object.defineProperty(globalThis, '__playright_binding_resolve', {{
+      value: function(seq, hasResult, result, error, stack) {{
+        const st = globalThis.__playright_binding_state;
+        if (!st) return;
+        const cb = st.callbacks.get(seq);
+        if (!cb) return;
+        st.callbacks.delete(seq);
+        if (error !== null && error !== undefined) {{
+          const err = new Error(String(error));
+          if (stack) err.stack = String(stack);
+          cb.reject(err);
+        }} else {{
+          cb.resolve(hasResult ? result : undefined);
+        }}
+      }},
+      configurable: true,
+      enumerable: false,
+      writable: false,
+    }});
+  }}
+  const __encodeArg = (v) => (v === undefined ? {{ __pr_undef: true }} : v);
+  globalThis[__name] = function(...args) {{
+    const st = globalThis.__playright_binding_state;
+    const seq = ++st.seq;
+    let payload;
+    try {{
+      payload = JSON.stringify({{
+        name: __name,
+        seq,
+        args: args.map(__encodeArg),
+        isMainFrame: window === window.top,
+        frameUrl: String(window.location ? window.location.href : ''),
+        frameName: String(window.name || ''),
+      }});
+    }} catch (e) {{
+      return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+    }}
+    const nativeBinding = globalThis[__internal];
+    if (typeof nativeBinding !== 'function') {{
+      return Promise.reject(new Error('PlayRight CDP binding bridge unavailable'));
+    }}
+    return new Promise((resolve, reject) => {{
+      st.callbacks.set(seq, {{ resolve, reject }});
+      try {{
+        nativeBinding(payload);
+      }} catch (e) {{
+        st.callbacks.delete(seq);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }}
+    }});
+  }};
+}})()"#
+    )
+}
 
 fn extract_url_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -163,6 +238,13 @@ struct PageTelemetryState {
     file_chooser_order: VecDeque<String>,
     file_chooser_queue: VecDeque<InterceptedFileChooserPayload>,
     file_chooser_notify: Arc<Notify>,
+    exposed_bindings: HashSet<String>,
+    cdp_binding_installed: bool,
+    next_binding_call_id: u64,
+    pending_bindings: HashMap<String, (i64, u64)>,
+    pending_binding_order: VecDeque<String>,
+    binding_queue: VecDeque<ExposedBindingCallPayload>,
+    binding_notify: Arc<Notify>,
     /// Active dedicated WebWorkers attached to this page via `Target.setAutoAttach`.
     workers: Vec<WorkerTargetInfo>,
     /// Cached CDP flattened session IDs for attached service workers (`targetId -> sessionId`).
@@ -337,6 +419,13 @@ impl PageTelemetryState {
             file_chooser_order: VecDeque::new(),
             file_chooser_queue: VecDeque::new(),
             file_chooser_notify: Arc::new(Notify::new()),
+            exposed_bindings: HashSet::new(),
+            cdp_binding_installed: false,
+            next_binding_call_id: 1,
+            pending_bindings: HashMap::new(),
+            pending_binding_order: VecDeque::new(),
+            binding_queue: VecDeque::new(),
+            binding_notify: Arc::new(Notify::new()),
             workers: Vec::new(),
             service_worker_sessions: HashMap::new(),
             origin_seeds: None,
@@ -1617,6 +1706,10 @@ impl EngineContext for ChromiumContext {
             guard.file_chooser_queue.clear();
             guard.file_choosers.clear();
             guard.file_chooser_order.clear();
+            guard.exposed_bindings.clear();
+            guard.binding_queue.clear();
+            guard.pending_bindings.clear();
+            guard.pending_binding_order.clear();
             guard.workers.clear();
             guard.service_worker_sessions.clear();
             guard.active_dialog_id.take().is_some()
@@ -5028,6 +5121,117 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn expose_binding(&self, name: &str) -> Result<(), EngineError> {
+        let need_install = {
+            let guard = self.telemetry.lock().await;
+            if guard.exposed_bindings.contains(name) {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("Function \"{name}\" has been already registered"),
+                    false,
+                ));
+            }
+            !guard.cdp_binding_installed
+        };
+        if need_install {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Runtime.addBinding",
+                    Some(json!({ "name": CDP_INTERNAL_BINDING_NAME })),
+                )
+                .await?;
+        }
+        {
+            let mut guard = self.telemetry.lock().await;
+            if need_install {
+                guard.cdp_binding_installed = true;
+            }
+            guard.exposed_bindings.insert(name.to_string());
+        }
+        let wrapper_js = cdp_expose_binding_wrapper_js(name);
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": wrapper_js })),
+            )
+            .await?;
+        // Also install immediately on the current document (ignore transient errors if mid-navigation).
+        let _ = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": wrapper_js,
+                    "returnByValue": true,
+                })),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn poll_exposed_binding(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<ExposedBindingCallPayload>, EngineError> {
+        let mut item = {
+            let mut guard = self.telemetry.lock().await;
+            guard.binding_queue.pop_front()
+        };
+        if item.is_none() {
+            let notify = self.telemetry.lock().await.binding_notify.clone();
+            let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+            item = self.telemetry.lock().await.binding_queue.pop_front();
+        }
+        Ok(item)
+    }
+
+    async fn resolve_exposed_binding(
+        &self,
+        call_id: &str,
+        result: Option<serde_json::Value>,
+        has_result: bool,
+        error: Option<&str>,
+        error_stack: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let entry = {
+            let mut guard = self.telemetry.lock().await;
+            guard.pending_bindings.remove(call_id)
+        };
+        let Some((exec_ctx_id, page_seq)) = entry else {
+            return Ok(());
+        };
+        let result_json = match result {
+            Some(v) => serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string()),
+            None => "null".to_string(),
+        };
+        let error_json = match error {
+            Some(e) => serde_json::to_string(e).unwrap_or_else(|_| "\"Error\"".to_string()),
+            None => "null".to_string(),
+        };
+        let stack_json = match error_stack {
+            Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".to_string()),
+            None => "null".to_string(),
+        };
+        let expr = format!(
+            "globalThis.__playright_binding_resolve && globalThis.__playright_binding_resolve({page_seq}, {has_result}, {result_json}, {error_json}, {stack_json})"
+        );
+        let mut params = json!({
+            "expression": expr,
+            "returnByValue": true,
+        });
+        if exec_ctx_id > 0 {
+            params["contextId"] = json!(exec_ctx_id);
+        }
+        let _ = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Runtime.evaluate", Some(params))
+            .await;
+        Ok(())
+    }
+
     async fn bring_to_front(&self) -> Result<(), EngineError> {
         self.conn
             .call(Some(&self.cdp_session_id), "Page.bringToFront", None)
@@ -5958,6 +6162,49 @@ async fn cdp_event_router(
                         selector: None,
                     });
                     guard.file_chooser_notify.notify_one();
+                }
+            }
+            "Runtime.bindingCalled" => {
+                if ev.params["name"].as_str() == Some(CDP_INTERNAL_BINDING_NAME) {
+                    if let Some(payload_str) = ev.params["payload"].as_str() {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(payload_str) {
+                            let binding_name =
+                                parsed["name"].as_str().unwrap_or_default().to_string();
+                            let page_seq = parsed["seq"].as_u64().unwrap_or(0);
+                            let exec_ctx_id =
+                                ev.params["executionContextId"].as_i64().unwrap_or(0);
+                            let args = parsed["args"].as_array().cloned().unwrap_or_default();
+                            let is_main_frame = parsed["isMainFrame"].as_bool().unwrap_or(true);
+                            let frame_url = parsed["frameUrl"].as_str().map(ToString::to_string);
+                            let frame_name = parsed["frameName"].as_str().map(ToString::to_string);
+                            let mut guard = state_arc.lock().await;
+                            if guard.exposed_bindings.contains(&binding_name) {
+                                let cid = format!("cdp-bind-{}", guard.next_binding_call_id);
+                                guard.next_binding_call_id += 1;
+                                while guard.pending_bindings.len() >= 1024 {
+                                    match guard.pending_binding_order.pop_front() {
+                                        Some(oldest) => {
+                                            guard.pending_bindings.remove(&oldest);
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                guard.pending_binding_order.push_back(cid.clone());
+                                guard
+                                    .pending_bindings
+                                    .insert(cid.clone(), (exec_ctx_id, page_seq));
+                                guard.binding_queue.push_back(ExposedBindingCallPayload {
+                                    call_id: cid,
+                                    name: binding_name,
+                                    args,
+                                    is_main_frame,
+                                    frame_url,
+                                    frame_name,
+                                });
+                                guard.binding_notify.notify_one();
+                            }
+                        }
+                    }
                 }
             }
             "Target.attachedToTarget"

@@ -33,6 +33,7 @@ import type {
   Clock,
   Frame,
   AriaRole,
+  BindingSource,
   BrowserContext,
   ByRoleOptions,
   CDPSession,
@@ -42,6 +43,7 @@ import type {
   Download,
   DialogType,
   EmulateMediaOptions,
+  ExposeBindingOptions,
   FileChooser,
   FilePayload,
   ForceTimeoutOptions,
@@ -880,6 +882,18 @@ export class PageImpl implements Page {
   private fileChooserLoopActive = false;
   private fileChooserEnablePromise: Promise<void> | null = null;
   private fileChooserWaiters: Array<(fileChooser: FileChooser) => Promise<void> | void> = [];
+  private exposedBindings: Map<
+    string,
+    {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      callback: (source: BindingSource, ...args: any[]) => any;
+      needsHandle: boolean;
+      fromContext: boolean;
+    }
+  > = new Map();
+  private bindingPollClient: DaemonSocketClient | null = null;
+  private bindingControlClient: DaemonSocketClient | null = null;
+  private bindingLoopActive = false;
   private workerClient: DaemonSocketClient | null = null;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
   private workerTimer: ReturnType<typeof setInterval> | null = null;
@@ -2247,6 +2261,228 @@ ${rawExpr}
     });
   }
 
+  hasExposedBinding(name: string): boolean {
+    return this.exposedBindings.has(name);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void> {
+    if (typeof callback !== 'function') {
+      throw new Error('page.exposeFunction: callback must be a function');
+    }
+    await this.exposeBinding(name, (_source, ...args) => callback(...args));
+  }
+
+  async exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
+  ): Promise<void> {
+    if (!name || typeof name !== 'string') {
+      throw new Error('page.exposeBinding: name must be a non-empty string');
+    }
+    if (typeof callback !== 'function') {
+      throw new Error('page.exposeBinding: callback must be a function');
+    }
+    if (this.exposedBindings.has(name)) {
+      throw new Error(`Function "${name}" has been already registered`);
+    }
+    if (this.browserContext?.hasExposedBinding(name)) {
+      throw new Error(`Function "${name}" has been already registered in the browser context`);
+    }
+    await this.registerExposedBinding(name, callback, !!options?.handle, false);
+  }
+
+  async registerExposedBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    needsHandle: boolean,
+    fromContext: boolean
+  ): Promise<void> {
+    this.exposedBindings.set(name, { callback, needsHandle, fromContext });
+    try {
+      await this.client.send(this.sessionId, 'expose_binding', { name });
+    } catch (err) {
+      this.exposedBindings.delete(name);
+      throw err;
+    }
+    this.ensureBindingLoop();
+  }
+
+  private getOrCreateBindingControlClient(): DaemonSocketClient {
+    if (!this.bindingControlClient) {
+      this.bindingControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.bindingControlClient;
+  }
+
+  private ensureBindingLoop(): void {
+    if (!this.bindingLoopActive && !this.closed) {
+      this.bindingLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.bindingPollClient = pollClient;
+      void this.runBindingLoop(pollClient);
+    }
+  }
+
+  private stopBindingLoop(): void {
+    this.bindingLoopActive = false;
+    const bp = this.bindingPollClient;
+    this.bindingPollClient = null;
+    bp?.close();
+    const bc = this.bindingControlClient;
+    this.bindingControlClient = null;
+    bc?.close();
+  }
+
+  private async runBindingLoop(pollClient: DaemonSocketClient): Promise<void> {
+    while (
+      this.bindingLoopActive &&
+      !this.closed &&
+      this.bindingPollClient === pollClient
+    ) {
+      try {
+        const resp = await pollClient.send(this.sessionId, 'poll_exposed_binding', {
+          timeout_ms: 400,
+        });
+        if (
+          !this.bindingLoopActive ||
+          this.closed ||
+          this.bindingPollClient !== pollClient
+        ) {
+          break;
+        }
+        const payload = resp.data?.payload as
+          | {
+              call_id: string;
+              name: string;
+              args?: unknown[];
+              is_main_frame?: boolean;
+              frame_url?: string | null;
+              frame_name?: string | null;
+            }
+          | null
+          | undefined;
+        if (!payload || !payload.call_id) continue;
+        void this.handleExposedBindingCall(payload);
+      } catch {
+        break;
+      }
+    }
+    if (this.bindingPollClient === pollClient) {
+      this.bindingLoopActive = false;
+      this.bindingPollClient = null;
+    }
+    pollClient.close();
+  }
+
+  private resolveBindingFrame(
+    isMainFrame: boolean,
+    frameUrl: string | null | undefined,
+    frameName: string | null | undefined
+  ): Frame {
+    if (isMainFrame) return this.mainFrame();
+    const all = this.frames();
+    if (frameName) {
+      const byName = all.find((f) => f !== this.mainFrame() && f.name() === frameName);
+      if (byName) return byName;
+    }
+    if (frameUrl) {
+      const byUrl = all.find((f) => f !== this.mainFrame() && f.url() === frameUrl);
+      if (byUrl) return byUrl;
+    }
+    return this.mainFrame();
+  }
+
+  private async handleExposedBindingCall(payload: {
+    call_id: string;
+    name: string;
+    args?: unknown[];
+    is_main_frame?: boolean;
+    frame_url?: string | null;
+    frame_name?: string | null;
+  }): Promise<void> {
+    const ctrl = this.getOrCreateBindingControlClient();
+    const entry = this.exposedBindings.get(payload.name);
+    if (!entry) {
+      await ctrl
+        .send(this.sessionId, 'resolve_exposed_binding', {
+          call_id: payload.call_id,
+          has_result: false,
+          error: `Function "${payload.name}" is not registered`,
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const rawArgs = Array.isArray(payload.args) ? payload.args : [];
+    const decodedArgs = rawArgs.map((v) => {
+      if (
+        v !== null &&
+        typeof v === 'object' &&
+        !Array.isArray(v) &&
+        (v as Record<string, unknown>).__pr_undef === true &&
+        Object.keys(v as Record<string, unknown>).length === 1
+      ) {
+        return undefined;
+      }
+      return v;
+    });
+
+    const frame = this.resolveBindingFrame(
+      payload.is_main_frame !== false,
+      payload.frame_url,
+      payload.frame_name
+    );
+    const source: BindingSource = {
+      context: this.browserContext,
+      page: this,
+      frame,
+    };
+
+    try {
+      let result: unknown;
+      if (entry.needsHandle) {
+        if (decodedArgs.length > 1) {
+          throw new Error(
+            `exposeBindingHandle supports a single argument, ${decodedArgs.length} received`
+          );
+        }
+        const handle = new JSHandleImpl(this, decodedArgs[0]);
+        result = await Promise.resolve(entry.callback(source, handle));
+      } else {
+        result = await Promise.resolve(entry.callback(source, ...decodedArgs));
+      }
+      if (result === undefined) {
+        await ctrl
+          .send(this.sessionId, 'resolve_exposed_binding', {
+            call_id: payload.call_id,
+            has_result: false,
+          })
+          .catch(() => undefined);
+      } else {
+        await ctrl.send(this.sessionId, 'resolve_exposed_binding', {
+          call_id: payload.call_id,
+          has_result: true,
+          result,
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? err.stack : undefined;
+      await ctrl
+        .send(this.sessionId, 'resolve_exposed_binding', {
+          call_id: payload.call_id,
+          has_result: false,
+          error: message,
+          ...(stack ? { error_stack: stack } : {}),
+        })
+        .catch(() => undefined);
+    }
+  }
+
   async addScriptTag(options: AddScriptTagOptions): Promise<void> {
     if (
       !options ||
@@ -2988,6 +3224,7 @@ ${rawExpr}
     const fcp = this.fileChooserPollClient;
     this.fileChooserPollClient = null;
     fcp?.close();
+    this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
       w.markClosed();
@@ -3009,6 +3246,7 @@ ${rawExpr}
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopFileChooserLoop();
+    this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
       w.markClosed();
@@ -3619,6 +3857,14 @@ export class BrowserContextImpl implements BrowserContext {
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
+  private contextBindings: Map<
+    string,
+    {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      callback: (source: BindingSource, ...args: any[]) => any;
+      needsHandle: boolean;
+    }
+  > = new Map();
   private clockImpl: ClockImpl | null = null;
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
@@ -3751,6 +3997,9 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
+    for (const [name, entry] of this.contextBindings) {
+      await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
+    }
     this.attachAllForwardersToPage(child, true);
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
@@ -4275,6 +4524,52 @@ export class BrowserContextImpl implements BrowserContext {
         page_only: false,
       }
     );
+  }
+
+  hasExposedBinding(name: string): boolean {
+    return this.contextBindings.has(name);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void> {
+    if (typeof callback !== 'function') {
+      throw new Error('browserContext.exposeFunction: callback must be a function');
+    }
+    await this.exposeBinding(name, (_source, ...args) => callback(...args));
+  }
+
+  async exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
+  ): Promise<void> {
+    if (!name || typeof name !== 'string') {
+      throw new Error('browserContext.exposeBinding: name must be a non-empty string');
+    }
+    if (typeof callback !== 'function') {
+      throw new Error('browserContext.exposeBinding: callback must be a function');
+    }
+    if (this.contextBindings.has(name)) {
+      throw new Error(`Function "${name}" has been already registered`);
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed() && p.hasExposedBinding(name)) {
+        throw new Error(`Function "${name}" has been already registered in one of the pages`);
+      }
+    }
+    const needsHandle = !!options?.handle;
+    this.contextBindings.set(name, { callback, needsHandle });
+    try {
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          await p.registerExposedBinding(name, callback, needsHandle, true);
+        }
+      }
+    } catch (err) {
+      this.contextBindings.delete(name);
+      throw err;
+    }
   }
 
   async storageState(options?: StorageStateOptions): Promise<StorageState> {
