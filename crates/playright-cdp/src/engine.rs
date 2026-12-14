@@ -179,8 +179,13 @@ struct PageTelemetryState {
     http_credentials: Option<HttpCredentialsSpec>,
     /// `Fetch.authRequired` request IDs we already supplied credentials for (prevents infinite 401 loops).
     attempted_auth_requests: HashSet<String>,
+    /// Arrival order for `attempted_auth_requests`, to bound memory if `Fetch.RequestId` differs from `Network.RequestId`.
+    attempted_auth_order: VecDeque<String>,
     /// Whether `page.route()` / `context.route()` has active user patterns on this page.
     has_user_routes: bool,
+    /// Paused intercept headers that received origin-scoped `send: 'always'` Basic `Authorization`,
+    /// preserved across `RouteResolution::Continue` when the caller omits `headers`.
+    pending_auth_intercept_headers: HashMap<String, BTreeMap<String, String>>,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -231,6 +236,7 @@ impl PageTelemetryState {
         for id in gone {
             self.in_flight.remove(&id);
             self.early_request_headers.remove(&id);
+            self.attempted_auth_requests.remove(&id);
             if let Some((method, url, status, detail)) = self.pending_error_bodies.remove(&id) {
                 let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
                     method,
@@ -334,7 +340,9 @@ impl PageTelemetryState {
             browser_context_id: String::new(),
             http_credentials: None,
             attempted_auth_requests: HashSet::new(),
+            attempted_auth_order: VecDeque::new(),
             has_user_routes: false,
+            pending_auth_intercept_headers: HashMap::new(),
         }
     }
 }
@@ -370,15 +378,25 @@ fn merge_always_auth_headers(
     out
 }
 
+fn auth_origin_url_pattern(creds: &HttpCredentialsSpec) -> Option<String> {
+    if creds.send.as_deref() != Some("always") {
+        return None;
+    }
+    let origin = creds.origin.as_deref()?;
+    let normalized = extract_url_origin(origin)
+        .unwrap_or_else(|| origin.trim().trim_end_matches('/').to_string());
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(format!("{normalized}*"))
+}
+
 fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
-    if creds.send.as_deref() == Some("always") {
-        if let Some(ref origin) = creds.origin {
-            let pattern = format!("{}*", origin.trim_end_matches('/'));
-            return json!({
-                "handleAuthRequests": true,
-                "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
-            });
-        }
+    if let Some(pattern) = auth_origin_url_pattern(creds) {
+        return json!({
+            "handleAuthRequests": true,
+            "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
+        });
     }
     json!({
         "handleAuthRequests": true,
@@ -4318,19 +4336,34 @@ impl EnginePage for ChromiumPage {
             let drained = {
                 let mut guard = self.telemetry.lock().await;
                 guard.has_user_routes = false;
-                let drained: Vec<InterceptedRequestPayload> = guard.intercept_queue.drain(..).collect();
-                for item in &drained {
+                let items: Vec<InterceptedRequestPayload> =
+                    guard.intercept_queue.drain(..).collect();
+                let mut drained = Vec::with_capacity(items.len());
+                for item in items {
                     guard.settle_intercept(&item.intercept_id, None);
+                    let auth_hdrs = guard
+                        .pending_auth_intercept_headers
+                        .remove(&item.intercept_id);
+                    drained.push((item, auth_hdrs));
                 }
+                guard.pending_auth_intercept_headers.clear();
                 drained
             };
-            for item in drained {
+            for (item, auth_hdrs) in drained {
+                let mut params = json!({ "requestId": item.intercept_id });
+                if let Some(hdrs) = auth_hdrs {
+                    let cdp_headers: Vec<Value> = hdrs
+                        .into_iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    params["headers"] = json!(cdp_headers);
+                }
                 let _ = self
                     .conn
                     .call(
                         Some(&self.cdp_session_id),
                         "Fetch.continueRequest",
-                        Some(json!({ "requestId": item.intercept_id })),
+                        Some(params),
                     )
                     .await;
             }
@@ -4352,7 +4385,17 @@ impl EnginePage for ChromiumPage {
             return Ok(());
         }
         self.telemetry.lock().await.has_user_routes = true;
-        let cdp_patterns: Vec<Value> = patterns
+        let mut merged_patterns = patterns;
+        if let Some(auth_pattern) = self
+            .http_credentials
+            .as_ref()
+            .and_then(auth_origin_url_pattern)
+        {
+            if !merged_patterns.iter().any(|p| p == &auth_pattern) {
+                merged_patterns.push(auth_pattern);
+            }
+        }
+        let cdp_patterns: Vec<Value> = merged_patterns
             .into_iter()
             .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
             .collect();
@@ -4392,11 +4435,15 @@ impl EnginePage for ChromiumPage {
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
         // Before the request goes on: its response may be reported as soon as it does.
-        let rewritten_url = match &resolution {
-            RouteResolution::Continue { url, .. } => url.as_deref(),
-            _ => None,
+        let pending_auth_headers = {
+            let mut guard = self.telemetry.lock().await;
+            let rewritten_url = match &resolution {
+                RouteResolution::Continue { url, .. } => url.as_deref(),
+                _ => None,
+            };
+            guard.settle_intercept(intercept_id, rewritten_url);
+            guard.pending_auth_intercept_headers.remove(intercept_id)
         };
-        self.telemetry.lock().await.settle_intercept(intercept_id, rewritten_url);
         match resolution {
             RouteResolution::Fulfill {
                 status,
@@ -4441,13 +4488,35 @@ impl EnginePage for ChromiumPage {
                 post_data_base64,
             } => {
                 let mut params = json!({ "requestId": intercept_id });
+                let target_origin_matches = match (url.as_deref(), self.http_credentials.as_ref()) {
+                    (Some(rewritten), Some(creds)) => creds
+                        .origin
+                        .as_deref()
+                        .is_none_or(|o| origins_match(o, rewritten)),
+                    _ => true,
+                };
                 if let Some(u) = url {
                     params["url"] = json!(u);
                 }
                 if let Some(m) = method {
                     params["method"] = json!(m);
                 }
-                if let Some(hdrs) = headers {
+                let effective_headers = match (headers, pending_auth_headers) {
+                    (Some(mut hdrs), Some(auth_hdrs)) => {
+                        if target_origin_matches
+                            && !hdrs.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                        {
+                            if let Some(auth_val) = auth_hdrs.get("Authorization") {
+                                hdrs.insert("Authorization".to_string(), auth_val.clone());
+                            }
+                        }
+                        Some(hdrs)
+                    }
+                    (Some(hdrs), None) => Some(hdrs),
+                    (None, Some(auth_hdrs)) if target_origin_matches => Some(auth_hdrs),
+                    (None, _) => None,
+                };
+                if let Some(hdrs) = effective_headers {
                     let cdp_headers: Vec<Value> = hdrs
                         .into_iter()
                         .map(|(name, value)| json!({ "name": name, "value": value }))
@@ -5242,6 +5311,7 @@ async fn cdp_event_router(
                         && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
                     guard.early_request_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
+                    guard.attempted_auth_requests.remove(&req_id);
                     if err_info.is_none() {
                         guard.in_flight.remove(&req_id);
                     }
@@ -5311,6 +5381,7 @@ async fn cdp_event_router(
                 let removed = guard.in_flight.remove(&req_id);
                 guard.early_request_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
+                guard.attempted_auth_requests.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
                 if let Some((method, url, status, detail)) = maybe_err {
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
@@ -5558,28 +5629,34 @@ async fn cdp_event_router(
                 }
                 if !intercept_id.is_empty() {
                     let mut guard = state_arc.lock().await;
+                    let mut injected_auth = false;
+                    if let Some(ref creds) = guard.http_credentials {
+                        if creds.send.as_deref() == Some("always")
+                            && creds
+                                .origin
+                                .as_deref()
+                                .is_none_or(|o| origins_match(o, &url))
+                            && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                        {
+                            headers.insert(
+                                "Authorization".to_string(),
+                                basic_auth_header(&creds.username, &creds.password),
+                            );
+                            injected_auth = true;
+                        }
+                    }
                     // Internal pause for origin-scoped `httpCredentials: { send: 'always' }`
                     // when no user route handlers are active.
                     if !guard.has_user_routes {
-                        if let Some(ref creds) = guard.http_credentials {
-                            if creds.send.as_deref() == Some("always")
-                                && creds
-                                    .origin
-                                    .as_deref()
-                                    .is_none_or(|o| origins_match(o, &url))
-                                && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
-                            {
-                                headers.insert(
-                                    "Authorization".to_string(),
-                                    basic_auth_header(&creds.username, &creds.password),
-                                );
-                            }
-                        }
                         drop(guard);
-                        let cdp_headers: Vec<Value> = headers
-                            .into_iter()
-                            .map(|(name, value)| json!({ "name": name, "value": value }))
-                            .collect();
+                        let mut params = json!({ "requestId": intercept_id });
+                        if injected_auth {
+                            let cdp_headers: Vec<Value> = headers
+                                .into_iter()
+                                .map(|(name, value)| json!({ "name": name, "value": value }))
+                                .collect();
+                            params["headers"] = json!(cdp_headers);
+                        }
                         let conn_clone = Arc::clone(&conn);
                         let sid_clone = sid.clone();
                         tokio::spawn(async move {
@@ -5587,14 +5664,16 @@ async fn cdp_event_router(
                                 .call(
                                     Some(&sid_clone),
                                     "Fetch.continueRequest",
-                                    Some(json!({
-                                        "requestId": intercept_id,
-                                        "headers": cdp_headers,
-                                    })),
+                                    Some(params),
                                 )
                                 .await;
                         });
                     } else {
+                        if injected_auth {
+                            guard
+                                .pending_auth_intercept_headers
+                                .insert(intercept_id.clone(), headers.clone());
+                        }
                         let payload = InterceptedRequestPayload {
                             intercept_id,
                             url,
@@ -5628,11 +5707,24 @@ async fn cdp_event_router(
                                 None => true,
                                 Some(expected) => origins_match(expected, challenge_origin),
                             };
-                            if origin_ok && st.attempted_auth_requests.insert(request_id.clone()) {
-                                Some((creds.username.clone(), creds.password.clone()))
-                            } else {
-                                None
+                            if !origin_ok || st.attempted_auth_requests.contains(&request_id) {
+                                return None;
                             }
+                            while st.attempted_auth_requests.len() >= EARLY_HEADERS_MAX {
+                                match st.attempted_auth_order.pop_front() {
+                                    Some(old) => {
+                                        st.attempted_auth_requests.remove(&old);
+                                    }
+                                    None => break,
+                                }
+                            }
+                            st.attempted_auth_requests.insert(request_id.clone());
+                            st.attempted_auth_order.push_back(request_id.clone());
+                            if st.attempted_auth_order.len() > EARLY_HEADERS_MAX * 4 {
+                                let live = &st.attempted_auth_requests;
+                                st.attempted_auth_order.retain(|k| live.contains(k));
+                            }
+                            Some((creds.username.clone(), creds.password.clone()))
                         });
                         match creds_match {
                             Some((username, password)) => json!({
@@ -6630,6 +6722,20 @@ mod router_tests {
             json!({
                 "handleAuthRequests": true,
                 "patterns": [{ "urlPattern": "http://127.0.0.1:9000*", "requestStage": "Request" }],
+            })
+        );
+
+        let always_unnormalized = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+            origin: Some("HTTP://EXAMPLE.COM:80/".to_string()),
+            send: Some("always".to_string()),
+        };
+        assert_eq!(
+            fetch_enable_params_for_auth(&always_unnormalized),
+            json!({
+                "handleAuthRequests": true,
+                "patterns": [{ "urlPattern": "http://example.com*", "requestStage": "Request" }],
             })
         );
     }

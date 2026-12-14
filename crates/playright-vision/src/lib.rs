@@ -817,8 +817,8 @@ pub fn prepare_screenshot_frame(
             h,
         )
         .to_image();
-        let cw = (r.width.round() as u32).max(1).min(css_w.max(1));
-        let ch = (r.height.round() as u32).max(1).min(css_h.max(1));
+        let cw = (cropped.width() as f64 / scale_x).round().max(1.0) as u32;
+        let ch = (cropped.height() as f64 / scale_y).round().max(1.0) as u32;
         (cropped, cw, ch)
     } else {
         (img, css_w.max(1), css_h.max(1))
