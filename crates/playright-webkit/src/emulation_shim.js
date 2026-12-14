@@ -376,6 +376,7 @@
         const isModule = !!(opts && typeof opts === 'object' && opts.type === 'module');
         const baseForRel = isHttp ? absUrl : baseHref;
         const parts = [
+          'try { if (globalThis.location && typeof globalThis.URL === "function" && typeof globalThis.URL.revokeObjectURL === "function") globalThis.URL.revokeObjectURL(globalThis.location.href); } catch (_) {}\n',
           '(' + shimFnSource + ')(' + JSON.stringify(S.locale) + ',' + JSON.stringify(S.tz) + ');\n',
         ];
         if (baseForRel && (baseForRel.startsWith('http://') || baseForRel.startsWith('https://'))) {
@@ -425,7 +426,16 @@
         const blobUrl = NativeURL.createObjectURL(blob);
         const nextArgs = Array.prototype.slice.call(args);
         nextArgs[0] = blobUrl;
-        return Reflect.construct(t, nextArgs, nt);
+        try {
+          return Reflect.construct(t, nextArgs, nt);
+        } catch (err) {
+          try {
+            if (typeof NativeURL.revokeObjectURL === 'function') {
+              NativeURL.revokeObjectURL(blobUrl);
+            }
+          } catch (_) {}
+          throw err;
+        }
       },
     });
     def(G, 'Worker', WorkerProxy);
