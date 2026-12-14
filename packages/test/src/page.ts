@@ -6,7 +6,12 @@ import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
-import { FrameTree, type UrlMatcher } from './frame.ts';
+import {
+  FrameTree,
+  type DaemonFrameSnapshot,
+  type FrameLifecycleEvent,
+  type UrlMatcher,
+} from './frame.ts';
 import {
   abortableDelay,
   DaemonSocketClient,
@@ -1091,8 +1096,39 @@ export class PageImpl implements Page {
   private frameTreeOf(): FrameTree {
     this.frameTree ??= new FrameTree({
       page: () => this,
-      evaluate: (script) => this.evaluate(script),
+      listFrames: async () => {
+        const resp = await this.client.send(this.sessionId, 'list_frames');
+        const list = resp.data?.payload;
+        return Array.isArray(list) ? (list as DaemonFrameSnapshot[]) : [];
+      },
+      evalInFrame: async (frameId, expression, awaitPromise, timeoutMs) => {
+        const resp = await this.client.send(this.sessionId, 'eval_in_frame', {
+          frame_id: frameId,
+          expression,
+          await_promise: awaitPromise,
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        });
+        return resp.data?.payload;
+      },
+      navigateFrame: async (frameId, url, waitUntil, timeoutMs) => {
+        const resp = await this.client.send(this.sessionId, 'navigate_frame', {
+          frame_id: frameId,
+          url,
+          ...(waitUntil !== undefined ? { wait_until: waitUntil } : {}),
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        });
+        const payload = resp.data?.payload as { url?: string } | undefined;
+        return { url: typeof payload?.url === 'string' ? payload.url : url };
+      },
+      waitForFrameLoadState: async (frameId, state, timeoutMs) => {
+        await this.client.send(this.sessionId, 'wait_for_frame_load_state', {
+          frame_id: frameId,
+          state,
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        });
+      },
       matchesUrl: matchesUrlPattern,
+      defaultTimeout: () => this.defaultTimeout,
     });
     return this.frameTree;
   }
@@ -1563,6 +1599,13 @@ export class PageImpl implements Page {
   private networkPump: Promise<void> = Promise.resolve();
   private networkTimer: ReturnType<typeof setInterval> | null = null;
   private networkFlushing = false;
+  // --- page.on('frameattached' | 'framenavigated' | 'framedetached') --------------------
+  private frameClient: DaemonSocketClient | null = null;
+  private frameSeq = 0;
+  private frameReady: Promise<void> = Promise.resolve();
+  private framePump: Promise<void> = Promise.resolve();
+  private frameTimer: ReturnType<typeof setInterval> | null = null;
+  private frameFlushing = false;
   private downloadFeed: DownloadFeed | null = null;
 
   private hasDownloadConsumers(): boolean {
@@ -1617,7 +1660,8 @@ export class PageImpl implements Page {
     const hasConsole = this.consoleClient !== null;
     const hasNetwork = this.networkClient !== null;
     const hasWorkers = this.workerClient !== null;
-    if (!hasConsole && !hasNetwork && !hasWorkers) {
+    const hasFrames = this.frameClient !== null;
+    if (!hasConsole && !hasNetwork && !hasWorkers && !hasFrames) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
@@ -1625,11 +1669,13 @@ export class PageImpl implements Page {
       before: async () => {
         if (this.consoleClient) await this.consoleReady;
         if (this.networkClient) await this.networkReady;
+        if (this.frameClient) await this.frameReady;
       },
       after: async () => {
         if (this.consoleClient) await this.flushConsole();
         if (this.networkClient) await this.flushNetwork();
         if (this.workerClient) await this.flushWorkers();
+        if (this.frameClient) await this.flushFrames();
       },
     });
   }
@@ -1840,6 +1886,88 @@ export class PageImpl implements Page {
     feed?.close();
   }
 
+  private async readFrameEvents(
+    feed: DaemonSocketClient,
+    sinceSeq: number
+  ): Promise<Array<{ seq: number; kind: FrameLifecycleEvent }>> {
+    const resp = await feed.send(
+      this.sessionId,
+      'get_frame_events',
+      { since_seq: sinceSeq },
+      { privileged: true }
+    );
+    const list = (resp.data?.payload ?? []) as Array<{
+      seq: number;
+      kind: FrameLifecycleEvent;
+    }>;
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+
+  private ensureFrameFeed(fromStart = false): void {
+    if (this.frameClient || this.closed) return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.frameClient = feed;
+    this.frameReady = fromStart
+      ? Promise.resolve()
+      : this.readFrameEvents(feed, this.frameSeq)
+          .then((list) => {
+            for (const ev of list) this.frameSeq = Math.max(this.frameSeq, ev.seq);
+          })
+          .catch(() => undefined);
+    this.syncSessionHook();
+    this.frameTimer = setInterval(() => {
+      if (!this.frameFlushing) void this.flushFrames();
+    }, 100);
+    (this.frameTimer as { unref?: () => void }).unref?.();
+    if (fromStart) {
+      void this.flushFrames();
+    }
+  }
+
+  private flushFrames(): Promise<void> {
+    const run = async () => {
+      const feed = this.frameClient;
+      if (!feed || this.closed) return;
+      this.frameFlushing = true;
+      try {
+        await this.frameReady;
+        await this.deliverFrames(feed);
+      } finally {
+        this.frameFlushing = false;
+      }
+    };
+    this.framePump = this.framePump.then(run, run).catch(() => undefined);
+    return this.framePump;
+  }
+
+  private async deliverFrames(feed: DaemonSocketClient): Promise<void> {
+    const list = await this.readFrameEvents(feed, this.frameSeq);
+    const tree = this.frameTreeOf();
+    for (const ev of list) {
+      if (ev.seq <= this.frameSeq) continue;
+      this.frameSeq = ev.seq;
+      const emitted = tree.applyEvent(ev.kind);
+      if (emitted) {
+        this.emit(emitted.event, emitted.frame);
+      }
+    }
+  }
+
+  private hasFrameListeners(): boolean {
+    return ['frameattached', 'framenavigated', 'framedetached'].some(
+      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
+    );
+  }
+
+  private stopFrameFeed(): void {
+    if (this.frameTimer) clearInterval(this.frameTimer);
+    this.frameTimer = null;
+    const feed = this.frameClient;
+    this.frameClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
+
   private emit(event: string, ...args: unknown[]): void {
     const onceFns = [...(this.onceListeners.get(event) ?? [])];
     if (onceFns.length > 0) {
@@ -1855,6 +1983,14 @@ export class PageImpl implements Page {
         !this.hasNetworkListeners()
       ) {
         this.stopNetworkFeed();
+      }
+      if (
+        (event === 'frameattached' ||
+          event === 'framenavigated' ||
+          event === 'framedetached') &&
+        !this.hasFrameListeners()
+      ) {
+        this.stopFrameFeed();
       }
     }
     const persistentFns = [...(this.listeners.get(event) ?? [])];
@@ -3232,6 +3368,7 @@ ${rawExpr}
     this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
+    this.stopFrameFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -3254,6 +3391,7 @@ ${rawExpr}
     this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
+    this.stopFrameFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit('close');
@@ -3351,6 +3489,9 @@ ${rawExpr}
   on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   on(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event) ?? [];
@@ -3373,6 +3514,12 @@ ${rawExpr}
       event === 'requestfailed'
     ) {
       this.ensureNetworkFeed();
+    } else if (
+      event === 'frameattached' ||
+      event === 'framenavigated' ||
+      event === 'framedetached'
+    ) {
+      this.ensureFrameFeed();
     } else if (event === 'download') {
       this.ensureDownloadFeed();
     }
@@ -3389,6 +3536,9 @@ ${rawExpr}
   once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.onceListeners.get(event) ?? [];
@@ -3411,6 +3561,12 @@ ${rawExpr}
       event === 'requestfailed'
     ) {
       this.ensureNetworkFeed();
+    } else if (
+      event === 'frameattached' ||
+      event === 'framenavigated' ||
+      event === 'framedetached'
+    ) {
+      this.ensureFrameFeed();
     } else if (event === 'download') {
       this.ensureDownloadFeed();
     }
@@ -3427,6 +3583,9 @@ ${rawExpr}
   off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   off(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event);
@@ -3454,6 +3613,14 @@ ${rawExpr}
       !this.hasNetworkListeners()
     ) {
       this.stopNetworkFeed();
+    }
+    if (
+      (event === 'frameattached' ||
+        event === 'framenavigated' ||
+        event === 'framedetached') &&
+      !this.hasFrameListeners()
+    ) {
+      this.stopFrameFeed();
     }
     if (event === 'download' && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
@@ -3498,6 +3665,18 @@ ${rawExpr}
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(
+    event: 'frameattached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framenavigated',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framedetached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   async waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<any>): Promise<any> {
     const predicate =
@@ -5080,6 +5259,9 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'readNetwork',
   'flushNetwork',
   'deliverNetwork',
+  'readFrameEvents',
+  'flushFrames',
+  'deliverFrames',
   'syncTelemetryWatermark',
   'runRouteLoop',
   'syncFetchPatterns',

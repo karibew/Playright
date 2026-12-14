@@ -168,6 +168,17 @@ struct LowTrustFrame {
     let origin: String
 }
 
+/// Live metadata for a frame tracked by `WebKitPageHost` (main frame, same-origin or cross-origin subframe).
+struct TrackedWebKitFrame {
+    let frameId: String
+    let parentFrameId: String?
+    var name: String
+    var url: String
+    var frameInfo: WKFrameInfo?
+    let isMain: Bool
+    let order: Int
+}
+
 /// Who sent a bridge message: the main frame (token'd) or a subframe (identified by its frame).
 struct MessageSender {
     /// nil for the main frame.
@@ -262,6 +273,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// Third-party frames running the low-trust bridge (to push route patterns to), and the
     /// frame origin of each pending route request from one.
     var lowTrustFrames: [LowTrustFrame] = []
+    /// Live frames of this page (always includes `"main"` plus any attached subframes).
+    var trackedFrames: [String: TrackedWebKitFrame] = [:]
+    var nextTrackedFrameSeq: Int = 1
+    /// When `navigate_frame` targets a specific subframe, remember its ID so the incoming document reuses it.
+    var pendingFrameNavId: String? = nil
     var routeOrigins: [String: String] = [:]
     /// When each third-party frame's in-flight request started: such a request counts for settling
     /// only for a short while, so a frame that never finishes one cannot stall the page.
@@ -397,6 +413,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.controller.add(self, contentWorld: .page, name: "prTelemetry")
         self.controller.addScriptMessageHandler(self, contentWorld: .page, name: "prRoute")
         self.controller.addScriptMessageHandler(self, contentWorld: .page, name: "prBinding")
+        self.controller.add(self, contentWorld: self.playrightWorld, name: "prFrame")
+        self.trackedFrames["main"] = TrackedWebKitFrame(
+            frameId: "main",
+            parentFrameId: nil,
+            name: "",
+            url: "about:blank",
+            frameInfo: nil,
+            isMain: true,
+            order: 0
+        )
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
         // Same-document changes (History API, fragments) never reach the navigation delegate:
@@ -790,6 +816,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         controller.removeScriptMessageHandler(forName: "prTelemetry", contentWorld: .page)
         controller.removeScriptMessageHandler(forName: "prRoute", contentWorld: .page)
         controller.removeScriptMessageHandler(forName: "prBinding", contentWorld: .page)
+        controller.removeScriptMessageHandler(forName: "prFrame", contentWorld: playrightWorld)
+        trackedFrames.removeAll()
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -1042,6 +1070,48 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         })();
         """
         controller.addUserScript(WKUserScript(source: settleScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
+
+        // 1a-frames. Isolated-world frame lifecycle reporter (runs in every frame, including cross-origin iframes).
+        let frameTrackerScript = """
+        (() => {
+          try {
+            const mh = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.prFrame;
+            if (!mh) return;
+            const isMain = (window === window.top);
+            if (isMain) return;
+            const getName = () => {
+              try { if (window.name) return String(window.name); } catch (_) {}
+              try {
+                const fe = window.frameElement;
+                if (fe) return String(fe.getAttribute('name') || fe.id || '');
+              } catch (_) {}
+              return '';
+            };
+            const send = (ev) => {
+              try {
+                mh.postMessage({
+                  event: ev,
+                  name: getName(),
+                  url: String(location.href || ''),
+                  isMain: false
+                });
+              } catch (_) {}
+            };
+            send('attached');
+            if (document.readyState !== 'loading') {
+              send('navigated');
+            } else {
+              window.addEventListener('DOMContentLoaded', () => send('navigated'), { once: true });
+            }
+            window.addEventListener('hashchange', () => send('navigated'));
+            window.addEventListener('popstate', () => send('navigated'));
+            window.addEventListener('pagehide', (e) => {
+              if (!e.persisted) send('detached');
+            });
+          } catch (_) {}
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: frameTrackerScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
 
         // 1b. Page-world synchronous password-toggle tracker (relays DOM references to playrightWorld via composed event, holds no token/state)
         let secretTrackScript = """
@@ -2150,6 +2220,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         resetInFlight()
         abortPendingRoutes(reason: "navigation committed")
         abortPendingBindings(reason: "navigation committed")
+        // Clear subframes belonging to the outgoing main document.
+        let oldSubframes = trackedFrames.values.filter { !$0.isMain }.map { $0.frameId }
+        for fid in oldSubframes {
+            trackedFrames.removeValue(forKey: fid)
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                "kind": ["type": "frame_detached", "frame_id": fid]
+            ])
+        }
+        if let mainUrl = webView.url?.absoluteString {
+            trackedFrames["main"]?.url = mainUrl
+        }
         // Before failing the evaluations: an input action's epilogue waits on one of them.
         server?.emitEvent(event: "navigation_committed", pageId: pageId, payload: ["url": webView.url?.absoluteString ?? "about:blank"])
         failPendingEvals(reason: "navigation committed during JS evaluation")
@@ -2170,7 +2251,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// reported at commit) or the page is gone.
     func reportCurrentUrl() {
         guard !isDisposed, !webView.isLoading, let url = webView.url?.absoluteString else { return }
+        let prevUrl = trackedFrames["main"]?.url
+        trackedFrames["main"]?.url = url
         server?.emitEvent(event: "url_changed", pageId: pageId, payload: ["url": url])
+        if prevUrl != url {
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                "kind": [
+                    "type": "frame_navigated",
+                    "frame_id": "main",
+                    "name": "",
+                    "url": url
+                ]
+            ])
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -2179,8 +2272,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         if Self.isNonBlankUrl(finalUrl) {
             sawNavigationActivity = true
         }
+        trackedFrames["main"]?.url = finalUrl
         let title = webView.title ?? ""
         server?.emitEvent(event: "frame_navigated", pageId: pageId, payload: ["url": finalUrl])
+        server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+            "kind": [
+                "type": "frame_navigated",
+                "frame_id": "main",
+                "name": "",
+                "url": finalUrl
+            ]
+        ])
         completePendingNavigation(.success((finalUrl, title)))
     }
 
@@ -2508,7 +2610,147 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return fallback
     }
 
+    func handleFrameMessage(_ message: WKScriptMessage, dict: [String: Any]) {
+        guard !isDisposed else { return }
+        let ev = dict["event"] as? String ?? ""
+        let name = Self.clip(dict["name"] as? String ?? "", 256)
+        let url = Self.clip(dict["url"] as? String ?? "", 4096)
+        let info = message.frameInfo
+        if info.isMainFrame {
+            trackedFrames["main"]?.url = url
+            return
+        }
+
+        // Locate existing tracked entry by WKFrameInfo identity, pending navigate_frame target, or non-empty name.
+        func findFrameId() -> String? {
+            if let byRef = trackedFrames.values.first(where: { !$0.isMain && $0.frameInfo === info }) {
+                return byRef.frameId
+            }
+            if let pending = pendingFrameNavId, trackedFrames[pending] != nil {
+                return pending
+            }
+            if !name.isEmpty,
+               let byName = trackedFrames.values.first(where: { !$0.isMain && $0.name == name }) {
+                return byName.frameId
+            }
+            return nil
+        }
+
+        switch ev {
+        case "attached":
+            if let existingId = findFrameId() {
+                if pendingFrameNavId == existingId { pendingFrameNavId = nil }
+                trackedFrames[existingId]?.frameInfo = info
+                if !name.isEmpty { trackedFrames[existingId]?.name = name }
+                if !url.isEmpty { trackedFrames[existingId]?.url = url }
+            } else {
+                let order = nextTrackedFrameSeq
+                nextTrackedFrameSeq += 1
+                let fid = "wk-frame-\(order)"
+                trackedFrames[fid] = TrackedWebKitFrame(
+                    frameId: fid,
+                    parentFrameId: "main",
+                    name: name,
+                    url: url,
+                    frameInfo: info,
+                    isMain: false,
+                    order: order
+                )
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                    "kind": [
+                        "type": "frame_attached",
+                        "frame_id": fid,
+                        "parent_frame_id": "main",
+                        "name": name,
+                        "url": url
+                    ]
+                ])
+            }
+        case "navigated":
+            let fid: String
+            if let existingId = findFrameId() {
+                if pendingFrameNavId == existingId { pendingFrameNavId = nil }
+                fid = existingId
+                trackedFrames[fid]?.frameInfo = info
+                if !name.isEmpty { trackedFrames[fid]?.name = name }
+                trackedFrames[fid]?.url = url
+            } else {
+                let order = nextTrackedFrameSeq
+                nextTrackedFrameSeq += 1
+                fid = "wk-frame-\(order)"
+                trackedFrames[fid] = TrackedWebKitFrame(
+                    frameId: fid,
+                    parentFrameId: "main",
+                    name: name,
+                    url: url,
+                    frameInfo: info,
+                    isMain: false,
+                    order: order
+                )
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                    "kind": [
+                        "type": "frame_attached",
+                        "frame_id": fid,
+                        "parent_frame_id": "main",
+                        "name": name,
+                        "url": url
+                    ]
+                ])
+            }
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                "kind": [
+                    "type": "frame_navigated",
+                    "frame_id": fid,
+                    "parent_frame_id": "main",
+                    "name": trackedFrames[fid]?.name ?? name,
+                    "url": url
+                ]
+            ])
+        case "detached":
+            guard let fid = findFrameId() else { return }
+            // If `navigate_frame` is actively navigating this frame, keep it for the incoming document.
+            if pendingFrameNavId == fid { return }
+            let oldInfo = trackedFrames[fid]?.frameInfo
+            // Defer briefly so an in-place navigation (pagehide followed immediately by attached)
+            // doesn't spuriously emit frame_detached.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self = self, !self.isDisposed else { return }
+                    guard let cur = self.trackedFrames[fid], cur.frameInfo === oldInfo else { return }
+                    self.trackedFrames.removeValue(forKey: fid)
+                    self.server?.emitEvent(event: "telemetry", pageId: self.pageId, payload: [
+                        "kind": ["type": "frame_detached", "frame_id": fid]
+                    ])
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    func listFramesPayload() -> [[String: Any]] {
+        trackedFrames["main"]?.url = webView.url?.absoluteString ?? trackedFrames["main"]?.url ?? "about:blank"
+        let sorted = trackedFrames.values.sorted { $0.order < $1.order }
+        return sorted.map { f in
+            var obj: [String: Any] = [
+                "frame_id": f.frameId,
+                "name": f.name,
+                "url": f.url,
+                "is_main": f.isMain,
+                "detached": false
+            ]
+            if let p = f.parentFrameId {
+                obj["parent_frame_id"] = p
+            }
+            return obj
+        }
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "prFrame", let dict = message.body as? [String: Any] {
+            handleFrameMessage(message, dict: dict)
+            return
+        }
         guard message.name == "prTelemetry", let dict = message.body as? [String: Any] else { return }
         let kindType = clipType(dict["type"])
         // A document announcing itself: its token (one this page issued) makes it the live one.
@@ -2889,7 +3131,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return ns.domain == WKError.errorDomain && ns.code == WKError.Code.javaScriptResultTypeIsUnsupported.rawValue
     }
 
-    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, timeoutMs: Int = 20000, completion: @escaping (Result<String, Error>) -> Void) {
+    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, frame: WKFrameInfo? = nil, timeoutMs: Int = 20000, completion: @escaping (Result<String, Error>) -> Void) {
         let evalId = nextEvalId
         nextEvalId += 1
         let item = DispatchWorkItem { [weak self] in
@@ -2905,7 +3147,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
         let world: WKContentWorld = (worldName == "playright") ? playrightWorld : .page
         if !awaitPromise {
-            webView.evaluateJavaScript(script, in: nil, in: world) { res in
+            webView.evaluateJavaScript(script, in: frame, in: world) { res in
                 switch res {
                 case .success(let val):
                     finish(.success(serializeAnyToJson(val)))
@@ -2918,7 +3160,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
 
         let wrapped = "return await (\(script));"
-        webView.callAsyncJavaScript(wrapped, arguments: [:], in: nil, in: world) { res in
+        webView.callAsyncJavaScript(wrapped, arguments: [:], in: frame, in: world) { res in
             switch res {
             case .success(let val):
                 finish(.success(serializeAnyToJson(val)))
@@ -2927,7 +3169,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     finish(.success(serializeAnyToJson(nil)))
                 } else if self.isJsSyntaxError(err) {
                     guard self.pendingEvals[evalId] != nil else { return }
-                    self.webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { res2 in
+                    self.webView.callAsyncJavaScript(script, arguments: [:], in: frame, in: world) { res2 in
                         switch res2 {
                         case .success(let val2):
                             finish(.success(serializeAnyToJson(val2)))
@@ -4291,6 +4533,79 @@ final class WebKitServer {
             // `after_input`: once the page received every input event sent so far (an evaluation
             // can otherwise overtake the end of a click).
             if (params["after_input"] as? Bool) ?? false { page.afterPendingInputEvents(run) } else { run() }
+
+        case "list_frames":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            sendOk(id: reqId, result: ["frames": page.listFramesPayload()], to: clientFd)
+
+        case "eval_in_frame":
+            guard let page = pageFor(params),
+                  let frameId = params["frame_id"] as? String,
+                  let script = params["script"] as? String else {
+                sendErr(id: reqId, message: "invalid eval_in_frame args", to: clientFd)
+                return
+            }
+            let awaitPromise = (params["await_promise"] as? Bool) ?? false
+            let timeoutMs = (params["timeout_ms"] as? NSNumber)?.intValue ?? (awaitPromise ? 20000 : 2500)
+            let targetFrameInfo: WKFrameInfo?
+            if frameId == "main" {
+                targetFrameInfo = nil
+            } else if let tracked = page.trackedFrames[frameId], let info = tracked.frameInfo {
+                targetFrameInfo = info
+            } else {
+                sendErr(id: reqId, message: "frame '\(frameId)' was detached or not found", to: clientFd)
+                return
+            }
+            page.evalScript(script, awaitPromise: awaitPromise, worldName: "page", frame: targetFrameInfo, timeoutMs: timeoutMs) { res in
+                switch res {
+                case .success(let jsonStr):
+                    self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+                case .failure(let err):
+                    self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
+                }
+            }
+
+        case "navigate_frame":
+            guard let page = pageFor(params),
+                  let frameId = params["frame_id"] as? String,
+                  let urlStr = params["url"] as? String else {
+                sendErr(id: reqId, message: "invalid navigate_frame args", to: clientFd)
+                return
+            }
+            if frameId == "main" {
+                guard let url = URL(string: urlStr) else {
+                    sendErr(id: reqId, message: "invalid URL '\(urlStr)'", to: clientFd)
+                    return
+                }
+                let req = page.requestWithExtraHeaders(URLRequest(url: url)) ?? URLRequest(url: url)
+                page.webView.load(req)
+                sendOk(id: reqId, result: ["url": urlStr], to: clientFd)
+                return
+            }
+            guard let tracked = page.trackedFrames[frameId], let info = tracked.frameInfo else {
+                sendErr(id: reqId, message: "frame '\(frameId)' was detached or not found", to: clientFd)
+                return
+            }
+            guard let urlJson = encodeJsonString([urlStr]),
+                  urlJson.count >= 2 else {
+                sendErr(id: reqId, message: "failed to encode URL", to: clientFd)
+                return
+            }
+            page.pendingFrameNavId = frameId
+            let navJs = "window.location.href = (\(urlJson))[0];"
+            page.webView.evaluateJavaScript(navJs, in: info, in: .page) { res in
+                switch res {
+                case .success:
+                    self.sendOk(id: reqId, result: ["url": urlStr], to: clientFd)
+                case .failure(let err):
+                    if WebKitPageHost.isUnsupportedResultType(err) {
+                        self.sendOk(id: reqId, result: ["url": urlStr], to: clientFd)
+                    } else {
+                        if page.pendingFrameNavId == frameId { page.pendingFrameNavId = nil }
+                        self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
+                    }
+                }
+            }
 
         case "response_body":
             guard let page = pageFor(params), let bodyId = params["request_id"] as? String,

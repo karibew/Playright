@@ -454,6 +454,40 @@ pub enum Command {
         #[serde(default)]
         await_promise: bool,
     },
+    /// Lists all live frames of the page (main frame, same-origin and cross-origin iframes).
+    ListFrames,
+    /// Frame lifecycle events (`frame_attached`, `frame_navigated`, `frame_detached`) recorded
+    /// after `since_seq`.
+    GetFrameEvents {
+        #[serde(default)]
+        since_seq: u64,
+    },
+    /// Evaluates a JavaScript expression inside a specific frame (including cross-origin iframes).
+    EvalInFrame {
+        frame_id: String,
+        expression: String,
+        #[serde(default)]
+        await_promise: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Navigates a specific frame (`frame.goto(url)`).
+    NavigateFrame {
+        frame_id: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_until: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Waits for a specific frame to reach a load state (`load`, `domcontentloaded`, `networkidle`).
+    WaitForFrameLoadState {
+        frame_id: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
     ContextNewPage,
     WaitForPopup {
         timeout_ms: u64,
@@ -1143,6 +1177,45 @@ pub enum TelemetryEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// A subframe was attached to the page.
+    FrameAttached {
+        frame_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame_id: Option<String>,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        url: String,
+    },
+    /// A frame (main frame or subframe) navigated to a new URL.
+    FrameNavigated {
+        frame_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame_id: Option<String>,
+        #[serde(default)]
+        name: String,
+        url: String,
+    },
+    /// A subframe was detached (removed) from the page.
+    FrameDetached {
+        frame_id: String,
+    },
+}
+
+/// Snapshot metadata for one frame in a page's frame tree (main frame, same-origin or cross-origin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameInfo {
+    pub frame_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_frame_id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub detached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
