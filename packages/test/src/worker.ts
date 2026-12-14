@@ -1019,13 +1019,16 @@ async function main(): Promise<void> {
               hookRequest = await newHookRequestContext();
             }
             const prevAttr = getTestIdAttribute();
-            if (fileUse.testIdAttribute) {
-              selectors.setTestIdAttribute(fileUse.testIdAttribute);
+            const appliedFileAttr = fileUse.testIdAttribute;
+            if (appliedFileAttr) {
+              selectors.setTestIdAttribute(appliedFileAttr);
             }
             try {
               await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
             } finally {
-              selectors.setTestIdAttribute(prevAttr);
+              if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
+                selectors.setTestIdAttribute(prevAttr);
+              }
             }
           })();
           if (!bounded) return await running;
@@ -1061,6 +1064,7 @@ async function main(): Promise<void> {
 
       // Serial groups whose test failed: the rest of the group is skipped, as in Playwright.
       const failedSerial = new Set<number>();
+      const filePrevTestIdAttr = getTestIdAttribute();
       try {
         for (const t of selected) {
           const useOpts: PlayRightUseOptions = {
@@ -1570,6 +1574,7 @@ async function main(): Promise<void> {
         }
       } finally {
         await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30_000);
+        selectors.setTestIdAttribute(filePrevTestIdAttr);
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts) await rc.dispose();
       }

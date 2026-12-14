@@ -1531,6 +1531,7 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 import fs3 from "node:fs/promises";
 import https from "node:https";
 import path3 from "node:path";
+import zlib from "node:zlib";
 
 // src/cdpSession.ts
 var POLL_WAIT_MS = 500;
@@ -3340,10 +3341,10 @@ class PageImpl {
         if (delay > 0) {
           await this.mouse.move(x, y);
           await this.mouse.down({ button, clickCount: 1 });
-          await new Promise((r) => setTimeout(r, delay));
+          await abortableDelay(delay);
           await this.mouse.up({ button, clickCount: 1 });
           await this.mouse.down({ button, clickCount: 2 });
-          await new Promise((r) => setTimeout(r, delay));
+          await abortableDelay(delay);
           await this.mouse.up({ button, clickCount: 2 });
           return;
         }
@@ -5115,9 +5116,38 @@ async function insecureHttpsFetch(url, method, headers, body, signal) {
           }
         }
         const status = res.statusCode ?? 200;
-        const raw = Buffer.concat(chunks);
-        const respBody = status === 204 || status === 205 || status === 304 ? null : raw;
-        resolve(new globalThis.Response(respBody, {
+        let raw = Buffer.concat(chunks);
+        if (status === 204 || status === 205 || status === 304) {
+          resolve(new globalThis.Response(null, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: hdrs
+          }));
+          return;
+        }
+        const encHeader = res.headers["content-encoding"];
+        if (encHeader && raw.length > 0) {
+          const encodings = (Array.isArray(encHeader) ? encHeader.join(",") : encHeader).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).reverse();
+          try {
+            for (const enc of encodings) {
+              if (enc === "gzip" || enc === "x-gzip") {
+                raw = zlib.gunzipSync(raw);
+              } else if (enc === "deflate") {
+                try {
+                  raw = zlib.inflateSync(raw);
+                } catch {
+                  raw = zlib.inflateRawSync(raw);
+                }
+              } else if (enc === "br") {
+                raw = zlib.brotliDecompressSync(raw);
+              } else if (enc === "identity") {}
+            }
+          } catch (err) {
+            reject(err);
+            return;
+          }
+        }
+        resolve(new globalThis.Response(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), {
           status,
           statusText: res.statusMessage ?? "",
           headers: hdrs
@@ -7380,13 +7410,16 @@ async function main() {
               hookRequest = await newHookRequestContext();
             }
             const prevAttr = getTestIdAttribute();
-            if (fileUse.testIdAttribute) {
-              selectors.setTestIdAttribute(fileUse.testIdAttribute);
+            const appliedFileAttr = fileUse.testIdAttribute;
+            if (appliedFileAttr) {
+              selectors.setTestIdAttribute(appliedFileAttr);
             }
             try {
               await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
             } finally {
-              selectors.setTestIdAttribute(prevAttr);
+              if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
+                selectors.setTestIdAttribute(prevAttr);
+              }
             }
           })();
           if (!bounded)
@@ -7416,6 +7449,7 @@ async function main() {
         }
       };
       const failedSerial = new Set;
+      const filePrevTestIdAttr = getTestIdAttribute();
       try {
         for (const t of selected) {
           const useOpts = {
@@ -7838,6 +7872,7 @@ ${softSummary}`);
         }
       } finally {
         await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30000);
+        selectors.setTestIdAttribute(filePrevTestIdAttr);
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts)
           await rc.dispose();

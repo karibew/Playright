@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import https from 'node:https';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
@@ -554,10 +555,10 @@ export class PageImpl implements Page {
         if (delay > 0) {
           await this.mouse.move(x, y);
           await this.mouse.down({ button, clickCount: 1 });
-          await new Promise((r) => setTimeout(r, delay));
+          await abortableDelay(delay);
           await this.mouse.up({ button, clickCount: 1 });
           await this.mouse.down({ button, clickCount: 2 });
-          await new Promise((r) => setTimeout(r, delay));
+          await abortableDelay(delay);
           await this.mouse.up({ button, clickCount: 2 });
           return;
         }
@@ -2777,11 +2778,48 @@ async function insecureHttpsFetch(
             }
           }
           const status = res.statusCode ?? 200;
-          const raw = Buffer.concat(chunks);
+          let raw: Buffer = Buffer.concat(chunks);
           // 204/205/304 responses cannot carry a body in the Fetch Response constructor.
-          const respBody = status === 204 || status === 205 || status === 304 ? null : raw;
+          if (status === 204 || status === 205 || status === 304) {
+            resolve(
+              new globalThis.Response(null, {
+                status,
+                statusText: res.statusMessage ?? '',
+                headers: hdrs,
+              })
+            );
+            return;
+          }
+          const encHeader = res.headers['content-encoding'];
+          if (encHeader && raw.length > 0) {
+            const encodings = (Array.isArray(encHeader) ? encHeader.join(',') : encHeader)
+              .split(',')
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean)
+              .reverse();
+            try {
+              for (const enc of encodings) {
+                if (enc === 'gzip' || enc === 'x-gzip') {
+                  raw = zlib.gunzipSync(raw);
+                } else if (enc === 'deflate') {
+                  try {
+                    raw = zlib.inflateSync(raw);
+                  } catch {
+                    raw = zlib.inflateRawSync(raw);
+                  }
+                } else if (enc === 'br') {
+                  raw = zlib.brotliDecompressSync(raw);
+                } else if (enc === 'identity') {
+                  // no-op
+                }
+              }
+            } catch (err) {
+              reject(err);
+              return;
+            }
+          }
           resolve(
-            new globalThis.Response(respBody, {
+            new globalThis.Response(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), {
               status,
               statusText: res.statusMessage ?? '',
               headers: hdrs,
