@@ -187,6 +187,60 @@ test('body is quick, afterEach is slow', async () => {
     assert_eq!(code, Some(0), "{text}");
 }
 
+/// R-runner-6: an afterEach exceeding the test timeout must fail cleanly in JS (neither
+/// silently passing under POST_BODY_ALLOWANCE_MS nor getting SIGKILLed by the Rust watchdog).
+#[test]
+fn after_each_exceeding_timeout_fails_cleanly_in_js() {
+    let env = RunnerEnv::new("afe-to");
+    env.warm_engine();
+    env.write("playright.config.ts", &config("timeout: 2000,"));
+    env.write(
+        "tests/after-each-timeout.spec.ts",
+        r#"import { test, expect } from '@crewkit/playright';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const pidFile = path.join(process.cwd(), 'worker-pid.txt');
+
+test.describe('exceeds timeout within post-body allowance', () => {
+  test.afterEach(async () => {
+    await new Promise((r) => setTimeout(r, 4000));
+  });
+
+  test('slow afterEach exceeds 2s timeout', async () => {
+    fs.writeFileSync(pidFile, String(process.pid));
+    expect(1).toBe(1);
+  });
+});
+
+test.describe('hanging afterEach', () => {
+  test.afterEach(async () => {
+    await new Promise((r) => setTimeout(r, 30000));
+  });
+
+  test('hanging afterEach fails in JS', async () => {
+    expect(1).toBe(1);
+  });
+});
+
+test('worker was not killed and respawned', async () => {
+  const firstPid = Number(fs.readFileSync(pidFile, 'utf8'));
+  expect(process.pid).toBe(firstPid);
+});
+"#,
+    );
+    let (code, report, text) = env.test_json_bounded(&["tests/after-each-timeout.spec.ts"], 60);
+    let slow = find(&report, "slow afterEach exceeds 2s timeout");
+    assert_eq!(slow["status"], "failed", "{text}\n{report:#}");
+    assert_eq!(slow["errorMessage"], "Test timeout of 2000ms exceeded.", "{report:#}");
+    let hanging = find(&report, "hanging afterEach fails in JS");
+    assert_eq!(hanging["status"], "failed", "{text}\n{report:#}");
+    assert_eq!(hanging["errorMessage"], "Test timeout of 2000ms exceeded.", "{report:#}");
+    let same_worker = find(&report, "worker was not killed and respawned");
+    assert_eq!(same_worker["status"], "passed", "{text}\n{report:#}");
+    assert_eq!(code, Some(1), "{text}");
+}
+
 /// R-72-2: the watchdog of a test started at `test_begin`, before the previous group's
 /// afterAll and the new group's beforeAll, so two slow hooks (each within the timeout) got the
 /// test killed and blamed.
@@ -546,18 +600,23 @@ test('bad', async () => {
     assert_eq!(code, Some(1), "{text}");
 }
 
-/// R-PR-15: the engine warm-up must not hang the worker when the daemon never answers. Run
-/// with the real module against a client whose calls never return.
+/// R-PR-15 / R-runner-5: the engine warm-up must not hang the worker when the daemon never
+/// answers, and must return `'failed'` (not `'ready'`) when the client rejects or returns no
+/// session id.
 #[test]
 fn warm_up_gives_up_when_the_daemon_never_answers() {
     let module = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test/src/warmup.ts");
     let script = format!(
         r#"import {{ warmEngine }} from {module:?};
 const never = {{ send: () => new Promise(() => {{}}) }};
+const rejecting = {{ send: async () => {{ throw new Error('daemon refused'); }} }};
+const noSid = {{ send: async () => ({{ data: {{ payload: {{}} }} }}) }};
 const t0 = Date.now();
 const stalled = await warmEngine(never, 'chromium', 300);
+const failed = await warmEngine(rejecting, 'chromium', 300);
+const missingSid = await warmEngine(noSid, 'chromium', 300);
 const ready = await warmEngine({{ send: async () => ({{ data: {{ payload: {{ session_id: 's' }} }} }}) }}, 'chromium', 300);
-console.log(JSON.stringify({{ stalled, ready, ms: Date.now() - t0 }}));
+console.log(JSON.stringify({{ stalled, failed, missingSid, ready, ms: Date.now() - t0 }}));
 "#
     );
     let out = StdCommand::new("node")
@@ -567,6 +626,8 @@ console.log(JSON.stringify({{ stalled, ready, ms: Date.now() - t0 }}));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["stalled"], "stalled", "{v}");
+    assert_eq!(v["failed"], "failed", "{v}");
+    assert_eq!(v["missingSid"], "failed", "{v}");
     assert_eq!(v["ready"], "ready", "{v}");
     assert!(v["ms"].as_u64().unwrap() < 5000, "{v}");
 }

@@ -6315,11 +6315,13 @@ async function warmEngine(client, engine, boundMs) {
     try {
       const resp = await client.send("default", "lease_test_context", { engine }, { privileged: true });
       const sid = resp.data?.payload?.session_id;
-      if (sid) {
-        await client.send(sid, "release_test_context", {}, { privileged: true });
-      }
-    } catch {}
-    return "ready";
+      if (!sid)
+        return "failed";
+      await client.send(sid, "release_test_context", {}, { privileged: true });
+      return "ready";
+    } catch {
+      return "failed";
+    }
   })();
   let timer;
   const stalled = new Promise((resolve) => {
@@ -7062,10 +7064,6 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       if (primaryError === null)
         primaryError = err;
     } finally {
-      disarm();
-      setTestDeadline(null);
-      if (!timedOut)
-        emitEvent({ type: "test_teardown" });
       if (timedOut) {
         const stopped = await Promise.race([
           body.then(() => true, () => true),
@@ -7108,6 +7106,8 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
   } finally {
     disarm();
     setTestDeadline(null);
+    if (!timedOut)
+      emitEvent({ type: "test_teardown" });
     endTestAbortScope();
     delete g.__playrightSetActiveTestTimeout;
     delete g.__playrightActiveTestInfo;
@@ -7548,7 +7548,7 @@ async function main() {
               const outcome = await warmEngine(warmClient, engine, warmBoundMs);
               if (outcome === "ready") {
                 warmedEngines.add(engine);
-              } else {
+              } else if (outcome === "stalled") {
                 console.error(`[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`);
               }
             } finally {

@@ -607,9 +607,6 @@ async function runWithFixtures(
     } catch (err) {
       if (primaryError === null) primaryError = err;
     } finally {
-      disarm();
-      setTestDeadline(null);
-      if (!timedOut) emitEvent({ type: 'test_teardown' });
       if (timedOut) {
         // Teardown may use the page again once the body has really stopped. A body that
         // swallows the abort and keeps going leaves its sessions refused instead.
@@ -670,6 +667,7 @@ async function runWithFixtures(
   } finally {
     disarm();
     setTestDeadline(null);
+    if (!timedOut) emitEvent({ type: 'test_teardown' });
     endTestAbortScope();
     delete g.__playrightSetActiveTestTimeout;
     delete g.__playrightActiveTestInfo;
@@ -1226,7 +1224,7 @@ async function main(): Promise<void> {
               const outcome = await warmEngine(warmClient, engine, warmBoundMs);
               if (outcome === 'ready') {
                 warmedEngines.add(engine);
-              } else {
+              } else if (outcome === 'stalled') {
                 console.error(
                   `[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`
                 );

@@ -10,26 +10,27 @@ export interface WarmupClient {
 
 /**
  * Leases and releases one test context so the engine is running before the first test needs it.
- * Resolves `'stalled'` when the daemon has not answered within `boundMs` (the caller carries on:
- * the test's own lease fails through the normal timeout and retry path), `'ready'` otherwise. An
- * engine launch error is not reported here either: the test body's own lease reports it.
+ * Resolves `'ready'` only when a session was leased and released cleanly, `'stalled'` when the
+ * daemon has not answered within `boundMs` (the caller carries on: the test's own lease fails
+ * through the normal timeout and retry path), and `'failed'` if the lease/release errored or
+ * returned no session id (the test body's own lease reports the error).
  */
 export async function warmEngine(
   client: WarmupClient,
   engine: string,
   boundMs: number
-): Promise<'ready' | 'stalled'> {
+): Promise<'ready' | 'failed' | 'stalled'> {
   const warm = (async () => {
     try {
       const resp = await client.send('default', 'lease_test_context', { engine }, { privileged: true });
       const sid = (resp.data?.payload as { session_id?: string } | undefined)?.session_id;
-      if (sid) {
-        await client.send(sid, 'release_test_context', {}, { privileged: true });
-      }
+      if (!sid) return 'failed' as const;
+      await client.send(sid, 'release_test_context', {}, { privileged: true });
+      return 'ready' as const;
     } catch {
       // Let the test body's own fixture lease report any engine launch failure.
+      return 'failed' as const;
     }
-    return 'ready' as const;
   })();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stalled = new Promise<'stalled'>((resolve) => {
