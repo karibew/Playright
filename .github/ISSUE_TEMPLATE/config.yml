@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Product Ideas & Brainstorms
+    url: https://github.com/karibew/Playright/discussions/categories/ideas
+    about: Propose and discuss new ideas before opening an implementation issue.
+  - name: Security Vulnerability
+    url: https://github.com/karibew/Playright/security/advisories/new
+    about: Report a security issue privately instead of opening a public issue.

@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a bug in PlayRight CLI, daemon, Chromium/WebKit engine, or @crewkit/playright
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Contributors**: pick an `area:*` label below. Before starting work on an issue, check its Assignee — assign yourself if unassigned, and do not take issues assigned to someone else.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of PlayRight does this affect? Add the matching label to the issue and PR.
+      options:
+        - "area:cdp — Chromium engine (crates/playright-cdp)"
+        - "area:webkit — WebKit engine & Swift helper (crates/playright-webkit, swift/)"
+        - "area:runner — Test runner, reporters & CLI (crates/playright-cli)"
+        - "area:sdk — TypeScript SDK @crewkit/playright (packages/test)"
+        - "area:core — Shared engine, daemon, protocol, vision"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine
+      options:
+        - chromium
+        - webkit
+        - both
+        - N/A
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Version & environment
+      description: Output of `playright --version`, OS/arch, and Bun/Node version if using `@crewkit/playright`.
+      placeholder: "playright 0.3.9, macOS 15 arm64, Bun 1.2 / Node 22.18"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: Clear summary of the bug and how it differs from expected behavior (or Playwright behavior).
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal CLI commands or `@crewkit/playright` spec to reproduce the issue.
+      placeholder: |
+        ```bash
+        playright open http://localhost:3000
+        ...
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & logs
+      description: Optional output from `playright doctor`, `playright daemon logs`, or Agent Failure Capsule.
+      render: text
+    validations:
+      required: false
