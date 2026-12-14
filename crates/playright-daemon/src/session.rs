@@ -197,6 +197,10 @@ pub struct SessionEntry {
     pub child_sessions: Vec<String>,
     pub allow_popups: bool,
     pub ignore_https_errors: bool,
+    pub is_mobile: bool,
+    pub has_touch: bool,
+    pub user_agent: Option<String>,
+    pub http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -321,6 +325,10 @@ impl SessionEntry {
             child_sessions: Vec::new(),
             allow_popups: false,
             ignore_https_errors: false,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -1212,15 +1220,33 @@ impl DaemonState {
             }
         };
 
-        let (inherited_emulation, worker_pid, lease_owner_pid) = {
+        let (
+            inherited_emulation,
+            worker_pid,
+            lease_owner_pid,
+            has_touch,
+            is_mobile,
+            ignore_https_errors,
+            user_agent,
+            http_credentials,
+        ) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
                 Some(arc) => {
                     let root = arc.lock().await;
                     let pid = root.meta.read().ok().and_then(|m| m.worker_pid);
-                    (root.test_emulation.clone(), pid, root.lease_owner_pid)
+                    (
+                        root.test_emulation.clone(),
+                        pid,
+                        root.lease_owner_pid,
+                        root.has_touch,
+                        root.is_mobile,
+                        root.ignore_https_errors,
+                        root.user_agent.clone(),
+                        root.http_credentials.clone(),
+                    )
                 }
-                None => (None, None, None),
+                None => (None, None, None, false, false, false, None, None),
             }
         };
 
@@ -1262,6 +1288,11 @@ impl DaemonState {
         entry.pinned = true;
         entry.viewport = viewport;
         entry.auth_profile = auth_profile;
+        entry.has_touch = has_touch;
+        entry.is_mobile = is_mobile;
+        entry.ignore_https_errors = ignore_https_errors;
+        entry.user_agent = user_agent;
+        entry.http_credentials = http_credentials;
 
         let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
@@ -1398,6 +1429,10 @@ impl DaemonState {
                         viewport: entry.viewport.clone(),
                         extra_headers: BTreeMap::new(),
                         ignore_https_errors: entry.ignore_https_errors,
+                        is_mobile: entry.is_mobile,
+                        has_touch: entry.has_touch,
+                        user_agent: entry.user_agent.clone(),
+                        http_credentials: entry.http_credentials.clone(),
                     })
                     .await
                 {
@@ -1636,7 +1671,10 @@ impl DaemonState {
             let live = entry.live.as_ref().unwrap();
             let raw_frame = live
                 .page
-                .capture_frame(CaptureOptions { full_page })
+                .capture_frame(CaptureOptions {
+                    full_page,
+                    ..Default::default()
+                })
                 .await
                 .map_err(CodedAppError::from_engine)?;
             // Default frames get an unannotated `NNNN.raw.webp` companion from the same capture,
@@ -1732,7 +1770,7 @@ impl DaemonState {
         let live = entry.live.as_ref()?;
         let frame = tokio::time::timeout(
             Duration::from_secs(3),
-            live.page.capture_frame(CaptureOptions { full_page: false }),
+            live.page.capture_frame(CaptureOptions::default()),
         )
         .await
         .ok()?
@@ -3083,10 +3121,8 @@ fn stale_ref_error(entry: &mut SessionEntry, ref_id: u32, target: &str) -> Coded
                 if !o.name.is_empty() {
                     return None;
                 }
-                // …and only when that path names the element itself, not its position.
-                let stable = (o.fallback_css.starts_with('#') && !o.fallback_css.contains(' '))
-                    || o.fallback_css.starts_with("[data-testid");
-                if !stable {
+                // …and only when that path names the element by stable identity, not its position.
+                if !playright_engine::dom_js::is_stable_css_selector(&o.fallback_css) {
                     return None;
                 }
                 entry
@@ -3187,27 +3223,78 @@ fn parse_target_descriptor(entry: &mut SessionEntry, target: &str) -> Result<Par
                 return Err(Box::new(stale_ref_error(entry, ref_id, target)));
             }
         }
-        // The document was rebuilt (hibernation, daemon restart): the ref can only be found
-        // again by role and name. That is not enough when it has no name (unless its CSS path
-        // is an id or a test id), when another ref shares that role and name, or when the page
-        // supplied an odd role string.
-        if entry.refs_rebound {
-            let stable_css = (rt.fallback_css.starts_with('#') && !rt.fallback_css.contains(' '))
-                || rt.fallback_css.starts_with("[data-testid");
-            let namesakes = entry
+        let stable_css = playright_engine::dom_js::is_stable_css_selector(&rt.fallback_css);
+        let stable_anchor = playright_engine::dom_js::stable_css_anchor(&rt.fallback_css);
+        let namesakes = entry
+            .ref_map
+            .values()
+            .filter(|other| other.role == rt.role && other.name == rt.name)
+            .count();
+        let anchor_unique = stable_anchor.is_some_and(|anc| {
+            entry
                 .ref_map
                 .values()
-                .filter(|other| other.role == rt.role && other.name == rt.name)
-                .count();
-            if rt.role.contains('[') || (rt.name.is_empty() && !stable_css) || (namesakes > 1 && !stable_css) {
+                .filter(|other| {
+                    other.role == rt.role
+                        && other.name == rt.name
+                        && playright_engine::dom_js::stable_css_anchor(&other.fallback_css)
+                            == Some(anc)
+                })
+                .count()
+                == 1
+        });
+
+        // The document was rebuilt (hibernation, daemon restart): recover by unique `(role, name)`,
+        // by a stable non-positional CSS identity (`#id`, `[data-testid]`, `[name]`, safe `a[href]`,
+        // or a non-positional descendant of a stable container), or by a unique `(anchor, role, name)`.
+        // Genuinely positional unnamed controls or ambiguous namesakes are refused with `STALE_REF`.
+        if entry.refs_rebound {
+            if rt.role.contains('[') {
                 return Err(Box::new(stale_ref_error(entry, ref_id, target)));
             }
+            let role_name = if rt.name.is_empty() {
+                if !stable_css {
+                    return Err(Box::new(stale_ref_error(entry, ref_id, target)));
+                }
+                Some((format!("{}[bound-css]", rt.role), String::new()))
+            } else if namesakes > 1 {
+                if stable_css {
+                    Some((format!("{}[bound-css]", rt.role), rt.name.clone()))
+                } else if anchor_unique {
+                    Some((format!("{}[bound-anchor]", rt.role), rt.name.clone()))
+                } else {
+                    return Err(Box::new(stale_ref_error(entry, ref_id, target)));
+                }
+            } else {
+                Some((format!("{}[bound]", rt.role), rt.name.clone()))
+            };
+            return Ok(ParsedTarget {
+                backend_node_id: rt.backend_node_id,
+                fallback_css: Some(rt.fallback_css.clone()),
+                role_name,
+                text_query: None,
+            });
         }
-        let role_name = if !rt.name.is_empty() {
-            let role = if entry.refs_rebound { format!("{}[bound]", rt.role) } else { rt.role.clone() };
-            Some((role, rt.name.clone()))
+
+        // Live session: carry `[rebind-css]` / `[rebind-anchor]` hints so if the DOM node handle
+        // is lost (e.g. a same-URL reload), both Chromium and WebKit enforce the same non-positional
+        // recovery rules as after hibernation.
+        let role_name = if rt.name.is_empty() {
+            if rt.backend_node_id.is_some() && !rt.role.contains('[') {
+                Some((format!("{}[rebind-css]", rt.role), String::new()))
+            } else {
+                None
+            }
+        } else if namesakes > 1 && !rt.role.contains('[') {
+            if stable_css {
+                Some((format!("{}[rebind-css]", rt.role), rt.name.clone()))
+            } else if anchor_unique {
+                Some((format!("{}[rebind-anchor]", rt.role), rt.name.clone()))
+            } else {
+                Some((format!("{}[rebind-css]", rt.role), rt.name.clone()))
+            }
         } else {
-            None
+            Some((rt.role.clone(), rt.name.clone()))
         };
         return Ok(ParsedTarget {
             backend_node_id: rt.backend_node_id,
@@ -3506,6 +3593,10 @@ async fn capture_engine_for_diff(
             viewport: viewport.clone(),
             extra_headers: BTreeMap::new(),
             ignore_https_errors: false,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -3567,7 +3658,7 @@ async fn capture_engine_for_diff(
             .await
             .map_err(CodedAppError::from_engine)?;
         let raw_frame = page
-            .capture_frame(CaptureOptions { full_page: false })
+            .capture_frame(CaptureOptions::default())
             .await
             .map_err(CodedAppError::from_engine)?;
         let encoded =
@@ -3633,6 +3724,175 @@ fn compute_layout_shifts(
         }
     }
     shifts
+}
+
+/// Base64 of `<!DOCTYPE html><html></html>`, used to fulfill synthetic origin-seeding
+/// navigations without making any network requests.
+const IDB_SEED_HTML_B64: &str = "PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg==";
+
+/// Normalize an origin string for IndexedDB seeding. Only `http://` and `https://`
+/// origins without embedded credentials or control characters are permitted; default ports
+/// (`:80` for `http`, `:443` for `https`) and any path/query/fragment are stripped.
+pub fn normalize_http_origin(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "http" && scheme_lc != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let norm_authority = if let Some(rest_v6) = authority.strip_prefix('[') {
+        let (host, tail) = rest_v6.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port_part = if tail.is_empty() {
+            ""
+        } else {
+            let p = tail.strip_prefix(':')?;
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+            p
+        };
+        if (scheme_lc == "http" && port_part == "80")
+            || (scheme_lc == "https" && port_part == "443")
+            || port_part.is_empty()
+        {
+            format!("[{}]", host.to_ascii_lowercase())
+        } else {
+            format!("[{}]:{port_part}", host.to_ascii_lowercase())
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+            return None;
+        }
+        if (scheme_lc == "http" && port == "80") || (scheme_lc == "https" && port == "443") {
+            host.to_ascii_lowercase()
+        } else {
+            format!("{}:{port}", host.to_ascii_lowercase())
+        }
+    } else {
+        authority.to_ascii_lowercase()
+    };
+    Some(format!("{scheme_lc}://{norm_authority}"))
+}
+
+/// Populate IndexedDB databases for one or more HTTP(S) origins inside `ctx` using a
+/// short-lived child page that intercepts its own document request locally.
+pub async fn seed_indexeddb_origins(
+    ctx: &dyn EngineContext,
+    origins: &[(String, Vec<playright_protocol::IndexedDbDatabaseSpec>)],
+) -> Result<(), CodedAppError> {
+    let mut normalized: Vec<(String, &[playright_protocol::IndexedDbDatabaseSpec])> = Vec::new();
+    for (raw_origin, dbs) in origins {
+        if dbs.is_empty() {
+            continue;
+        }
+        let origin = normalize_http_origin(raw_origin).ok_or_else(|| {
+            CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("unsupported IndexedDB storageState origin: {raw_origin}"),
+                false,
+            )
+        })?;
+        normalized.push((origin, dbs.as_slice()));
+    }
+    if normalized.is_empty() {
+        return Ok(());
+    }
+
+    let seed_ctx = ctx
+        .new_page_context()
+        .await
+        .map_err(CodedAppError::from_engine)?;
+    let seed_res: Result<(), CodedAppError> = async {
+        let seed_page: Arc<dyn EnginePage> = Arc::from(
+            seed_ctx
+                .primary_page()
+                .await
+                .map_err(CodedAppError::from_engine)?,
+        );
+        seed_page
+            .set_fetch_patterns(vec!["*".to_string()])
+            .await
+            .map_err(CodedAppError::from_engine)?;
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let page_clone = Arc::clone(&seed_page);
+        let stop_clone = Arc::clone(&stop);
+        let interceptor_task = tokio::spawn(async move {
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            );
+            while !stop_clone.load(Ordering::Acquire) {
+                match page_clone.poll_route_intercept(250).await {
+                    Ok(Some(req)) => {
+                        let _ = page_clone
+                            .resolve_route_intercept(
+                                &req.intercept_id,
+                                playright_protocol::RouteResolution::Fulfill {
+                                    status: 200,
+                                    headers: headers.clone(),
+                                    body_base64: Some(IDB_SEED_HTML_B64.to_string()),
+                                },
+                            )
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut loop_res: Result<(), CodedAppError> = Ok(());
+        for (origin, dbs) in &normalized {
+            let seed_url = format!("{origin}/__playright_idb_seed__");
+            if let Err(e) = seed_page.navigate(&seed_url, 10_000).await {
+                loop_res = Err(CodedAppError::from_engine(e));
+                break;
+            }
+            let restore_js =
+                playright_engine::dom_js::build_restore_indexeddb_js(origin, dbs);
+            match seed_page.eval_json(&restore_js, true).await {
+                Ok(val) => {
+                    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                        let detail = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown IndexedDB restore failure");
+                        loop_res = Err(CodedAppError::simple(
+                            ErrorCode::ScriptEvaluationError,
+                            format!("failed to restore IndexedDB for {origin}: {detail}"),
+                            false,
+                        ));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    loop_res = Err(CodedAppError::from_engine(e));
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = seed_page.set_fetch_patterns(Vec::new()).await;
+        interceptor_task.abort();
+        let _ = interceptor_task.await;
+        loop_res
+    }
+    .await;
+
+    let _ = seed_ctx.dispose().await;
+    seed_res
 }
 
 #[cfg(test)]
@@ -3848,6 +4108,68 @@ mod target_parsing_tests {
     }
 
     #[test]
+    fn rebound_refs_recover_by_stable_css_or_anchor_and_refuse_positional() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+        let rt = |id: u32, role: &str, name: &str, css: &str| RefTarget {
+            ref_id: id,
+            backend_node_id: None,
+            role: role.into(),
+            name: name.into(),
+            fallback_css: css.into(),
+            last_center: (0.0, 0.0),
+        };
+        entry.refs_rebound = true;
+        // 1: unique named positional button -> [bound]
+        entry.ref_map.insert(1, rt(1, "button", "Save all", "body > button:nth-of-type(1)"));
+        // 2: unnamed input with stable [name] -> [bound-css]
+        entry.ref_map.insert(2, rt(2, "textbox", "", r#"input[name="email"]"#));
+        // 3: unnamed positional button -> STALE_REF
+        entry.ref_map.insert(3, rt(3, "button", "", "body > div:nth-of-type(3) > button"));
+        // 4, 5: namesake "Delete" buttons inside distinct stable containers (non-positional) -> [bound-css]
+        entry.ref_map.insert(4, rt(4, "button", "Delete", "#row-1 button"));
+        entry.ref_map.insert(5, rt(5, "button", "Delete", "#row-2 button"));
+        // 6, 7: namesake "Edit" buttons with positional path inside distinct stable anchors -> [bound-anchor]
+        entry.ref_map.insert(6, rt(6, "button", "Edit", "#row-1 > button:nth-of-type(1)"));
+        entry.ref_map.insert(7, rt(7, "button", "Edit", "#row-2 > button:nth-of-type(1)"));
+        // 8, 9: namesake "Copy" buttons inside the SAME anchor -> STALE_REF
+        entry.ref_map.insert(8, rt(8, "button", "Copy", "#row-1 > button:nth-of-type(2)"));
+        entry.ref_map.insert(9, rt(9, "button", "Copy", "#row-1 > button:nth-of-type(3)"));
+        // 10, 11: namesake "Remove" buttons with no stable anchor -> STALE_REF
+        entry.ref_map.insert(10, rt(10, "button", "Remove", "body > div:nth-of-type(1) > button"));
+        entry.ref_map.insert(11, rt(11, "button", "Remove", "body > div:nth-of-type(2) > button"));
+
+        let p1 = parse_target_descriptor(&mut entry, "@1").unwrap();
+        assert_eq!(p1.role_name, Some(("button[bound]".into(), "Save all".into())));
+
+        let p2 = parse_target_descriptor(&mut entry, "@2").unwrap();
+        assert_eq!(p2.role_name, Some(("textbox[bound-css]".into(), String::new())));
+
+        assert_eq!(parse_target_descriptor(&mut entry, "@3").err().unwrap().code, ErrorCode::StaleRef);
+
+        let p5 = parse_target_descriptor(&mut entry, "@5").unwrap();
+        assert_eq!(p5.role_name, Some(("button[bound-css]".into(), "Delete".into())));
+
+        let p7 = parse_target_descriptor(&mut entry, "@7").unwrap();
+        assert_eq!(p7.role_name, Some(("button[bound-anchor]".into(), "Edit".into())));
+        assert_eq!(p7.fallback_css.as_deref(), Some("#row-2 > button:nth-of-type(1)"));
+
+        assert_eq!(parse_target_descriptor(&mut entry, "@8").err().unwrap().code, ErrorCode::StaleRef);
+        assert_eq!(parse_target_descriptor(&mut entry, "@10").err().unwrap().code, ErrorCode::StaleRef);
+
+        // Live (non-rebound) refs carry [rebind-css] / [rebind-anchor] hints for reload safety.
+        entry.refs_rebound = false;
+        entry.ref_map.get_mut(&2).unwrap().backend_node_id = Some(102);
+        entry.ref_map.get_mut(&3).unwrap().backend_node_id = Some(103);
+        let live2 = parse_target_descriptor(&mut entry, "@2").unwrap();
+        assert_eq!(live2.role_name, Some(("textbox[rebind-css]".into(), String::new())));
+        let live3 = parse_target_descriptor(&mut entry, "@3").unwrap();
+        assert_eq!(live3.role_name, Some(("button[rebind-css]".into(), String::new())));
+        let live7 = parse_target_descriptor(&mut entry, "@7").unwrap();
+        assert_eq!(live7.role_name, Some(("button[rebind-anchor]".into(), "Edit".into())));
+    }
+
+    #[test]
     fn is_character_key_classifies_chords_and_fails_closed() {
         for key in [
             "a",
@@ -4037,6 +4359,10 @@ mod engine_recovery_tests {
                 viewport: ViewportConfig::default(),
                 extra_headers: BTreeMap::new(),
                 ignore_https_errors: false,
+                is_mobile: false,
+                has_touch: false,
+                user_agent: None,
+                http_credentials: None,
             })
             .await
             .unwrap();
@@ -4118,5 +4444,30 @@ mod engine_recovery_tests {
         assert!(st.get_fast_session(&leased_sid).await.is_none());
 
         cleanup(&st).await;
+    }
+
+    #[test]
+    fn normalize_http_origin_validates_and_normalizes() {
+        assert_eq!(
+            normalize_http_origin("http://127.0.0.1:8080/app?x=1#h"),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            normalize_http_origin("HTTPS://Example.COM:443/"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            normalize_http_origin("http://localhost:80"),
+            Some("http://localhost".to_string())
+        );
+        assert_eq!(
+            normalize_http_origin("http://[::1]:3000/path"),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(normalize_http_origin("javascript:alert(1)"), None);
+        assert_eq!(normalize_http_origin("file:///etc/passwd"), None);
+        assert_eq!(normalize_http_origin("https://user:pass@example.com"), None);
+        assert_eq!(normalize_http_origin("http://example.com:notaport"), None);
+        assert_eq!(normalize_http_origin("http://example.com\n"), None);
     }
 }

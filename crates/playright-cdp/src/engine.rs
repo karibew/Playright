@@ -14,9 +14,11 @@ use playright_engine::{
     HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail, PageAssertionKind,
-    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
+    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail,
+    PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    WorkerTargetInfo,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -154,14 +156,40 @@ struct PageTelemetryState {
     active_dialog_id: Option<String>,
     dialog_queue: VecDeque<InterceptedDialogPayload>,
     dialog_notify: Arc<Notify>,
+    intercept_file_chooser: bool,
+    next_file_chooser_id: u64,
+    file_choosers: HashMap<String, Option<i64>>,
+    file_chooser_order: VecDeque<String>,
+    file_chooser_queue: VecDeque<InterceptedFileChooserPayload>,
+    file_chooser_notify: Arc<Notify>,
+    /// Active dedicated WebWorkers attached to this page via `Target.setAutoAttach`.
+    workers: Vec<WorkerTargetInfo>,
+    /// Cached CDP flattened session IDs for attached service workers (`targetId -> sessionId`).
+    service_worker_sessions: HashMap<String, String>,
     origin_seeds: Option<OriginSeedMap>,
-    /// Emulated (media type, color scheme, reduced motion, forced colors) currently in force.
+    /// Emulated media state (media type, color scheme, reduced motion, forced colors, contrast)
+    /// currently in force.
     media_emulation: MediaEmulation,
     /// Ids of the frames of this page (the target id is the main frame's), to route a download
     /// reported by the browser to the page that started it.
     frames: HashSet<String>,
     /// The browser context this page lives in, for the download directory.
     browser_context_id: String,
+    /// HTTP Basic/Digest credentials configured on the context, if any.
+    http_credentials: Option<HttpCredentialsSpec>,
+    /// `Fetch.authRequired` request IDs we already supplied credentials for (prevents infinite 401 loops).
+    attempted_auth_requests: HashSet<String>,
+    /// Arrival order for `attempted_auth_requests`, to bound memory if `Fetch.RequestId` differs from `Network.RequestId`.
+    attempted_auth_order: VecDeque<String>,
+    /// Whether `page.route()` / `context.route()` has active user patterns on this page.
+    has_user_routes: bool,
+    /// Paused intercept headers that received origin-scoped `send: 'always'` Basic `Authorization`,
+    /// preserved across `RouteResolution::Continue` when the caller omits `headers`.
+    pending_auth_intercept_headers: HashMap<String, BTreeMap<String, String>>,
+    /// Emulation settings propagated to newly attached dedicated Web Workers.
+    worker_ua_override: Option<Value>,
+    worker_locale: Option<String>,
+    worker_timezone: Option<String>,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -212,6 +240,7 @@ impl PageTelemetryState {
         for id in gone {
             self.in_flight.remove(&id);
             self.early_request_headers.remove(&id);
+            self.attempted_auth_requests.remove(&id);
             if let Some((method, url, status, detail)) = self.pending_error_bodies.remove(&id) {
                 let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
                     method,
@@ -301,12 +330,85 @@ impl PageTelemetryState {
             active_dialog_id: None,
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
+            intercept_file_chooser: false,
+            next_file_chooser_id: 1,
+            file_choosers: HashMap::new(),
+            file_chooser_order: VecDeque::new(),
+            file_chooser_queue: VecDeque::new(),
+            file_chooser_notify: Arc::new(Notify::new()),
+            workers: Vec::new(),
+            service_worker_sessions: HashMap::new(),
             origin_seeds: None,
-            media_emulation: (None, None, None, None),
+            media_emulation: MediaEmulation::default(),
             frames: HashSet::new(),
             browser_context_id: String::new(),
+            http_credentials: None,
+            attempted_auth_requests: HashSet::new(),
+            attempted_auth_order: VecDeque::new(),
+            has_user_routes: false,
+            pending_auth_intercept_headers: HashMap::new(),
+            worker_ua_override: None,
+            worker_locale: None,
+            worker_timezone: None,
         }
     }
+}
+
+fn origins_match(expected: &str, actual: &str) -> bool {
+    match (extract_url_origin(expected), extract_url_origin(actual)) {
+        (Some(a), Some(b)) => a == b,
+        _ => expected.trim().trim_end_matches('/').eq_ignore_ascii_case(actual.trim().trim_end_matches('/')),
+    }
+}
+
+fn basic_auth_header(username: &str, password: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    format!("Basic {encoded}")
+}
+
+fn merge_always_auth_headers(
+    headers: &BTreeMap<String, String>,
+    http_credentials: Option<&HttpCredentialsSpec>,
+) -> BTreeMap<String, String> {
+    let mut out = headers.clone();
+    if let Some(creds) = http_credentials {
+        if creds.send.as_deref() == Some("always")
+            && creds.origin.is_none()
+            && !out.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+        {
+            out.insert(
+                "Authorization".to_string(),
+                basic_auth_header(&creds.username, &creds.password),
+            );
+        }
+    }
+    out
+}
+
+fn auth_origin_url_pattern(creds: &HttpCredentialsSpec) -> Option<String> {
+    if creds.send.as_deref() != Some("always") {
+        return None;
+    }
+    let origin = creds.origin.as_deref()?;
+    let normalized = extract_url_origin(origin)
+        .unwrap_or_else(|| origin.trim().trim_end_matches('/').to_string());
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(format!("{normalized}*"))
+}
+
+fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
+    if let Some(pattern) = auth_origin_url_pattern(creds) {
+        return json!({
+            "handleAuthRequests": true,
+            "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
+        });
+    }
+    json!({
+        "handleAuthRequests": true,
+        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
+    })
 }
 
 struct PrewarmedSlot {
@@ -526,7 +628,11 @@ impl BrowserEngine for ChromiumEngine {
         let mut sessions = HashSet::new();
         sessions.insert(slot.cdp_session_id.clone());
         let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
-        slot.telemetry.lock().await.origin_seeds = Some(Arc::clone(&origin_seeds));
+        {
+            let mut tel = slot.telemetry.lock().await;
+            tel.origin_seeds = Some(Arc::clone(&origin_seeds));
+            tel.http_credentials = opts.http_credentials.clone();
+        }
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
             browser_context_id: slot.browser_context_id,
@@ -547,11 +653,57 @@ impl BrowserEngine for ChromiumEngine {
             binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
             ignore_https_errors: opts.ignore_https_errors,
+            offline: Arc::new(AtomicBool::new(false)),
+            geolocation: Arc::new(Mutex::new(None)),
+            is_mobile: opts.is_mobile,
+            has_touch: opts.has_touch,
+            user_agent: opts.user_agent.clone(),
+            http_credentials: opts.http_credentials.clone(),
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
-        if !opts.extra_headers.is_empty() {
+        if ctx.has_touch {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setTouchEmulationEnabled",
+                    Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                )
+                .await?;
+            let _ = ctx
+                .conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setEmitTouchEventsForMouse",
+                    Some(json!({
+                        "enabled": true,
+                        "configuration": if ctx.is_mobile { "mobile" } else { "desktop" },
+                    })),
+                )
+                .await;
+        }
+        if let Some(ref ua) = ctx.user_agent {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setUserAgentOverride",
+                    Some(json!({ "userAgent": ua })),
+                )
+                .await?;
+        }
+        let effective_headers =
+            merge_always_auth_headers(&opts.extra_headers, opts.http_credentials.as_ref());
+        if !effective_headers.is_empty() {
             ctx.set_extra_headers(opts.extra_headers).await?;
+        }
+        if let Some(ref creds) = ctx.http_credentials {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Fetch.enable",
+                    Some(fetch_enable_params_for_auth(creds)),
+                )
+                .await?;
         }
         if opts.ignore_https_errors {
             ctx.conn
@@ -701,6 +853,12 @@ pub struct ChromiumContext {
     /// browser holds for that origin, so each call re-sends the accumulated list, as Playwright does.
     permissions: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     ignore_https_errors: bool,
+    offline: Arc<AtomicBool>,
+    geolocation: Arc<Mutex<Option<GeolocationSpec>>>,
+    is_mobile: bool,
+    has_touch: bool,
+    user_agent: Option<String>,
+    http_credentials: Option<HttpCredentialsSpec>,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -735,7 +893,7 @@ impl ChromiumContext {
                     "width": vp.width,
                     "height": vp.height,
                     "deviceScaleFactor": vp.device_scale_factor,
-                    "mobile": false,
+                    "mobile": self.is_mobile,
                 })),
             )
             .await?;
@@ -763,6 +921,7 @@ impl ChromiumContext {
         telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
         telemetry_state.frames.insert(target_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
+        telemetry_state.http_credentials = self.http_credentials.clone();
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
@@ -835,7 +994,10 @@ impl ChromiumContext {
             }
         }
 
-        let headers = self.extra_headers.lock().await.clone();
+        let headers = merge_always_auth_headers(
+            &*self.extra_headers.lock().await,
+            self.http_credentials.as_ref(),
+        );
         if !headers.is_empty() {
             let _ = self
                 .conn
@@ -843,6 +1005,76 @@ impl ChromiumContext {
                     Some(&cdp_session_id),
                     "Network.setExtraHTTPHeaders",
                     Some(json!({ "headers": headers })),
+                )
+                .await;
+        }
+        if self.offline.load(Ordering::Relaxed) {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Network.emulateNetworkConditions",
+                    Some(json!({
+                        "offline": true,
+                        "latency": 0,
+                        "downloadThroughput": -1,
+                        "uploadThroughput": -1,
+                    })),
+                )
+                .await;
+        }
+        if let Some(geo) = self.geolocation.lock().await.clone() {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setGeolocationOverride",
+                    Some(json!({
+                        "latitude": geo.latitude,
+                        "longitude": geo.longitude,
+                        "accuracy": geo.accuracy.unwrap_or(0.0),
+                    })),
+                )
+                .await;
+        }
+        if self.has_touch {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setTouchEmulationEnabled",
+                    Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                )
+                .await;
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setEmitTouchEventsForMouse",
+                    Some(json!({
+                        "enabled": true,
+                        "configuration": if self.is_mobile { "mobile" } else { "desktop" },
+                    })),
+                )
+                .await;
+        }
+        if let Some(ref ua) = self.user_agent {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setUserAgentOverride",
+                    Some(json!({ "userAgent": ua })),
+                )
+                .await;
+        }
+        if let Some(ref creds) = self.http_credentials {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Fetch.enable",
+                    Some(fetch_enable_params_for_auth(creds)),
                 )
                 .await;
         }
@@ -878,6 +1110,12 @@ impl ChromiumContext {
             binary_path: Arc::clone(&self.binary_path),
             permissions: Arc::clone(&self.permissions),
             ignore_https_errors: self.ignore_https_errors,
+            offline: Arc::clone(&self.offline),
+            geolocation: Arc::clone(&self.geolocation),
+            is_mobile: self.is_mobile,
+            has_touch: self.has_touch,
+            user_agent: self.user_agent.clone(),
+            http_credentials: self.http_credentials.clone(),
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))
@@ -903,6 +1141,9 @@ impl EngineContext for ChromiumContext {
             mouse: std::sync::Mutex::new(MouseState::default()),
             browser_context_id: self.browser_context_id.clone(),
             raw_sessions: Mutex::new(HashMap::new()),
+            is_mobile: self.is_mobile,
+            user_agent: self.user_agent.clone(),
+            http_credentials: self.http_credentials.clone(),
         }))
     }
 
@@ -1062,6 +1303,7 @@ impl EngineContext for ChromiumContext {
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         *self.extra_headers.lock().await = headers.clone();
+        let effective = merge_always_auth_headers(&headers, self.http_credentials.as_ref());
         let sids: Vec<String> = {
             let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
             if !s.contains(&self.cdp_session_id) {
@@ -1075,9 +1317,76 @@ impl EngineContext for ChromiumContext {
                 .call(
                     Some(&sid),
                     "Network.setExtraHTTPHeaders",
-                    Some(json!({ "headers": &headers })),
+                    Some(json!({ "headers": &effective })),
                 )
                 .await;
+            if sid == self.cdp_session_id {
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_offline(&self, offline: bool) -> Result<(), EngineError> {
+        self.offline.store(offline, Ordering::Relaxed);
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for sid in sids {
+            let res = self
+                .conn
+                .call(
+                    Some(&sid),
+                    "Network.emulateNetworkConditions",
+                    Some(json!({
+                        "offline": offline,
+                        "latency": 0,
+                        "downloadThroughput": -1,
+                        "uploadThroughput": -1,
+                    })),
+                )
+                .await;
+            if sid == self.cdp_session_id {
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_geolocation(&self, geolocation: Option<GeolocationSpec>) -> Result<(), EngineError> {
+        *self.geolocation.lock().await = geolocation.clone();
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for sid in sids {
+            let res = match &geolocation {
+                Some(geo) => {
+                    self.conn
+                        .call(
+                            Some(&sid),
+                            "Emulation.setGeolocationOverride",
+                            Some(json!({
+                                "latitude": geo.latitude,
+                                "longitude": geo.longitude,
+                                "accuracy": geo.accuracy.unwrap_or(0.0),
+                            })),
+                        )
+                        .await
+                }
+                None => {
+                    self.conn
+                        .call(Some(&sid), "Emulation.clearGeolocationOverride", None)
+                        .await
+                }
+            };
             if sid == self.cdp_session_id {
                 res?;
             }
@@ -1280,6 +1589,12 @@ impl EngineContext for ChromiumContext {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = false;
             guard.dialog_queue.clear();
+            guard.intercept_file_chooser = false;
+            guard.file_chooser_queue.clear();
+            guard.file_choosers.clear();
+            guard.file_chooser_order.clear();
+            guard.workers.clear();
+            guard.service_worker_sessions.clear();
             guard.active_dialog_id.take().is_some()
         };
         if had_active_dialog {
@@ -1488,6 +1803,9 @@ pub struct ChromiumPage {
     browser_context_id: String,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
     raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+    is_mobile: bool,
+    user_agent: Option<String>,
+    http_credentials: Option<HttpCredentialsSpec>,
 }
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
@@ -1606,13 +1924,62 @@ fn held_button_name(buttons: u8) -> &'static str {
     }
 }
 
-type MediaEmulation = (Option<String>, Option<String>, Option<String>, Option<String>);
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct MediaEmulation {
+    media: Option<String>,
+    color_scheme: Option<String>,
+    reduced_motion: Option<String>,
+    forced_colors: Option<String>,
+    contrast: Option<String>,
+}
+
+impl MediaEmulation {
+    fn apply(
+        &mut self,
+        media: Option<&str>,
+        color_scheme: Option<&str>,
+        reduced_motion: Option<&str>,
+        forced_colors: Option<&str>,
+        contrast: Option<&str>,
+    ) {
+        let slots = [
+            (&mut self.media, media),
+            (&mut self.color_scheme, color_scheme),
+            (&mut self.reduced_motion, reduced_motion),
+            (&mut self.forced_colors, forced_colors),
+            (&mut self.contrast, contrast),
+        ];
+        for (slot, incoming) in slots {
+            match incoming {
+                Some("null") => *slot = None,
+                Some(v) => *slot = Some(v.to_string()),
+                None => {}
+            }
+        }
+    }
+
+    fn cdp_params(&self) -> Value {
+        let mut features = Vec::new();
+        for (name, value) in [
+            ("prefers-color-scheme", &self.color_scheme),
+            ("prefers-reduced-motion", &self.reduced_motion),
+            ("forced-colors", &self.forced_colors),
+            ("prefers-contrast", &self.contrast),
+        ] {
+            if let Some(v) = value {
+                features.push(json!({ "name": name, "value": v }));
+            }
+        }
+        json!({ "media": self.media.clone().unwrap_or_default(), "features": features })
+    }
+}
 
 /// Best-effort focus emulation + active lifecycle for a freshly attached page session, so
 /// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
+/// Also enables `Target.setAutoAttach` for dedicated WebWorkers so `page.workers()` sees them.
 async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) {
     let short = Duration::from_millis(1500);
-    let _ = tokio::join!(
+    let (_, _, worker_attach) = tokio::join!(
         conn.call_with_timeout(
             Some(cdp_session_id),
             "Emulation.setFocusEmulationEnabled",
@@ -1625,7 +1992,35 @@ async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) 
             Some(json!({ "state": "active" })),
             short,
         ),
+        conn.call_with_timeout(
+            Some(cdp_session_id),
+            "Target.setAutoAttach",
+            Some(json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [
+                    { "type": "worker", "exclude": false },
+                    { "exclude": true }
+                ]
+            })),
+            short,
+        ),
     );
+    if worker_attach.is_err() {
+        let _ = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Target.setAutoAttach",
+                Some(json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                })),
+                short,
+            )
+            .await;
+    }
 }
 
 fn is_cdp_call_timeout(err: &EngineError) -> bool {
@@ -1642,6 +2037,71 @@ impl ChromiumPage {
             .get(id)
             .cloned()
             .ok_or_else(|| raw_cdp_session_detached(None))
+    }
+
+    async fn compute_css_selector_for_backend_node(&self, bnid: i64) -> Option<String> {
+        let short = Duration::from_millis(500);
+        let res = self
+            .conn
+            .call_with_timeout(
+                Some(&self.cdp_session_id),
+                "DOM.resolveNode",
+                Some(json!({ "backendNodeId": bnid })),
+                short,
+            )
+            .await
+            .ok()?;
+        let object_id = res["object"]["objectId"].as_str()?.to_string();
+        let fn_src = r#"function() {
+          if (!this || this.nodeType !== 1 || !this.isConnected) return null;
+          if (this.id && document.querySelectorAll('#' + CSS.escape(this.id)).length === 1) {
+            return '#' + CSS.escape(this.id);
+          }
+          const parts = [];
+          let el = this;
+          while (el && el.nodeType === 1 && el !== document.documentElement) {
+            let seg = el.tagName.toLowerCase();
+            if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+              parts.unshift('#' + CSS.escape(el.id));
+              break;
+            }
+            const parent = el.parentElement;
+            if (parent) {
+              let idx = 1;
+              let sib = el.previousElementSibling;
+              while (sib) {
+                if (sib.tagName === el.tagName) idx++;
+                sib = sib.previousElementSibling;
+              }
+              seg += ':nth-of-type(' + idx + ')';
+            }
+            parts.unshift(seg);
+            el = parent;
+          }
+          const sel = parts.join(' > ');
+          try {
+            if (sel && document.querySelector(sel) === this) return sel;
+          } catch {}
+          return null;
+        }"#;
+        let call_res = self
+            .conn
+            .call_with_timeout(
+                Some(&self.cdp_session_id),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": object_id,
+                    "functionDeclaration": fn_src,
+                    "returnByValue": true,
+                })),
+                short,
+            )
+            .await
+            .ok();
+        self.release_object(&object_id).await;
+        call_res
+            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
+            .filter(|s| !s.is_empty())
     }
 
     /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
@@ -1931,24 +2391,19 @@ impl ChromiumPage {
         // Tier 2 & 3: role+name -> fallback_css -> text query (or resolved iframe locator handle)
         let expr = if fallback_css.is_none() && role_name.is_none() && text_query.is_none() {
             "(window.__prAmbiguousTarget = 0, window.__pr_loc_target || null)".to_string()
+        } else if backend_node_id.is_some() {
+            // The ref's own DOM node is gone (the document was rebuilt or the node was replaced):
+            // refuse positional CSS fallbacks and apply bound identity recovery.
+            let Some(rebound_role) = playright_engine::dom_js::rebound_role_for_lost_node(
+                role_name,
+                fallback_css,
+                text_query,
+            ) else {
+                return Ok(None);
+            };
+            let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
+            build_resolve_selector_js(fallback_css, role_pair, text_query)
         } else {
-            // The ref's own DOM node is gone (the document was rebuilt): its CSS path is only
-            // a position now. A control without a name cannot be found again by position.
-            if let (Some(_), None, None, Some(css)) = (backend_node_id, role_name, text_query, fallback_css) {
-                let own_path = (css.starts_with('#') && !css.contains(' ')) || css.starts_with("[data-testid");
-                if !own_path {
-                    return Ok(None);
-                }
-            }
-            // With a name, it must designate a single live control (`[bound]`).
-            let bound_role = match (backend_node_id, role_name) {
-                (Some(_), Some((role, _))) if !role.ends_with("[bound]") => Some(format!("{role}[bound]")),
-                _ => None,
-            };
-            let role_name = match (&bound_role, role_name) {
-                (Some(role), Some((_, name))) => Some((role.as_str(), name)),
-                (_, other) => other,
-            };
             build_resolve_selector_js(fallback_css, role_name, text_query)
         };
         let eval_res = self
@@ -2155,7 +2610,7 @@ impl EnginePage for ChromiumPage {
                     "width": viewport.width,
                     "height": viewport.height,
                     "deviceScaleFactor": viewport.device_scale_factor,
-                    "mobile": false,
+                    "mobile": self.is_mobile,
                 })),
             )
             .await?;
@@ -2605,6 +3060,34 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn touchscreen_tap(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        self.ensure_active_target().await;
+        let modifiers = self.mouse.lock().unwrap().modifiers;
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchTouchEvent",
+                Some(json!({
+                    "type": "touchStart",
+                    "modifiers": modifiers,
+                    "touchPoints": [{ "x": x.round(), "y": y.round() }],
+                })),
+            )
+            .await?;
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchTouchEvent",
+                Some(json!({
+                    "type": "touchEnd",
+                    "modifiers": modifiers,
+                    "touchPoints": [],
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn fill_target(
         &self,
         x: f64,
@@ -2995,10 +3478,31 @@ impl EnginePage for ChromiumPage {
         if opts.full_page {
             params["captureBeyondViewport"] = json!(true);
         }
-        let res = self
+        if opts.omit_background {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    Some(json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })),
+                )
+                .await;
+        }
+        let capture_res = self
             .conn
             .call(Some(&self.cdp_session_id), "Page.captureScreenshot", Some(params))
-            .await?;
+            .await;
+        if opts.omit_background {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    Some(json!({})),
+                )
+                .await;
+        }
+        let res = capture_res?;
         let b64 = res["data"]
             .as_str()
             .ok_or_else(|| EngineError::Internal("missing screenshot base64 payload".into()))?;
@@ -3162,7 +3666,7 @@ impl EnginePage for ChromiumPage {
         timezone_id: Option<&str>,
     ) -> Result<(), EngineError> {
         if let Some(cs) = color_scheme {
-            self.emulate_media(None, Some(cs), None, None).await?;
+            self.emulate_media(None, Some(cs), None, None, None).await?;
         }
         if let Some(loc) = locale {
             // `setLocaleOverride` only drives Intl/ICU formatting. `navigator.language(s)` and
@@ -3181,48 +3685,69 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
-            let user_agent = self
-                .eval_json("navigator.userAgent", false)
-                .await
-                .ok()
-                .and_then(|v| v.as_str().map(ToString::to_string))
-                .filter(|ua| !ua.is_empty());
-            // Overriding the user agent drops the client hints (`navigator.userAgentData`,
-            // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
-            let mut ua_metadata = self
-                .eval_json(UA_METADATA_JS, true)
-                .await
-                .ok()
-                .filter(|v| v.is_object());
-            // The page is often still `about:blank` here, where the hints are not exposed
-            // (not a secure context): rebuild them from the browser's own version.
-            if ua_metadata.is_none() {
-                if let (Some(ua), Ok(version)) = (
-                    user_agent.as_deref(),
-                    self.conn.call(None, "Browser.getVersion", None).await,
-                ) {
-                    ua_metadata = derive_ua_metadata(
-                        ua,
-                        version["product"].as_str().unwrap_or_default(),
-                        Some(self.binary_path.as_ref()),
-                        host_os_version(),
-                    );
+            if let Some(ref custom_ua) = self.user_agent {
+                let ua_params = json!({
+                    "userAgent": custom_ua,
+                    "acceptLanguage": loc,
+                });
+                self.conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Emulation.setUserAgentOverride",
+                        Some(ua_params.clone()),
+                    )
+                    .await?;
+                let mut guard = self.telemetry.lock().await;
+                guard.worker_locale = Some(loc.to_string());
+                guard.worker_ua_override = Some(ua_params);
+            } else {
+                let user_agent = self
+                    .eval_json("navigator.userAgent", false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .filter(|ua| !ua.is_empty());
+                // Overriding the user agent drops the client hints (`navigator.userAgentData`,
+                // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
+                let mut ua_metadata = self
+                    .eval_json(UA_METADATA_JS, true)
+                    .await
+                    .ok()
+                    .filter(|v| v.is_object());
+                // The page is often still `about:blank` here, where the hints are not exposed
+                // (not a secure context): rebuild them from the browser's own version.
+                if ua_metadata.is_none() {
+                    if let (Some(ua), Ok(version)) = (
+                        user_agent.as_deref(),
+                        self.conn.call(None, "Browser.getVersion", None).await,
+                    ) {
+                        ua_metadata = derive_ua_metadata(
+                            ua,
+                            version["product"].as_str().unwrap_or_default(),
+                            Some(self.binary_path.as_ref()),
+                            host_os_version(),
+                        );
+                    }
                 }
+                let Some(user_agent) = user_agent else {
+                    return Err(EngineError::coded(
+                        ErrorCode::EngineUnavailable,
+                        "could not read the current user agent to apply the locale".to_string(),
+                        true,
+                    ));
+                };
+                let ua_params = ua_override_params(&user_agent, loc, ua_metadata);
+                self.conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Emulation.setUserAgentOverride",
+                        Some(ua_params.clone()),
+                    )
+                    .await?;
+                let mut guard = self.telemetry.lock().await;
+                guard.worker_locale = Some(loc.to_string());
+                guard.worker_ua_override = Some(ua_params);
             }
-            let Some(user_agent) = user_agent else {
-                return Err(EngineError::coded(
-                    ErrorCode::EngineUnavailable,
-                    "could not read the current user agent to apply the locale".to_string(),
-                    true,
-                ));
-            };
-            self.conn
-                .call(
-                    Some(&self.cdp_session_id),
-                    "Emulation.setUserAgentOverride",
-                    Some(ua_override_params(&user_agent, loc, ua_metadata)),
-                )
-                .await?;
         }
         if let Some(tz) = timezone_id {
             self.conn
@@ -3239,6 +3764,7 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
+            self.telemetry.lock().await.worker_timezone = Some(tz.to_string());
         }
         Ok(())
     }
@@ -3388,42 +3914,22 @@ impl EnginePage for ChromiumPage {
         color_scheme: Option<&str>,
         reduced_motion: Option<&str>,
         forced_colors: Option<&str>,
+        contrast: Option<&str>,
     ) -> Result<(), EngineError> {
         // CDP replaces the whole emulated-media state on each call, so the page keeps the merged
         // state: `Some("null")` clears a dimension, `None` keeps what was set before.
-        let merged = {
+        let params = {
             let mut guard = self.telemetry.lock().await;
-            let state = &mut guard.media_emulation;
-            let slots = [
-                (&mut state.0, media),
-                (&mut state.1, color_scheme),
-                (&mut state.2, reduced_motion),
-                (&mut state.3, forced_colors),
-            ];
-            for (slot, incoming) in slots {
-                match incoming {
-                    Some("null") => *slot = None,
-                    Some(v) => *slot = Some(v.to_string()),
-                    None => {}
-                }
-            }
-            state.clone()
+            guard
+                .media_emulation
+                .apply(media, color_scheme, reduced_motion, forced_colors, contrast);
+            guard.media_emulation.cdp_params()
         };
-        let mut features = Vec::new();
-        for (name, value) in [
-            ("prefers-color-scheme", &merged.1),
-            ("prefers-reduced-motion", &merged.2),
-            ("forced-colors", &merged.3),
-        ] {
-            if let Some(v) = value {
-                features.push(json!({ "name": name, "value": v }));
-            }
-        }
         self.conn
             .call(
                 Some(&self.cdp_session_id),
                 "Emulation.setEmulatedMedia",
-                Some(json!({ "media": merged.0.clone().unwrap_or_default(), "features": features })),
+                Some(params),
             )
             .await?;
         Ok(())
@@ -3845,37 +4351,81 @@ impl EnginePage for ChromiumPage {
         if patterns.is_empty() {
             let drained = {
                 let mut guard = self.telemetry.lock().await;
-                let drained: Vec<InterceptedRequestPayload> = guard.intercept_queue.drain(..).collect();
-                for item in &drained {
+                guard.has_user_routes = false;
+                let items: Vec<InterceptedRequestPayload> =
+                    guard.intercept_queue.drain(..).collect();
+                let mut drained = Vec::with_capacity(items.len());
+                for item in items {
                     guard.settle_intercept(&item.intercept_id, None);
+                    let auth_hdrs = guard
+                        .pending_auth_intercept_headers
+                        .remove(&item.intercept_id);
+                    drained.push((item, auth_hdrs));
                 }
+                guard.pending_auth_intercept_headers.clear();
                 drained
             };
-            for item in drained {
+            for (item, auth_hdrs) in drained {
+                let mut params = json!({ "requestId": item.intercept_id });
+                if let Some(hdrs) = auth_hdrs {
+                    let cdp_headers: Vec<Value> = hdrs
+                        .into_iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    params["headers"] = json!(cdp_headers);
+                }
                 let _ = self
                     .conn
                     .call(
                         Some(&self.cdp_session_id),
                         "Fetch.continueRequest",
-                        Some(json!({ "requestId": item.intercept_id })),
+                        Some(params),
                     )
                     .await;
             }
-            let _ = self
-                .conn
-                .call(Some(&self.cdp_session_id), "Fetch.disable", None)
-                .await;
+            if let Some(ref creds) = self.http_credentials {
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Fetch.enable",
+                        Some(fetch_enable_params_for_auth(creds)),
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .conn
+                    .call(Some(&self.cdp_session_id), "Fetch.disable", None)
+                    .await;
+            }
             return Ok(());
         }
-        let cdp_patterns: Vec<Value> = patterns
+        self.telemetry.lock().await.has_user_routes = true;
+        let mut merged_patterns = patterns;
+        if let Some(auth_pattern) = self
+            .http_credentials
+            .as_ref()
+            .and_then(auth_origin_url_pattern)
+        {
+            if !merged_patterns.iter().any(|p| p == &auth_pattern) {
+                merged_patterns.push(auth_pattern);
+            }
+        }
+        let mut cdp_patterns: Vec<Value> = merged_patterns
             .into_iter()
             .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
             .collect();
+        if cdp_patterns.is_empty() && self.http_credentials.is_some() {
+            cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
+        }
         self.conn
             .call(
                 Some(&self.cdp_session_id),
                 "Fetch.enable",
-                Some(json!({ "patterns": cdp_patterns })),
+                Some(json!({
+                    "patterns": cdp_patterns,
+                    "handleAuthRequests": self.http_credentials.is_some(),
+                })),
             )
             .await?;
         Ok(())
@@ -3904,11 +4454,15 @@ impl EnginePage for ChromiumPage {
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
         // Before the request goes on: its response may be reported as soon as it does.
-        let rewritten_url = match &resolution {
-            RouteResolution::Continue { url, .. } => url.as_deref(),
-            _ => None,
+        let pending_auth_headers = {
+            let mut guard = self.telemetry.lock().await;
+            let rewritten_url = match &resolution {
+                RouteResolution::Continue { url, .. } => url.as_deref(),
+                _ => None,
+            };
+            guard.settle_intercept(intercept_id, rewritten_url);
+            guard.pending_auth_intercept_headers.remove(intercept_id)
         };
-        self.telemetry.lock().await.settle_intercept(intercept_id, rewritten_url);
         match resolution {
             RouteResolution::Fulfill {
                 status,
@@ -3953,13 +4507,35 @@ impl EnginePage for ChromiumPage {
                 post_data_base64,
             } => {
                 let mut params = json!({ "requestId": intercept_id });
+                let target_origin_matches = match (url.as_deref(), self.http_credentials.as_ref()) {
+                    (Some(rewritten), Some(creds)) => creds
+                        .origin
+                        .as_deref()
+                        .is_none_or(|o| origins_match(o, rewritten)),
+                    _ => true,
+                };
                 if let Some(u) = url {
                     params["url"] = json!(u);
                 }
                 if let Some(m) = method {
                     params["method"] = json!(m);
                 }
-                if let Some(hdrs) = headers {
+                let effective_headers = match (headers, pending_auth_headers) {
+                    (Some(mut hdrs), Some(auth_hdrs)) => {
+                        if target_origin_matches
+                            && !hdrs.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                        {
+                            if let Some(auth_val) = auth_hdrs.get("Authorization") {
+                                hdrs.insert("Authorization".to_string(), auth_val.clone());
+                            }
+                        }
+                        Some(hdrs)
+                    }
+                    (Some(hdrs), None) => Some(hdrs),
+                    (None, Some(auth_hdrs)) if target_origin_matches => Some(auth_hdrs),
+                    (None, _) => None,
+                };
+                if let Some(hdrs) = effective_headers {
                     let cdp_headers: Vec<Value> = hdrs
                         .into_iter()
                         .map(|(name, value)| json!({ "name": name, "value": value }))
@@ -4117,6 +4693,315 @@ impl EnginePage for ChromiumPage {
             )
             .await;
         Ok(())
+    }
+
+    async fn set_file_chooser_interception(&self, enabled: bool) -> Result<(), EngineError> {
+        {
+            let mut guard = self.telemetry.lock().await;
+            guard.intercept_file_chooser = enabled;
+            if !enabled {
+                guard.file_chooser_queue.clear();
+            }
+        }
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.setInterceptFileChooserDialog",
+                Some(json!({ "enabled": enabled })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_file_chooser(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedFileChooserPayload>, EngineError> {
+        let mut item = {
+            let mut guard = self.telemetry.lock().await;
+            guard.file_chooser_queue.pop_front()
+        };
+        if item.is_none() {
+            let notify = self.telemetry.lock().await.file_chooser_notify.clone();
+            let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+            item = self.telemetry.lock().await.file_chooser_queue.pop_front();
+        }
+        if let Some(ref mut payload) = item {
+            if let (None, Some(bnid)) = (&payload.selector, payload.backend_node_id) {
+                payload.selector = self.compute_css_selector_for_backend_node(bnid).await;
+            }
+        }
+        Ok(item)
+    }
+
+    async fn resolve_file_chooser(
+        &self,
+        chooser_id: &str,
+        files: Vec<PathBuf>,
+        payloads: Vec<FileChooserPayloadFile>,
+    ) -> Result<(), EngineError> {
+        let bnid_opt = {
+            let guard = self.telemetry.lock().await;
+            guard.file_choosers.get(chooser_id).copied()
+        };
+        let Some(bnid_inner) = bnid_opt else {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("unknown file chooser '{chooser_id}'"),
+                false,
+            ));
+        };
+        let Some(bnid) = bnid_inner else {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "file chooser has no target input element",
+                false,
+            ));
+        };
+
+        if !payloads.is_empty() {
+            let res = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "DOM.resolveNode",
+                    Some(json!({ "backendNodeId": bnid })),
+                )
+                .await?;
+            let object_id = res["object"]["objectId"]
+                .as_str()
+                .ok_or_else(|| {
+                    EngineError::coded(
+                        ErrorCode::ElementNotFound,
+                        "file chooser target element is no longer available",
+                        false,
+                    )
+                })?
+                .to_string();
+            let payload_json = serde_json::to_value(&payloads)
+                .map_err(|e| EngineError::Internal(format!("serialize file payloads: {e}")))?;
+            let fn_src = r#"function(items) {
+              if (!this || this.tagName !== 'INPUT' || this.type !== 'file') {
+                return 'Node is not an HTMLInputElement of type file';
+              }
+              if (items.length > 1 && !this.multiple) {
+                return 'Non-multiple file input can only accept single file';
+              }
+              const dt = new DataTransfer();
+              for (const f of items) {
+                const bin = atob(f.base64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                dt.items.add(new File([bytes], f.name, { type: f.mime_type || 'application/octet-stream' }));
+              }
+              this.files = dt.files;
+              this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+              this.dispatchEvent(new Event('change', { bubbles: true }));
+              return null;
+            }"#;
+            let call_res = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Runtime.callFunctionOn",
+                    Some(json!({
+                        "objectId": object_id,
+                        "functionDeclaration": fn_src,
+                        "arguments": [{ "value": payload_json }],
+                        "returnByValue": true,
+                    })),
+                )
+                .await;
+            self.release_object(&object_id).await;
+            let call_val = call_res?;
+            if let Some(exc) = call_val.get("exceptionDetails") {
+                let msg = exc["exception"]["description"]
+                    .as_str()
+                    .or_else(|| exc["text"].as_str())
+                    .unwrap_or("failed to set file chooser files");
+                return Err(EngineError::coded(
+                    ErrorCode::ScriptEvaluationError,
+                    msg.to_string(),
+                    false,
+                ));
+            }
+            if let Some(err_msg) = call_val["result"]["value"].as_str() {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    err_msg.to_string(),
+                    false,
+                ));
+            }
+            return Ok(());
+        }
+
+        let paths: Vec<String> = files
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.setFileInputFiles",
+                Some(json!({
+                    "backendNodeId": bnid,
+                    "files": paths,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn bring_to_front(&self) -> Result<(), EngineError> {
+        self.conn
+            .call(Some(&self.cdp_session_id), "Page.bringToFront", None)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_workers(&self) -> Result<Vec<WorkerTargetInfo>, EngineError> {
+        Ok(self.telemetry.lock().await.workers.clone())
+    }
+
+    async fn list_service_workers(&self) -> Result<Vec<WorkerTargetInfo>, EngineError> {
+        let browser_context_id = { self.telemetry.lock().await.browser_context_id.clone() };
+        if browser_context_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = self
+            .conn
+            .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+            .await?;
+        let mut out = Vec::new();
+        let mut live_ids = HashSet::new();
+        if let Some(list) = res["targetInfos"].as_array() {
+            for info in list {
+                if info["type"].as_str() == Some("service_worker")
+                    && info["browserContextId"].as_str() == Some(browser_context_id.as_str())
+                {
+                    if let Some(tid) = info["targetId"].as_str().filter(|s| !s.is_empty()) {
+                        live_ids.insert(tid.to_string());
+                        out.push(WorkerTargetInfo {
+                            worker_id: tid.to_string(),
+                            url: info["url"].as_str().unwrap_or_default().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        self.telemetry
+            .lock()
+            .await
+            .service_worker_sessions
+            .retain(|tid, _| live_ids.contains(tid));
+        Ok(out)
+    }
+
+    async fn eval_in_worker(
+        &self,
+        worker_id: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<Value, EngineError> {
+        let (is_dedicated, existing_sw_sid, browser_context_id) = {
+            let guard = self.telemetry.lock().await;
+            let dedicated = guard.workers.iter().any(|w| w.worker_id == worker_id);
+            let sw_sid = guard.service_worker_sessions.get(worker_id).cloned();
+            (dedicated, sw_sid, guard.browser_context_id.clone())
+        };
+
+        let target_sid = if is_dedicated {
+            worker_id.to_string()
+        } else if let Some(sid) = existing_sw_sid {
+            sid
+        } else {
+            // Check if `worker_id` is a live service_worker target in this context and attach.
+            let res = self
+                .conn
+                .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+                .await?;
+            let is_sw = res["targetInfos"]
+                .as_array()
+                .is_some_and(|list| {
+                    list.iter().any(|info| {
+                        info["type"].as_str() == Some("service_worker")
+                            && info["targetId"].as_str() == Some(worker_id)
+                            && (browser_context_id.is_empty()
+                                || info["browserContextId"].as_str()
+                                    == Some(browser_context_id.as_str()))
+                    })
+                });
+            if !is_sw {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("worker '{worker_id}' is not attached or has closed"),
+                    false,
+                ));
+            }
+            let attach = self
+                .conn
+                .call_with_timeout(
+                    None,
+                    "Target.attachToTarget",
+                    Some(json!({ "targetId": worker_id, "flatten": true })),
+                    Duration::from_secs(5),
+                )
+                .await?;
+            let sw_sid = attach["sessionId"]
+                .as_str()
+                .ok_or_else(|| {
+                    EngineError::Internal("Target.attachToTarget returned no sessionId".into())
+                })?
+                .to_string();
+            self.telemetry
+                .lock()
+                .await
+                .service_worker_sessions
+                .insert(worker_id.to_string(), sw_sid.clone());
+            sw_sid
+        };
+
+        let res = self
+            .conn
+            .call_with_timeout(
+                Some(&target_sid),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expression,
+                    "awaitPromise": await_promise,
+                    "returnByValue": true,
+                })),
+                Duration::from_secs(30),
+            )
+            .await;
+
+        let res = match res {
+            Ok(v) => v,
+            Err(e) => {
+                if !is_dedicated {
+                    self.telemetry
+                        .lock()
+                        .await
+                        .service_worker_sessions
+                        .remove(worker_id);
+                }
+                return Err(e);
+            }
+        };
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        Ok(res["result"]["value"].clone())
     }
 }
 
@@ -4445,6 +5330,7 @@ async fn cdp_event_router(
                         && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
                     guard.early_request_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
+                    guard.attempted_auth_requests.remove(&req_id);
                     if err_info.is_none() {
                         guard.in_flight.remove(&req_id);
                     }
@@ -4514,6 +5400,7 @@ async fn cdp_event_router(
                 let removed = guard.in_flight.remove(&req_id);
                 guard.early_request_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
+                guard.attempted_auth_requests.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
                 if let Some((method, url, status, detail)) = maybe_err {
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
@@ -4638,6 +5525,114 @@ async fn cdp_event_router(
             "Page.javascriptDialogClosed" => {
                 state_arc.lock().await.active_dialog_id = None;
             }
+            "Page.fileChooserOpened" => {
+                let mode = ev.params["mode"].as_str().unwrap_or("selectSingle");
+                let is_multiple = mode == "selectMultiple";
+                let backend_node_id = ev.params["backendNodeId"].as_i64();
+                let mut guard = state_arc.lock().await;
+                if guard.intercept_file_chooser {
+                    let cid = format!("cdp-fc-{}", guard.next_file_chooser_id);
+                    guard.next_file_chooser_id += 1;
+                    while guard.file_choosers.len() >= 64 {
+                        match guard.file_chooser_order.pop_front() {
+                            Some(oldest) => {
+                                guard.file_choosers.remove(&oldest);
+                            }
+                            None => break,
+                        }
+                    }
+                    guard.file_chooser_order.push_back(cid.clone());
+                    guard.file_choosers.insert(cid.clone(), backend_node_id);
+                    guard.file_chooser_queue.push_back(InterceptedFileChooserPayload {
+                        chooser_id: cid,
+                        is_multiple,
+                        backend_node_id,
+                        selector: None,
+                    });
+                    guard.file_chooser_notify.notify_one();
+                }
+            }
+            "Target.attachedToTarget"
+                if ev.params["targetInfo"]["type"].as_str() == Some("worker") =>
+            {
+                if let Some(worker_sid) = ev.params["sessionId"].as_str() {
+                    let url = ev.params["targetInfo"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                    let (ua_ov, loc_ov, tz_ov) = {
+                        let mut guard = state_arc.lock().await;
+                        if !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
+                            guard.workers.push(WorkerTargetInfo {
+                                worker_id: worker_sid.to_string(),
+                                url,
+                            });
+                        }
+                        (
+                            guard.worker_ua_override.clone(),
+                            guard.worker_locale.clone(),
+                            guard.worker_timezone.clone(),
+                        )
+                    };
+                    if waiting || ua_ov.is_some() || loc_ov.is_some() || tz_ov.is_some() {
+                        let conn_w = Arc::clone(&conn);
+                        let wsid = worker_sid.to_string();
+                        tokio::spawn(async move {
+                            let short = Duration::from_millis(1500);
+                            if let Some(loc) = loc_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setLocaleOverride",
+                                        Some(json!({ "locale": loc })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if let Some(ua) = ua_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setUserAgentOverride",
+                                        Some(ua),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if let Some(tz) = tz_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setTimezoneOverride",
+                                        Some(json!({ "timezoneId": tz })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if waiting {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        None,
+                                        short,
+                                    )
+                                    .await;
+                            }
+                        });
+                    }
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(detached_sid) = ev.params["sessionId"].as_str() {
+                    state_arc
+                        .lock()
+                        .await
+                        .workers
+                        .retain(|w| w.worker_id != detached_sid);
+                }
+            }
             "Page.frameAttached" => {
                 if let Some(id) = ev.params["frameId"].as_str() {
                     state_arc.lock().await.frames.insert(id.to_string());
@@ -4707,23 +5702,127 @@ async fn cdp_event_router(
                     }
                 }
                 if !intercept_id.is_empty() {
-                    let payload = InterceptedRequestPayload {
-                        intercept_id,
-                        url,
-                        method,
-                        resource_type,
-                        headers,
-                        post_data,
-                        frame_origin: None,
-                    };
                     let mut guard = state_arc.lock().await;
-                    if let Some(network_id) = ev.params["networkId"].as_str() {
-                        guard
-                            .intercept_network_ids
-                            .insert(payload.intercept_id.clone(), network_id.to_string());
+                    let mut injected_auth = false;
+                    if let Some(ref creds) = guard.http_credentials {
+                        if creds.send.as_deref() == Some("always")
+                            && creds
+                                .origin
+                                .as_deref()
+                                .is_none_or(|o| origins_match(o, &url))
+                            && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                        {
+                            headers.insert(
+                                "Authorization".to_string(),
+                                basic_auth_header(&creds.username, &creds.password),
+                            );
+                            injected_auth = true;
+                        }
                     }
-                    guard.intercept_queue.push_back(payload);
-                    guard.intercept_notify.notify_one();
+                    // Internal pause for origin-scoped `httpCredentials: { send: 'always' }`
+                    // when no user route handlers are active.
+                    if !guard.has_user_routes {
+                        drop(guard);
+                        let mut params = json!({ "requestId": intercept_id });
+                        if injected_auth {
+                            let cdp_headers: Vec<Value> = headers
+                                .into_iter()
+                                .map(|(name, value)| json!({ "name": name, "value": value }))
+                                .collect();
+                            params["headers"] = json!(cdp_headers);
+                        }
+                        let conn_clone = Arc::clone(&conn);
+                        let sid_clone = sid.clone();
+                        tokio::spawn(async move {
+                            let _ = conn_clone
+                                .call(
+                                    Some(&sid_clone),
+                                    "Fetch.continueRequest",
+                                    Some(params),
+                                )
+                                .await;
+                        });
+                    } else {
+                        if injected_auth {
+                            guard
+                                .pending_auth_intercept_headers
+                                .insert(intercept_id.clone(), headers.clone());
+                        }
+                        let payload = InterceptedRequestPayload {
+                            intercept_id,
+                            url,
+                            method,
+                            resource_type,
+                            headers,
+                            post_data,
+                            frame_origin: None,
+                        };
+                        if let Some(network_id) = ev.params["networkId"].as_str() {
+                            guard
+                                .intercept_network_ids
+                                .insert(payload.intercept_id.clone(), network_id.to_string());
+                        }
+                        guard.intercept_queue.push_back(payload);
+                        guard.intercept_notify.notify_one();
+                    }
+                }
+            }
+            "Fetch.authRequired" => {
+                let request_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if !request_id.is_empty() {
+                    let challenge_origin = ev.params["authChallenge"]["origin"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let response = {
+                        let mut guard = state_arc.lock().await;
+                        let st = &mut *guard;
+                        let creds_match = st.http_credentials.as_ref().and_then(|creds| {
+                            let origin_ok = match creds.origin.as_deref() {
+                                None => true,
+                                Some(expected) => origins_match(expected, challenge_origin),
+                            };
+                            if !origin_ok || st.attempted_auth_requests.contains(&request_id) {
+                                return None;
+                            }
+                            while st.attempted_auth_requests.len() >= EARLY_HEADERS_MAX {
+                                match st.attempted_auth_order.pop_front() {
+                                    Some(old) => {
+                                        st.attempted_auth_requests.remove(&old);
+                                    }
+                                    None => break,
+                                }
+                            }
+                            st.attempted_auth_requests.insert(request_id.clone());
+                            st.attempted_auth_order.push_back(request_id.clone());
+                            if st.attempted_auth_order.len() > EARLY_HEADERS_MAX * 4 {
+                                let live = &st.attempted_auth_requests;
+                                st.attempted_auth_order.retain(|k| live.contains(k));
+                            }
+                            Some((creds.username.clone(), creds.password.clone()))
+                        });
+                        match creds_match {
+                            Some((username, password)) => json!({
+                                "response": "ProvideCredentials",
+                                "username": username,
+                                "password": password,
+                            }),
+                            None => json!({ "response": "CancelAuth" }),
+                        }
+                    };
+                    let conn_clone = Arc::clone(&conn);
+                    let sid_clone = sid.clone();
+                    tokio::spawn(async move {
+                        let _ = conn_clone
+                            .call(
+                                Some(&sid_clone),
+                                "Fetch.continueWithAuth",
+                                Some(json!({
+                                    "requestId": request_id,
+                                    "authChallengeResponse": response,
+                                })),
+                            )
+                            .await;
+                    });
                 }
             }
             _ => {}
@@ -5597,5 +6696,121 @@ mod router_tests {
         })
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn media_emulation_merges_and_resets_contrast() {
+        let mut state = MediaEmulation::default();
+        assert_eq!(state.cdp_params(), json!({ "media": "", "features": [] }));
+
+        state.apply(None, Some("dark"), None, None, Some("more"));
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-contrast", "value": "more" }
+                ]
+            })
+        );
+
+        // Omitting contrast preserves it while updating another dimension.
+        state.apply(Some("print"), None, Some("reduce"), None, None);
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "print",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-reduced-motion", "value": "reduce" },
+                    { "name": "prefers-contrast", "value": "more" }
+                ]
+            })
+        );
+
+        // Changing contrast to no-preference updates only prefers-contrast.
+        state.apply(None, None, None, None, Some("no-preference"));
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "print",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-reduced-motion", "value": "reduce" },
+                    { "name": "prefers-contrast", "value": "no-preference" }
+                ]
+            })
+        );
+
+        // Resetting contrast via "null" removes prefers-contrast while keeping the rest.
+        state.apply(None, None, None, None, Some("null"));
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "print",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-reduced-motion", "value": "reduce" }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn http_credentials_helpers_handle_origins_and_always_headers() {
+        assert!(origins_match("http://localhost:8080", "http://localhost:8080/api"));
+        assert!(origins_match("HTTP://EXAMPLE.COM:80", "http://example.com"));
+        assert!(!origins_match("http://localhost:8080", "http://localhost:8081"));
+        assert!(!origins_match("https://example.com", "http://example.com"));
+
+        let always_all = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+            origin: None,
+            send: Some("always".to_string()),
+        };
+        let merged = merge_always_auth_headers(&BTreeMap::new(), Some(&always_all));
+        assert_eq!(
+            merged.get("Authorization").map(String::as_str),
+            Some("Basic YWxpY2U6czNjcjN0")
+        );
+
+        // Explicit Authorization header is not overwritten.
+        let mut custom = BTreeMap::new();
+        custom.insert("authorization".to_string(), "Bearer tok".to_string());
+        let merged_custom = merge_always_auth_headers(&custom, Some(&always_all));
+        assert_eq!(merged_custom.len(), 1);
+        assert_eq!(merged_custom.get("authorization").map(String::as_str), Some("Bearer tok"));
+
+        // Origin-scoped send: always uses Fetch pattern rather than global extra headers.
+        let always_scoped = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+            origin: Some("http://127.0.0.1:9000".to_string()),
+            send: Some("always".to_string()),
+        };
+        assert!(merge_always_auth_headers(&BTreeMap::new(), Some(&always_scoped)).is_empty());
+        assert_eq!(
+            fetch_enable_params_for_auth(&always_scoped),
+            json!({
+                "handleAuthRequests": true,
+                "patterns": [{ "urlPattern": "http://127.0.0.1:9000*", "requestStage": "Request" }],
+            })
+        );
+
+        let always_unnormalized = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+            origin: Some("HTTP://EXAMPLE.COM:80/".to_string()),
+            send: Some("always".to_string()),
+        };
+        assert_eq!(
+            fetch_enable_params_for_auth(&always_unnormalized),
+            json!({
+                "handleAuthRequests": true,
+                "patterns": [{ "urlPattern": "http://example.com*", "requestStage": "Request" }],
+            })
+        );
     }
 }

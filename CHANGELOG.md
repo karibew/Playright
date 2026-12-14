@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-14
+
+### Added
+- **Locator helpers & actions**: added `locator.allTextContents()`, `locator.allInnerTexts()`, `locator.innerHTML()` (#30), plus `locator.blur()`, `locator.tap()`, `locator.selectText()`, and `locator.highlight()` (#31) across Chromium and WebKit.
+- **Page script/style injection, timeouts & lifecycle APIs**: added `page.addScriptTag()`, `page.addStyleTag()` (#35), `page.setDefaultTimeout()`, `page.setDefaultNavigationTimeout()` (#37), `filechooser` event + `FileChooser` API (#44), and `page.bringToFront()`, `page.opener()`, `page.workers()`, `context.serviceWorkers()`, and `Worker` API (#51).
+- **Context emulation, storage & events**: added `context.setOffline()`, `setGeolocation()`, `setExtraHTTPHeaders()`, plus `use.offline`, `use.geolocation`, `use.userAgent`, `use.isMobile`, `use.hasTouch`, and `use.httpCredentials` (#38); `context.on(...)` events (#46); `page.addLocatorHandler()` / `removeLocatorHandler()` (#48); and IndexedDB support in `context.storageState({ indexedDB: true })` (#55).
+- **Screenshot options**: added `type` (`'png'` | `'jpeg'`), `quality`, `clip`, `omitBackground`, `mask`, `maskColor`, `animations`, `caret`, and `scale` to `page.screenshot()` and `locator.screenshot()` (#49).
+- **Web-first, ARIA & `.aria.yml` snapshot assertions**: added `expect(locator).toHaveJSProperty()`, `toHaveRole()`, WAI-ARIA 1.2 `toHaveAccessibleErrorMessage()` (#57), and full YAML 1.2 + `.aria.yml` snapshot file support for `toMatchAriaSnapshot()` (#60).
+- **Blob reporter, offline merging & config parity**: added Playwright-compatible `blob` reporter and offline `playright merge-reports <blob-dir>` (#69), plus `captureGitInfo`, `metadata`, `snapshotPathTemplate`, `preserveOutput`, and `tsconfig` config options (#71).
+- **WebKit emulation & locale parity**: added `contrast` (`'more'` | `'no-preference'` | `null`) to `page.emulateMedia()` (#76); full `emulateMedia()` (`media`, `reducedMotion`, `forcedColors`, `contrast`) and `grantPermissions()` / `clearPermissions()` on WebKit (#78); and `Accept-Language`, `navigator.languages`, dedicated Web Workers, and `Intl` locale/timezone emulation on WebKit (#79).
+
+### Fixed
+- **Hibernation & WebKit reload `@N` ref recovery**: hardened `@N` ref rebinding across hibernation checkpoints and same-URL WebKit reloads using non-positional stable CSS anchors and isolated-world `WeakMap`/`WeakRef` node IDs without persisting secret values (#81).
+
 ## [0.3.12] - 2026-12-14
 
 ### Added
@@ -128,7 +142,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial public release**: single-binary Rust daemon and CLI (`playright` / `playrightd`) with shared Chromium CDP (`--remote-debugging-pipe`), native macOS Swift 6 `WKWebView` helper over POSIX shared memory, Set-of-Mark WebP Context Capsules, 1-turn `playright do` batching, HMR-aware Smart Settle, `0600` Auth Vault, embedded 12-tool MCP stdio server, `playright watch` Mission Control, `playright export-test` / `record`, `playright diff-engines`, and the TypeScript E2E test SDK.
 
-[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.12...HEAD
+[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.13...HEAD
+[0.3.13]: https://github.com/karibew/Playright/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/karibew/Playright/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/karibew/Playright/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/karibew/Playright/compare/v0.3.9...v0.3.10

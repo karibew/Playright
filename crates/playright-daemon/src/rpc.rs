@@ -14,7 +14,10 @@ use playright_protocol::{
     MouseButton, PageUrlStamp, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
     TabLifecycleState, TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
 };
-use playright_vision::{diff_webp_images, prepare_screenshot_webp_frame, CropRect};
+use playright_vision::{
+    diff_webp_images, parse_css_color, prepare_screenshot_frame, prepare_screenshot_webp_frame,
+    CropRect, ScreenshotEncoding, DEFAULT_MASK_COLOR,
+};
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
 
@@ -994,6 +997,7 @@ async fn dispatch_command(
             color_scheme,
             reduced_motion,
             forced_colors,
+            contrast,
         } => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
@@ -1006,6 +1010,7 @@ async fn dispatch_command(
                         color_scheme.as_deref(),
                         reduced_motion.as_deref(),
                         forced_colors.as_deref(),
+                        contrast.as_deref(),
                     )
                     .await
                     .map_err(CodedAppError::from_engine)?;
@@ -2014,7 +2019,17 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
-        Command::LeaseTestContext(opts) => {
+        Command::LeaseTestContext(mut opts) => {
+            if let Some(ref geo) = opts.geolocation {
+                if let Err(e) = validate_geolocation(geo) {
+                    return (Err(e), None);
+                }
+            }
+            if let Some(ref mut creds) = opts.http_credentials {
+                if let Err(e) = validate_http_credentials(creds) {
+                    return (Err(e), None);
+                }
+            }
             let test_sid = match state.allocate_lease_session_id().await {
                 Ok(id) => id,
                 Err(e) => return (Err(e), None),
@@ -2031,6 +2046,10 @@ async fn dispatch_command(
             entry.pinned = true;
             entry.allow_popups = true;
             entry.ignore_https_errors = opts.ignore_https_errors;
+            entry.is_mobile = opts.is_mobile;
+            entry.has_touch = opts.has_touch;
+            entry.user_agent = opts.user_agent.clone();
+            entry.http_credentials = opts.http_credentials.clone();
             entry.sync_meta();
             let res = async {
                 let _ = state
@@ -2045,7 +2064,22 @@ async fn dispatch_command(
                 let live = entry.live.as_ref().unwrap();
                 let _ = live.page.set_allow_popups(true).await;
                 if !opts.extra_headers.is_empty() {
-                    let _ = live.context.set_extra_headers(opts.extra_headers).await;
+                    live.context
+                        .set_extra_headers(opts.extra_headers)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                if opts.offline {
+                    live.context
+                        .set_offline(true)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                if let Some(geo) = opts.geolocation {
+                    live.context
+                        .set_geolocation(Some(geo))
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
                 }
                 live.page
                     .apply_emulation(
@@ -2138,6 +2172,25 @@ async fn dispatch_command(
                 // progress).
                 let action_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
                 let live = entry.live.as_ref().unwrap();
+                if matches!(action, LocatorActionKind::Highlight) {
+                    let label = locator.describe();
+                    let js =
+                        playright_engine::locator_js::build_highlight_locator_js(&locator, &label);
+                    live.page
+                        .eval_internal_json(&js, false)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    return Ok(ResponsePayload::Ack {
+                        message: entry.url.clone(),
+                    });
+                }
+                if matches!(action, LocatorActionKind::Tap { .. }) && !entry.has_touch {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        "The page does not support tap. Use hasTouch context option to enable touch support.",
+                        false,
+                    ));
+                }
                 let force = matches!(
                     action,
                     LocatorActionKind::Click { force: true, .. }
@@ -2146,6 +2199,9 @@ async fn dispatch_command(
                         | LocatorActionKind::Hover { force: true, .. }
                         | LocatorActionKind::ScrollIntoView
                         | LocatorActionKind::Focus
+                        | LocatorActionKind::Blur
+                        | LocatorActionKind::Tap { force: true, .. }
+                        | LocatorActionKind::SelectText { force: true }
                         | LocatorActionKind::SetInputFiles { .. }
                         | LocatorActionKind::DragTo { force: true, .. }
                 );
@@ -2275,6 +2331,74 @@ async fn dispatch_command(
                             )
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Blur => {
+                        live.page
+                            .eval_internal_json(
+                                r#"(() => {
+                                  const el = window.__pr_loc_target;
+                                  if (!el) return false;
+                                  el.blur?.();
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Tap {
+                        modifiers, trial, ..
+                    } => {
+                        if !trial {
+                            act_on_hit_target(
+                                live.page.as_ref(),
+                                &locator,
+                                force,
+                                timeout,
+                                action_deadline,
+                                (x, y, bnid),
+                                |x, y, _| {
+                                    let (page, modifiers) = (&live.page, &modifiers);
+                                    async move {
+                                        with_modifiers(page, modifiers, async {
+                                            page.touchscreen_tap(x, y).await
+                                        })
+                                        .await
+                                    }
+                                },
+                            )
+                            .await?;
+                            should_settle = true;
+                        }
+                    }
+                    LocatorActionKind::SelectText { .. } => {
+                        live.page
+                            .eval_internal_json(
+                                r#"(() => {
+                                  const el = window.__pr_loc_target;
+                                  if (!el) return false;
+                                  const tag = (el.nodeName || '').toUpperCase();
+                                  if ((tag === 'INPUT' || tag === 'TEXTAREA') && typeof el.select === 'function') {
+                                    el.select();
+                                    return true;
+                                  }
+                                  const doc = el.ownerDocument || document;
+                                  const range = doc.createRange();
+                                  range.selectNodeContents(el);
+                                  const selection = doc.defaultView?.getSelection?.();
+                                  if (selection) {
+                                    selection.removeAllRanges();
+                                    selection.addRange(range);
+                                  }
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Highlight => {
+                        unreachable!("Highlight is handled before actionability resolution")
                     }
                     LocatorActionKind::ScrollIntoView => {}
                     LocatorActionKind::SetInputFiles { files } => {
@@ -2606,46 +2730,214 @@ async fn dispatch_command(
             }
             let res = tokio::time::timeout(hard_stop, async {
                 let live = entry.live.as_ref().unwrap();
-                if let playright_protocol::LocatorQueryKind::Screenshot { full_page } = query {
-                    let crop = if let Some(ref loc) = locator {
-                        let boxes = live
-                            .page
-                            .locator_bounding_boxes(std::slice::from_ref(loc))
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                        let b = boxes
-                            .into_iter()
-                            .next()
-                            .flatten()
-                            .ok_or_else(|| {
-                                CodedAppError::simple(
-                                    ErrorCode::ElementNotFound,
-                                    "screenshot target not visible",
-                                    true,
-                                )
-                            })?;
-                        Some(CropRect {
-                            x: b.x,
-                            y: b.y,
-                            width: b.width,
-                            height: b.height,
-                        })
-                    } else {
-                        None
+                if let playright_protocol::LocatorQueryKind::Screenshot {
+                    full_page,
+                    clip,
+                    image_type,
+                    quality,
+                    omit_background,
+                    mask,
+                    mask_color,
+                    animations,
+                    caret,
+                    scale,
+                } = query
+                {
+                    if quality.is_some()
+                        && image_type == playright_protocol::ScreenshotImageType::Png
+                    {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            "quality is unsupported for the png screenshots",
+                            false,
+                        ));
+                    }
+                    if quality.is_some_and(|q| q > 100) {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            "quality must be between 0 and 100",
+                            false,
+                        ));
+                    }
+                    if clip.is_some_and(|c| {
+                        !c.x.is_finite()
+                            || !c.y.is_finite()
+                            || !c.width.is_finite()
+                            || !c.height.is_finite()
+                            || c.width <= 0.0
+                            || c.height <= 0.0
+                    }) {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            "Clipped area is either empty or outside the resulting image",
+                            false,
+                        ));
+                    }
+                    let parsed_mask_color = match mask_color.as_deref() {
+                        Some(color) => parse_css_color(color).map_err(|e| {
+                            CodedAppError::simple(ErrorCode::InvalidRequest, e.to_string(), false)
+                        })?,
+                        None => DEFAULT_MASK_COLOR,
                     };
-                    let raw_frame = live
-                        .page
-                        .capture_frame(CaptureOptions { full_page })
-                        .await
-                        .map_err(CodedAppError::from_engine)?;
-                    let webp = prepare_screenshot_webp_frame(&raw_frame, crop, &[])
-                        .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+
+                    let disable_animations =
+                        animations == playright_protocol::ScreenshotAnimations::Disabled;
+                    let hide_caret = caret == playright_protocol::ScreenshotCaret::Hide;
+
+                    if disable_animations {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  if (!document.getElementById('__pr_freeze_anim')) {
+                                    const s = document.createElement('style');
+                                    s.id = '__pr_freeze_anim';
+                                    s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }';
+                                    (document.head || document.documentElement).appendChild(s);
+                                  }
+                                  window.__pr_paused_anims = [];
+                                  if (typeof document.getAnimations === 'function') {
+                                    for (const a of document.getAnimations()) {
+                                      if (a.playState === 'running') {
+                                        try { a.pause(); window.__pr_paused_anims.push(a); } catch (_) {}
+                                      }
+                                    }
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                    }
+                    if hide_caret {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  if (!document.getElementById('__pr_hide_caret')) {
+                                    const s = document.createElement('style');
+                                    s.id = '__pr_hide_caret';
+                                    s.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
+                                    (document.head || document.documentElement).appendChild(s);
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                    }
+
+                    let capture_result: Result<(Option<CropRect>, Vec<CropRect>, _), CodedAppError> =
+                        async {
+                            let crop = if let Some(ref loc) = locator {
+                                let boxes = live
+                                    .page
+                                    .locator_bounding_boxes(std::slice::from_ref(loc))
+                                    .await
+                                    .map_err(CodedAppError::from_engine)?;
+                                let b = boxes.into_iter().next().flatten().ok_or_else(|| {
+                                    CodedAppError::simple(
+                                        ErrorCode::ElementNotFound,
+                                        "screenshot target not visible",
+                                        true,
+                                    )
+                                })?;
+                                Some(CropRect {
+                                    x: b.x,
+                                    y: b.y,
+                                    width: b.width,
+                                    height: b.height,
+                                })
+                            } else {
+                                clip.map(|c| CropRect {
+                                    x: c.x,
+                                    y: c.y,
+                                    width: c.width,
+                                    height: c.height,
+                                })
+                            };
+
+                            let masks: Vec<CropRect> = if mask.is_empty() {
+                                Vec::new()
+                            } else {
+                                live.page
+                                    .locator_all_bounding_boxes(&mask, full_page)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|b| CropRect {
+                                        x: b.x,
+                                        y: b.y,
+                                        width: b.width,
+                                        height: b.height,
+                                    })
+                                    .collect()
+                            };
+
+                            let raw_frame = live
+                                .page
+                                .capture_frame(CaptureOptions {
+                                    full_page,
+                                    omit_background: omit_background
+                                        && image_type
+                                            == playright_protocol::ScreenshotImageType::Png,
+                                })
+                                .await
+                                .map_err(CodedAppError::from_engine)?;
+
+                            Ok((crop, masks, raw_frame))
+                        }
+                        .await;
+
+                    if hide_caret {
+                        let _ = live
+                            .page
+                            .eval_json("document.getElementById('__pr_hide_caret')?.remove()", false)
+                            .await;
+                    }
+                    if disable_animations {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  document.getElementById('__pr_freeze_anim')?.remove();
+                                  if (Array.isArray(window.__pr_paused_anims)) {
+                                    for (const a of window.__pr_paused_anims) {
+                                      try { a.play(); } catch (_) {}
+                                    }
+                                    delete window.__pr_paused_anims;
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                    }
+
+                    let (crop, masks, raw_frame) = capture_result?;
+                    let encoding = match image_type {
+                        playright_protocol::ScreenshotImageType::Png => ScreenshotEncoding::Png,
+                        playright_protocol::ScreenshotImageType::Jpeg => {
+                            ScreenshotEncoding::Jpeg {
+                                quality: quality.unwrap_or(80),
+                            }
+                        }
+                    };
+                    let css_scale = scale == playright_protocol::ScreenshotScale::Css;
+                    let shot = prepare_screenshot_frame(
+                        &raw_frame,
+                        crop,
+                        &masks,
+                        parsed_mask_color,
+                        css_scale,
+                        encoding,
+                    )
+                    .map_err(|e| {
+                        CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+                    })?;
                     use base64::Engine as _;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&webp.webp_bytes);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
                     return Ok(ResponsePayload::QueryResult(serde_json::json!({
                         "base64": b64,
-                        "width": webp.width,
-                        "height": webp.height
+                        "width": shot.width,
+                        "height": shot.height
                     })));
                 }
                 let val = live
@@ -2829,7 +3121,10 @@ async fn dispatch_command(
 
                 let raw_frame = live
                     .page
-                    .capture_frame(CaptureOptions { full_page })
+                    .capture_frame(CaptureOptions {
+                        full_page,
+                        ..Default::default()
+                    })
                     .await
                     .map_err(CodedAppError::from_engine)?;
 
@@ -3174,6 +3469,145 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::SetFileChooserInterception { enabled } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = if let Some(page) = page_opt {
+                page.set_file_chooser_interception(enabled)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: format!("filechooser interception set to {enabled}"),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                async {
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .set_file_chooser_interception(enabled)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: format!("filechooser interception set to {enabled}"),
+                        })
+                        .map_err(CodedAppError::from_engine)
+                }
+                .await
+            };
+            (res, None)
+        }
+        Command::PollFileChooser { timeout_ms } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .poll_file_chooser(timeout_ms)
+                    .await
+                    .map(|opt| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(opt).unwrap_or(serde_json::Value::Null),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
+            };
+            (res, None)
+        }
+        Command::ResolveFileChooser {
+            chooser_id,
+            files,
+            payloads,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => {
+                    let paths = files.into_iter().map(std::path::PathBuf::from).collect();
+                    page.resolve_file_chooser(&chooser_id, paths, payloads)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: "filechooser resolved".to_string(),
+                        })
+                        .map_err(CodedAppError::from_engine)
+                }
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session already closed",
+                    false,
+                )),
+            };
+            (res, None)
+        }
+        Command::BringToFront => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let res = async {
+                let page = {
+                    let mut entry = arc.lock().await;
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    Arc::clone(&entry.live.as_ref().unwrap().page)
+                };
+                page.bring_to_front()
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "page brought to front".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
+            (res, None)
+        }
+        Command::ListWorkers => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .list_workers()
+                    .await
+                    .map(|workers| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(workers)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::json!([]))),
+            };
+            (res, None)
+        }
+        Command::ListServiceWorkers => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .list_service_workers()
+                    .await
+                    .map(|workers| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(workers)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::json!([]))),
+            };
+            (res, None)
+        }
+        Command::EvalInWorker {
+            worker_id,
+            expression,
+            await_promise,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .eval_in_worker(&worker_id, &expression, await_promise)
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session is not hot for worker.evaluate()",
+                    false,
+                )),
+            };
+            (res, None)
+        }
         Command::ContextNewPage => {
             let arc = state.get_or_create_session(&session_id).await;
             let res = async {
@@ -3355,6 +3789,60 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
+        Command::ContextSetOffline { offline } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_offline(offline)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: if offline { "offline" } else { "online" }.to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextSetGeolocation { geolocation } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                if let Some(ref geo) = geolocation {
+                    validate_geolocation(geo)?;
+                }
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_geolocation(geolocation)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "geolocation updated".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextSetExtraHeaders { headers } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_extra_headers(headers)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "extra headers updated".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
         Command::ContextAddInitScript { script, page_only } => {
             let arc = state.get_or_create_session(&session_id).await;
             let (root_sid, ctx, page) = {
@@ -3438,21 +3926,32 @@ async fn dispatch_command(
                 } else {
                     Arc::clone(&ctx)
                 };
-                let pairs: Vec<(String, Vec<(String, String)>)> = origins
-                    .into_iter()
-                    .map(|o| {
+                let mut pairs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+                let mut idb_origins: Vec<(String, Vec<playright_protocol::IndexedDbDatabaseSpec>)> =
+                    Vec::new();
+                for o in origins {
+                    if !o.indexed_db.is_empty() {
+                        idb_origins.push((o.origin.clone(), o.indexed_db));
+                    }
+                    if !o.local_storage.is_empty() {
                         let kv = o
                             .local_storage
                             .into_iter()
                             .map(|e| (e.name, e.value))
                             .collect();
-                        (o.origin, kv)
-                    })
-                    .collect();
-                target_ctx
-                    .seed_storage_origins(pairs)
-                    .await
-                    .map_err(CodedAppError::from_engine)?;
+                        pairs.push((o.origin, kv));
+                    }
+                }
+                if !idb_origins.is_empty() {
+                    crate::session::seed_indexeddb_origins(target_ctx.as_ref(), &idb_origins)
+                        .await?;
+                }
+                if !pairs.is_empty() {
+                    target_ctx
+                        .seed_storage_origins(pairs)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
                 Ok(ResponsePayload::Ack {
                     message: "storage origins seeded".to_string(),
                 })
@@ -3460,7 +3959,7 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
-        Command::ContextStorageState => {
+        Command::ContextStorageState { indexed_db } => {
             let arc = state.get_or_create_session(&session_id).await;
             let (root_sid, ctx, initial_page) = {
                 let mut entry = arc.lock().await;
@@ -3496,9 +3995,13 @@ async fn dispatch_command(
                     context_sids.push(session_id.clone());
                 }
 
-                let mut origin_map: std::collections::BTreeMap<
+                let mut origin_ls_map: std::collections::BTreeMap<
                     String,
                     std::collections::BTreeMap<String, String>,
+                > = std::collections::BTreeMap::new();
+                let mut origin_idb_map: std::collections::BTreeMap<
+                    String,
+                    std::collections::BTreeMap<String, serde_json::Value>,
                 > = std::collections::BTreeMap::new();
                 for sid in context_sids {
                     let page_opt = if sid == session_id {
@@ -3512,28 +4015,74 @@ async fn dispatch_command(
                             if o.local_storage.is_empty() {
                                 continue;
                             }
-                            let slot = origin_map.entry(o.origin).or_default();
+                            let slot = origin_ls_map.entry(o.origin).or_default();
                             for (k, v) in o.local_storage {
                                 slot.insert(k, v);
                             }
                         }
                     }
+                    if !indexed_db {
+                        continue;
+                    }
+                    let Ok(val) = page
+                        .eval_json(playright_engine::dom_js::CAPTURE_INDEXEDDB_JS, true)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let (Some(origin), Some(dbs)) = (
+                        val.get("origin").and_then(|v| v.as_str()),
+                        val.get("indexedDB").and_then(|v| v.as_array()),
+                    ) else {
+                        continue;
+                    };
+                    if dbs.is_empty() {
+                        continue;
+                    }
+                    let slot = origin_idb_map.entry(origin.to_string()).or_default();
+                    for db in dbs {
+                        if let Some(name) = db.get("name").and_then(|v| v.as_str()) {
+                            slot.insert(name.to_string(), db.clone());
+                        }
+                    }
                 }
+
+                let mut all_origins: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                all_origins.extend(origin_ls_map.keys().cloned());
+                all_origins.extend(origin_idb_map.keys().cloned());
 
                 let pw_cookies: Vec<serde_json::Value> =
                     cookies.into_iter().map(cookie_to_pw_json).collect();
-                let pw_origins: Vec<serde_json::Value> = origin_map
+                let pw_origins: Vec<serde_json::Value> = all_origins
                     .into_iter()
-                    .filter(|(_, ls)| !ls.is_empty())
-                    .map(|(origin, ls)| {
-                        let arr: Vec<serde_json::Value> = ls
+                    .filter_map(|origin| {
+                        let ls_arr: Vec<serde_json::Value> = origin_ls_map
+                            .remove(&origin)
+                            .unwrap_or_default()
                             .into_iter()
                             .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
                             .collect();
-                        serde_json::json!({
-                            "origin": origin,
-                            "localStorage": arr,
-                        })
+                        let idb_arr: Vec<serde_json::Value> = origin_idb_map
+                            .remove(&origin)
+                            .unwrap_or_default()
+                            .into_values()
+                            .collect();
+                        if ls_arr.is_empty() && idb_arr.is_empty() {
+                            return None;
+                        }
+                        if indexed_db && !idb_arr.is_empty() {
+                            Some(serde_json::json!({
+                                "origin": origin,
+                                "localStorage": ls_arr,
+                                "indexedDB": idb_arr,
+                            }))
+                        } else {
+                            Some(serde_json::json!({
+                                "origin": origin,
+                                "localStorage": ls_arr,
+                            }))
+                        }
                     })
                     .collect();
                 Ok(ResponsePayload::QueryResult(serde_json::json!({
@@ -4139,6 +4688,70 @@ fn is_known_permission(name: &str) -> bool {
 }
 
 /// `new URL(origin).origin` for an http(s) origin or URL: `scheme://host[:port]`, default port dropped.
+fn validate_geolocation(geo: &playright_protocol::GeolocationSpec) -> Result<(), CodedAppError> {
+    if !geo.latitude.is_finite() || !(-90.0..=90.0).contains(&geo.latitude) {
+        return Err(CodedAppError::from_engine(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!(
+                "geolocation.latitude: expected a number between -90 and 90, got {}",
+                geo.latitude
+            ),
+            false,
+        )));
+    }
+    if !geo.longitude.is_finite() || !(-180.0..=180.0).contains(&geo.longitude) {
+        return Err(CodedAppError::from_engine(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!(
+                "geolocation.longitude: expected a number between -180 and 180, got {}",
+                geo.longitude
+            ),
+            false,
+        )));
+    }
+    if let Some(acc) = geo.accuracy {
+        if !acc.is_finite() || acc < 0.0 {
+            return Err(CodedAppError::from_engine(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("geolocation.accuracy: expected a non-negative number, got {acc}"),
+                false,
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_credentials(
+    creds: &mut playright_protocol::HttpCredentialsSpec,
+) -> Result<(), CodedAppError> {
+    if let Some(ref send) = creds.send {
+        if send != "unauthorized" && send != "always" {
+            return Err(CodedAppError::from_engine(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "httpCredentials.send: expected \"unauthorized\" or \"always\", got \"{send}\""
+                ),
+                false,
+            )));
+        }
+    }
+    if let Some(origin) = creds.origin.as_deref() {
+        if origin.trim().is_empty() {
+            creds.origin = None;
+        } else {
+            let normalized = normalize_origin(origin).ok_or_else(|| {
+                CodedAppError::from_engine(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("httpCredentials.origin: invalid URL \"{origin}\""),
+                    false,
+                ))
+            })?;
+            creds.origin = Some(normalized);
+        }
+    }
+    Ok(())
+}
+
 fn normalize_origin(raw: &str) -> Option<String> {
     let (scheme, rest) = raw.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();

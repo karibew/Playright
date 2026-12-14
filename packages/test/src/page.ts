@@ -15,9 +15,18 @@ import {
   raceTestAbort,
 } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
-import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
+import {
+  buildScreenshotQuery,
+  FrameLocatorImpl,
+  isLocatorLike,
+  LocatorImpl,
+  type LocatorHandlerHooks,
+} from './locator.ts';
 import type {
   AddCookieInput,
+  AddLocatorHandlerOptions,
+  AddScriptTagOptions,
+  AddStyleTagOptions,
   APIRequestContext,
   APIRequestOptions,
   APIResponse,
@@ -33,8 +42,11 @@ import type {
   Download,
   DialogType,
   EmulateMediaOptions,
+  FileChooser,
+  FilePayload,
   ForceTimeoutOptions,
   FrameLocator,
+  Geolocation,
   JSHandle,
   Keyboard,
   LoadState,
@@ -50,9 +62,12 @@ import type {
   ScreenshotOptions,
   BinaryBuffer,
   StorageState,
+  StorageStateOptions,
   TimeoutOption,
   ViewportSize,
+  WaitForEventOptions,
   WaitForFunctionOptions,
+  Worker,
 } from './types.ts';
 
 /** Header helpers shared by requests and responses (names are case-insensitive). */
@@ -276,13 +291,20 @@ function isNavInterruptedError(err: unknown): boolean {
   );
 }
 
+type EvaluateHost = {
+  evaluate<R, Arg = unknown>(
+    fn: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+};
+
 export class JSHandleImpl<T = unknown> implements JSHandle<T> {
-  private readonly page: PageImpl;
+  private readonly page: EvaluateHost;
   private readonly value: T;
   private readonly unserializable: boolean;
   private disposed = false;
 
-  constructor(page: PageImpl, value: T, unserializable = false) {
+  constructor(page: EvaluateHost, value: T, unserializable = false) {
     this.page = page;
     this.value = value;
     this.unserializable = unserializable;
@@ -457,6 +479,318 @@ export class DialogImpl implements Dialog {
   }
 }
 
+function guessFileMimeType(name: string): string {
+  const ext = path.extname(name).toLowerCase();
+  switch (ext) {
+    case '.txt':
+      return 'text/plain';
+    case '.html':
+    case '.htm':
+      return 'text/html';
+    case '.css':
+      return 'text/css';
+    case '.js':
+    case '.mjs':
+      return 'application/javascript';
+    case '.json':
+      return 'application/json';
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.gif':
+      return 'image/gif';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.pdf':
+      return 'application/pdf';
+    case '.csv':
+      return 'text/csv';
+    case '.xml':
+      return 'application/xml';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+class FileChooserImpl implements FileChooser {
+  private readonly controlClient: DaemonSocketClient;
+  private readonly sessionId: string;
+  private readonly pageRef: PageImpl;
+  private readonly chooserId: string;
+  private readonly multiple: boolean;
+  private readonly selector: string | null;
+
+  constructor(
+    controlClient: DaemonSocketClient,
+    sessionId: string,
+    pageRef: PageImpl,
+    payload: {
+      chooser_id: string;
+      is_multiple: boolean;
+      selector?: string | null;
+    }
+  ) {
+    this.controlClient = controlClient;
+    this.sessionId = sessionId;
+    this.pageRef = pageRef;
+    this.chooserId = payload.chooser_id;
+    this.multiple = !!payload.is_multiple;
+    this.selector = payload.selector ?? null;
+  }
+
+  page(): Page {
+    return this.pageRef;
+  }
+
+  element(): Locator {
+    return this.selector
+      ? this.pageRef.locator(this.selector)
+      : this.pageRef.locator('input[type="file"]').first();
+  }
+
+  isMultiple(): boolean {
+    return this.multiple;
+  }
+
+  async setFiles(
+    files: string | FilePayload | Array<string | FilePayload>,
+    _options?: TimeoutOption
+  ): Promise<void> {
+    const list = Array.isArray(files) ? files : [files];
+    if (!this.multiple && list.length > 1) {
+      throw new Error('Non-multiple file input can only accept single file');
+    }
+    const hasPaths = list.some((f) => typeof f === 'string');
+    if (hasPaths && !list.every((f) => typeof f === 'string')) {
+      throw new Error('File paths cannot be mixed with buffers');
+    }
+    if (!hasPaths && list.length > 0) {
+      const payloads = (list as FilePayload[]).map((f) => {
+        if (!f || typeof f !== 'object' || typeof f.name !== 'string' || f.buffer === undefined) {
+          throw new Error('setFiles expects file paths or { name, mimeType, buffer } objects');
+        }
+        return {
+          name: f.name,
+          mime_type: f.mimeType || guessFileMimeType(f.name),
+          base64: Buffer.from(f.buffer).toString('base64'),
+        };
+      });
+      await this.controlClient.send(this.sessionId, 'resolve_file_chooser', {
+        chooser_id: this.chooserId,
+        files: [],
+        payloads,
+      });
+      return;
+    }
+    const resolvedPaths = (list as string[]).map((f) => {
+      if (typeof f !== 'string' || !f.trim()) {
+        throw new Error('setFiles requires non-empty file path string(s)');
+      }
+      return path.resolve(f);
+    });
+    await this.controlClient.send(this.sessionId, 'resolve_file_chooser', {
+      chooser_id: this.chooserId,
+      files: resolvedPaths,
+      payloads: [],
+    });
+  }
+}
+
+class WorkerImpl implements Worker {
+  readonly workerId: string;
+  private readonly workerUrl: string;
+  private readonly client: DaemonSocketClient;
+  private readonly sessionId: string;
+  private readonly defaultTimeout: () => number;
+  private readonly onListen?: () => void;
+  private closed = false;
+  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+
+  constructor(
+    client: DaemonSocketClient,
+    sessionId: string,
+    workerId: string,
+    url: string,
+    defaultTimeout: () => number,
+    onListen?: () => void
+  ) {
+    this.client = client;
+    this.sessionId = sessionId;
+    this.workerId = workerId;
+    this.workerUrl = url;
+    this.defaultTimeout = defaultTimeout;
+    this.onListen = onListen;
+  }
+
+  hasCloseListeners(): boolean {
+    return (
+      !this.closed &&
+      ((this.listeners.get('close')?.length ?? 0) > 0 ||
+        (this.onceListeners.get('close')?.length ?? 0) > 0)
+    );
+  }
+
+  url(): string {
+    return this.workerUrl;
+  }
+
+  async evaluate<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    if (this.closed) {
+      throw new Error('worker.evaluate: Worker has been closed');
+    }
+    const wrapBox = typeof pageFunction === 'function';
+    const rawExpr =
+      typeof pageFunction === 'function'
+        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        : arg !== undefined
+          ? `(${pageFunction})(${JSON.stringify(arg)})`
+          : pageFunction;
+    const expression = wrapBox
+      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
+      : rawExpr;
+    const resp = await this.client.send(this.sessionId, 'eval_in_worker', {
+      worker_id: this.workerId,
+      expression,
+      await_promise: true,
+    });
+    const rawPayload = resp.data?.payload;
+    if (wrapBox && rawPayload && typeof rawPayload === 'object') {
+      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
+        return undefined as R;
+      }
+      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
+        return (rawPayload as { __pr_val: R }).__pr_val;
+      }
+    }
+    return rawPayload as R;
+  }
+
+  async evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>> {
+    const val = await this.evaluate<Awaited<R>, Arg>(pageFunction as any, arg);
+    return new JSHandleImpl<Awaited<R>>(this, val);
+  }
+
+  on(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  on(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === 'close' && !this.closed) this.onListen?.();
+    return this;
+  }
+
+  once(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === 'close' && !this.closed) this.onListen?.();
+    return this;
+  }
+
+  off(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(
+        event,
+        list.filter((fn) => fn !== listener)
+      );
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(
+        event,
+        onceList.filter((fn) => fn !== listener)
+      );
+    }
+    return this;
+  }
+
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<Worker>): Promise<Worker>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
+  async waitForEvent(
+    event: string,
+    optionsOrPredicate?: WaitForEventOptions<any>
+  ): Promise<any> {
+    if (event === 'close' && this.closed) {
+      return this;
+    }
+    const predicate =
+      typeof optionsOrPredicate === 'function'
+        ? optionsOrPredicate
+        : optionsOrPredicate?.predicate;
+    const rawTimeout =
+      typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeout();
+    return await raceTestAbort(
+      new Promise<unknown>((resolve, reject) => {
+        let settled = false;
+        const finish = (val: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.off(event, handler);
+          resolve(val);
+        };
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.off(event, handler);
+          reject(err);
+        };
+        const handler = (...args: unknown[]) => {
+          const val = args.length <= 1 ? args[0] : args;
+          if (!predicate) {
+            finish(val);
+            return;
+          }
+          Promise.resolve(predicate(val))
+            .then((matched) => {
+              if (matched) finish(val);
+            })
+            .catch((err) => fail(err));
+        };
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                fail(new Error(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
+              }, timeout);
+        this.on(event, handler);
+      })
+    );
+  }
+
+  markClosed(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const onceFns = [...(this.onceListeners.get('close') ?? [])];
+    if (onceFns.length > 0) this.onceListeners.delete('close');
+    const persistentFns = [...(this.listeners.get('close') ?? [])];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(this);
+      } catch {
+        // Ignore listener error
+      }
+    }
+  }
+}
+
 export interface PageInitOptions {
   baseURL?: string;
   actionTimeout?: number;
@@ -466,6 +800,8 @@ export interface PageInitOptions {
   isPrimary?: boolean;
   /** The viewport the daemon reported for the session. */
   viewport?: ViewportSize | null;
+  /** The page that opened this popup, if any. */
+  opener?: PageImpl | null;
 }
 
 /** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
@@ -491,13 +827,27 @@ function pageErrorFrom(description: string): Error {
   return err;
 }
 
+const DEFAULT_ACTION_TIMEOUT_MS = 5000;
+const DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
+
+interface LocatorHandlerEntry {
+  locator: LocatorImpl;
+  chainKey: string;
+  handler: (locator: Locator) => Promise<void> | void;
+  noWaitAfter: boolean;
+  remainingTimes: number | undefined;
+  runningPromise: Promise<void> | null;
+}
+
 export class PageImpl implements Page {
   readonly [PAGE_BRAND] = true;
   readonly client: DaemonSocketClient;
   readonly sessionId: string;
   readonly baseURL?: string;
-  readonly defaultTimeout: number;
-  readonly navigationTimeout: number;
+  private readonly initialActionTimeout?: number;
+  private readonly initialNavigationTimeout?: number;
+  private defaultTimeoutOverride?: number;
+  private defaultNavigationTimeoutOverride?: number;
   readonly settleMode: string;
   readonly socketPath: string;
   readonly initOptions: PageInitOptions;
@@ -522,11 +872,23 @@ export class PageImpl implements Page {
   private dialogLoopActive = false;
   private dialogEnablePromise: Promise<void> | null = null;
   private dialogWaiters: Array<(dialog: Dialog) => void> = [];
+  private fileChooserPollClient: DaemonSocketClient | null = null;
+  private fileChooserControlClient: DaemonSocketClient | null = null;
+  private fileChooserLoopActive = false;
+  private fileChooserEnablePromise: Promise<void> | null = null;
+  private fileChooserWaiters: Array<(fileChooser: FileChooser) => Promise<void> | void> = [];
+  private workerClient: DaemonSocketClient | null = null;
+  private knownWorkers: Map<string, WorkerImpl> = new Map();
+  private workerTimer: ReturnType<typeof setInterval> | null = null;
+  private workerFlushing = false;
+  private readonly openerPage: PageImpl | null = null;
   private popupClient: DaemonSocketClient | null = null;
   private popupLoopActive = false;
   private popupWaiters: Array<(page: Page) => void> = [];
   private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private locatorHandlers: LocatorHandlerEntry[] = [];
+  private activeLocatorHandlerEntry: LocatorHandlerEntry | null = null;
   private lastWaitResponseSeq = 0;
   private lastWaitRequestSeq = 0;
   private claimedResponseSeqs = new Set<number>();
@@ -554,12 +916,13 @@ export class PageImpl implements Page {
       settleMode: options.settleMode,
     };
     this.baseURL = options.baseURL;
-    this.defaultTimeout = options.actionTimeout ?? 5000;
-    this.navigationTimeout = options.navigationTimeout ?? 15000;
+    this.initialActionTimeout = options.actionTimeout;
+    this.initialNavigationTimeout = options.navigationTimeout;
     // Unset: wait like Playwright (see `PlayRightUseOptions.settleMode`).
     this.settleMode = options.settleMode ?? 'navigation';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
     // Like Playwright, `page.url()` follows navigations the page makes on its own (a redirect
     // after an async request, the History API), not only those of our commands.
@@ -580,7 +943,7 @@ export class PageImpl implements Page {
           key,
           snap: false,
           strict_settle: false,
-          timeout_ms: this.defaultTimeout,
+          timeout_ms: this.defaultTimeout === 0 ? 300_000 : this.defaultTimeout,
           ...(this.settleMode === 'navigation' ? { settle_mode: 'navigation' } : {}),
         });
         const cap = resp.data?.payload as { url?: string } | undefined;
@@ -723,7 +1086,12 @@ export class PageImpl implements Page {
    */
   private async refreshFramesAfterNavigation(): Promise<void> {
     const refresh = this.frameTreeOf().refresh().catch(() => {});
-    await Promise.race([refresh, new Promise<void>((r) => setTimeout(r, 300))]);
+    const workers = this.syncWorkers().catch(() => {});
+    const sw = this.browserContext?.syncServiceWorkers().catch(() => {}) ?? Promise.resolve();
+    await Promise.race([
+      Promise.all([refresh, workers, sw]),
+      new Promise<void>((r) => setTimeout(r, 300)),
+    ]);
   }
 
   /** The main frame; its URL and title come from the last frame snapshot. */
@@ -751,6 +1119,250 @@ export class PageImpl implements Page {
     if (this.dialogEnablePromise) {
       await this.dialogEnablePromise;
     }
+    if (this.fileChooserEnablePromise) {
+      await this.fileChooserEnablePromise;
+    }
+  }
+
+  private getOrCreateFileChooserControlClient(): DaemonSocketClient {
+    if (!this.fileChooserControlClient) {
+      this.fileChooserControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.fileChooserControlClient;
+  }
+
+  private hasFileChooserConsumers(): boolean {
+    return (
+      (this.listeners.get('filechooser')?.length ?? 0) > 0 ||
+      (this.onceListeners.get('filechooser')?.length ?? 0) > 0 ||
+      this.fileChooserWaiters.length > 0
+    );
+  }
+
+  private ensureFileChooserLoop(): Promise<void> {
+    const ctrl = this.getOrCreateFileChooserControlClient();
+    if (!this.fileChooserEnablePromise) {
+      this.fileChooserEnablePromise = ctrl
+        .send(this.sessionId, 'set_file_chooser_interception', { enabled: true })
+        .then(() => undefined)
+        .catch(() => undefined);
+    }
+    if (!this.fileChooserLoopActive && !this.closed) {
+      this.fileChooserLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.fileChooserPollClient = pollClient;
+      void this.runFileChooserLoop(pollClient);
+    }
+    return this.fileChooserEnablePromise;
+  }
+
+  private async runFileChooserLoop(pollClient: DaemonSocketClient): Promise<void> {
+    try {
+      await this.fileChooserEnablePromise;
+    } catch {
+      this.fileChooserLoopActive = false;
+      pollClient.close();
+      return;
+    }
+    while (
+      this.fileChooserLoopActive &&
+      !this.closed &&
+      this.fileChooserPollClient === pollClient
+    ) {
+      try {
+        const resp = await pollClient.send(this.sessionId, 'poll_file_chooser', {
+          timeout_ms: 400,
+        });
+        if (
+          !this.fileChooserLoopActive ||
+          this.closed ||
+          this.fileChooserPollClient !== pollClient
+        ) {
+          break;
+        }
+        const payload = resp.data?.payload as
+          | {
+              chooser_id: string;
+              is_multiple: boolean;
+              selector?: string | null;
+            }
+          | null
+          | undefined;
+        if (!payload || !payload.chooser_id) continue;
+
+        const fileChooser = new FileChooserImpl(
+          this.getOrCreateFileChooserControlClient(),
+          this.sessionId,
+          this,
+          payload
+        );
+        const waiters = [...this.fileChooserWaiters];
+        for (const waiter of waiters) {
+          try {
+            await Promise.resolve(waiter(fileChooser));
+          } catch {
+            // Handled inside waitForEvent fail()
+          }
+        }
+        const onceFns = [...(this.onceListeners.get('filechooser') ?? [])];
+        if (onceFns.length > 0) {
+          this.onceListeners.delete('filechooser');
+        }
+        const persistentFns = [...(this.listeners.get('filechooser') ?? [])];
+        for (const fn of [...onceFns, ...persistentFns]) {
+          try {
+            await Promise.resolve(fn(fileChooser));
+          } catch {
+            // Avoid wedging loop if user listener throws
+          }
+        }
+        if (!this.hasFileChooserConsumers()) {
+          this.stopFileChooserLoop();
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+    if (this.fileChooserPollClient === pollClient) {
+      this.fileChooserLoopActive = false;
+      this.fileChooserPollClient = null;
+    }
+    pollClient.close();
+  }
+
+  private stopFileChooserLoop(): void {
+    this.fileChooserLoopActive = false;
+    this.fileChooserEnablePromise = null;
+    const fcp = this.fileChooserPollClient;
+    this.fileChooserPollClient = null;
+    fcp?.close();
+    if (this.fileChooserControlClient) {
+      void this.fileChooserControlClient
+        .send(this.sessionId, 'set_file_chooser_interception', { enabled: false })
+        .catch(() => undefined);
+    }
+  }
+
+  private hasWorkerListeners(): boolean {
+    if (
+      (this.listeners.get('worker')?.length ?? 0) > 0 ||
+      (this.onceListeners.get('worker')?.length ?? 0) > 0
+    ) {
+      return true;
+    }
+    for (const w of this.knownWorkers.values()) {
+      if (w.hasCloseListeners()) return true;
+    }
+    return false;
+  }
+
+  private ensureWorkerFeed(): void {
+    if (this.workerClient || this.closed) return;
+    this.workerClient = new DaemonSocketClient(this.socketPath);
+    this.syncSessionHook();
+    this.workerTimer = setInterval(() => {
+      if (!this.workerFlushing) void this.flushWorkers();
+    }, 100);
+    (this.workerTimer as { unref?: () => void }).unref?.();
+    void this.flushWorkers();
+  }
+
+  private stopWorkerFeed(): void {
+    if (this.workerTimer) {
+      clearInterval(this.workerTimer);
+      this.workerTimer = null;
+    }
+    const c = this.workerClient;
+    this.workerClient = null;
+    c?.close();
+    this.syncSessionHook();
+  }
+
+  private async syncWorkers(): Promise<void> {
+    if (this.closed) return;
+    const sock = this.workerClient ?? new DaemonSocketClient(this.socketPath);
+    const ephemeral = sock !== this.workerClient;
+    try {
+      const resp = await sock.send(this.sessionId, 'list_workers');
+      this.reconcileWorkers(resp.data?.payload);
+    } catch {
+      // Best-effort worker sync
+    } finally {
+      if (ephemeral) sock.close();
+    }
+  }
+
+  private async flushWorkers(): Promise<void> {
+    const feed = this.workerClient;
+    if (!feed || this.closed || this.workerFlushing) return;
+    this.workerFlushing = true;
+    try {
+      const resp = await feed.send(this.sessionId, 'list_workers');
+      this.reconcileWorkers(resp.data?.payload);
+    } catch {
+      // Best-effort worker sync
+    } finally {
+      this.workerFlushing = false;
+    }
+  }
+
+  private reconcileWorkers(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    const liveIds = new Set<string>();
+    const newlyAdded: WorkerImpl[] = [];
+    for (const item of raw as Array<{ worker_id?: string; url?: string }>) {
+      if (!item || typeof item.worker_id !== 'string' || !item.worker_id) continue;
+      liveIds.add(item.worker_id);
+      if (!this.knownWorkers.has(item.worker_id)) {
+        const w = new WorkerImpl(
+          this.client,
+          this.sessionId,
+          item.worker_id,
+          typeof item.url === 'string' ? item.url : '',
+          () => this.defaultTimeout,
+          () => this.ensureWorkerFeed()
+        );
+        this.knownWorkers.set(item.worker_id, w);
+        newlyAdded.push(w);
+      }
+    }
+    for (const [id, worker] of [...this.knownWorkers.entries()]) {
+      if (!liveIds.has(id)) {
+        this.knownWorkers.delete(id);
+        worker.markClosed();
+      }
+    }
+    for (const w of newlyAdded) {
+      this.emit('worker', w);
+    }
+  }
+
+  async bringToFront(): Promise<void> {
+    if (this.closed) {
+      throw new Error('page.bringToFront: Target page, context or browser has been closed');
+    }
+    await this.client.send(this.sessionId, 'bring_to_front');
+  }
+
+  async opener(): Promise<Page | null> {
+    if (this.closed || !this.openerPage || this.openerPage.isClosed()) {
+      return null;
+    }
+    try {
+      const hasOpener = await this.evaluate<boolean>('Boolean(window.opener)');
+      if (!hasOpener) return null;
+    } catch {
+      if (this.closed) return null;
+    }
+    return this.openerPage.isClosed() ? null : this.openerPage;
+  }
+
+  workers(): Worker[] {
+    if (!this.closed) {
+      void this.syncWorkers();
+    }
+    return [...this.knownWorkers.values()];
   }
 
   private getOrCreateDialogControlClient(): DaemonSocketClient {
@@ -797,7 +1409,8 @@ export class PageImpl implements Page {
         if (payload?.session_id) {
           const child = await this.browserContext.attachChildSession(
             payload.session_id,
-            viewportOf(payload.viewport)
+            viewportOf(payload.viewport),
+            this
           );
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
@@ -971,7 +1584,8 @@ export class PageImpl implements Page {
   private syncSessionHook(): void {
     const hasConsole = this.consoleClient !== null;
     const hasNetwork = this.networkClient !== null;
-    if (!hasConsole && !hasNetwork) {
+    const hasWorkers = this.workerClient !== null;
+    if (!hasConsole && !hasNetwork && !hasWorkers) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
@@ -983,26 +1597,33 @@ export class PageImpl implements Page {
       after: async () => {
         if (this.consoleClient) await this.flushConsole();
         if (this.networkClient) await this.flushNetwork();
+        if (this.workerClient) await this.flushWorkers();
       },
     });
   }
 
-  private ensureConsoleFeed(): void {
+  private ensureConsoleFeed(fromStart = false): void {
     if (this.consoleClient || this.closed) return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.consoleClient = feed;
-    // Only what is logged from now on is delivered: start after what is already recorded.
-    this.consoleReady = this.readConsole(feed)
-      .then((list) => {
-        for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
-      })
-      .catch(() => undefined);
+    // Only what is logged from now on is delivered, unless `fromStart` (a brand-new child page
+    // whose context already had listeners before it opened).
+    this.consoleReady = fromStart
+      ? Promise.resolve()
+      : this.readConsole(feed)
+          .then((list) => {
+            for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
+          })
+          .catch(() => undefined);
     this.syncSessionHook();
     this.consoleTimer = setInterval(() => {
       // Never queue a read behind one that is still running.
       if (!this.consoleFlushing) void this.flushConsole();
     }, 100);
     (this.consoleTimer as { unref?: () => void }).unref?.();
+    if (fromStart) {
+      void this.flushConsole();
+    }
   }
 
   private flushConsole(): Promise<void> {
@@ -1090,20 +1711,25 @@ export class PageImpl implements Page {
     return [...list].sort((a, b) => a.seq - b.seq);
   }
 
-  private ensureNetworkFeed(): void {
+  private ensureNetworkFeed(fromStart = false): void {
     if (this.networkClient || this.closed) return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed, this.networkSeq)
-      .then((list) => {
-        for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
-      })
-      .catch(() => undefined);
+    this.networkReady = fromStart
+      ? Promise.resolve()
+      : this.readNetwork(feed, this.networkSeq)
+          .then((list) => {
+            for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
+          })
+          .catch(() => undefined);
     this.syncSessionHook();
     this.networkTimer = setInterval(() => {
       if (!this.networkFlushing) void this.flushNetwork();
     }, 100);
     (this.networkTimer as { unref?: () => void }).unref?.();
+    if (fromStart) {
+      void this.flushNetwork();
+    }
   }
 
   private flushNetwork(): Promise<void> {
@@ -1222,8 +1848,65 @@ export class PageImpl implements Page {
     }
   }
 
+  get defaultTimeout(): number {
+    return this.resolveActionTimeout();
+  }
+
+  get navigationTimeout(): number {
+    return this.resolveNavigationTimeoutRaw();
+  }
+
+  setDefaultTimeout(timeout: number): void {
+    this.defaultTimeoutOverride = timeout;
+  }
+
+  setDefaultNavigationTimeout(timeout: number): void {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+
+  /**
+   * Resolves the action timeout following Playwright's precedence:
+   * per-call option > page.setDefaultTimeout > context.setDefaultTimeout > fallback.
+   */
+  resolveActionTimeout(override?: number, fallback = DEFAULT_ACTION_TIMEOUT_MS): number {
+    if (override !== undefined) return override;
+    if (this.defaultTimeoutOverride !== undefined) return this.defaultTimeoutOverride;
+    if (this.browserContext) {
+      const ctxTimeout = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxTimeout !== undefined) return ctxTimeout;
+    } else if (this.initialActionTimeout !== undefined) {
+      return this.initialActionTimeout;
+    }
+    return fallback;
+  }
+
+  /**
+   * Resolves the navigation timeout following Playwright's precedence:
+   * per-call option > page.setDefaultNavigationTimeout > page.setDefaultTimeout
+   * > context.setDefaultNavigationTimeout > context.setDefaultTimeout > fallback.
+   */
+  private resolveNavigationTimeoutRaw(override?: number): number {
+    if (override !== undefined) return override;
+    if (this.defaultNavigationTimeoutOverride !== undefined) {
+      return this.defaultNavigationTimeoutOverride;
+    }
+    if (this.defaultTimeoutOverride !== undefined) {
+      return this.defaultTimeoutOverride;
+    }
+    if (this.browserContext) {
+      const ctxNav = this.browserContext.getDefaultNavigationTimeoutOverride();
+      if (ctxNav !== undefined) return ctxNav;
+      const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxDefault !== undefined) return ctxDefault;
+    } else {
+      if (this.initialNavigationTimeout !== undefined) return this.initialNavigationTimeout;
+      if (this.initialActionTimeout !== undefined) return this.initialActionTimeout;
+    }
+    return DEFAULT_NAVIGATION_TIMEOUT_MS;
+  }
+
   private resolveNavTimeout(override?: number): number {
-    const raw = override ?? this.navigationTimeout;
+    const raw = this.resolveNavigationTimeoutRaw(override);
     return raw === 0 ? 300_000 : raw;
   }
 
@@ -1536,6 +2219,139 @@ ${rawExpr}
     });
   }
 
+  async addScriptTag(options: AddScriptTagOptions): Promise<void> {
+    if (
+      !options ||
+      (typeof options.url !== 'string' &&
+        typeof options.path !== 'string' &&
+        typeof options.content !== 'string')
+    ) {
+      throw new Error(
+        'page.addScriptTag: Provide an object with a `url`, `path` or `content` property'
+      );
+    }
+
+    if (typeof options.url === 'string') {
+      const result = await this.evaluate<
+        { ok: true } | { ok: false; error: string },
+        { url: string; type?: string; id?: string }
+      >(
+        async ({ url, type, id }) => {
+          const script = document.createElement('script');
+          if (type) script.type = type;
+          if (id) script.id = id;
+          script.src = url;
+          return await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+            script.addEventListener('load', () => resolve({ ok: true }), { once: true });
+            script.addEventListener(
+              'error',
+              () => resolve({ ok: false, error: `Loading script from ${url} failed` }),
+              { once: true }
+            );
+            (document.head || document.documentElement).appendChild(script);
+          });
+        },
+        { url: options.url, type: options.type, id: options.id }
+      );
+      if (!result.ok) {
+        throw new Error(`page.addScriptTag: ${result.error}`);
+      }
+      return;
+    }
+
+    let content = options.content ?? '';
+    if (typeof options.path === 'string') {
+      const absPath = path.resolve(options.path);
+      const raw = await fs.readFile(absPath, 'utf8');
+      content = `${raw}\n//# sourceURL=${options.path.replace(/\n/g, '')}`;
+    }
+
+    await this.evaluate<void, { content: string; type?: string; id?: string }>(
+      async ({ content: code, type, id }) => {
+        const script = document.createElement('script');
+        if (type) script.type = type;
+        if (id) script.id = id;
+        script.text = code;
+        (document.head || document.documentElement).appendChild(script);
+        if (type === 'module') {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      },
+      { content, type: options.type, id: options.id }
+    );
+  }
+
+  async addStyleTag(options: AddStyleTagOptions): Promise<void> {
+    if (
+      !options ||
+      (typeof options.url !== 'string' &&
+        typeof options.path !== 'string' &&
+        typeof options.content !== 'string')
+    ) {
+      throw new Error(
+        'page.addStyleTag: Provide an object with a `url`, `path` or `content` property'
+      );
+    }
+
+    if (typeof options.url === 'string') {
+      const result = await this.evaluate<
+        { ok: true } | { ok: false; error: string },
+        { url: string }
+      >(
+        async ({ url }) => {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = url;
+          return await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+            link.addEventListener('load', () => resolve({ ok: true }), { once: true });
+            link.addEventListener(
+              'error',
+              () => resolve({ ok: false, error: `Loading style from ${url} failed` }),
+              { once: true }
+            );
+            (document.head || document.documentElement).appendChild(link);
+          });
+        },
+        { url: options.url }
+      );
+      if (!result.ok) {
+        throw new Error(`page.addStyleTag: ${result.error}`);
+      }
+      return;
+    }
+
+    let content = options.content ?? '';
+    if (typeof options.path === 'string') {
+      const absPath = path.resolve(options.path);
+      const raw = await fs.readFile(absPath, 'utf8');
+      content = `${raw}\n/*# sourceURL=${options.path.replace(/\n/g, '')} */`;
+    }
+
+    const result = await this.evaluate<
+      { ok: true } | { ok: false; error: string },
+      { content: string }
+    >(
+      async ({ content: css }) => {
+        const style = document.createElement('style');
+        style.type = 'text/css';
+        style.appendChild(document.createTextNode(css));
+        return await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+          style.addEventListener('load', () => resolve({ ok: true }), { once: true });
+          style.addEventListener(
+            'error',
+            () => resolve({ ok: false, error: 'Failed to load style tag' }),
+            { once: true }
+          );
+          (document.head || document.documentElement).appendChild(style);
+        });
+      },
+      { content }
+    );
+    if (!result.ok) {
+      throw new Error(`page.addStyleTag: ${result.error}`);
+    }
+  }
+
   async waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
@@ -1594,6 +2410,7 @@ ${rawExpr}
       color_scheme: wire(options.colorScheme),
       reduced_motion: wire(options.reducedMotion),
       forced_colors: wire(options.forcedColors),
+      contrast: wire(options.contrast),
     });
   }
 
@@ -1630,7 +2447,8 @@ ${rawExpr}
     method: string,
     requestId: string | undefined
   ): Promise<Response | null> {
-    const deadline = Date.now() + this.defaultTimeout;
+    const rawTimeout = this.defaultTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + rawTimeout;
     let cursor = startedSeq;
     while (!this.closed && Date.now() < deadline) {
       const resp = await this.client.send(
@@ -1763,10 +2581,10 @@ ${rawExpr}
     predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Response> {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -1807,10 +2625,10 @@ ${rawExpr}
     predicate: string | RegExp | ((req: Request) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Request> {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -1955,7 +2773,7 @@ ${rawExpr}
                 store: async (url, setCookies) => {
                   void contextStore.store(url, setCookies).catch(() => {});
                 },
-                storageState: () => contextStore.storageState(),
+                storageState: (opts) => contextStore.storageState(opts),
               },
             });
             return fetcher.fetch(opts?.url ?? reqObj.url(), {
@@ -2085,7 +2903,12 @@ ${rawExpr}
     this.popupLoopActive = false;
     this.dialogEnablePromise = null;
     this.dialogWaiters = [];
+    this.fileChooserLoopActive = false;
+    this.fileChooserEnablePromise = null;
+    this.fileChooserWaiters = [];
     this.popupWaiters = [];
+    this.locatorHandlers = [];
+    this.activeLocatorHandlerEntry = null;
     const rc = this.routeClient;
     this.routeClient = null;
     const rcc = this.routeControlClient;
@@ -2120,6 +2943,28 @@ ${rawExpr}
     const dp = this.dialogPollClient;
     this.dialogPollClient = null;
     dp?.close();
+    const fcc = this.fileChooserControlClient;
+    this.fileChooserControlClient = null;
+    if (fcc) {
+      try {
+        await Promise.race([
+          fcc.send(this.sessionId, 'set_file_chooser_interception', { enabled: false }),
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ]);
+      } catch {
+        // Ignore cleanup failure when session is ending
+      } finally {
+        fcc.close();
+      }
+    }
+    const fcp = this.fileChooserPollClient;
+    this.fileChooserPollClient = null;
+    fcp?.close();
+    this.stopWorkerFeed();
+    for (const w of this.knownWorkers.values()) {
+      w.markClosed();
+    }
+    this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
     this.stopDownloadFeed();
@@ -2135,6 +2980,12 @@ ${rawExpr}
     if (this.closed) return;
     this.closed = true;
     onPageUrl(this.sessionId, null);
+    this.stopFileChooserLoop();
+    this.stopWorkerFeed();
+    for (const w of this.knownWorkers.values()) {
+      w.markClosed();
+    }
+    this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
     this.stopDownloadFeed();
@@ -2168,11 +3019,13 @@ ${rawExpr}
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
+    const query = buildScreenshotQuery(options);
     const resp = await this.client.send(this.sessionId, 'locator_query', {
-      query: { query: 'screenshot', full_page: !!options?.fullPage },
+      query,
+      ...(options?.timeout !== undefined ? { timeout_ms: options.timeout } : {}),
     });
     const res = resp.data?.payload as { base64: string };
-    const bytes = new Uint8Array(Buffer.from(res.base64, 'base64'));
+    const bytes = Buffer.from(res.base64, 'base64');
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
       await fs.writeFile(options.path, bytes);
@@ -2222,6 +3075,8 @@ ${rawExpr}
   }
 
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  on(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  on(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
@@ -2237,6 +3092,10 @@ ${rawExpr}
     this.listeners.set(event, list);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
+    } else if (event === 'filechooser') {
+      void this.ensureFileChooserLoop();
+    } else if (event === 'worker') {
+      this.ensureWorkerFeed();
     } else if (event === 'popup') {
       this.ensurePopupLoop();
     } else if (event === 'console' || event === 'pageerror') {
@@ -2254,6 +3113,8 @@ ${rawExpr}
   }
 
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  once(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  once(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   once(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
@@ -2269,6 +3130,10 @@ ${rawExpr}
     this.onceListeners.set(event, list);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
+    } else if (event === 'filechooser') {
+      void this.ensureFileChooserLoop();
+    } else if (event === 'worker') {
+      this.ensureWorkerFeed();
     } else if (event === 'popup') {
       this.ensurePopupLoop();
     } else if (event === 'console' || event === 'pageerror') {
@@ -2286,6 +3151,8 @@ ${rawExpr}
   }
 
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  off(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  off(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   off(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
@@ -2325,6 +3192,12 @@ ${rawExpr}
     if (event === 'download' && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
     }
+    if (event === 'worker' && !this.hasWorkerListeners()) {
+      this.stopWorkerFeed();
+    }
+    if (event === 'filechooser' && !this.hasFileChooserConsumers()) {
+      this.stopFileChooserLoop();
+    }
     if (event === 'dialog' && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
       this.dialogEnablePromise = null;
@@ -2347,27 +3220,86 @@ ${rawExpr}
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(
+    event: 'filechooser',
+    optionsOrPredicate?: WaitForEventOptions<FileChooser>
+  ): Promise<FileChooser>;
+  waitForEvent(
+    event: 'worker',
+    optionsOrPredicate?: WaitForEventOptions<Worker>
+  ): Promise<Worker>;
   waitForEvent(event: 'request', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
-  async waitForEvent(event: string, options?: TimeoutOption): Promise<any> {
-    const timeout = options?.timeout ?? this.defaultTimeout;
+  async waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<any>): Promise<any> {
+    const predicate =
+      typeof optionsOrPredicate === 'function'
+        ? optionsOrPredicate
+        : optionsOrPredicate?.predicate;
+    const rawTimeout =
+      typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
+    const timeout = this.resolveActionTimeout(rawTimeout);
+    if (event === 'filechooser') {
+      return await raceTestAbort(
+        new Promise<FileChooser>((resolve, reject) => {
+          let settled = false;
+          const finish = (fc: FileChooser) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
+            resolve(fc);
+          };
+          const fail = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
+            reject(err);
+          };
+          const timer =
+            timeout === 0
+              ? null
+              : setTimeout(() => {
+                  fail(new Error(`waitForEvent('filechooser') timed out after ${timeout}ms`));
+                }, timeout);
+          const waiter = async (fc: FileChooser) => {
+            if (settled) return;
+            if (!predicate) {
+              finish(fc);
+              return;
+            }
+            try {
+              const matched = await Promise.resolve(predicate(fc));
+              if (matched) finish(fc);
+            } catch (err) {
+              fail(err);
+            }
+          };
+          this.fileChooserWaiters.push(waiter);
+          void this.ensureFileChooserLoop();
+        })
+      );
+    }
     if (event === 'dialog') {
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise<Dialog>((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
-          reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
-        }, timeout);
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
+                reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
+              }, timeout);
         const waiter = (dialog: Dialog) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
@@ -2378,16 +3310,19 @@ ${rawExpr}
       this.ensurePopupLoop();
       return await raceTestAbort(new Promise<Page>((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
-          reject(new Error(`waitForEvent('popup') timed out after ${timeout}ms`));
-        }, timeout);
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
+                reject(new Error(`waitForEvent('popup') timed out after ${timeout}ms`));
+              }, timeout);
         const waiter = (popupPage: Page) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
@@ -2396,33 +3331,197 @@ ${rawExpr}
 
     return await raceTestAbort(new Promise<unknown>((resolve, reject) => {
       let settled = false;
+      const finish = (val: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this.off(event, handler);
+        resolve(val);
+      };
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this.off(event, handler);
+        reject(err);
+      };
       const handler = (...args: unknown[]) => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(args.length <= 1 ? args[0] : args);
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
+          return;
+        }
+        Promise.resolve(predicate(val))
+          .then((matched) => {
+            if (matched) finish(val);
+          })
+          .catch((err) => fail(err));
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.off(event, handler);
-        reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
-      }, timeout);
-      this.once(event, handler);
+      const timer =
+        timeout === 0
+          ? null
+          : setTimeout(() => {
+              fail(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+            }, timeout);
+      this.on(event, handler);
     }));
   }
+
+  /** Internal: used by BrowserContextImpl to forward page events without skipping initial events on new child tabs. */
+  attachContextForwarder(
+    event: string,
+    listener: (...args: any[]) => unknown,
+    fromStart = false
+  ): void {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === 'dialog') {
+      void this.ensureDialogLoop();
+    } else if (event === 'popup') {
+      this.ensurePopupLoop();
+    } else if (event === 'console' || event === 'pageerror') {
+      this.ensureConsoleFeed(fromStart);
+    } else if (
+      event === 'request' ||
+      event === 'response' ||
+      event === 'requestfinished' ||
+      event === 'requestfailed'
+    ) {
+      this.ensureNetworkFeed(fromStart);
+    } else if (event === 'download') {
+      this.ensureDownloadFeed();
+    }
+  }
+
+  async addLocatorHandler(
+    locator: Locator,
+    handler: (locator: Locator) => Promise<void> | void,
+    options?: AddLocatorHandlerOptions
+  ): Promise<void> {
+    if (!isLocatorLike(locator)) {
+      throw new Error('page.addLocatorHandler: locator must be a PlayRight Locator');
+    }
+    if (locator.sessionId !== this.sessionId) {
+      throw new Error('page.addLocatorHandler: locator must belong to the same Page');
+    }
+    if (typeof handler !== 'function') {
+      throw new Error('page.addLocatorHandler: handler must be a function');
+    }
+    const times = options?.times;
+    if (times !== undefined) {
+      if (typeof times !== 'number' || !Number.isFinite(times) || times < 0) {
+        throw new Error(
+          `page.addLocatorHandler: times must be a non-negative number, got ${String(times)}`
+        );
+      }
+      if (times === 0) return;
+    }
+    this.locatorHandlers.push({
+      locator,
+      chainKey: JSON.stringify(locator.chain),
+      handler,
+      noWaitAfter: !!options?.noWaitAfter,
+      remainingTimes: times,
+      runningPromise: null,
+    });
+  }
+
+  async removeLocatorHandler(locator: Locator): Promise<void> {
+    if (!isLocatorLike(locator)) {
+      throw new Error('page.removeLocatorHandler: locator must be a PlayRight Locator');
+    }
+    const chainKey = JSON.stringify(locator.chain);
+    const removed: LocatorHandlerEntry[] = [];
+    this.locatorHandlers = this.locatorHandlers.filter((entry) => {
+      if (entry.chainKey === chainKey) {
+        removed.push(entry);
+        return false;
+      }
+      return true;
+    });
+    for (const entry of removed) {
+      // Avoid self-deadlock when a handler calls removeLocatorHandler for itself.
+      if (entry.runningPromise && entry !== this.activeLocatorHandlerEntry) {
+        await entry.runningPromise.catch(() => undefined);
+      }
+    }
+  }
+
+  private async runLocatorHandlers(
+    deadline: number,
+    ranNoWaitAfter: Set<object>
+  ): Promise<boolean> {
+    if (this.activeLocatorHandlerEntry !== null || this.locatorHandlers.length === 0 || this.closed) {
+      return false;
+    }
+    let anyRan = false;
+    while (!this.closed && this.locatorHandlers.length > 0 && Date.now() < deadline) {
+      let ranThisPass = false;
+      const snapshot = [...this.locatorHandlers];
+      for (const entry of snapshot) {
+        if (!this.locatorHandlers.includes(entry)) continue;
+        if (entry.noWaitAfter && ranNoWaitAfter.has(entry)) continue;
+        if (Date.now() >= deadline) break;
+
+        const visible = await entry.locator.isVisible();
+        if (!visible) continue;
+        if (!this.locatorHandlers.includes(entry)) continue;
+
+        if (entry.remainingTimes !== undefined) {
+          entry.remainingTimes -= 1;
+          if (entry.remainingTimes <= 0) {
+            this.locatorHandlers = this.locatorHandlers.filter((e) => e !== entry);
+          }
+        }
+        if (entry.noWaitAfter) {
+          ranNoWaitAfter.add(entry);
+        }
+
+        anyRan = true;
+        ranThisPass = true;
+        this.activeLocatorHandlerEntry = entry;
+        let resolveRun!: () => void;
+        entry.runningPromise = new Promise<void>((r) => {
+          resolveRun = r;
+        });
+        try {
+          await entry.handler(entry.locator);
+          if (!entry.noWaitAfter) {
+            const remaining = Math.max(1, deadline - Date.now());
+            await entry.locator.waitFor({ state: 'hidden', timeout: remaining });
+          }
+        } finally {
+          this.activeLocatorHandlerEntry = null;
+          entry.runningPromise = null;
+          resolveRun();
+        }
+      }
+      if (!ranThisPass) break;
+    }
+    return anyRan;
+  }
+
+  private readonly locatorHandlerHooks: LocatorHandlerHooks = {
+    hasLocatorHandlers: () => this.locatorHandlers.length > 0,
+    isRunningLocatorHandler: () => this.activeLocatorHandlerEntry !== null,
+    runLocatorHandlers: (deadline, ranNoWaitAfter) =>
+      this.runLocatorHandlers(deadline, ranNoWaitAfter),
+  };
 
   private rootLocator(): LocatorImpl {
     return new LocatorImpl(
       this.client,
       this.sessionId,
       [],
-      this.defaultTimeout,
+      () => this.defaultTimeout,
       this.settleMode,
       () => this.waitDialogReady(),
       (u) => {
         this.currentUrl = u;
-      }
+      },
+      this.locatorHandlerHooks
     );
   }
 
@@ -2471,18 +3570,48 @@ ${rawExpr}
   }
 }
 
+const FORWARDED_PAGE_EVENTS = new Set([
+  'console',
+  'pageerror',
+  'dialog',
+  'request',
+  'response',
+  'requestfinished',
+  'requestfailed',
+]);
+
 export class BrowserContextImpl implements BrowserContext {
   /** Set by the runner right after the context is created. */
   request!: APIRequestContext;
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
-  private pageWaiters: Array<(page: Page) => void> = [];
+  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private pageForwarders: Map<PageImpl, Map<string, (...args: any[]) => unknown>> = new Map();
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
   private clockImpl: ClockImpl | null = null;
+  private defaultTimeoutOverride?: number;
+  private defaultNavigationTimeoutOverride?: number;
   /** The engine this context runs on (`browserName`). */
   engineName: 'chromium' | 'webkit' = 'chromium';
+
+  setDefaultTimeout(timeout: number): void {
+    this.defaultTimeoutOverride = timeout;
+  }
+
+  setDefaultNavigationTimeout(timeout: number): void {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+
+  getDefaultTimeoutOverride(): number | undefined {
+    return this.defaultTimeoutOverride;
+  }
+
+  getDefaultNavigationTimeoutOverride(): number | undefined {
+    return this.defaultNavigationTimeoutOverride;
+  }
 
   get clock(): Clock {
     if (!this.clockImpl) {
@@ -2499,6 +3628,10 @@ export class BrowserContextImpl implements BrowserContext {
   }
   private closeHook: (() => Promise<void>) | null = null;
   private closed = false;
+  private serviceWorkerClient: DaemonSocketClient | null = null;
+  private knownServiceWorkers: Map<string, WorkerImpl> = new Map();
+  private serviceWorkerTimer: ReturnType<typeof setInterval> | null = null;
+  private serviceWorkerFlushing = false;
 
   routeEntries(): RouteEntry[] {
     return this.contextRoutes;
@@ -2550,11 +3683,21 @@ export class BrowserContextImpl implements BrowserContext {
   constructor(page: PageImpl) {
     this.primaryPage = page;
     this.openPages = [page];
+    if (page.initOptions.actionTimeout !== undefined) {
+      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
+    }
+    if (page.initOptions.navigationTimeout !== undefined) {
+      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
+    }
     page.setBrowserContext(this);
   }
 
   /** `viewport` is the one the daemon reported for the child session. */
-  async attachChildSession(sessionId: string, viewport: ViewportSize | null): Promise<PageImpl> {
+  async attachChildSession(
+    sessionId: string,
+    viewport: ViewportSize | null,
+    opener: PageImpl | null = null
+  ): Promise<PageImpl> {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -2565,6 +3708,7 @@ export class BrowserContextImpl implements BrowserContext {
       ownsClient: true,
       isPrimary: false,
       viewport,
+      opener,
     });
     child.setBrowserContext(this);
     this.openPages.push(child);
@@ -2579,25 +3723,126 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
-    const waiters = [...this.pageWaiters];
-    this.pageWaiters = [];
-    for (const waiter of waiters) {
-      waiter(child);
+    this.attachAllForwardersToPage(child, true);
+    if (this.hasPageWaiters()) {
+      child.ensurePopupLoop();
     }
+    this.emit('page', child);
     return child;
   }
 
+  private hasListeners(event: string): boolean {
+    return (
+      (this.listeners.get(event)?.length ?? 0) > 0 ||
+      (this.onceListeners.get(event)?.length ?? 0) > 0
+    );
+  }
+
+  private activePages(): PageImpl[] {
+    return this.openPages.filter(
+      (p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage)
+    );
+  }
+
+  private attachForwarder(page: PageImpl, event: string, fromStart: boolean): void {
+    if (!FORWARDED_PAGE_EVENTS.has(event) || page.isClosed()) return;
+    let byEvent = this.pageForwarders.get(page);
+    if (!byEvent) {
+      byEvent = new Map();
+      this.pageForwarders.set(page, byEvent);
+    }
+    if (byEvent.has(event)) return;
+    const fwd =
+      event === 'dialog'
+        ? (dialog: Dialog) => this.emitAsync('dialog', dialog)
+        : (...args: unknown[]) => this.emit(event, ...args);
+    byEvent.set(event, fwd);
+    page.attachContextForwarder(event, fwd, fromStart);
+  }
+
+  private attachAllForwardersToPage(page: PageImpl, fromStart: boolean): void {
+    for (const event of FORWARDED_PAGE_EVENTS) {
+      if (this.hasListeners(event)) {
+        this.attachForwarder(page, event, fromStart);
+      }
+    }
+  }
+
+  private detachForwarderFromAllPages(event: string): void {
+    for (const [page, byEvent] of this.pageForwarders) {
+      const fwd = byEvent.get(event);
+      if (fwd) {
+        byEvent.delete(event);
+        page.off(event, fwd);
+      }
+      if (byEvent.size === 0) {
+        this.pageForwarders.delete(page);
+      }
+    }
+  }
+
+  private detachAllForwardersFromPage(page: PageImpl): void {
+    const byEvent = this.pageForwarders.get(page);
+    if (!byEvent) return;
+    for (const [event, fwd] of byEvent) {
+      page.off(event, fwd);
+    }
+    this.pageForwarders.delete(page);
+  }
+
+  private emit(event: string, ...args: unknown[]): void {
+    const onceFns = [...(this.onceListeners.get(event) ?? [])];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...(this.listeners.get(event) ?? [])];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(...args);
+      } catch {
+        // Listener error ignored
+      }
+    }
+  }
+
+  private async emitAsync(event: string, ...args: unknown[]): Promise<void> {
+    const onceFns = [...(this.onceListeners.get(event) ?? [])];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...(this.listeners.get(event) ?? [])];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        await Promise.resolve(fn(...args));
+      } catch {
+        // Listener error ignored
+      }
+    }
+  }
+
   hasPageWaiters(): boolean {
-    return this.pageWaiters.length > 0;
+    return this.hasListeners('page');
   }
 
   unregisterPage(page: PageImpl): void {
+    this.detachAllForwardersFromPage(page);
     this.openPages = this.openPages.filter((p) => p !== page);
   }
 
   async newPage(): Promise<Page> {
     if (this.primaryDeferred) {
       this.primaryDeferred = false;
+      this.attachAllForwardersToPage(this.primaryPage, false);
+      if (this.hasPageWaiters()) {
+        this.primaryPage.ensurePopupLoop();
+      }
+      this.emit('page', this.primaryPage);
       return this.primaryPage;
     }
     const resp = await this.primaryPage.client.send(
@@ -2608,45 +3853,305 @@ export class BrowserContextImpl implements BrowserContext {
     if (!payload?.session_id) {
       throw new Error('context_new_page did not return a child session_id');
     }
-    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
-    if (this.hasPageWaiters()) {
-      child.ensurePopupLoop();
-    }
-    return child;
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
   }
 
   pages(): Page[] {
-    return this.openPages.filter(
-      (p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage)
-    );
+    return this.activePages();
   }
 
-  async waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page> {
-    if (event !== 'page') {
-      throw new Error(`Unsupported context event '${event}'`);
+  serviceWorkers(): Worker[] {
+    if (!this.closed) {
+      void this.syncServiceWorkers();
     }
-    const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
-    return await raceTestAbort(new Promise<Page>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
-        reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
-      }, timeout);
-      const waiter = (page: Page) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(page);
-      };
-      this.pageWaiters.push(waiter);
-      for (const p of this.openPages) {
-        if (!p.isClosed()) {
-          p.ensurePopupLoop();
-        }
+    return [...this.knownServiceWorkers.values()];
+  }
+
+  private ensureServiceWorkerFeed(): void {
+    if (this.serviceWorkerClient || this.closed) return;
+    this.serviceWorkerClient = new DaemonSocketClient(this.primaryPage.socketPath);
+    this.serviceWorkerTimer = setInterval(() => {
+      if (!this.serviceWorkerFlushing) void this.flushServiceWorkers();
+    }, 100);
+    (this.serviceWorkerTimer as { unref?: () => void }).unref?.();
+    void this.flushServiceWorkers();
+  }
+
+  private stopServiceWorkerFeed(): void {
+    if (this.serviceWorkerTimer) {
+      clearInterval(this.serviceWorkerTimer);
+      this.serviceWorkerTimer = null;
+    }
+    const c = this.serviceWorkerClient;
+    this.serviceWorkerClient = null;
+    c?.close();
+  }
+
+  async syncServiceWorkers(): Promise<void> {
+    if (this.closed || this.primaryPage.isClosed()) return;
+    const sock = this.serviceWorkerClient ?? new DaemonSocketClient(this.primaryPage.socketPath);
+    const ephemeral = sock !== this.serviceWorkerClient;
+    try {
+      const resp = await sock.send(this.primaryPage.sessionId, 'list_service_workers');
+      this.reconcileServiceWorkers(resp.data?.payload);
+    } catch {
+      // Best-effort service worker sync
+    } finally {
+      if (ephemeral) sock.close();
+    }
+  }
+
+  private async flushServiceWorkers(): Promise<void> {
+    const feed = this.serviceWorkerClient;
+    if (!feed || this.closed || this.primaryPage.isClosed() || this.serviceWorkerFlushing) return;
+    this.serviceWorkerFlushing = true;
+    try {
+      const resp = await feed.send(this.primaryPage.sessionId, 'list_service_workers');
+      this.reconcileServiceWorkers(resp.data?.payload);
+    } catch {
+      // Best-effort service worker sync
+    } finally {
+      this.serviceWorkerFlushing = false;
+    }
+  }
+
+  private reconcileServiceWorkers(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    const liveIds = new Set<string>();
+    const newlyAdded: WorkerImpl[] = [];
+    for (const item of raw as Array<{ worker_id?: string; url?: string }>) {
+      if (!item || typeof item.worker_id !== 'string' || !item.worker_id) continue;
+      liveIds.add(item.worker_id);
+      if (!this.knownServiceWorkers.has(item.worker_id)) {
+        const w = new WorkerImpl(
+          this.primaryPage.client,
+          this.primaryPage.sessionId,
+          item.worker_id,
+          typeof item.url === 'string' ? item.url : '',
+          () => this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS
+        );
+        this.knownServiceWorkers.set(item.worker_id, w);
+        newlyAdded.push(w);
       }
-    }));
+    }
+    for (const [id, worker] of [...this.knownServiceWorkers.entries()]) {
+      if (!liveIds.has(id)) {
+        this.knownServiceWorkers.delete(id);
+        worker.markClosed();
+      }
+    }
+    for (const w of newlyAdded) {
+      this.emit('serviceworker', w);
+    }
+  }
+
+  on(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  on(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  on(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  on(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === 'page') {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (event === 'serviceworker') {
+      this.ensureServiceWorkerFeed();
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+
+  once(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  once(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  once(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === 'page') {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (event === 'serviceworker') {
+      this.ensureServiceWorkerFeed();
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+
+  off(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  off(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  off(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(
+        event,
+        list.filter((fn) => fn !== listener)
+      );
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(
+        event,
+        onceList.filter((fn) => fn !== listener)
+      );
+    }
+    if (event === 'serviceworker' && !this.hasListeners('serviceworker')) {
+      this.stopServiceWorkerFeed();
+    }
+    if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+      this.detachForwarderFromAllPages(event);
+    }
+    return this;
+  }
+
+  addListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  addListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  addListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: string, listener: (...args: unknown[]) => void): this;
+  addListener(event: string, listener: (...args: any[]) => unknown): this {
+    return this.on(event, listener);
+  }
+
+  removeListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  removeListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  removeListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeListener(event: string, listener: (...args: any[]) => unknown): this {
+    return this.off(event, listener);
+  }
+
+  removeAllListeners(event?: string): this {
+    if (event === undefined) {
+      this.listeners.clear();
+      this.onceListeners.clear();
+      this.stopServiceWorkerFeed();
+      for (const forwarded of FORWARDED_PAGE_EVENTS) {
+        this.detachForwarderFromAllPages(forwarded);
+      }
+    } else {
+      this.listeners.delete(event);
+      this.onceListeners.delete(event);
+      if (event === 'serviceworker') {
+        this.stopServiceWorkerFeed();
+      }
+      if (FORWARDED_PAGE_EVENTS.has(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    return this;
+  }
+
+  waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
+  waitForEvent(
+    event: 'serviceworker',
+    optionsOrPredicate?: WaitForEventOptions<Worker>
+  ): Promise<Worker>;
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<BrowserContext>): Promise<BrowserContext>;
+  waitForEvent(event: 'console', optionsOrPredicate?: WaitForEventOptions<ConsoleMessage>): Promise<ConsoleMessage>;
+  waitForEvent(event: 'pageerror', optionsOrPredicate?: WaitForEventOptions<Error>): Promise<Error>;
+  waitForEvent(event: 'dialog', optionsOrPredicate?: WaitForEventOptions<Dialog>): Promise<Dialog>;
+  waitForEvent(event: 'request', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'response', optionsOrPredicate?: WaitForEventOptions<Response>): Promise<Response>;
+  waitForEvent(event: 'requestfinished', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'requestfailed', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
+  async waitForEvent(
+    event: string,
+    optionsOrPredicate?: WaitForEventOptions<any>
+  ): Promise<any> {
+    const predicate =
+      typeof optionsOrPredicate === 'function'
+        ? optionsOrPredicate
+        : optionsOrPredicate?.predicate;
+    const rawTimeout =
+      typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
+    return await raceTestAbort(
+      new Promise<unknown>((resolve, reject) => {
+        let settled = false;
+        const finish = (val: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.off(event, handler);
+          resolve(val);
+        };
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.off(event, handler);
+          reject(err);
+        };
+        const handler = (...args: unknown[]) => {
+          const val = args.length <= 1 ? args[0] : args;
+          if (!predicate) {
+            finish(val);
+            return;
+          }
+          Promise.resolve(predicate(val))
+            .then((matched) => {
+              if (matched) finish(val);
+            })
+            .catch((err) => fail(err));
+        };
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                fail(new Error(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
+              }, timeout);
+        this.on(event, handler);
+      })
+    );
   }
 
   private normalizeCookies(raw: unknown): Cookie[] {
@@ -2700,6 +4205,35 @@ export class BrowserContextImpl implements BrowserContext {
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_permissions');
   }
 
+  async setOffline(offline: boolean): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_offline', {
+      offline: Boolean(offline),
+    });
+  }
+
+  async setGeolocation(geolocation: Geolocation | null): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_geolocation', {
+      geolocation:
+        geolocation === null
+          ? null
+          : {
+              latitude: geolocation.latitude,
+              longitude: geolocation.longitude,
+              ...(geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}),
+            },
+    });
+  }
+
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
+    const copy: Record<string, string> = { ...headers };
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_extra_headers', {
+      headers: copy,
+    });
+    if (this.request instanceof APIRequestContextImpl) {
+      this.request.setExtraHTTPHeaders(copy);
+    }
+  }
+
   async addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
@@ -2715,10 +4249,11 @@ export class BrowserContextImpl implements BrowserContext {
     );
   }
 
-  async storageState(options?: { path?: string }): Promise<StorageState> {
+  async storageState(options?: StorageStateOptions): Promise<StorageState> {
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
-      'context_storage_state'
+      'context_storage_state',
+      { indexed_db: !!options?.indexedDB }
     );
     const raw = (resp.data?.payload ?? {}) as {
       cookies?: unknown;
@@ -2730,7 +4265,12 @@ export class BrowserContextImpl implements BrowserContext {
     };
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 0o600 });
+      try {
+        await fs.chmod(options.path, 0o600);
+      } catch {
+        // Best-effort on platforms/filesystems without POSIX chmod.
+      }
     }
     return state;
   }
@@ -2752,7 +4292,14 @@ export class BrowserContextImpl implements BrowserContext {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.pageWaiters = [];
+    this.stopServiceWorkerFeed();
+    for (const sw of this.knownServiceWorkers.values()) {
+      sw.markClosed();
+    }
+    this.knownServiceWorkers.clear();
+    for (const forwarded of FORWARDED_PAGE_EVENTS) {
+      this.detachForwarderFromAllPages(forwarded);
+    }
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -2764,6 +4311,9 @@ export class BrowserContextImpl implements BrowserContext {
       this.closeHook = null;
       await hook();
     }
+    this.emit('close', this);
+    this.listeners.clear();
+    this.onceListeners.clear();
   }
 }
 
@@ -2793,7 +4343,7 @@ function setCookieValues(headers: Headers): string[] {
 export interface RequestCookieStore {
   headerFor(url: string): Promise<string | undefined>;
   store(url: string, setCookies: string[]): Promise<void>;
-  storageState(): Promise<StorageState>;
+  storageState(options?: { indexedDB?: boolean }): Promise<StorageState>;
 }
 
 /** A standalone jar (`request` fixture, `playwright.request.newContext`). */
@@ -2818,7 +4368,7 @@ export function contextCookieStore(context: BrowserContextImpl): RequestCookieSt
       const parsed = CookieJar.parseSetCookies(url, setCookies);
       if (parsed.length) await context.addCookies(parsed as AddCookieInput[]);
     },
-    storageState: () => context.storageState(),
+    storageState: (opts) => context.storageState(opts),
   };
 }
 
@@ -2876,17 +4426,28 @@ export class APIRequestContextImpl implements APIRequestContext {
     return this.fetch(url, { ...options, method: 'DELETE' });
   }
 
-  async storageState(options?: { path?: string }): Promise<StorageState> {
-    const state = await this.cookieStore.storageState();
+  async storageState(options?: StorageStateOptions): Promise<StorageState> {
+    const state = await this.cookieStore.storageState(
+      options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined
+    );
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 0o600 });
+      try {
+        await fs.chmod(options.path, 0o600);
+      } catch {
+        // Best-effort on platforms/filesystems without POSIX chmod.
+      }
     }
     return state;
   }
 
   async dispose(options?: { reason?: string }): Promise<void> {
     this.disposed = options?.reason ?? 'Request context disposed.';
+  }
+
+  setExtraHTTPHeaders(headers: Record<string, string>): void {
+    this.extraHeaders = { ...headers };
   }
 
   async fetch(
@@ -3186,6 +4747,10 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'runPopupLoop',
   'ensureDialogLoop',
   'runDialogLoop',
+  'ensureFileChooserLoop',
+  'runFileChooserLoop',
+  'syncWorkers',
+  'flushWorkers',
   'readConsole',
   'flushConsole',
   'deliverConsole',
@@ -3198,5 +4763,10 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'waitDialogReady',
   'cleanup',
 ]);
-instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, ['attachChildSession', 'syncPageRoutes']);
+instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
+  'attachChildSession',
+  'syncPageRoutes',
+  'syncServiceWorkers',
+  'flushServiceWorkers',
+]);
 instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');

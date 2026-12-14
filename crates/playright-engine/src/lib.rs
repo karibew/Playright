@@ -18,9 +18,9 @@ pub fn next_url_seq() -> u64 {
     URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
-    TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, GeolocationSpec, HttpCredentialsSpec, InterceptedRequestPayload,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
+    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -54,6 +54,14 @@ pub struct ContextOptions {
     pub extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub ignore_https_errors: bool,
+    #[serde(default)]
+    pub is_mobile: bool,
+    #[serde(default)]
+    pub has_touch: bool,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub http_credentials: Option<HttpCredentialsSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,9 +177,12 @@ pub enum ActionPointResult {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureOptions {
+    #[serde(default)]
     pub full_page: bool,
+    #[serde(default)]
+    pub omit_background: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +289,7 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
   const taker = window.__pr_loc_hit;
   const alt = taker && taker.isConnected ? taker : null;
   const win = el.ownerDocument.defaultView || window;
-  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
+  const types = ['touchstart', 'touchend', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
   const describe = (n) => {
     if (!n || n.nodeType !== 1) return 'another element';
     let s = '<' + n.localName;
@@ -496,6 +507,22 @@ pub trait EngineContext: Send + Sync {
     async fn clear_permissions(&self) -> Result<(), EngineError> {
         Ok(())
     }
+    /// `context.setOffline(offline)`.
+    async fn set_offline(&self, _offline: bool) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setOffline() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+    /// `context.setGeolocation(geolocation)` (`None` clears the override).
+    async fn set_geolocation(&self, _geolocation: Option<GeolocationSpec>) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setGeolocation() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn claim_popup_context(&self, timeout_ms: u64) -> Result<Option<Box<dyn EngineContext>>, EngineError>;
     async fn dispose(&self) -> Result<(), EngineError>;
@@ -585,6 +612,15 @@ pub trait EnginePage: Send + Sync {
         button: MouseButton,
         click_count: u8,
     ) -> Result<(), EngineError>;
+    /// `locator.tap()`: dispatches a single-point touch tap (`touchStart` + `touchEnd`) at
+    /// `(x, y)` in CSS pixels, carrying the currently held modifier keys. Chromium only.
+    async fn touchscreen_tap(&self, _x: f64, _y: f64) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "touchscreen tap is not supported by this engine".to_string(),
+            false,
+        ))
+    }
 
     async fn fill_target(
         &self,
@@ -707,6 +743,7 @@ pub trait EnginePage: Send + Sync {
         _color_scheme: Option<&str>,
         _reduced_motion: Option<&str>,
         _forced_colors: Option<&str>,
+        _contrast: Option<&str>,
     ) -> Result<(), EngineError> {
         Err(EngineError::coded(
             ErrorCode::InvalidRequest,
@@ -799,6 +836,21 @@ pub trait EnginePage: Send + Sync {
         chains: &[LocatorChain],
     ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError>;
 
+    /// Returns bounding boxes for every visible element matching any chain in `chains`.
+    async fn locator_all_bounding_boxes(
+        &self,
+        chains: &[LocatorChain],
+        full_page: bool,
+    ) -> Result<Vec<ElementBoundingBox>, EngineError> {
+        if chains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let script = locator_js::build_all_bounding_boxes_js(chains, full_page);
+        let val = self.eval_internal_json(&script, false).await?;
+        let boxes: Vec<ElementBoundingBox> = serde_json::from_value(val).unwrap_or_default();
+        Ok(boxes)
+    }
+
     async fn extract_resilient_ts_locator(
         &self,
         backend_node_id: Option<i64>,
@@ -840,6 +892,77 @@ pub trait EnginePage: Send + Sync {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> Result<(), EngineError>;
+
+    /// `page.on('filechooser')` / `waitForEvent('filechooser')`: enable or disable file chooser
+    /// dialog interception (Chromium only).
+    async fn set_file_chooser_interception(&self, _enabled: bool) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filechooser interception is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Wait up to `timeout_ms` for an intercepted file chooser event.
+    async fn poll_file_chooser(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<Option<playright_protocol::InterceptedFileChooserPayload>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filechooser interception is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Supply files (paths or in-memory payloads) to an intercepted file chooser.
+    async fn resolve_file_chooser(
+        &self,
+        _chooser_id: &str,
+        _files: Vec<PathBuf>,
+        _payloads: Vec<playright_protocol::FileChooserPayloadFile>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filechooser interception is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Brings the page to the front (activates the tab).
+    async fn bring_to_front(&self) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.bringToFront() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Dedicated WebWorkers currently attached to this page.
+    async fn list_workers(&self) -> Result<Vec<playright_protocol::WorkerTargetInfo>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Service workers currently active in this page's browser context.
+    async fn list_service_workers(
+        &self,
+    ) -> Result<Vec<playright_protocol::WorkerTargetInfo>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Evaluates a JavaScript expression inside a dedicated or service worker (`worker.evaluate`).
+    async fn eval_in_worker(
+        &self,
+        _worker_id: &str,
+        _expression: &str,
+        _await_promise: bool,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "worker.evaluate() is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
 }
 
 fn cdp_sessions_unsupported() -> EngineError {

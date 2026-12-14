@@ -8,6 +8,8 @@ import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
 import type {
+  AriaRole,
+  AriaSnapshotOptions,
   Locator,
   Page,
   StringMatcherPayload,
@@ -22,6 +24,7 @@ export interface ActiveExpectContext {
   updateSnapshots: boolean;
   defaultExpectTimeout: number;
   snapshotDir: string;
+  hasSnapshotPathTemplate?: boolean;
   defaultToPass?: { timeout?: number; intervals?: number[] };
   defaultVisualOpts?: {
     threshold?: number;
@@ -36,6 +39,7 @@ export interface ActiveExpectContext {
   softErrors?: Error[];
   screenshotSeq?: number;
   snapshotSeq?: number;
+  ariaSnapshotSeq?: number;
 }
 
 export function setActiveExpectContext(ctx: ActiveExpectContext | null): void {
@@ -558,15 +562,42 @@ function describeAsymmetric(v: AsymmetricLike): string {
   return typeof d === 'function' ? d.call(v) : v.toString();
 }
 
-/** The `assert_locator` payload for `toMatchAriaSnapshot`, or a Playwright-worded error. */
-function ariaSnapshotAssertion(expected: unknown): unknown {
-  if (typeof expected !== 'string') {
-    throw new Error(
-      'toMatchAriaSnapshot() needs an inline template string: snapshot files (.aria.yml) are not supported yet'
-    );
-  }
+/** The `assert_locator` payload for an inline `toMatchAriaSnapshot` template. */
+function ariaSnapshotAssertion(expected: string): unknown {
   const source = unshiftAriaTemplate(expected);
   return { assert: 'to_match_aria_snapshot', template: parseAriaTemplate(source), expected: source };
+}
+
+/** Resolves the `.aria.yml` snapshot file path using `testInfo.snapshotPath` (or the default snapshot dir). */
+function resolveAriaSnapshotPath(name: string | undefined, ctx: ActiveExpectContext | null): string {
+  let segments: string[];
+  if (name !== undefined) {
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('toMatchAriaSnapshot() snapshot name must be a non-empty string');
+    }
+    const rawSegments = name.split(/[\\/]+/).filter(Boolean);
+    if (rawSegments.length === 0) {
+      throw new Error('toMatchAriaSnapshot() snapshot name must be a non-empty string');
+    }
+    const last = rawSegments[rawSegments.length - 1];
+    if (!path.extname(last)) {
+      rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
+    }
+    segments = rawSegments;
+  } else {
+    const seq = ctx ? (ctx.ariaSnapshotSeq = (ctx.ariaSnapshotSeq ?? 0) + 1) : 1;
+    const baseTitle = ctx?.testInfo.titlePath.join('-') || 'snapshot';
+    const safeBase = baseTitle.replace(/[^a-zA-Z0-9._-]+/g, '-');
+    segments = [`${safeBase}-${seq}.aria.yml`];
+  }
+  if (typeof ctx?.testInfo.snapshotPath === 'function') {
+    return ctx.testInfo.snapshotPath(...segments);
+  }
+  const specFile = ctx?.testInfo.file ?? path.join(process.cwd(), 'default.spec.ts');
+  const specDir = path.dirname(specFile);
+  const specBase = path.basename(specFile);
+  const snapshotDir = ctx?.snapshotDir ?? '__screenshots__';
+  return path.join(specDir, snapshotDir, specBase, ...segments);
 }
 
 export interface LocatorAssertions {
@@ -617,11 +648,21 @@ export interface LocatorAssertions {
     description: string | RegExp,
     options?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
+  /** From `aria-errormessage` when `aria-invalid` is truthy (non-false) and the target is visible. */
+  toHaveAccessibleErrorMessage(
+    errorMessage: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
+  ): Promise<void>;
+  /** Asserts that the element has the given explicit or implicit ARIA role. */
+  toHaveRole(role: AriaRole, options?: TimeoutOption): Promise<void>;
+  /** Compares a JavaScript property (`el[name]`) of the element using deep equality. */
+  toHaveJSProperty(name: string, value: unknown, options?: TimeoutOption): Promise<void>;
   /**
-   * Matches the element's accessibility tree against a YAML template, partially as in
-   * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
+   * Matches the element's accessibility tree against an inline YAML template or a `.aria.yml`
+   * snapshot file (auto-created on first run, updated with `--update-snapshots`).
    */
   toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
+  toMatchAriaSnapshot(options?: AriaSnapshotOptions): Promise<void>;
   /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
   toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
   /** Compares a computed CSS property (`getComputedStyle`) of the element. */
@@ -643,8 +684,9 @@ export interface PageAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
-  /** `toMatchAriaSnapshot` on the page's `<body>`. */
+  /** `toMatchAriaSnapshot` on the page's `<body>` (inline YAML template or `.aria.yml` snapshot file). */
   toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
+  toMatchAriaSnapshot(options?: AriaSnapshotOptions): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
@@ -819,7 +861,9 @@ function makeLocatorAssertions(
       ctx.lastActual = received;
     }
     handleSoftOrThrow(
-      new Error(`expect(locator).${negate ? 'not.' : ''}${label} failed after ${budget}ms`),
+      new Error(
+        `expect(locator).${negate ? 'not.' : ''}${label} failed after ${budget}ms\n\nExpected: ${negate ? 'not ' : ''}${expectedDesc}\nReceived: ${received}`
+      ),
       soft
     );
   };
@@ -834,7 +878,7 @@ function makeLocatorAssertions(
       return runPolled<number>(
         'toBeInViewport()',
         ratio === undefined ? 'viewport ratio > 0' : `viewport ratio >= ${ratio}`,
-        () => loc.evaluate<number>(VIEWPORT_RATIO_FN, undefined, { timeout: 0 }),
+        () => loc.evaluateImmediate<number>(VIEWPORT_RATIO_FN, undefined),
         (seen) => (ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 1e-9),
         opts?.timeout
       );
@@ -844,10 +888,9 @@ function makeLocatorAssertions(
         `toHaveCSS(${JSON.stringify(name)})`,
         fmtValue(value),
         () =>
-          loc.evaluate<string, string>(
+          loc.evaluateImmediate<string, string>(
             '(el, prop) => getComputedStyle(el).getPropertyValue(prop)',
-            name,
-            { timeout: 0 }
+            name
           ),
         (seen) =>
           value instanceof RegExp
@@ -956,15 +999,76 @@ function makeLocatorAssertions(
         },
         opts?.timeout
       ),
-    toMatchAriaSnapshot: async (expected, opts) => {
-      let assertion: unknown;
-      try {
-        assertion = ariaSnapshotAssertion(expected);
-      } catch (err) {
-        if (!soft) clearTransientErrorMeta(getActiveExpectContext());
-        const detail = err instanceof Error ? err.message : String(err);
+    toHaveAccessibleErrorMessage: (errorMessage, opts) =>
+      runAssert(
+        {
+          assert: 'to_have_accessible_error_message',
+          expected: toStringMatcher(errorMessage, true),
+          ignore_case: !!opts?.ignoreCase,
+        },
+        opts?.timeout
+      ),
+    toHaveRole: (role, opts) =>
+      runAssert({ assert: 'to_have_role', role }, opts?.timeout),
+    toHaveJSProperty: (name, value, opts) =>
+      runPolled<unknown>(
+        `toHaveJSProperty(${JSON.stringify(name)})`,
+        fmtValue(value),
+        async () => {
+          const res = await loc.evaluateImmediate<unknown, string>(
+            `(el, prop) => {
+              const v = el[prop];
+              if (typeof v === 'number') {
+                if (Number.isNaN(v)) return { __pr_num: 'NaN' };
+                if (v === Infinity) return { __pr_num: 'Infinity' };
+                if (v === -Infinity) return { __pr_num: '-Infinity' };
+                if (Object.is(v, -0)) return { __pr_num: '-0' };
+              }
+              return v;
+            }`,
+            name
+          );
+          if (res && typeof res === 'object' && '__pr_num' in (res as Record<string, unknown>)) {
+            const tag = (res as { __pr_num: string }).__pr_num;
+            if (tag === 'NaN') return NaN;
+            if (tag === 'Infinity') return Infinity;
+            if (tag === '-Infinity') return -Infinity;
+            if (tag === '-0') return -0;
+          }
+          return res;
+        },
+        (seen) => recursiveEquals(seen, value),
+        opts?.timeout
+      ),
+    toMatchAriaSnapshot: async (expectedOrOpts?: string | AriaSnapshotOptions, opts?: TimeoutOption) => {
+      const ctx = getActiveExpectContext();
+      if (typeof expectedOrOpts === 'string') {
+        let assertion: unknown;
+        try {
+          assertion = ariaSnapshotAssertion(expectedOrOpts);
+        } catch (err) {
+          if (!soft) clearTransientErrorMeta(ctx);
+          const detail = err instanceof Error ? err.message : String(err);
+          const wrapped = new Error(
+            `expect(locator).${negate ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nError: ${detail}`
+          );
+          try {
+            recordErrorMeta(wrapped, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+          }
+          return;
+        }
+        return runAssert(assertion, opts?.timeout);
+      }
+
+      if (
+        expectedOrOpts !== undefined &&
+        (typeof expectedOrOpts !== 'object' || expectedOrOpts === null || Array.isArray(expectedOrOpts))
+      ) {
+        if (!soft) clearTransientErrorMeta(ctx);
         const wrapped = new Error(
-          `expect(locator).${negate ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nError: ${detail}`
+          `expect(locator).${negate ? 'not.' : ''}toMatchAriaSnapshot() failed\n\nError: expected argument must be a YAML template string or an options object { name?, timeout? }`
         );
         try {
           recordErrorMeta(wrapped, loc.describe());
@@ -973,7 +1077,132 @@ function makeLocatorAssertions(
         }
         return;
       }
-      return runAssert(assertion, opts?.timeout);
+
+      if (negate) {
+        if (!soft) clearTransientErrorMeta(ctx);
+        handleSoftOrThrow(
+          new Error('expect(locator).not.toMatchAriaSnapshot() cannot be used with snapshot files (.aria.yml)'),
+          soft
+        );
+        return;
+      }
+
+      const fileOpts = expectedOrOpts as AriaSnapshotOptions | undefined;
+      const timeout = fileOpts?.timeout ?? opts?.timeout ?? defaultTimeout;
+
+      let snapshotPath: string;
+      try {
+        snapshotPath = resolveAriaSnapshotPath(fileOpts?.name, ctx);
+      } catch (err) {
+        if (!soft) clearTransientErrorMeta(ctx);
+        const detail = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed\n\nError: ${detail}`);
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+
+      if (!soft) clearTransientErrorMeta(ctx);
+
+      const writeActualSnapshot = async (): Promise<void> => {
+        const actual = await loc.ariaSnapshot({ timeout });
+        const normalized = actual.endsWith('\n') ? actual : `${actual}\n`;
+        fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
+        fs.writeFileSync(snapshotPath, normalized, 'utf8');
+      };
+
+      if (!fs.existsSync(snapshotPath)) {
+        try {
+          await writeActualSnapshot();
+        } catch (err) {
+          if (isTestAbortedError(err)) throw err;
+          try {
+            recordErrorMeta(err, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+          }
+          return;
+        }
+        if (ctx?.updateSnapshots) {
+          return;
+        }
+        handleSoftOrThrow(
+          new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`),
+          soft
+        );
+        return;
+      }
+
+      const fileContent = fs.readFileSync(snapshotPath, 'utf8');
+      let assertion: unknown;
+      try {
+        const trimmed = fileContent.trimEnd();
+        assertion = {
+          assert: 'to_match_aria_snapshot',
+          template: parseAriaTemplate(trimmed),
+          expected: trimmed,
+        };
+      } catch (err) {
+        if (ctx?.updateSnapshots) {
+          try {
+            await writeActualSnapshot();
+          } catch (writeErr) {
+            if (isTestAbortedError(writeErr)) throw writeErr;
+            try {
+              recordErrorMeta(writeErr, loc.describe());
+            } catch (recorded) {
+              handleSoftOrThrow(recorded, soft);
+            }
+          }
+          return;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(
+          `expect(locator).toMatchAriaSnapshot() failed\n\nSnapshot: ${snapshotPath}\nError: ${detail}`
+        );
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+
+      try {
+        await loc.client.send(loc.sessionId, 'assert_locator', {
+          locator: loc.chain,
+          assertion,
+          negate: false,
+          timeout_ms: timeout,
+        });
+        return;
+      } catch (err) {
+        if (isTestAbortedError(err)) throw err;
+        if (ctx?.updateSnapshots) {
+          try {
+            await writeActualSnapshot();
+          } catch (writeErr) {
+            if (isTestAbortedError(writeErr)) throw writeErr;
+            try {
+              recordErrorMeta(writeErr, loc.describe());
+            } catch (recorded) {
+              handleSoftOrThrow(recorded, soft);
+            }
+          }
+          return;
+        }
+        if (err instanceof Error && !err.message.includes(snapshotPath)) {
+          err.message = `${err.message}\n\nSnapshot: ${snapshotPath}`;
+        }
+        try {
+          recordErrorMeta(err, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+      }
     },
     toMatchScreenshot: (nameOrOpts, opts) =>
       runMatchScreenshot(
@@ -1055,8 +1284,11 @@ function makePageAssertions(
       get not() {
         return makePageAssertions(page, !negate, soft, customMatchers);
       },
-    toMatchAriaSnapshot: (expected, opts) =>
-      makeLocatorAssertions(page.locator('body') as unknown as LocatorImpl, negate, soft).toMatchAriaSnapshot(expected, opts),
+    toMatchAriaSnapshot: (expectedOrOpts?: string | AriaSnapshotOptions, opts?: TimeoutOption) =>
+      makeLocatorAssertions(page.locator('body') as unknown as LocatorImpl, negate, soft).toMatchAriaSnapshot(
+        expectedOrOpts as never,
+        opts
+      ),
     toHaveURL: (urlOrRegExp, opts) => {
       if (typeof urlOrRegExp === 'function') {
         const predicate = urlOrRegExp;
@@ -1183,20 +1415,26 @@ async function runMatchScreenshot(
   const safeName = rawName
     .replace(/\.(png|webp)$/i, '')
     .replace(/[^a-zA-Z0-9._-]+/g, '-');
-  const baselinePath = path.join(
-    specDir,
-    snapshotDir,
-    specBase,
-    `${engine}-${safeName}.webp`
-  );
-  // Playwright's default baseline for a named screenshot, kept by a migrated suite:
-  // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
+  let baselinePath: string;
   let playwrightBaselinePath: string | undefined;
-  if (typeof nameOrOpts === 'string' && /\.png$/i.test(rawName)) {
-    const sanitize = (v: string) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
-    const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitize).join(path.sep);
-    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : '';
-    playwrightBaselinePath = path.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === 'function') {
+    const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
+    baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
+  } else {
+    baselinePath = path.join(
+      specDir,
+      snapshotDir,
+      specBase,
+      `${engine}-${safeName}.webp`
+    );
+    // Playwright's default baseline for a named screenshot, kept by a migrated suite:
+    // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
+    if (typeof nameOrOpts === 'string' && /\.png$/i.test(rawName)) {
+      const sanitize = (v: string) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
+      const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitize).join(path.sep);
+      const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : '';
+      playwrightBaselinePath = path.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+    }
   }
   const artifactDir =
     ctx?.testInfo.outputDir ?? path.join(process.cwd(), 'test-results', safeName);

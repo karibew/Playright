@@ -1,6 +1,219 @@
 use crate::{FormFieldDraft, OriginStorageSnapshot};
 use serde_json::json;
 
+const POSITIONAL_PSEUDOS: &[&str] = &[
+    ":nth-of-type(",
+    ":nth-child(",
+    ":nth-last-of-type(",
+    ":nth-last-child(",
+    ":first-child",
+    ":last-child",
+    ":first-of-type",
+    ":last-of-type",
+];
+
+fn has_top_level_comma(css: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut br: usize = 0;
+    let mut pr: usize = 0;
+    for ch in css.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => br += 1,
+            ']' => br = br.saturating_sub(1),
+            '(' => pr += 1,
+            ')' => pr = pr.saturating_sub(1),
+            ',' if br == 0 && pr == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_positional_pseudo(css: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut br: usize = 0;
+    let bytes = css.as_bytes();
+    for (idx, ch) in css.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => br += 1,
+            ']' => br = br.saturating_sub(1),
+            ':' if br == 0 => {
+                let tail = &css[idx..];
+                for pseudo in POSITIONAL_PSEUDOS {
+                    if tail.len() >= pseudo.len()
+                        && tail[..pseudo.len()].eq_ignore_ascii_case(pseudo)
+                    {
+                        let end = idx + pseudo.len();
+                        let boundary = pseudo.ends_with('(')
+                            || end == bytes.len()
+                            || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'-';
+                        if boundary {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn first_selector_segment(css: &str) -> &str {
+    let trimmed = css.trim();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut br: usize = 0;
+    let mut pr: usize = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => br += 1,
+            ']' => br = br.saturating_sub(1),
+            '(' => pr += 1,
+            ')' => pr = pr.saturating_sub(1),
+            c if br == 0
+                && pr == 0
+                && (c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',')) =>
+            {
+                return &trimmed[..idx];
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+fn is_stable_anchor_segment(seg: &str) -> bool {
+    if seg.is_empty() || has_positional_pseudo(seg) {
+        return false;
+    }
+    if let Some(rest) = seg.strip_prefix('#') {
+        return !rest.is_empty();
+    }
+    const ATTR_PREFIXES: &[&str] = &[
+        "[data-testid=",
+        "[data-test=",
+        "[data-cy=",
+        "[data-qa=",
+        "[data-row-id=",
+        "[data-item-id=",
+        "[data-key=",
+        "[data-id=",
+        "input[name=",
+        "select[name=",
+        "textarea[name=",
+        "button[name=",
+        "form[name=",
+        "a[href=",
+    ];
+    ATTR_PREFIXES.iter().any(|p| seg.starts_with(p))
+}
+
+/// Returns the leading non-positional identity anchor of a CSS selector (e.g. `#row-2`,
+/// `[data-testid="card-2"]`, `input[name="email"]`, `a[href="/items/42"]`), if any.
+pub fn stable_css_anchor(css: &str) -> Option<&str> {
+    let trimmed = css.trim();
+    if trimmed.is_empty() || has_top_level_comma(trimmed) {
+        return None;
+    }
+    let first = first_selector_segment(trimmed);
+    is_stable_anchor_segment(first).then_some(first)
+}
+
+/// Whether `css` names a control by stable identity (an `#id`, test/row id attribute, form
+/// `[name=...]`, safe `a[href=...]`, or a non-positional descendant of such an anchor) rather
+/// than by DOM position (`:nth-of-type`, `:nth-child`, etc.).
+pub fn is_stable_css_selector(css: &str) -> bool {
+    stable_css_anchor(css).is_some() && !has_positional_pseudo(css)
+}
+
+/// Computes the fallback `(role, name)` pair to pass into [`build_resolve_selector_js`] when a
+/// ref's live DOM node handle (`backend_node_id`) is no longer attached (document reloaded or
+/// node replaced). Returns `None` when resolution must fail immediately rather than falling back
+/// to a positional CSS path.
+pub fn rebound_role_for_lost_node(
+    role_name: Option<(&str, &str)>,
+    fallback_css: Option<&str>,
+    text_query: Option<&str>,
+) -> Option<Option<(String, String)>> {
+    match role_name {
+        Some((role, name)) => {
+            if role.ends_with("[bound]")
+                || role.ends_with("[bound-css]")
+                || role.ends_with("[bound-anchor]")
+            {
+                Some(Some((role.to_string(), name.to_string())))
+            } else if let Some(base) = role.strip_suffix("[rebind-css]") {
+                if fallback_css.is_some_and(is_stable_css_selector) {
+                    Some(Some((format!("{base}[bound-css]"), name.to_string())))
+                } else {
+                    None
+                }
+            } else if let Some(base) = role.strip_suffix("[rebind-anchor]") {
+                if fallback_css.and_then(stable_css_anchor).is_some() && !name.is_empty() {
+                    Some(Some((format!("{base}[bound-anchor]"), name.to_string())))
+                } else {
+                    None
+                }
+            } else {
+                Some(Some((format!("{role}[bound]"), name.to_string())))
+            }
+        }
+        None => {
+            if text_query.is_none() {
+                if fallback_css.is_some_and(is_stable_css_selector) {
+                    Some(None)
+                } else {
+                    None
+                }
+            } else {
+                Some(None)
+            }
+        }
+    }
+}
+
 /// Injected via `Page.addScriptToEvaluateOnNewDocument` on every context/page.
 pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   if (window.__pr_bootstrapped) return;
@@ -266,12 +479,53 @@ pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {
 
 /// Single-pass interactive DOM/ShadowDOM/iframe extractor storing `window.__pr_last_nodes` for backendNodeId binding.
 pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> String {
+    build_extract_interactive_js_inner(full_page, max_badges, false)
+}
+
+/// Same as [`build_extract_interactive_js`], plus assigns per-document DOM node IDs in
+/// `window.__pr_el_ids` / `window.__pr_node_map` so engines without CDP `backendNodeId`
+/// (WebKit) still have real node identity and detect same-URL reloads.
+pub fn build_extract_interactive_with_node_ids_js(full_page: bool, max_badges: usize) -> String {
+    build_extract_interactive_js_inner(full_page, max_badges, true)
+}
+
+fn build_extract_interactive_js_inner(
+    full_page: bool,
+    max_badges: usize,
+    assign_js_node_ids: bool,
+) -> String {
+    let bind_node_ids_js = if assign_js_node_ids {
+        r#"  const elIds = (window.__pr_el_ids = window.__pr_el_ids || new WeakMap());
+  const nodeMap = (window.__pr_node_map = window.__pr_node_map || new Map());
+  if (!window.__pr_node_base) {
+    window.__pr_node_base = (Math.floor(Math.random() * 8000000) + 1) * 1000000;
+    window.__pr_node_seq = 0;
+  }
+  if (nodeMap.size > 512) {
+    for (const [k, v] of nodeMap) {
+      const live = v && typeof v.deref === 'function' ? v.deref() : v;
+      if (!live || !live.isConnected) nodeMap.delete(k);
+    }
+  }
+  for (const item of capped) {
+    let id = elIds.get(item.el);
+    if (!id) {
+      id = window.__pr_node_base + (++window.__pr_node_seq);
+      elIds.set(item.el, id);
+    }
+    nodeMap.set(id, typeof WeakRef === 'function' ? new WeakRef(item.el) : item.el);
+    item.meta.backend_node_id = id;
+  }"#
+    } else {
+        ""
+    };
     format!(
         r#"(() => {{
   const FULL_PAGE = {full_page};
   const MAX_BADGES = {max_badges};
   const VW = window.innerWidth || 1280;
   const VH = window.innerHeight || 800;
+  const __prIsSecret = {SECRET_FIELD_FN_JS};
 
   const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
 {ROLE_INFERENCE_JS}
@@ -329,26 +583,163 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     return txt.slice(0, 80);
   }}
 
+  const STABLE_ATTRS = ['data-testid', 'data-test', 'data-cy', 'data-qa'];
+  const ANCHOR_ATTRS = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'data-row-id', 'data-item-id', 'data-key', 'data-id'];
+
+  function safeAttrVal(v, maxLen) {{
+    if (!v || v.length > maxLen || /[\r\n\t]/.test(v)) return null;
+    return v;
+  }}
+
+  function safeHrefVal(raw) {{
+    if (!raw || raw.length > 120) return null;
+    if (/[\s?@=&]/.test(raw)) return null;
+    if (/^(?:javascript|data|blob|vbscript):/i.test(raw)) return null;
+    const secretPrefixRe = /^(?:sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|whsec_|cs_live_|cs_test_|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|npm_|shpat_|shpca_|shppa_|shpss_|glpat-|xox[bpoars]-|pypi-|AKIA|ASIA)/;
+    const capSegRe = /^(?:reset|verify|invite|token|auth|oauth|magic|secret|confirm|activate|recover|share|claim|redeem|password|passcode|otp|key|keys|voucher|coupon)s?$/i;
+    for (const seg of raw.split(/[\/#]/)) {{
+      if (!seg) continue;
+      if (secretPrefixRe.test(seg) || capSegRe.test(seg)) return null;
+      if (seg.length >= 16 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)) return null;
+    }}
+    return raw;
+  }}
+
+  function directStableSelector(el, uniqueInScope) {{
+    for (const attr of STABLE_ATTRS) {{
+      const v = safeAttrVal(el.getAttribute(attr), 80);
+      if (v) {{
+        const sel = `[${{attr}}="${{CSS.escape(v)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    if (el.id && safeAttrVal(el.id, 80)) {{
+      const sel = `#${{CSS.escape(el.id)}}`;
+      if (uniqueInScope(sel)) return sel;
+    }}
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {{
+      const nm = safeAttrVal(el.getAttribute('name'), 80);
+      if (nm) {{
+        const sel = `${{tag}}[name="${{CSS.escape(nm)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+        if (tag === 'input') {{
+          const t = (el.getAttribute('type') || '').toLowerCase();
+          // Never put user-typed or secret values into a selector; only static radio/checkbox options.
+          if ((t === 'radio' || t === 'checkbox') && !__prIsSecret(el)) {{
+            const val = safeAttrVal(el.getAttribute('value'), 64);
+            if (val) {{
+              const selVal = `input[name="${{CSS.escape(nm)}}"][value="${{CSS.escape(val)}}"]`;
+              if (uniqueInScope(selVal)) return selVal;
+            }}
+          }}
+        }}
+      }}
+    }}
+    if (tag === 'a') {{
+      const href = safeHrefVal(el.getAttribute('href'));
+      if (href) {{
+        const sel = `a[href="${{CSS.escape(href)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    return null;
+  }}
+
+  function anchorSelector(cur, uniqueInScope) {{
+    for (const attr of ANCHOR_ATTRS) {{
+      const v = safeAttrVal(cur.getAttribute(attr), 80);
+      if (v) {{
+        const sel = `[${{attr}}="${{CSS.escape(v)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    if (cur.id && safeAttrVal(cur.id, 80)) {{
+      const sel = `#${{CSS.escape(cur.id)}}`;
+      if (uniqueInScope(sel)) return sel;
+    }}
+    if (cur.tagName === 'FORM') {{
+      const nm = safeAttrVal(cur.getAttribute('name'), 80);
+      if (nm) {{
+        const sel = `form[name="${{CSS.escape(nm)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    return null;
+  }}
+
   function buildUniqueCss(el, doc) {{
     const rootNode = (el.getRootNode && el.getRootNode()) || doc;
     const inShadow = rootNode !== doc && !!rootNode.host;
     const uniqueInScope = (sel) => {{
-      const inRoot = rootNode && rootNode.querySelectorAll ? rootNode.querySelectorAll(sel).length : 0;
-      const inDoc = inShadow ? doc.querySelectorAll(sel).length : 0;
-      return inRoot === 1 && inDoc === 0;
+      try {{
+        const inRoot = rootNode && rootNode.querySelectorAll ? rootNode.querySelectorAll(sel).length : 0;
+        const inDoc = inShadow ? doc.querySelectorAll(sel).length : 0;
+        return inRoot === 1 && inDoc === 0;
+      }} catch (_) {{
+        return false;
+      }}
     }};
-    const testId = el.getAttribute('data-testid');
-    if (testId) {{
-      const sel = `[data-testid="${{CSS.escape(testId)}}"]`;
-      if (uniqueInScope(sel)) return sel;
+    const wrapShadow = (localSel) => {{
+      if (inShadow && rootNode.host) {{
+        const hostSel = buildUniqueCss(rootNode.host, doc);
+        return hostSel ? `${{hostSel}} ${{localSel}}` : localSel;
+      }}
+      return localSel;
+    }};
+
+    const direct = directStableSelector(el, uniqueInScope);
+    if (direct) return inShadow ? wrapShadow(direct) : direct;
+
+    // Look for the nearest stable ancestor (row/card/form) and try a non-positional
+    // descendant selector before falling back to an `:nth-of-type` path.
+    let anc = el.parentElement;
+    for (let hops = 0; anc && anc !== doc.documentElement && hops < 8; hops++) {{
+      const ancSel = anchorSelector(anc, uniqueInScope);
+      if (ancSel) {{
+        const tag = el.tagName.toLowerCase();
+        const leaves = [];
+        if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {{
+          const nm = safeAttrVal(el.getAttribute('name'), 80);
+          if (nm) {{
+            leaves.push(`${{tag}}[name="${{CSS.escape(nm)}}"]`);
+            if (tag === 'input') {{
+              const t = (el.getAttribute('type') || '').toLowerCase();
+              if ((t === 'radio' || t === 'checkbox') && !__prIsSecret(el)) {{
+                const val = safeAttrVal(el.getAttribute('value'), 64);
+                if (val) leaves.push(`input[name="${{CSS.escape(nm)}}"][value="${{CSS.escape(val)}}"]`);
+              }}
+            }}
+          }}
+        }}
+        if (tag === 'a') {{
+          const href = safeHrefVal(el.getAttribute('href'));
+          if (href) leaves.push(`a[href="${{CSS.escape(href)}}"]`);
+        }}
+        if (tag === 'input') {{
+          const t = safeAttrVal((el.getAttribute('type') || '').toLowerCase(), 32);
+          if (t) leaves.push(`input[type="${{CSS.escape(t)}}"]`);
+        }}
+        leaves.push(tag);
+        for (const leaf of leaves) {{
+          const cand = `${{ancSel}} ${{leaf}}`;
+          if (uniqueInScope(cand)) return wrapShadow(cand);
+        }}
+        break;
+      }}
+      anc = anc.parentElement;
     }}
-    if (el.id) {{
-      const sel = `#${{CSS.escape(el.id)}}`;
-      if (uniqueInScope(sel)) return sel;
-    }}
+
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== doc.documentElement && parts.length < 5) {{
+    while (cur && cur.nodeType === 1 && cur !== doc.documentElement && parts.length < 6) {{
+      if (cur !== el) {{
+        const ancSel = anchorSelector(cur, uniqueInScope);
+        if (ancSel) {{
+          parts.unshift(ancSel);
+          break;
+        }}
+      }}
       let part = cur.tagName.toLowerCase();
       if (cur.id) {{
         part = `#${{CSS.escape(cur.id)}}`;
@@ -367,12 +758,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
       parts.unshift(part);
       cur = parent;
     }}
-    const localSel = parts.join(' > ');
-    if (inShadow && rootNode.host) {{
-      const hostSel = buildUniqueCss(rootNode.host, doc);
-      return hostSel ? `${{hostSel}} ${{localSel}}` : localSel;
-    }}
-    return localSel;
+    return wrapShadow(parts.join(' > '));
   }}
 
   const FIELD_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
@@ -433,13 +819,13 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
           let value = null;
           if (node.tagName === 'INPUT') {{
             const t = (node.type || 'text').toLowerCase();
-            if (({SECRET_FIELD_FN_JS})(node) || t === 'password') {{
+            if (__prIsSecret(node) || t === 'password') {{
               value = node.value ? '••••' : '';
             }} else if (t !== 'checkbox' && t !== 'radio' && t !== 'submit' && t !== 'button') {{
               value = node.value ?? '';
             }}
           }} else if (node.tagName === 'TEXTAREA' || node.tagName === 'SELECT') {{
-            value = ({SECRET_FIELD_FN_JS})(node) ? (node.value ? '••••' : '') : (node.value ?? '');
+            value = __prIsSecret(node) ? (node.value ? '••••' : '') : (node.value ?? '');
           }}
           let checked = null;
           if (role === 'checkbox' || role === 'radio' || role === 'switch') {{
@@ -458,7 +844,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
                 if (!node.isContentEditable || !nm) return nm;
                 const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
                 if (norm(nm) !== norm(node.innerText)) return nm;
-                return ({SECRET_FIELD_FN_JS})(node) ? '' : nm;
+                return __prIsSecret(node) ? '' : nm;
               }})(),
               value: value === '' ? null : value,
               placeholder: node.getAttribute('placeholder') || null,
@@ -558,6 +944,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
 
   const capped = items.slice(0, MAX_BADGES);
   window.__pr_last_nodes = capped.map(x => x.el);
+{bind_node_ids_js}
   return capped.map(x => x.meta);
 }})()"#
     )
@@ -757,6 +1144,77 @@ pub fn build_resolve_selector_js(
     return null;
   }}
 
+  function deepQueryAll(selector, root = document) {{
+    if (!selector) return [];
+    const out = [];
+    const seen = new Set();
+    for (const branch of splitCommaCss(selector)) {{
+      for (const hit of deepQueryAllBranch(branch, root)) {{
+        if (hit && !seen.has(hit)) {{ seen.add(hit); out.push(hit); }}
+      }}
+    }}
+    return out;
+  }}
+
+  function hasPositionalPseudo(sel) {{
+    const pseudos = [
+      ':nth-of-type(', ':nth-child(', ':nth-last-of-type(', ':nth-last-child(',
+      ':first-child', ':last-child', ':first-of-type', ':last-of-type',
+    ];
+    let q = '', br = 0;
+    for (let i = 0; i < sel.length; i++) {{
+      const c = sel[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (br === 0 && c === ':') {{
+        const tail = sel.slice(i).toLowerCase();
+        for (const p of pseudos) {{
+          if (tail.startsWith(p)) {{
+            const next = tail[p.length] || '';
+            if (p.endsWith('(') || !/[a-z0-9-]/i.test(next)) return true;
+          }}
+        }}
+      }}
+    }}
+    return false;
+  }}
+
+  function stableCssAnchor(sel) {{
+    if (typeof sel !== 'string') return null;
+    const s = sel.trim();
+    if (!s || splitCommaCss(s).length !== 1) return null;
+    let q = '', br = 0, pr = 0, stop = s.length;
+    for (let i = 0; i < s.length; i++) {{
+      const c = s[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (c === '(') {{ pr++; continue; }}
+      if (c === ')') {{ if (pr > 0) pr--; continue; }}
+      if (br === 0 && pr === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~' || c === ',')) {{
+        stop = i;
+        break;
+      }}
+    }}
+    const first = s.slice(0, stop);
+    if (!first || hasPositionalPseudo(first)) return null;
+    if (first.startsWith('#') && first.length > 1) return first;
+    const prefixes = [
+      '[data-testid=', '[data-test=', '[data-cy=', '[data-qa=',
+      '[data-row-id=', '[data-item-id=', '[data-key=', '[data-id=',
+      'input[name=', 'select[name=', 'textarea[name=', 'button[name=', 'form[name=',
+      'a[href=',
+    ];
+    return prefixes.some(p => first.startsWith(p)) ? first : null;
+  }}
+
+  function isStableCss(sel) {{
+    return !!stableCssAnchor(sel) && !hasPositionalPseudo(sel);
+  }}
+
   function deepQuerySelector(selector, root = document) {{
     if (!selector) return null;
     try {{
@@ -847,24 +1305,91 @@ pub fn build_resolve_selector_js(
   const cssEl = css ? deepQuerySelector(css) : null;
 
   if (role !== null && accName !== null) {{
-    // `[bound]`: the ref comes from a document that was rebuilt since (hibernation, daemon
-    // restart). Its CSS path is positional there, so the element must still bear its name.
-    const boundOnly = role.endsWith('[bound]');
-    const roleSpec = boundOnly ? role.slice(0, -7) : role;
+    // Rebound ref modes (document rebuilt by hibernation, daemon restart, or reload):
+    // - `[bound]`: unique `(role, name)` at capture; match via unique stable CSS or unique `(role, name)`.
+    // - `[bound-css]`: unnamed or namesake at capture; match ONLY via unique stable CSS + role + name.
+    // - `[bound-anchor]`: namesake disambiguated by a unique stable ancestor; match ONLY inside that anchor.
+    // - `[rebind-css]` / `[rebind-anchor]`: live-ref markers stripped when no reload occurred.
+    let roleSpec = role;
+    let boundOnly = false;
+    let cssOnly = false;
+    let anchorOnly = false;
+    if (roleSpec.endsWith('[bound-css]')) {{
+      boundOnly = true;
+      cssOnly = true;
+      roleSpec = roleSpec.slice(0, -11);
+    }} else if (roleSpec.endsWith('[bound-anchor]')) {{
+      boundOnly = true;
+      anchorOnly = true;
+      roleSpec = roleSpec.slice(0, -14);
+    }} else if (roleSpec.endsWith('[bound]')) {{
+      boundOnly = true;
+      roleSpec = roleSpec.slice(0, -7);
+    }} else if (roleSpec.endsWith('[rebind-css]')) {{
+      roleSpec = roleSpec.slice(0, -12);
+    }} else if (roleSpec.endsWith('[rebind-anchor]')) {{
+      roleSpec = roleSpec.slice(0, -15);
+    }}
     const exactOnly = roleSpec.endsWith('[exact]');
     const wantRole = exactOnly ? roleSpec.slice(0, -7) : roleSpec;
     const want = norm(accName);
     const wantLc = want.toLowerCase();
+    const roleMatches = (el) => {{
+      const r = inferRole(el);
+      return r === wantRole || (wantRole === 'button' && r === '' && isInteractive(el));
+    }};
+
+    // `[bound-anchor]`: find the single stable ancestor and match `(wantRole, want)` inside it.
+    if (anchorOnly) {{
+      const anchor = stableCssAnchor(css);
+      if (!anchor || want === '') return null;
+      const anchors = deepQueryAll(anchor);
+      if (anchors.length !== 1) {{
+        if (anchors.length > 1) window.__prAmbiguousTarget = anchors.length;
+        return null;
+      }}
+      const scoped = allElements(anchors[0]).filter(el => !isRootEl(el) && roleMatches(el));
+      const describeScoped = (el) => ({{ el, name: norm(getAccName(el)), vis: isVisible(el) }});
+      const described = scoped.map(describeScoped);
+      for (const visOnly of [true, false]) {{
+        const pool = described.filter(c => c.vis === visOnly && c.name === want);
+        if (pool.length === 1) return pool[0].el;
+        if (pool.length > 1) {{
+          window.__prAmbiguousTarget = pool.length;
+          return null;
+        }}
+      }}
+      return null;
+    }}
 
     // `@N` carries the element's own CSS path: when that element still bears the expected
     // name it is the target, whatever else on the page shares that name.
-    // Not for a `[bound]` ref: its CSS path is positional in a rebuilt document, so another
-    // control with the same name may sit there now; it must be the only one of that name.
-    // A path that names the element itself (an id, a test id) stays good in any document.
-    const ownPath = typeof css === 'string' && (/^#[^\s>+~]+$/.test(css) || css.startsWith('[data-testid'));
-    // …as long as it still names one element only.
-    const ownOnce = ownPath && document.querySelectorAll(css).length <= 1;
-    if ((!boundOnly || ownOnce) && cssEl && want !== '' && norm(getAccName(cssEl)) === want) return cssEl;
+    // For a `[bound]` / `[bound-css]` ref, positional CSS paths are rejected; only a stable
+    // identity selector that still matches a single element of the expected role and name works.
+    const ownPath = isStableCss(css);
+    const ownHits = ownPath ? deepQueryAll(css) : [];
+    const ownOnce = ownPath && ownHits.length === 1;
+    if (cssOnly) {{
+      if (ownHits.length > 1) {{
+        window.__prAmbiguousTarget = ownHits.length;
+        return null;
+      }}
+      if (ownOnce && roleMatches(ownHits[0]) && norm(getAccName(ownHits[0])) === want) {{
+        return ownHits[0];
+      }}
+      return null;
+    }}
+    if (boundOnly) {{
+      if (ownOnce && roleMatches(ownHits[0]) && norm(getAccName(ownHits[0])) === want) {{
+        return ownHits[0];
+      }}
+      if (want === '') {{
+        if (ownHits.length > 1) window.__prAmbiguousTarget = ownHits.length;
+        return null;
+      }}
+    }} else if (cssEl && want !== '' && norm(getAccName(cssEl)) === want) {{
+      return cssEl;
+    }}
 
     const tiers = want === ''
       ? [() => true]
@@ -1619,6 +2144,365 @@ pub fn build_storage_init_script(snapshots: &[OriginStorageSnapshot]) -> String 
     )
 }
 
+pub const CAPTURE_INDEXEDDB_JS: &str = r#"(async () => {
+  const origin = window.location.origin;
+  if (!origin || origin === 'null') return null;
+  if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+    return { origin, indexedDB: [] };
+  }
+
+  const isPlainJson = (val, seen) => {
+    if (val === null) return true;
+    const t = typeof val;
+    if (t === 'boolean' || t === 'string') return true;
+    if (t === 'number') return Number.isFinite(val) && !Object.is(val, -0);
+    if (t !== 'object') return false;
+    if (seen.has(val)) return false;
+    seen.add(val);
+    let ok = false;
+    if (Array.isArray(val)) {
+      ok = val.every((item) => isPlainJson(item, seen));
+    } else {
+      const proto = Object.getPrototypeOf(val);
+      if (proto === Object.prototype || proto === null) {
+        ok = Object.keys(val).every((k) => isPlainJson(val[k], seen));
+      }
+    }
+    seen.delete(val);
+    return ok;
+  };
+
+  const bytesToBase64 = (bytes) => {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  };
+
+  const typedArrayKind = (view) => {
+    if (view instanceof Int8Array) return 'i8';
+    if (view instanceof Uint8Array) return 'ui8';
+    if (view instanceof Uint8ClampedArray) return 'ui8c';
+    if (view instanceof Int16Array) return 'i16';
+    if (view instanceof Uint16Array) return 'ui16';
+    if (view instanceof Int32Array) return 'i32';
+    if (view instanceof Uint32Array) return 'ui32';
+    if (view instanceof Float32Array) return 'f32';
+    if (view instanceof Float64Array) return 'f64';
+    if (typeof BigInt64Array !== 'undefined' && view instanceof BigInt64Array) return 'bi64';
+    if (typeof BigUint64Array !== 'undefined' && view instanceof BigUint64Array) return 'bui64';
+    return 'ui8';
+  };
+
+  const encodeValue = (val, seen) => {
+    if (val === undefined) return { v: 'undefined' };
+    if (val === null) return { v: 'null' };
+    const t = typeof val;
+    if (t === 'boolean') return { b: val };
+    if (t === 'string') return { s: val };
+    if (t === 'number') {
+      if (Number.isNaN(val)) return { v: 'NaN' };
+      if (val === Infinity) return { v: 'Infinity' };
+      if (val === -Infinity) return { v: '-Infinity' };
+      if (Object.is(val, -0)) return { v: '-0' };
+      return { n: val };
+    }
+    if (t === 'bigint') return { bi: val.toString() };
+    if (val instanceof Date) return { d: Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString() };
+    if (val instanceof RegExp) return { r: { p: val.source, f: val.flags } };
+    if (typeof URL !== 'undefined' && val instanceof URL) return { u: val.href };
+    if (ArrayBuffer.isView(val)) {
+      const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return { ta: { b: bytesToBase64(bytes), k: typedArrayKind(val) } };
+    }
+    if (val instanceof ArrayBuffer) {
+      return { ab: bytesToBase64(new Uint8Array(val)) };
+    }
+    if (seen.has(val)) return { v: 'undefined' };
+    seen.add(val);
+    let out;
+    if (val instanceof Map) {
+      out = { m: Array.from(val.entries()).map(([k, v]) => [encodeValue(k, seen), encodeValue(v, seen)]) };
+    } else if (val instanceof Set) {
+      out = { set: Array.from(val.values()).map((v) => encodeValue(v, seen)) };
+    } else if (Array.isArray(val)) {
+      out = { a: val.map((item) => encodeValue(item, seen)) };
+    } else {
+      out = { o: Object.keys(val).map((k) => ({ k, v: encodeValue(val[k], seen) })) };
+    }
+    seen.delete(val);
+    return out;
+  };
+
+  const reqToPromise = (req) => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+
+  let infos = [];
+  try {
+    infos = await indexedDB.databases();
+  } catch (_) {
+    return { origin, indexedDB: [] };
+  }
+
+  const databases = [];
+  for (const info of infos) {
+    if (!info || !info.name) continue;
+    let db;
+    try {
+      db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(info.name);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('blocked'));
+      });
+    } catch (_) {
+      continue;
+    }
+    try {
+      const storeNames = Array.from(db.objectStoreNames);
+      const stores = [];
+      for (const storeName of storeNames) {
+        const tx = db.transaction([storeName], 'readonly');
+        const store = tx.objectStore(storeName);
+        const indexes = Array.from(store.indexNames).map((idxName) => {
+          const idx = store.index(idxName);
+          const idxOut = {
+            name: idx.name,
+            multiEntry: !!idx.multiEntry,
+            unique: !!idx.unique,
+          };
+          if (typeof idx.keyPath === 'string') {
+            idxOut.keyPath = idx.keyPath;
+          } else if (Array.isArray(idx.keyPath)) {
+            idxOut.keyPathArray = Array.from(idx.keyPath);
+          }
+          return idxOut;
+        });
+        const storeKeyPath = store.keyPath;
+        const storeAutoIncrement = !!store.autoIncrement;
+        const storeOutName = store.name;
+        const hasInlineKey = storeKeyPath !== null;
+        const [values, keys] = await Promise.all([
+          reqToPromise(store.getAll()),
+          reqToPromise(store.getAllKeys()),
+        ]);
+        const records = [];
+        for (let i = 0; i < values.length; i++) {
+          const rec = {};
+          if (!hasInlineKey) {
+            const k = keys[i];
+            if (isPlainJson(k, new Set())) rec.key = k;
+            else rec.keyEncoded = encodeValue(k, new Set());
+          }
+          const v = values[i];
+          if (isPlainJson(v, new Set())) rec.value = v;
+          else rec.valueEncoded = encodeValue(v, new Set());
+          records.push(rec);
+        }
+        const storeOut = {
+          name: storeOutName,
+          autoIncrement: storeAutoIncrement,
+          records,
+          indexes,
+        };
+        if (typeof storeKeyPath === 'string') {
+          storeOut.keyPath = storeKeyPath;
+        } else if (Array.isArray(storeKeyPath)) {
+          storeOut.keyPathArray = Array.from(storeKeyPath);
+        }
+        stores.push(storeOut);
+      }
+      databases.push({
+        name: db.name,
+        version: db.version,
+        stores,
+      });
+    } catch (_) {
+      // Skip database if it became unavailable mid-capture.
+    } finally {
+      try { db.close(); } catch (_) {}
+    }
+  }
+  return { origin, indexedDB: databases };
+})()"#;
+
+const RESTORE_INDEXEDDB_FN_JS: &str = r#"async (expectedOrigin, databases) => {
+  try {
+    if (window.location.origin !== expectedOrigin) {
+      return { ok: false, error: 'origin mismatch: ' + window.location.origin };
+    }
+    if (typeof indexedDB === 'undefined') {
+      return { ok: false, error: 'indexedDB unavailable' };
+    }
+
+    const base64ToBytes = (b64) => {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+
+    const decodeValue = (enc) => {
+      if (!enc || typeof enc !== 'object') return enc;
+      if (Object.prototype.hasOwnProperty.call(enc, 'v')) {
+        switch (enc.v) {
+          case 'undefined': return undefined;
+          case 'null': return null;
+          case 'NaN': return NaN;
+          case 'Infinity': return Infinity;
+          case '-Infinity': return -Infinity;
+          case '-0': return -0;
+          default: return undefined;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'b')) return !!enc.b;
+      if (Object.prototype.hasOwnProperty.call(enc, 'n')) return Number(enc.n);
+      if (Object.prototype.hasOwnProperty.call(enc, 's')) return String(enc.s);
+      if (Object.prototype.hasOwnProperty.call(enc, 'bi')) return BigInt(enc.bi);
+      if (Object.prototype.hasOwnProperty.call(enc, 'd')) return new Date(enc.d);
+      if (Object.prototype.hasOwnProperty.call(enc, 'u')) return new URL(enc.u);
+      if (Object.prototype.hasOwnProperty.call(enc, 'r')) return new RegExp(enc.r.p, enc.r.f);
+      if (Object.prototype.hasOwnProperty.call(enc, 'ab')) return base64ToBytes(enc.ab).buffer;
+      if (Object.prototype.hasOwnProperty.call(enc, 'ta')) {
+        const bytes = base64ToBytes(enc.ta.b);
+        const buf = bytes.buffer;
+        switch (enc.ta.k) {
+          case 'i8': return new Int8Array(buf);
+          case 'ui8': return bytes;
+          case 'ui8c': return new Uint8ClampedArray(buf);
+          case 'i16': return new Int16Array(buf);
+          case 'ui16': return new Uint16Array(buf);
+          case 'i32': return new Int32Array(buf);
+          case 'ui32': return new Uint32Array(buf);
+          case 'f32': return new Float32Array(buf);
+          case 'f64': return new Float64Array(buf);
+          case 'bi64': return new BigInt64Array(buf);
+          case 'bui64': return new BigUint64Array(buf);
+          default: return bytes;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'm')) {
+        return new Map(enc.m.map(([k, v]) => [decodeValue(k), decodeValue(v)]));
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'set')) {
+        return new Set(enc.set.map((v) => decodeValue(v)));
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'a')) {
+        return enc.a.map((item) => decodeValue(item));
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'o')) {
+        const obj = {};
+        for (const entry of enc.o) {
+          Object.defineProperty(obj, entry.k, {
+            value: decodeValue(entry.v),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        return obj;
+      }
+      return enc;
+    };
+
+    let restored = 0;
+    for (const dbSpec of databases) {
+      if (!dbSpec || typeof dbSpec.name !== 'string' || !dbSpec.name) continue;
+      const version = Number.isInteger(dbSpec.version) && dbSpec.version >= 1 ? dbSpec.version : 1;
+      await new Promise((resolve) => {
+        const delReq = indexedDB.deleteDatabase(dbSpec.name);
+        delReq.onsuccess = () => resolve();
+        delReq.onerror = () => resolve();
+        delReq.onblocked = () => resolve();
+      });
+
+      const db = await new Promise((resolve, reject) => {
+        const openReq = indexedDB.open(dbSpec.name, version);
+        openReq.onupgradeneeded = () => {
+          const upgradeDb = openReq.result;
+          for (const storeSpec of dbSpec.stores || []) {
+            if (!storeSpec || typeof storeSpec.name !== 'string') continue;
+            const opts = { autoIncrement: !!storeSpec.autoIncrement };
+            if (typeof storeSpec.keyPath === 'string') {
+              opts.keyPath = storeSpec.keyPath;
+            } else if (Array.isArray(storeSpec.keyPathArray)) {
+              opts.keyPath = storeSpec.keyPathArray;
+            }
+            const store = upgradeDb.createObjectStore(storeSpec.name, opts);
+            for (const idxSpec of storeSpec.indexes || []) {
+              if (!idxSpec || typeof idxSpec.name !== 'string') continue;
+              const idxKeyPath = typeof idxSpec.keyPath === 'string'
+                ? idxSpec.keyPath
+                : Array.isArray(idxSpec.keyPathArray)
+                  ? idxSpec.keyPathArray
+                  : '';
+              store.createIndex(idxSpec.name, idxKeyPath, {
+                multiEntry: !!idxSpec.multiEntry,
+                unique: !!idxSpec.unique,
+              });
+            }
+          }
+        };
+        openReq.onsuccess = () => resolve(openReq.result);
+        openReq.onerror = () => reject(openReq.error || new Error('open failed'));
+        openReq.onblocked = () => reject(new Error('open blocked'));
+      });
+
+      try {
+        const storesWithRecords = (dbSpec.stores || []).filter(
+          (s) => s && typeof s.name === 'string' && Array.isArray(s.records) && s.records.length > 0
+        );
+        if (storesWithRecords.length > 0) {
+          const tx = db.transaction(storesWithRecords.map((s) => s.name), 'readwrite');
+          const txDone = new Promise((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error('transaction failed'));
+            tx.onabort = () => reject(tx.error || new Error('transaction aborted'));
+          });
+          for (const storeSpec of storesWithRecords) {
+            const store = tx.objectStore(storeSpec.name);
+            const hasInlineKey = store.keyPath !== null;
+            for (const rec of storeSpec.records) {
+              const val = Object.prototype.hasOwnProperty.call(rec, 'valueEncoded')
+                ? decodeValue(rec.valueEncoded)
+                : rec.value;
+              if (hasInlineKey) {
+                store.put(val);
+              } else if (Object.prototype.hasOwnProperty.call(rec, 'keyEncoded')) {
+                store.put(val, decodeValue(rec.keyEncoded));
+              } else if (Object.prototype.hasOwnProperty.call(rec, 'key')) {
+                store.put(val, rec.key);
+              } else {
+                store.put(val);
+              }
+            }
+          }
+          await txDone;
+        }
+        restored++;
+      } finally {
+        try { db.close(); } catch (_) {}
+      }
+    }
+    return { ok: true, restored };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}"#;
+
+pub fn build_restore_indexeddb_js(
+    expected_origin: &str,
+    databases: &[playright_protocol::IndexedDbDatabaseSpec],
+) -> String {
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
+    let dbs_json = serde_json::to_string(databases).unwrap_or_else(|_| "[]".to_string());
+    format!("({RESTORE_INDEXEDDB_FN_JS})({origin_json}, {dbs_json})")
+}
+
 pub fn build_restore_drafts_js(scroll_x: f64, scroll_y: f64, drafts: &[FormFieldDraft]) -> String {
     let payload = json!(drafts);
     format!(
@@ -1650,7 +2534,7 @@ pub fn build_restore_drafts_js(scroll_x: f64, scroll_y: f64, drafts: &[FormField
 
 #[cfg(test)]
 mod tests {
-    use super::build_resolve_selector_js;
+    use super::*;
     use std::process::Command;
 
     #[test]
@@ -1779,5 +2663,115 @@ console.log(resolved.id);
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "save-btn");
+    }
+
+    #[test]
+    fn stable_css_selector_and_anchor_classify_identity_vs_positional() {
+        for stable in [
+            "#submit",
+            r#"[data-testid="save"]"#,
+            r#"[data-testid="save btn"]"#,
+            r#"[data-test="ok"]"#,
+            r#"[data-cy="row-2"]"#,
+            r#"[data-qa="cta"]"#,
+            r#"[data-row-id="42"] button"#,
+            r#"[data-item-id="x"] > a"#,
+            r#"input[name="email"]"#,
+            r#"input[name="plan"][value="pro"]"#,
+            r#"select[name="country"]"#,
+            r#"textarea[name="bio"]"#,
+            r#"button[name="save"]"#,
+            r#"form[name="billing"] input[type="email"]"#,
+            r#"a[href="/items/42"]"#,
+            "#row-2 button",
+            "#row-2 > button",
+            "#card2 #save",
+        ] {
+            assert!(is_stable_css_selector(stable), "expected stable: {stable}");
+            assert!(stable_css_anchor(stable).is_some(), "expected anchor: {stable}");
+        }
+
+        // Anchored positional paths: NOT stable as full CSS, but HAVE a stable leading anchor.
+        for (sel, expected_anchor) in [
+            ("#row-2 > button:nth-of-type(2)", "#row-2"),
+            (r#"[data-testid="row-2"] > td:nth-of-type(2) > button"#, r#"[data-testid="row-2"]"#),
+            (r#"[data-row-id="7"] > div:first-child > button"#, r#"[data-row-id="7"]"#),
+            (r#"form[name="checkout"] > button:nth-child(3)"#, r#"form[name="checkout"]"#),
+        ] {
+            assert!(!is_stable_css_selector(sel), "positional path must not be stable CSS: {sel}");
+            assert_eq!(stable_css_anchor(sel), Some(expected_anchor), "{sel}");
+        }
+
+        // Purely positional or unanchored selectors: neither stable nor anchored.
+        for positional in [
+            "",
+            "body > div:nth-of-type(2) > button",
+            "div > button",
+            "button",
+            "#a, #b",
+            "#foo:nth-child(2)",
+            r#"[class="btn"]"#,
+        ] {
+            assert!(!is_stable_css_selector(positional), "must not be stable: {positional}");
+            assert!(stable_css_anchor(positional).is_none(), "must have no anchor: {positional}");
+        }
+    }
+
+    #[test]
+    fn rebound_role_for_lost_node_enforces_bound_modes() {
+        // Unique named ref -> upgrades to [bound].
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("button", "Beta")), Some("body > button:nth-of-type(2)"), None),
+            Some(Some(("button[bound]".into(), "Beta".into())))
+        );
+        // [rebind-css] with stable CSS -> upgrades to [bound-css].
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("textbox[rebind-css]", "")), Some(r#"input[name="email"]"#), None),
+            Some(Some(("textbox[bound-css]".into(), String::new())))
+        );
+        // [rebind-css] with positional CSS -> fails closed (None).
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("button[rebind-css]", "Delete")), Some("body > div:nth-of-type(2) > button"), None),
+            None
+        );
+        // [rebind-anchor] with stable anchor + name -> upgrades to [bound-anchor].
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("button[rebind-anchor]", "Delete")), Some("#row-2 > button:nth-of-type(2)"), None),
+            Some(Some(("button[bound-anchor]".into(), "Delete".into())))
+        );
+        // Unnamed without role: only allowed if stable CSS.
+        assert_eq!(
+            rebound_role_for_lost_node(None, Some("#icon-btn"), None),
+            Some(None)
+        );
+        assert_eq!(
+            rebound_role_for_lost_node(None, Some("body > div:nth-of-type(3) > button"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn build_restore_indexeddb_js_embeds_origin_and_databases() {
+        let dbs = vec![playright_protocol::IndexedDbDatabaseSpec {
+            name: "firebaseLocalStorageDb".to_string(),
+            version: 2,
+            stores: vec![playright_protocol::IndexedDbStoreSpec {
+                name: "firebaseLocalStorage".to_string(),
+                auto_increment: false,
+                key_path: Some("fbase_key".to_string()),
+                key_path_array: None,
+                records: vec![playright_protocol::IndexedDbRecordSpec {
+                    key: None,
+                    key_encoded: None,
+                    value: Some(serde_json::json!({ "fbase_key": "k1", "token": "t1" })),
+                    value_encoded: None,
+                }],
+                indexes: vec![],
+            }],
+        }];
+        let js = build_restore_indexeddb_js("https://app.example.com", &dbs);
+        assert!(js.contains("\"https://app.example.com\""));
+        assert!(js.contains("firebaseLocalStorageDb"));
+        assert!(js.contains("\"keyPath\":\"fbase_key\""));
     }
 }

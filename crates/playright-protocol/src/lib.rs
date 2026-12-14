@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, InterceptedDialogPayload, InterceptedRequestPayload, LeaseContextOpts,
-    LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
-    OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
-    SelectOptionSpec, StringMatcher,
+    CookieInputSpec, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
+    IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec, IndexedDbStoreSpec,
+    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
+    LeaseContextOpts, LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind,
+    LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
+    ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotImageType, ScreenshotScale,
+    SelectOptionSpec, StringMatcher, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -408,6 +411,28 @@ pub enum Command {
         #[serde(default)]
         prompt_text: Option<String>,
     },
+    SetFileChooserInterception {
+        enabled: bool,
+    },
+    PollFileChooser {
+        timeout_ms: u64,
+    },
+    ResolveFileChooser {
+        chooser_id: String,
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        payloads: Vec<FileChooserPayloadFile>,
+    },
+    BringToFront,
+    ListWorkers,
+    ListServiceWorkers,
+    EvalInWorker {
+        worker_id: String,
+        expression: String,
+        #[serde(default)]
+        await_promise: bool,
+    },
     ContextNewPage,
     WaitForPopup {
         timeout_ms: u64,
@@ -426,6 +451,16 @@ pub enum Command {
         origin: Option<String>,
     },
     ContextClearPermissions,
+    ContextSetOffline {
+        offline: bool,
+    },
+    ContextSetGeolocation {
+        #[serde(default)]
+        geolocation: Option<GeolocationSpec>,
+    },
+    ContextSetExtraHeaders {
+        headers: std::collections::BTreeMap<String, String>,
+    },
     ContextAddInitScript {
         script: String,
         #[serde(default)]
@@ -454,6 +489,8 @@ pub enum Command {
         reduced_motion: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forced_colors: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contrast: Option<String>,
     },
     /// `browserContext.newCDPSession(page)`: attaches a raw protocol session of its own to the
     /// page's target (Chromium only). Replies `{ "cdp_session_id": … }`.
@@ -486,7 +523,10 @@ pub enum Command {
     /// markup and waits for the requested load state (`"load"`, `"domcontentloaded"`, `"commit"`,
     /// `"networkidle"`, or `"smart"`).
     SetContent(SetContentOpts),
-    ContextStorageState,
+    ContextStorageState {
+        #[serde(default)]
+        indexed_db: bool,
+    },
     ExportTest {
         #[serde(default)]
         output_path: Option<String>,
@@ -1251,6 +1291,58 @@ mod frame_origin_tests {
                 include_started: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn emulate_media_contrast_roundtrip_and_default() {
+        let with_contrast: Command = serde_json::from_value(serde_json::json!({
+            "type": "emulate_media",
+            "args": {
+                "contrast": "more"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_contrast,
+            Command::EmulateMedia {
+                media: None,
+                color_scheme: None,
+                reduced_motion: None,
+                forced_colors: None,
+                contrast: Some(ref c),
+            } if c == "more"
+        ));
+
+        let without_contrast: Command = serde_json::from_value(serde_json::json!({
+            "type": "emulate_media",
+            "args": {
+                "color_scheme": "dark"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            without_contrast,
+            Command::EmulateMedia {
+                color_scheme: Some(ref cs),
+                contrast: None,
+                ..
+            } if cs == "dark"
+        ));
+
+        let reset_contrast: Command = serde_json::from_value(serde_json::json!({
+            "type": "emulate_media",
+            "args": {
+                "contrast": "null"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            reset_contrast,
+            Command::EmulateMedia {
+                contrast: Some(ref c),
+                ..
+            } if c == "null"
         ));
     }
 }

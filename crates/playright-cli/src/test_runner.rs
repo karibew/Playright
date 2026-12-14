@@ -93,6 +93,23 @@ where
     Ok(Some(Option::<RawReportSlowTests>::deserialize(deserializer)?))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[allow(dead_code)]
+enum PreserveOutput {
+    #[default]
+    Always,
+    Never,
+    FailuresOnly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureGitInfoConfig {
+    commit: Option<bool>,
+    diff: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LoadedConfigMeta {
@@ -108,6 +125,16 @@ struct LoadedConfigMeta {
     global_setup: Option<String>,
     global_teardown: Option<String>,
     output_dir: Option<String>,
+    #[allow(dead_code)]
+    snapshot_dir: Option<String>,
+    #[allow(dead_code)]
+    snapshot_path_template: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    preserve_output: Option<PreserveOutput>,
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    capture_git_info: Option<CaptureGitInfoConfig>,
+    tsconfig: Option<String>,
     max_failures: Option<usize>,
     global_timeout: Option<u64>,
     shard: Option<serde_json::Value>,
@@ -163,9 +190,9 @@ struct ProjectRun {
 
 /// 1-based shard selector (`current` in `1..=total`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ShardSpec {
-    current: usize,
-    total: usize,
+pub(crate) struct ShardSpec {
+    pub(crate) current: usize,
+    pub(crate) total: usize,
 }
 
 impl ShardSpec {
@@ -411,6 +438,9 @@ struct WorkerJobPayload {
     /// CLI `--timeout` override (ms), superseding `config.timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+    /// Resolved config metadata (user `config.metadata` merged with `captureGitInfo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +519,8 @@ struct JsLauncher {
     is_bun: bool,
     node_modules_root: PathBuf,
     pkg_dir: PathBuf,
+    /// Optional custom `tsconfig.json` from `config.tsconfig`.
+    tsconfig_path: Option<PathBuf>,
     /// Environment exported by the config's `globalSetup`, inherited by every worker.
     extra_env: HashMap<String, String>,
 }
@@ -500,9 +532,15 @@ impl JsLauncher {
         cmd.envs(&self.extra_env);
         if self.is_bun {
             cmd.arg("--no-install");
+            if let Some(ref tc) = self.tsconfig_path {
+                cmd.arg("--tsconfig-override").arg(tc);
+            }
         } else {
             let pkg_index = resolve_index_entrypoint(&self.pkg_dir, false);
-            cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
+            cmd.arg(build_node_register_hooks_import_arg(
+                &pkg_index,
+                self.tsconfig_path.as_deref(),
+            ));
         }
         cmd
     }
@@ -856,35 +894,35 @@ async fn read_lease_reply(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TestResultEvent {
+pub(crate) struct TestResultEvent {
     #[serde(rename = "type")]
-    event_type: String,
-    file: String,
-    line: u32,
-    title: String,
-    title_path: Vec<String>,
-    project_name: String,
-    engine: String,
-    status: String,
+    pub(crate) event_type: String,
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) title: String,
+    pub(crate) title_path: Vec<String>,
+    pub(crate) project_name: String,
+    pub(crate) engine: String,
+    pub(crate) status: String,
     #[serde(default, skip_serializing_if = "is_zero")]
-    retry: usize,
-    duration_ms: u64,
-    error_message: Option<String>,
+    pub(crate) retry: usize,
+    pub(crate) duration_ms: u64,
+    pub(crate) error_message: Option<String>,
     /// `file:line:column` of the statement that failed inside the spec, when known.
     #[serde(default)]
-    error_location: Option<String>,
-    locator: Option<String>,
-    expected: Option<String>,
-    actual: Option<String>,
-    near_matches: Option<Vec<NearMatchMeta>>,
-    failure_som_path: Option<String>,
-    diff_paths: Option<DiffPathsMeta>,
+    pub(crate) error_location: Option<String>,
+    pub(crate) locator: Option<String>,
+    pub(crate) expected: Option<String>,
+    pub(crate) actual: Option<String>,
+    pub(crate) near_matches: Option<Vec<NearMatchMeta>>,
+    pub(crate) failure_som_path: Option<String>,
+    pub(crate) diff_paths: Option<DiffPathsMeta>,
     #[serde(default)]
-    telemetry_events: Vec<serde_json::Value>,
+    pub(crate) telemetry_events: Vec<serde_json::Value>,
     /// Which repetition this is under `--repeat-each` / `repeatEach`; left out when 0, as in
     /// Playwright's reports.
     #[serde(default, skip_serializing_if = "is_zero")]
-    repeat_each_index: usize,
+    pub(crate) repeat_each_index: usize,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -986,17 +1024,17 @@ impl TestBegin {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct NearMatchMeta {
-    ref_id: u32,
-    role: String,
-    name: String,
+pub(crate) struct NearMatchMeta {
+    pub(crate) ref_id: u32,
+    pub(crate) role: String,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct DiffPathsMeta {
-    expected: String,
-    actual: String,
-    diff: Option<String>,
+pub(crate) struct DiffPathsMeta {
+    pub(crate) expected: String,
+    pub(crate) actual: String,
+    pub(crate) diff: Option<String>,
 }
 
 pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow::Result<i32> {
@@ -1053,6 +1091,31 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         .and_then(|p| p.parent())
         .unwrap_or(&cwd)
         .to_path_buf();
+    let tsconfig_path = match cfg_meta.tsconfig.as_deref() {
+        Some(raw) => {
+            let p = Path::new(raw);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                config_dir.join(p)
+            };
+            if !resolved.is_file() {
+                anyhow::bail!("tsconfig file does not exist: {}", resolved.display());
+            }
+            Some(resolved)
+        }
+        None => None,
+    };
+    let resolved_metadata = if opts.list {
+        cfg_meta.metadata.clone().unwrap_or_default()
+    } else {
+        build_resolved_metadata(
+            &config_dir,
+            cfg_meta.metadata.as_ref(),
+            cfg_meta.capture_git_info.as_ref(),
+        )
+        .await
+    };
     let mut managed_servers = Vec::new();
     let mut web_server_origins = Vec::new();
     let mut extra_env = HashMap::new();
@@ -1124,7 +1187,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
 
     let reporters = if opts.json {
-        vec![Reporter { name: "json".to_string(), output_file: None }]
+        vec![Reporter::simple("json")]
     } else {
         choose_reporters(
             opts.reporter.as_deref(),
@@ -1150,12 +1213,41 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         },
     };
 
+    // Bun's `--tsconfig-override` does not inherit `baseUrl` across `extends`, so when a custom
+    // `tsconfig` is configured (and the user did not force Bun via `PLAYRIGHT_JS_RUNTIME`),
+    // prefer Node's `registerHooks` resolver if Node >= 22.18.0 is available.
+    let (worker_runtime_bin, worker_is_bun) = if tsconfig_path.is_some()
+        && is_bun
+        && std::env::var("PLAYRIGHT_JS_RUNTIME")
+            .ok()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+    {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let node_opt = std::env::split_paths(&path_var).find_map(|dir| {
+            let p = dir.join("node");
+            if p.is_file() {
+                let s = p.to_string_lossy().to_string();
+                if node_meets_min_version(&s).is_ok() {
+                    return Some(s);
+                }
+            }
+            None
+        });
+        match node_opt {
+            Some(node_bin) => (node_bin, false),
+            None => (runtime_bin.clone(), is_bun),
+        }
+    } else {
+        (runtime_bin.clone(), is_bun)
+    };
     let mut launcher = JsLauncher {
         monitor: monitor.clone(),
-        runtime_bin: runtime_bin.clone(),
-        is_bun,
+        runtime_bin: worker_runtime_bin,
+        is_bun: worker_is_bun,
         node_modules_root: node_modules_root.clone(),
         pkg_dir: pkg_dir.clone(),
+        tsconfig_path,
         extra_env,
     };
 
@@ -1305,7 +1397,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             return Ok(0);
         }
         if opts.pass_with_no_tests {
-            if machine_stdout {
+            if machine_stdout || reporters.iter().any(|r| r.name == "blob") {
                 for reporter_kind in &reporters {
                     render_report(
                         paths,
@@ -1315,8 +1407,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                         None,
                         &results_dir,
                         &list_base,
+                        &cwd,
+                        shard,
                         machine_stdout,
+                        true,
                         slow_tests_cfg.as_ref(),
+                        &resolved_metadata,
                     )?;
                 }
             }
@@ -1354,8 +1450,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                     None,
                     &results_dir,
                     &list_base,
+                    &cwd,
+                    Some(shard),
                     machine_stdout,
+                    true,
                     slow_tests_cfg.as_ref(),
+                    &resolved_metadata,
                 )?;
             }
             shutdown_servers(managed_servers).await;
@@ -1393,6 +1493,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         list_only: false,
         repeat_each_index: 0,
         timeout_ms: opts.timeout_ms,
+        metadata: (!resolved_metadata.is_empty()).then(|| resolved_metadata.clone()),
     };
 
     if opts.list {
@@ -1757,8 +1858,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             total_rss_mb,
             &results_dir,
             &list_base,
+            &cwd,
+            shard,
             machine_stdout,
+            true,
             slow_tests_cfg.as_ref(),
+            &resolved_metadata,
         )?;
     }
 
@@ -1793,6 +1898,90 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     Ok(if any_failed { 1 } else { 0 })
 }
 
+pub struct MergeReportsOpts {
+    pub blob_dir: PathBuf,
+    pub config: Option<String>,
+    pub reporter: Option<String>,
+    pub json: bool,
+    pub output_dir: Option<String>,
+}
+
+/// Merges blob reports from sharded test runs into one combined report (#69).
+/// Runs completely offline (never starts or connects to `playrightd`).
+/// Matches Playwright's `merge-reports` semantics: exits 0 on successful merge even when
+/// merged tests contain failures; exits non-zero only on merge/config/IO errors.
+pub async fn run_merge_reports_command(
+    paths: &RuntimePaths,
+    opts: MergeReportsOpts,
+) -> anyhow::Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let blob_dir = if opts.blob_dir.is_absolute() {
+        opts.blob_dir
+    } else {
+        cwd.join(&opts.blob_dir)
+    };
+
+    let merged = crate::blob_report::load_and_merge_blobs(&blob_dir)?;
+
+    // As in Playwright, `merge-reports` only loads a config when `-c` / `--config` is given,
+    // so a repo config with `reporter: 'blob'` does not accidentally hijack merging.
+    let (cfg_meta, config_dir) = if let Some(ref cfg_arg) = opts.config {
+        let cp = find_config_path(&cwd, Some(cfg_arg))?
+            .ok_or_else(|| anyhow::anyhow!("config file not found: {cfg_arg}"))?;
+        let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
+        let node_modules_root = ensure_runtime_symlink(paths, &pkg_dir)?;
+        let (runtime_bin, is_bun) = detect_js_runtime()?;
+        let meta = load_config_metadata(&runtime_bin, is_bun, &cp, &node_modules_root, &pkg_dir).await?;
+        let dir = cp.parent().unwrap_or(&cwd).to_path_buf();
+        (meta, dir)
+    } else {
+        (LoadedConfigMeta::default(), cwd.clone())
+    };
+
+    let reporters = if opts.json {
+        vec![Reporter::simple("json")]
+    } else {
+        choose_reporters(
+            opts.reporter.as_deref(),
+            cfg_meta.reporter.as_ref(),
+            &config_dir,
+            &cwd,
+            |var| std::env::var(var).ok(),
+        )
+    };
+    let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
+    let slow_tests_cfg = resolve_slow_tests_config(cfg_meta.report_slow_tests.as_ref());
+    let list_base = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+    let results_dir = match opts.output_dir.as_deref() {
+        Some(dir) => cwd.join(dir),
+        None => match cfg_meta.output_dir.as_deref() {
+            Some(dir) => config_dir.join(dir),
+            None => cwd.join("test-results"),
+        },
+    };
+
+    let merge_metadata = cfg_meta.metadata.clone().unwrap_or_default();
+    for reporter_kind in &reporters {
+        render_report(
+            paths,
+            reporter_kind,
+            &merged.results,
+            merged.elapsed_ms,
+            merged.total_rss_mb,
+            &results_dir,
+            &list_base,
+            &cwd,
+            None,
+            machine_stdout,
+            false,
+            slow_tests_cfg.as_ref(),
+            &merge_metadata,
+        )?;
+    }
+
+    Ok(0)
+}
+
 fn build_node_path_env(node_modules_root: &Path) -> std::ffi::OsString {
     let mut entries = vec![node_modules_root.to_path_buf()];
     if let Some(existing) = std::env::var_os("NODE_PATH") {
@@ -1814,7 +2003,123 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
+const TSCONFIG_PATH = __PR_TSCONFIG_JSON__;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
+function stripJsonc(text) {
+  let out = '';
+  let i = 0;
+  let inStr = false;
+  let esc = false;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (esc) { esc = false; }
+      else if (ch === '\\') { esc = true; }
+      else if (ch === '"') { inStr = false; }
+      i++;
+    } else if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i++;
+    } else if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i += 2;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+function loadTsconfig(filePath, seen = new Set()) {
+  const abs = path.resolve(filePath);
+  if (seen.has(abs) || !fs.existsSync(abs)) return { baseDir: path.dirname(abs), hasBaseUrl: false, paths: [] };
+  seen.add(abs);
+  let data;
+  try {
+    data = JSON.parse(stripJsonc(fs.readFileSync(abs, 'utf8')));
+  } catch {
+    return { baseDir: path.dirname(abs), hasBaseUrl: false, paths: [] };
+  }
+  const dir = path.dirname(abs);
+  let inherited = { baseDir: dir, hasBaseUrl: false, paths: [] };
+  if (typeof data.extends === 'string') {
+    const extPath = data.extends;
+    if (extPath.startsWith('./') || extPath.startsWith('../') || path.isAbsolute(extPath)) {
+      let resolvedExt = path.resolve(dir, extPath);
+      if (!fs.existsSync(resolvedExt) && fs.existsSync(resolvedExt + '.json')) resolvedExt += '.json';
+      inherited = loadTsconfig(resolvedExt, seen);
+    }
+  }
+  const co = data.compilerOptions || {};
+  const hasBaseUrl = typeof co.baseUrl === 'string' || inherited.hasBaseUrl;
+  const baseDir = typeof co.baseUrl === 'string' ? path.resolve(dir, co.baseUrl) : (inherited.hasBaseUrl ? inherited.baseDir : dir);
+  const rawPaths = co.paths && typeof co.paths === 'object' ? Object.entries(co.paths) : null;
+  const paths = rawPaths
+    ? rawPaths.map(([pat, targets]) => [pat, Array.isArray(targets) ? targets : [], baseDir])
+    : inherited.paths;
+  return { baseDir, hasBaseUrl, paths };
+}
+const TS_CFG = TSCONFIG_PATH ? loadTsconfig(TSCONFIG_PATH) : null;
+function resolveTsFile(raw) {
+  const candidates = [
+    raw,
+    raw + '.ts',
+    raw + '.tsx',
+    raw + '.mts',
+    raw + '.cts',
+    raw + '.js',
+    raw + '.mjs',
+    raw + '.json',
+    path.join(raw, 'index.ts'),
+    path.join(raw, 'index.tsx'),
+    path.join(raw, 'index.mts'),
+    path.join(raw, 'index.js'),
+  ];
+  if (raw.endsWith('.js')) candidates.push(raw.slice(0, -3) + '.ts');
+  if (raw.endsWith('.mjs')) candidates.push(raw.slice(0, -4) + '.mts');
+  if (raw.endsWith('.jsx')) candidates.push(raw.slice(0, -4) + '.tsx');
+  for (const c of candidates) {
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch {}
+  }
+  return null;
+}
+function resolveTsPathMapping(specifier) {
+  if (!TS_CFG) return null;
+  if (
+    specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/') ||
+    specifier.startsWith('node:') || specifier.startsWith('file:') || specifier.startsWith('data:')
+  ) return null;
+  for (const [pat, targets, pBase] of TS_CFG.paths) {
+    const star = pat.indexOf('*');
+    let matched = null;
+    if (star === -1) {
+      if (specifier === pat) matched = '';
+    } else {
+      const pre = pat.slice(0, star);
+      const suf = pat.slice(star + 1);
+      if (specifier.startsWith(pre) && specifier.endsWith(suf) && specifier.length >= pre.length + suf.length) {
+        matched = specifier.slice(pre.length, specifier.length - suf.length);
+      }
+    }
+    if (matched !== null) {
+      for (const target of targets) {
+        const mapped = target.includes('*') ? target.replace('*', matched) : target;
+        const found = resolveTsFile(path.resolve(pBase, mapped));
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
 const isUserFile = (url) => url.startsWith('file:') && !url.includes('/node_modules/');
 // The file of whoever is reading the global (`getter`'s caller) when it is the user's own
 // ES module; `undefined` for packages, so `typeof __dirname` stays as Node defines it there.
@@ -1856,6 +2161,14 @@ registerHooks({
     if (PR_SPECS.has(specifier)) {
       return { url: TARGET_URL, shortCircuit: true };
     }
+    const mapped = resolveTsPathMapping(specifier);
+    if (mapped) {
+      const url = pathToFileURL(mapped).href;
+      if (ctx.importAttributes?.type === undefined && mapped.endsWith('.json')) {
+        return { url, shortCircuit: true, importAttributes: { ...ctx.importAttributes, type: 'json' } };
+      }
+      return { url, shortCircuit: true };
+    }
     try {
       const result = next(specifier, ctx);
       // `import data from './data.json'` with no `with { type: 'json' }`, as transpiled
@@ -1869,6 +2182,20 @@ registerHooks({
       }
       return result;
     } catch (err) {
+      if (
+        TS_CFG?.hasBaseUrl &&
+        !specifier.startsWith('./') && !specifier.startsWith('../') && !specifier.startsWith('/') &&
+        !specifier.startsWith('node:') && !specifier.startsWith('file:') && !specifier.startsWith('data:')
+      ) {
+        const found = resolveTsFile(path.resolve(TS_CFG.baseDir, specifier));
+        if (found) {
+          const url = pathToFileURL(found).href;
+          if (ctx.importAttributes?.type === undefined && found.endsWith('.json')) {
+            return { url, shortCircuit: true, importAttributes: { ...ctx.importAttributes, type: 'json' } };
+          }
+          return { url, shortCircuit: true };
+        }
+      }
       if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {
         const parentDir = path.dirname(fileURLToPath(ctx.parentURL));
         const raw = path.resolve(parentDir, specifier);
@@ -1895,14 +2222,120 @@ registerHooks({
   }
 });"#;
 
-fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
+fn build_node_register_hooks_import_arg(pkg_index: &Path, tsconfig_path: Option<&Path>) -> String {
     let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
         .unwrap_or_else(|_| "\"\"".to_string());
-    let hook_code = NODE_REGISTER_HOOKS.replace("__PR_INDEX_JSON__", &index_json);
+    let tsconfig_json = match tsconfig_path {
+        Some(p) => serde_json::to_string(&p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    };
+    let hook_code = NODE_REGISTER_HOOKS
+        .replace("__PR_INDEX_JSON__", &index_json)
+        .replace("__PR_TSCONFIG_JSON__", &tsconfig_json);
     format!(
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
     )
+}
+
+const GIT_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const GIT_DIFF_LIMIT: usize = 100_000;
+
+fn is_ci_env() -> bool {
+    std::env::var("CI")
+        .ok()
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+async fn run_git_capture(dir: &Path, args: &[&str]) -> Option<String> {
+    let fut = TokioCommand::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(GIT_INFO_TIMEOUT, fut).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+async fn capture_git_commit(dir: &Path) -> Option<serde_json::Value> {
+    let raw = run_git_capture(
+        dir,
+        &["show", "-s", "--format=%H%x00%ct%x00%s%x00%b%x00%an%x00%ae%x00%cn%x00%ce", "HEAD"],
+    )
+    .await?;
+    let fields: Vec<&str> = raw.split('\0').collect();
+    if fields.len() < 8 {
+        return None;
+    }
+    let ts_sec = fields[1].trim().parse::<i64>().unwrap_or(0);
+    let mut commit = serde_json::Map::new();
+    commit.insert("hash".into(), serde_json::json!(fields[0].trim()));
+    commit.insert("timestamp".into(), serde_json::json!(ts_sec * 1000));
+    commit.insert("subject".into(), serde_json::json!(fields[2]));
+    commit.insert("body".into(), serde_json::json!(fields[3].trim_end()));
+    commit.insert(
+        "author".into(),
+        serde_json::json!({ "name": fields[4], "email": fields[5] }),
+    );
+    commit.insert(
+        "committer".into(),
+        serde_json::json!({ "name": fields[6], "email": fields[7].trim_end() }),
+    );
+    if let Some(branch) = run_git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+        let trimmed = branch.trim();
+        if !trimmed.is_empty() && trimmed != "HEAD" {
+            commit.insert("branch".into(), serde_json::json!(trimmed));
+        }
+    }
+    Some(serde_json::Value::Object(commit))
+}
+
+async fn capture_git_diff(dir: &Path) -> Option<String> {
+    let raw = match run_git_capture(dir, &["diff", "HEAD"]).await {
+        Some(s) => s,
+        None => run_git_capture(dir, &["diff"]).await?,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() > GIT_DIFF_LIMIT {
+        let mut end = GIT_DIFF_LIMIT;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(raw[..end].to_string())
+    } else {
+        Some(raw)
+    }
+}
+
+async fn build_resolved_metadata(
+    config_dir: &Path,
+    user_metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+    capture: Option<&CaptureGitInfoConfig>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = user_metadata.cloned().unwrap_or_default();
+    let want_commit = capture.and_then(|c| c.commit).unwrap_or_else(is_ci_env);
+    let want_diff = capture.and_then(|c| c.diff).unwrap_or(false);
+    if want_commit && !map.contains_key("gitCommit") {
+        if let Some(commit) = capture_git_commit(config_dir).await {
+            map.insert("gitCommit".into(), commit);
+        }
+    }
+    if want_diff && !map.contains_key("gitDiff") {
+        if let Some(diff) = capture_git_diff(config_dir).await {
+            map.insert("gitDiff".into(), serde_json::Value::String(diff));
+        }
+    }
+    map
 }
 
 /// The projects that run whole, unfiltered, as Playwright's project closure has it: everything
@@ -2965,7 +3398,7 @@ async fn load_config_metadata(
         cmd.arg("--no-install");
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
     }
     let script = format!(
         "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); \
@@ -3286,10 +3719,6 @@ fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         // Playwright reporters without an equivalent here fall back to the terminal reporter.
         "html" | "line" | "dot" => "terminal".to_string(),
-        "blob" => {
-            eprintln!("Warning: the 'blob' reporter is not supported; using the terminal reporter (no blob report is written).");
-            "terminal".to_string()
-        }
         other => other.to_string(),
     }
 }
@@ -3298,11 +3727,25 @@ fn normalize_reporter_name(raw: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 struct Reporter {
     name: String,
-    /// Where a machine report (`json`, `junit`) is written; `None` prints it to stdout.
+    /// Where a machine report (`json`, `junit`) or explicit `blob` (`outputFile`) is written;
+    /// for `json`/`junit`, `None` prints it to stdout.
     output_file: Option<PathBuf>,
+    /// Output directory for `blob` reports (`outputDir` / `PLAYWRIGHT_BLOB_OUTPUT_DIR`).
+    output_dir: Option<PathBuf>,
+    /// File name inside `output_dir` for `blob` reports (`fileName` / `PLAYWRIGHT_BLOB_OUTPUT_NAME`).
+    file_name: Option<String>,
 }
 
 impl Reporter {
+    fn simple(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            output_file: None,
+            output_dir: None,
+            file_name: None,
+        }
+    }
+
     /// The variable naming a machine reporter's output file; `None` for the other reporters.
     fn output_env_var(name: &str) -> Option<&'static str> {
         match name {
@@ -3315,11 +3758,28 @@ impl Reporter {
     fn writes_to_stdout(&self) -> bool {
         Self::output_env_var(&self.name).is_some() && self.output_file.is_none()
     }
+
+    /// Resolves the destination path for a `blob` report, matching Playwright's precedence:
+    /// `outputFile` > `outputDir` (default `blob-report`) + `fileName` (default `report.zip` or `report-<shard>.zip`).
+    fn blob_output_path(&self, cwd: &Path, shard: Option<ShardSpec>) -> PathBuf {
+        if let Some(ref file) = self.output_file {
+            return file.clone();
+        }
+        let dir = self.output_dir.clone().unwrap_or_else(|| cwd.join("blob-report"));
+        let name = self.file_name.clone().unwrap_or_else(|| match shard {
+            Some(s) => format!("report-{}.zip", s.current),
+            None => "report.zip".to_string(),
+        });
+        dir.join(name)
+    }
 }
 
 /// Picks the reporters for a run, with each machine report's destination resolved the way
 /// Playwright does: the reporter's `outputFile` option (relative to the config directory), else
 /// `PLAYWRIGHT_JSON_OUTPUT_NAME` / `PLAYWRIGHT_JUNIT_OUTPUT_NAME` (relative to `cwd`), else stdout.
+/// For `blob`, resolves `outputFile`, `outputDir`, and `fileName` from options or the
+/// `PLAYWRIGHT_BLOB_OUTPUT_FILE` / `PLAYWRIGHT_BLOB_OUTPUT_DIR` / `PLAYWRIGHT_BLOB_OUTPUT_NAME`
+/// environment variables.
 fn choose_reporters(
     cli_arg: Option<&str>,
     cfg_val: Option<&serde_json::Value>,
@@ -3327,54 +3787,110 @@ fn choose_reporters(
     cwd: &Path,
     env: impl Fn(&str) -> Option<String>,
 ) -> Vec<Reporter> {
-    // (name, `outputFile` option) as written by the user.
-    let mut raw: Vec<(String, Option<String>)> = Vec::new();
+    struct RawReporter {
+        name: String,
+        output_file: Option<String>,
+        output_dir: Option<String>,
+        file_name: Option<String>,
+    }
+    let mut raw: Vec<RawReporter> = Vec::new();
+    let non_empty_str = |v: Option<&serde_json::Value>, key: &str| -> Option<String> {
+        v.and_then(|opts| opts.get(key))
+            .and_then(|f| f.as_str())
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+    };
     if let Some(r) = cli_arg {
         for part in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            raw.push((part.to_string(), None));
+            raw.push(RawReporter {
+                name: part.to_string(),
+                output_file: None,
+                output_dir: None,
+                file_name: None,
+            });
         }
     } else if let Some(v) = cfg_val {
         if let Some(s) = v.as_str() {
-            raw.push((s.to_string(), None));
+            raw.push(RawReporter {
+                name: s.to_string(),
+                output_file: None,
+                output_dir: None,
+                file_name: None,
+            });
         } else if let Some(arr) = v.as_array() {
             for x in arr {
                 if let Some(s) = x.as_str() {
-                    raw.push((s.to_string(), None));
+                    raw.push(RawReporter {
+                        name: s.to_string(),
+                        output_file: None,
+                        output_dir: None,
+                        file_name: None,
+                    });
                 } else if let Some(name) = x.as_array().and_then(|t| t.first()).and_then(|n| n.as_str()) {
-                    let output_file = x
-                        .get(1)
-                        .and_then(|opts| opts.get("outputFile"))
-                        .and_then(|f| f.as_str())
-                        .filter(|f| !f.is_empty())
-                        .map(str::to_string);
-                    raw.push((name.to_string(), output_file));
+                    let opts = x.get(1);
+                    raw.push(RawReporter {
+                        name: name.to_string(),
+                        output_file: non_empty_str(opts, "outputFile"),
+                        output_dir: non_empty_str(opts, "outputDir"),
+                        file_name: non_empty_str(opts, "fileName"),
+                    });
                 }
             }
         }
     }
 
     let mut list: Vec<Reporter> = Vec::new();
-    for (name, option_file) in raw {
-        let name = normalize_reporter_name(&name);
+    for entry in raw {
+        let name = normalize_reporter_name(&entry.name);
         if list.iter().any(|r| r.name == name) {
             continue;
         }
-        let output_file = Reporter::output_env_var(&name).and_then(|var| {
-            option_file
+        let (output_file, output_dir, file_name) = if name == "blob" {
+            let file = entry
+                .output_file
                 .map(|f| config_dir.join(f))
-                .or_else(|| env(var).filter(|f| !f.is_empty()).map(|f| cwd.join(f)))
+                .or_else(|| {
+                    env("PLAYWRIGHT_BLOB_OUTPUT_FILE")
+                        .filter(|f| !f.is_empty())
+                        .map(|f| cwd.join(f))
+                });
+            let dir = entry
+                .output_dir
+                .map(|d| config_dir.join(d))
+                .or_else(|| {
+                    env("PLAYWRIGHT_BLOB_OUTPUT_DIR")
+                        .filter(|d| !d.is_empty())
+                        .map(|d| cwd.join(d))
+                });
+            let fname = entry.file_name.or_else(|| {
+                env("PLAYWRIGHT_BLOB_OUTPUT_NAME").filter(|n| !n.is_empty())
+            });
+            (file, dir, fname)
+        } else {
+            let file = Reporter::output_env_var(&name).and_then(|var| {
+                entry
+                    .output_file
+                    .map(|f| config_dir.join(f))
+                    .or_else(|| env(var).filter(|f| !f.is_empty()).map(|f| cwd.join(f)))
+            });
+            (file, None, None)
+        };
+        list.push(Reporter {
+            name,
+            output_file,
+            output_dir,
+            file_name,
         });
-        list.push(Reporter { name, output_file });
     }
     // `github` only adds the workflow-command annotations; the terminal list is kept next to
     // it so choosing `github` alone loses none of the human-readable output.
     if let Some(pos) = list.iter().position(|r| r.name == "github") {
         if !list.iter().any(|r| r.name == "terminal" || r.name == "list") {
-            list.insert(pos, Reporter { name: "terminal".to_string(), output_file: None });
+            list.insert(pos, Reporter::simple("terminal"));
         }
     }
     if list.is_empty() {
-        list.push(Reporter { name: "terminal".to_string(), output_file: None });
+        list.push(Reporter::simple("terminal"));
     }
     list
 }
@@ -3614,8 +4130,12 @@ fn render_report(
     total_rss_mb: Option<f64>,
     results_dir: &Path,
     list_base: &Path,
+    cwd: &Path,
+    shard: Option<ShardSpec>,
     machine_stdout: bool,
+    streamed_list: bool,
     slow_tests_cfg: Option<&ReportSlowTestsConfig>,
+    metadata: &serde_json::Map<String, serde_json::Value>,
 ) -> anyhow::Result<()> {
     let save_report = |name: &str, data: &[u8]| {
         let path = results_dir.join(name);
@@ -3633,6 +4153,11 @@ fn render_report(
     match reporter.name.as_str() {
         // Playwright's `null` reporter prints nothing.
         "null" => {}
+        "blob" => {
+            let out_path = reporter.blob_output_path(cwd, shard);
+            let meta = crate::blob_report::BlobMetadata::new(shard, elapsed_ms, total_rss_mb);
+            crate::blob_report::write_blob_report(&out_path, &meta, results)?;
+        }
         "github" => {
             // GitHub resolves annotation paths against the repository checkout. Spec paths are
             // canonical, so the base must be too (a checkout reached through a symlink).
@@ -3649,8 +4174,13 @@ fn render_report(
             }
         }
         "list" => {
-            // Per-test lines were already streamed live as each test finished. Print failure
-            // details and the Playwright-style summary here.
+            // During `playright test`, per-test lines were streamed live as each test finished.
+            // During `playright merge-reports` (`!streamed_list`), emit them now.
+            if !streamed_list {
+                for (i, r) in results.iter().enumerate() {
+                    forward_line(machine_stdout, &format_list_line(i + 1, r, list_base));
+                }
+            }
             let failed_results: Vec<&TestResultEvent> =
                 results.iter().filter(|r| r.status == "failed").collect();
             let flaky_results: Vec<&TestResultEvent> =
@@ -3741,17 +4271,40 @@ fn render_report(
             }
         }
         "json" => {
-            let payload = serde_json::json!({
-                "stats": {
-                    "passed": passed,
-                    "failed": failed,
-                    "skipped": skipped,
-                    "interrupted": interrupted,
-                    "durationMs": elapsed_ms,
-                    "daemonTotalRssMb": total_rss_mb,
+            // Keep `stats` first so JSON starts with `{\n  "stats"` (preserving compatibility
+            // with consumers scanning stdout for the report header).
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct JsonReportStats {
+                passed: usize,
+                failed: usize,
+                skipped: usize,
+                interrupted: usize,
+                duration_ms: u64,
+                daemon_total_rss_mb: Option<f64>,
+            }
+            #[derive(Serialize)]
+            struct JsonReportConfig<'a> {
+                metadata: &'a serde_json::Map<String, serde_json::Value>,
+            }
+            #[derive(Serialize)]
+            struct JsonReport<'a> {
+                stats: JsonReportStats,
+                config: JsonReportConfig<'a>,
+                tests: &'a [TestResultEvent],
+            }
+            let payload = JsonReport {
+                stats: JsonReportStats {
+                    passed,
+                    failed,
+                    skipped,
+                    interrupted,
+                    duration_ms: elapsed_ms,
+                    daemon_total_rss_mb: total_rss_mb,
                 },
-                "tests": results,
-            });
+                config: JsonReportConfig { metadata },
+                tests: results,
+            };
             let _ = std::fs::create_dir_all(results_dir);
             let body = serde_json::to_string_pretty(&payload)?;
             save_report("results.json", body.as_bytes());
@@ -4255,6 +4808,43 @@ mod tests {
     }
 
     #[test]
+    fn issue_71_config_options_deserialization() {
+        let meta: LoadedConfigMeta = serde_json::from_str(
+            r#"{
+                "snapshotDir": "__snaps__",
+                "snapshotPathTemplate": "{snapshotDir}/{testFilePath}/{arg}{ext}",
+                "preserveOutput": "failures-only",
+                "metadata": { "env": "staging", "build": 42 },
+                "captureGitInfo": { "commit": true, "diff": false },
+                "tsconfig": "./tsconfig.e2e.json"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(meta.snapshot_dir.as_deref(), Some("__snaps__"));
+        assert_eq!(
+            meta.snapshot_path_template.as_deref(),
+            Some("{snapshotDir}/{testFilePath}/{arg}{ext}")
+        );
+        assert_eq!(meta.preserve_output, Some(PreserveOutput::FailuresOnly));
+        let md = meta.metadata.as_ref().unwrap();
+        assert_eq!(md.get("env"), Some(&serde_json::json!("staging")));
+        assert_eq!(md.get("build"), Some(&serde_json::json!(42)));
+        assert_eq!(
+            meta.capture_git_info,
+            Some(CaptureGitInfoConfig { commit: Some(true), diff: Some(false) })
+        );
+        assert_eq!(meta.tsconfig.as_deref(), Some("./tsconfig.e2e.json"));
+
+        let always: LoadedConfigMeta = serde_json::from_str(r#"{"preserveOutput": "always"}"#).unwrap();
+        assert_eq!(always.preserve_output, Some(PreserveOutput::Always));
+        let never: LoadedConfigMeta = serde_json::from_str(r#"{"preserveOutput": "never"}"#).unwrap();
+        assert_eq!(never.preserve_output, Some(PreserveOutput::Never));
+        let invalid: Result<LoadedConfigMeta, _> =
+            serde_json::from_str(r#"{"preserveOutput": "bogus"}"#);
+        assert!(invalid.is_err());
+    }
+
+    #[test]
     fn list_reporter_formats_lines_like_playwright() {
         let base = Path::new("/repo");
         let mut r = failed_result("/repo/e2e/login.spec.ts", 12, None, "nope");
@@ -4326,6 +4916,57 @@ mod tests {
         assert!(chosen[0].writes_to_stdout());
         // Only machine reports occupy stdout.
         assert!(!choose_reporters(Some("list"), None, cfg_dir, cwd, no_env)[0].writes_to_stdout());
+        assert!(!choose_reporters(Some("blob"), None, cfg_dir, cwd, no_env)[0].writes_to_stdout());
+    }
+
+    #[test]
+    fn blob_reporter_resolves_options_env_and_shard_paths() {
+        let cfg_dir = Path::new("/proj/conf");
+        let cwd = Path::new("/proj");
+        let no_env = |_: &str| None;
+
+        // Default unsharded & sharded paths.
+        let chosen = choose_reporters(Some("blob"), None, cfg_dir, cwd, no_env);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].name, "blob");
+        assert_eq!(chosen[0].blob_output_path(cwd, None), Path::new("/proj/blob-report/report.zip"));
+        assert_eq!(
+            chosen[0].blob_output_path(cwd, Some(ShardSpec { current: 2, total: 3 })),
+            Path::new("/proj/blob-report/report-2.zip")
+        );
+
+        // Config `outputDir` and `fileName` (relative to config_dir).
+        let cfg = serde_json::json!([["blob", { "outputDir": "my-blobs", "fileName": "custom.zip" }]]);
+        let chosen = choose_reporters(None, Some(&cfg), cfg_dir, cwd, no_env);
+        assert_eq!(
+            chosen[0].blob_output_path(cwd, Some(ShardSpec { current: 1, total: 2 })),
+            Path::new("/proj/conf/my-blobs/custom.zip")
+        );
+
+        // Config `outputFile` takes precedence over `outputDir` and `fileName`.
+        let cfg_file = serde_json::json!([["blob", { "outputDir": "ignored", "outputFile": "out/exact.zip" }]]);
+        let chosen = choose_reporters(None, Some(&cfg_file), cfg_dir, cwd, no_env);
+        assert_eq!(
+            chosen[0].blob_output_path(cwd, Some(ShardSpec { current: 1, total: 2 })),
+            Path::new("/proj/conf/out/exact.zip")
+        );
+
+        // Env vars relative to cwd.
+        let env = |k: &str| match k {
+            "PLAYWRIGHT_BLOB_OUTPUT_DIR" => Some("env-blobs".to_string()),
+            "PLAYWRIGHT_BLOB_OUTPUT_NAME" => Some("shard-x.zip".to_string()),
+            _ => None,
+        };
+        let chosen = choose_reporters(Some("blob"), None, cfg_dir, cwd, env);
+        assert_eq!(chosen[0].blob_output_path(cwd, None), Path::new("/proj/env-blobs/shard-x.zip"));
+
+        let env_file = |k: &str| match k {
+            "PLAYWRIGHT_BLOB_OUTPUT_FILE" => Some("env/full.zip".to_string()),
+            "PLAYWRIGHT_BLOB_OUTPUT_DIR" => Some("ignored".to_string()),
+            _ => None,
+        };
+        let chosen = choose_reporters(Some("blob"), None, cfg_dir, cwd, env_file);
+        assert_eq!(chosen[0].blob_output_path(cwd, None), Path::new("/proj/env/full.zip"));
     }
 
     #[test]

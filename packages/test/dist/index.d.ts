@@ -101,6 +101,18 @@ export interface PlayRightUseOptions {
    */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
+  /** Emulates network being offline (Chromium only). */
+  offline?: boolean;
+  /** Initial geolocation override for the context (Chromium only). */
+  geolocation?: Geolocation;
+  /** Custom user agent string for the context (Chromium only). */
+  userAgent?: string;
+  /** Whether the `meta viewport` tag is taken into account (Chromium only). */
+  isMobile?: boolean;
+  /** Whether the viewport supports touch events (Chromium only). */
+  hasTouch?: boolean;
+  /** Credentials for HTTP Basic/Digest authentication (Chromium only). */
+  httpCredentials?: HttpCredentials;
   /** Custom attribute name used by `getByTestId()` (defaults to `'data-testid'`). */
   testIdAttribute?: string;
   /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
@@ -127,6 +139,19 @@ export interface PlayRightUseOptions {
   video?: string | Record<string, unknown>;
 }
 
+export interface Geolocation {
+  latitude: number;
+  longitude: number;
+  accuracy?: number;
+}
+
+export interface HttpCredentials {
+  username: string;
+  password: string;
+  origin?: string;
+  send?: 'unauthorized' | 'always';
+}
+
 export interface PlayRightProject {
   name: string;
   /** Files this project runs (glob or RegExp against the absolute path). */
@@ -141,6 +166,10 @@ export interface PlayRightProject {
   grep?: RegExp | RegExp[];
   /** Filter out tests matching this pattern (overrides the config's `grepInvert`). */
   grepInvert?: RegExp | RegExp[];
+  /** Base directory for snapshot files for this project (overrides `config.snapshotDir`). */
+  snapshotDir?: string;
+  /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored (overrides `config.snapshotPathTemplate`). */
+  snapshotPathTemplate?: string;
   use?: PlayRightUseOptions;
 }
 
@@ -168,6 +197,15 @@ export interface ReportSlowTestsConfig {
   threshold?: number;
 }
 
+export interface CaptureGitInfoConfig {
+  /** Capture git commit info into `config.metadata['gitCommit']` (defaults to `true` on CI, `false` locally). */
+  commit?: boolean;
+  /** Capture git diff into `config.metadata['gitDiff']` (defaults to `false`). */
+  diff?: boolean;
+}
+
+export type PreserveOutputMode = 'always' | 'never' | 'failures-only';
+
 export interface PlayRightWebServer {
   command: string;
   /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
@@ -193,6 +231,18 @@ export interface PlayRightConfig {
   globalTeardown?: string;
   /** Directory for failure artifacts (default: `test-results`). */
   outputDir?: string;
+  /** Base directory for snapshot files (used by `{snapshotDir}` in `snapshotPathTemplate`). */
+  snapshotDir?: string;
+  /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored. */
+  snapshotPathTemplate?: string;
+  /** Whether to preserve test output directories in `outputDir` (`'always'` | `'never'` | `'failures-only'`; default `'always'`). */
+  preserveOutput?: PreserveOutputMode;
+  /** Arbitrary metadata attached to the test config and included in the JSON report. */
+  metadata?: Record<string, unknown>;
+  /** Capture git commit and/or diff information into `config.metadata`. */
+  captureGitInfo?: CaptureGitInfoConfig;
+  /** Path to a custom `tsconfig.json` used for TypeScript path mapping (`baseUrl`, `paths`). */
+  tsconfig?: string;
   timeout?: number;
   /** Maximum time in milliseconds for the whole test suite (`0` disables). */
   globalTimeout?: number;
@@ -245,6 +295,11 @@ export interface ByRoleOptions {
 
 export interface TimeoutOption {
   timeout?: number;
+}
+
+export interface AriaSnapshotOptions extends TimeoutOption {
+  /** Snapshot filename (e.g. `'menu.aria.yml'`). Omit to auto-generate `<test>-<n>.aria.yml`. */
+  name?: string;
 }
 
 export interface ForceTimeoutOptions extends TimeoutOption {
@@ -303,9 +358,50 @@ export interface HoverOptions extends ForceTimeoutOptions {
   modifiers?: KeyModifier[];
 }
 
+export interface TapOptions extends ForceTimeoutOptions {
+  modifiers?: KeyModifier[];
+  /** Return right after the tap, without waiting for a navigation it starts. */
+  noWaitAfter?: boolean;
+  /** Perform actionability checks without actually dispatching touch events. */
+  trial?: boolean;
+}
+
+export interface ScreenshotClip {
+  /** x-coordinate of top-left corner of clip area (CSS pixels). */
+  x: number;
+  /** y-coordinate of top-left corner of clip area (CSS pixels). */
+  y: number;
+  /** width of clipping area (CSS pixels). */
+  width: number;
+  /** height of clipping area (CSS pixels). */
+  height: number;
+}
+
 export interface ScreenshotOptions {
-  fullPage?: boolean;
+  /** File path to save the image to. Type is inferred from extension (`.jpg`/`.jpeg` -> `'jpeg'`, otherwise `'png'`) unless `type` is set. */
   path?: string;
+  /** Specify screenshot type, defaults to `'png'`. */
+  type?: 'png' | 'jpeg';
+  /** The quality of the image, between 0-100. Not applicable to `'png'` images. */
+  quality?: number;
+  /** When true, takes a screenshot of the full scrollable page instead of the currently visible viewport. Defaults to `false`. */
+  fullPage?: boolean;
+  /** An object which specifies clipping of the resulting image. */
+  clip?: ScreenshotClip;
+  /** Hides default white background and allows capturing screenshots with transparency. Not applicable to `'jpeg'` images. Defaults to `false`. */
+  omitBackground?: boolean;
+  /** Specify locators that should be masked when the screenshot is taken. */
+  mask?: Locator[];
+  /** Specify the color of the overlay box for masked elements, in CSS color format. Defaults to `'#FF00FF'`. */
+  maskColor?: string;
+  /** When set to `'disabled'`, stops CSS animations, CSS transitions and Web Animations. Defaults to `'allow'`. */
+  animations?: 'disabled' | 'allow';
+  /** When set to `'hide'`, screenshot will hide text caret. Defaults to `'hide'`. */
+  caret?: 'hide' | 'initial';
+  /** When set to `'css'`, screenshot has a single pixel per CSS pixel. Defaults to `'device'`. */
+  scale?: 'css' | 'device';
+  /** Maximum time in milliseconds. */
+  timeout?: number;
 }
 
 export interface PdfMargin {
@@ -409,6 +505,14 @@ export interface Locator {
   setChecked(checked: boolean, options?: ForceTimeoutOptions): Promise<void>;
   hover(options?: HoverOptions): Promise<void>;
   focus(options?: TimeoutOption): Promise<void>;
+  /** Calls `blur` on the matching element. */
+  blur(options?: TimeoutOption): Promise<void>;
+  /** Dispatches a touch tap on the matching element (requires `hasTouch: true` on the context). */
+  tap(options?: TapOptions): Promise<void>;
+  /** Selects all text content of the matching element. */
+  selectText(options?: ForceTimeoutOptions): Promise<void>;
+  /** Highlights the matching element(s) with a visual overlay for debugging. */
+  highlight(): Promise<void>;
   scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void>;
   /**
    * File paths, or in-memory files (not both in one call); `[]` clears the selection. Fires
@@ -420,9 +524,15 @@ export interface Locator {
   ): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
+  /** Returns `node.textContent` for all matching elements (no waiting). */
+  allTextContents(): Promise<string[]>;
   /** The element's accessibility tree as YAML, the form `toMatchAriaSnapshot` templates use. */
   ariaSnapshot(options?: TimeoutOption): Promise<string>;
   innerText(options?: TimeoutOption): Promise<string>;
+  /** Returns `element.innerText` for all matching elements (no waiting). */
+  allInnerTexts(): Promise<string[]>;
+  /** Returns `element.innerHTML` for the single matching element. */
+  innerHTML(options?: TimeoutOption): Promise<string>;
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;
   isVisible(options?: TimeoutOption): Promise<boolean>;
@@ -512,6 +622,46 @@ export interface Dialog {
   dismiss(): Promise<void>;
 }
 
+/** A file chooser dialog opened by the page (`page.on('filechooser')` / `waitForEvent('filechooser')`). */
+export interface FileChooser {
+  /** Returns the page this file chooser belongs to. */
+  page(): Page;
+  /** Returns a locator for the `<input type="file">` element associated with this file chooser. */
+  element(): Locator;
+  /** Returns whether this file chooser accepts multiple files. */
+  isMultiple(): boolean;
+  /**
+   * Sets the value of the file input this chooser is associated with.
+   * Accepts file path(s) or in-memory `{ name, mimeType, buffer }` payloads (not mixed);
+   * pass `[]` to clear the selection.
+   */
+  setFiles(
+    files: string | FilePayload | Array<string | FilePayload>,
+    options?: TimeoutOption
+  ): Promise<void>;
+}
+
+/** A dedicated WebWorker (`page.workers()`) or service worker (`context.serviceWorkers()`). */
+export interface Worker {
+  url(): string;
+  evaluate<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
+  on(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<Worker>): Promise<Worker>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
+}
+
 /** A file the page downloaded; stored privately for the context and removed with it. */
 export interface Download {
   url(): string;
@@ -550,9 +700,45 @@ export interface AddCookieInput {
   sameSite?: 'Strict' | 'Lax' | 'None';
 }
 
+export interface StorageStateOptions {
+  path?: string;
+  indexedDB?: boolean;
+}
+
+export interface StorageStateIndexedDBIndex {
+  name: string;
+  keyPath?: string;
+  keyPathArray?: string[];
+  multiEntry: boolean;
+  unique: boolean;
+}
+
+export interface StorageStateIndexedDBRecord {
+  key?: unknown;
+  keyEncoded?: unknown;
+  value?: unknown;
+  valueEncoded?: unknown;
+}
+
+export interface StorageStateIndexedDBStore {
+  name: string;
+  autoIncrement: boolean;
+  keyPath?: string;
+  keyPathArray?: string[];
+  records: StorageStateIndexedDBRecord[];
+  indexes: StorageStateIndexedDBIndex[];
+}
+
+export interface StorageStateIndexedDB {
+  name: string;
+  version: number;
+  stores: StorageStateIndexedDBStore[];
+}
+
 export interface StorageStateOrigin {
   origin: string;
   localStorage: Array<{ name: string; value: string }>;
+  indexedDB?: StorageStateIndexedDB[];
 }
 
 export interface StorageState {
@@ -626,6 +812,7 @@ export interface EmulateMediaOptions {
   colorScheme?: 'light' | 'dark' | 'no-preference' | null;
   reducedMotion?: 'reduce' | 'no-preference' | null;
   forcedColors?: 'active' | 'none' | null;
+  contrast?: 'more' | 'no-preference' | null;
 }
 
 export type LoadState = 'load' | 'domcontentloaded' | 'networkidle';
@@ -657,6 +844,42 @@ export interface ViewportSize {
   width: number;
   height: number;
 }
+
+export interface AddScriptTagOptions {
+  /** URL of a script to be added. */
+  url?: string;
+  /** Path to the JavaScript file to be injected into the page. */
+  path?: string;
+  /** Raw JavaScript content to be injected into the page. */
+  content?: string;
+  /** Script type (e.g. `'module'` to load an ES module). */
+  type?: string;
+  /** Optional `id` attribute to set on the injected `<script>` element. */
+  id?: string;
+}
+
+export interface AddStyleTagOptions {
+  /** URL of the `<link rel="stylesheet">` tag to be added. */
+  url?: string;
+  /** Path to the CSS file to be injected into the page. */
+  path?: string;
+  /** Raw CSS content to be injected into the page. */
+  content?: string;
+}
+
+export interface AddLocatorHandlerOptions {
+  /**
+   * By default, after the handler finishes PlayRight waits until the locator becomes hidden.
+   * Set to `true` to opt out of waiting.
+   */
+  noWaitAfter?: boolean;
+  /** Maximum number of times this handler should be run. Defaults to unlimited. */
+  times?: number;
+}
+
+export type WaitForEventOptions<T = unknown> =
+  | (TimeoutOption & { predicate?: (arg: T) => boolean | Promise<boolean> })
+  | ((arg: T) => boolean | Promise<boolean>);
 
 export interface Page {
   goto(
@@ -712,6 +935,14 @@ export interface Page {
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
   ): Promise<void>;
+  /** Injects a `<script>` tag into the page from a URL, local file path, or raw content. */
+  addScriptTag(options: AddScriptTagOptions): Promise<void>;
+  /** Injects a `<link rel="stylesheet">` or `<style>` tag into the page from a URL, local file path, or raw content. */
+  addStyleTag(options: AddStyleTagOptions): Promise<void>;
+  /** Changes the default timeout (ms) for actions and waits on this page (`0` disables). */
+  setDefaultTimeout(timeout: number): void;
+  /** Changes the default navigation timeout (ms) for this page (`0` disables). */
+  setDefaultNavigationTimeout(timeout: number): void;
   waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
@@ -740,6 +971,8 @@ export interface Page {
    */
   pdf(options?: PdfOptions): Promise<BinaryBuffer>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  on(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  on(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
@@ -750,7 +983,10 @@ export interface Page {
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  once(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  once(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   once(event: 'request', listener: (request: Request) => void | Promise<void>): void;
@@ -759,7 +995,10 @@ export interface Page {
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  off(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  off(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: 'request', listener: (request: Request) => void | Promise<void>): void;
@@ -770,11 +1009,36 @@ export interface Page {
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(
+    event: 'filechooser',
+    optionsOrPredicate?: WaitForEventOptions<FileChooser>
+  ): Promise<FileChooser>;
+  waitForEvent(
+    event: 'worker',
+    optionsOrPredicate?: WaitForEventOptions<Worker>
+  ): Promise<Worker>;
   waitForEvent(event: 'request', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
+  /** Brings page to front (activates tab). Chromium only. */
+  bringToFront(): Promise<void>;
+  /** Returns the opener for popup pages and `null` for others (or if the opener has been closed). */
+  opener(): Promise<Page | null>;
+  /** Returns all dedicated WebWorkers associated with this page. */
+  workers(): Worker[];
+  /**
+   * Registers a handler that runs when `locator` becomes visible and may block an action.
+   * Actions with `force: true` and actions inside a handler do not trigger locator handlers.
+   */
+  addLocatorHandler(
+    locator: Locator,
+    handler: (locator: Locator) => Promise<void> | void,
+    options?: AddLocatorHandlerOptions
+  ): Promise<void>;
+  /** Removes all locator handlers previously registered for `locator`. */
+  removeLocatorHandler(locator: Locator): Promise<void>;
   close(): Promise<void>;
   isClosed(): boolean;
   context(): BrowserContext;
@@ -825,7 +1089,78 @@ export interface BrowserContext {
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
   pages(): Page[];
-  waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page>;
+  /** Returns all existing service workers in this context (Chromium only; empty on WebKit). */
+  serviceWorkers(): Worker[];
+  on(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  on(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  on(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  once(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  once(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  off(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  off(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  addListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  addListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  addListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  removeListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  removeListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeAllListeners(event?: string): this;
+  waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
+  waitForEvent(
+    event: 'serviceworker',
+    optionsOrPredicate?: WaitForEventOptions<Worker>
+  ): Promise<Worker>;
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<BrowserContext>): Promise<BrowserContext>;
+  waitForEvent(event: 'console', optionsOrPredicate?: WaitForEventOptions<ConsoleMessage>): Promise<ConsoleMessage>;
+  waitForEvent(event: 'pageerror', optionsOrPredicate?: WaitForEventOptions<Error>): Promise<Error>;
+  waitForEvent(event: 'dialog', optionsOrPredicate?: WaitForEventOptions<Dialog>): Promise<Dialog>;
+  waitForEvent(event: 'request', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'response', optionsOrPredicate?: WaitForEventOptions<Response>): Promise<Response>;
+  waitForEvent(event: 'requestfinished', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'requestfailed', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
   cookies(urls?: string | string[]): Promise<Cookie[]>;
   addCookies(cookies: AddCookieInput[]): Promise<void>;
   clearCookies(): Promise<void>;
@@ -835,11 +1170,21 @@ export interface BrowserContext {
    */
   grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void>;
   clearPermissions(): Promise<void>;
+  /** Emulates network being offline (`true`) or online (`false`). Chromium only. */
+  setOffline(offline: boolean): Promise<void>;
+  /** Overrides geolocation for all pages in this context (`null` clears). Chromium only. */
+  setGeolocation(geolocation: Geolocation | null): Promise<void>;
+  /** Replaces the extra HTTP headers sent with every request in this context. */
+  setExtraHTTPHeaders(headers: Record<string, string>): Promise<void>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
   ): Promise<void>;
-  storageState(options?: { path?: string }): Promise<StorageState>;
+  /** Changes the default timeout (ms) for actions and waits on this context and its pages (`0` disables). */
+  setDefaultTimeout(timeout: number): void;
+  /** Changes the default navigation timeout (ms) for this context and its pages (`0` disables). */
+  setDefaultNavigationTimeout(timeout: number): void;
+  storageState(options?: StorageStateOptions): Promise<StorageState>;
   /**
    * A raw Chrome DevTools Protocol session attached to `page`'s target. Chromium only: on WebKit
    * this rejects with `UnsupportedByEngine`.
@@ -917,7 +1262,7 @@ export interface APIRequestContext {
     options?: APIRequestOptions & { method?: string }
   ): Promise<APIResponse>;
   /** Cookies this context holds (for a page's or context's `request`, the browser context's). */
-  storageState(options?: { path?: string }): Promise<StorageState>;
+  storageState(options?: StorageStateOptions): Promise<StorageState>;
   /** Later calls fail; responses already read stay usable. */
   dispose(options?: { reason?: string }): Promise<void>;
 }
@@ -980,6 +1325,12 @@ export interface NewContextOptions {
   colorScheme?: 'light' | 'dark' | 'no-preference';
   locale?: string;
   timezoneId?: string;
+  offline?: boolean;
+  geolocation?: Geolocation;
+  userAgent?: string;
+  isMobile?: boolean;
+  hasTouch?: boolean;
+  httpCredentials?: HttpCredentials;
 }
 
 export interface Browser {
@@ -1017,6 +1368,12 @@ export interface BuiltinFixtures {
   locale: string | undefined;
   timezoneId: string | undefined;
   colorScheme: 'light' | 'dark' | 'no-preference' | undefined;
+  offline: boolean | undefined;
+  geolocation: Geolocation | undefined;
+  userAgent: string | undefined;
+  isMobile: boolean | undefined;
+  hasTouch: boolean | undefined;
+  httpCredentials: HttpCredentials | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
@@ -1094,11 +1451,21 @@ export interface LocatorAssertions {
     description: string | RegExp,
     options?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
+  /** From `aria-errormessage` when `aria-invalid` is truthy (non-false) and the target is visible. */
+  toHaveAccessibleErrorMessage(
+    errorMessage: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
+  ): Promise<void>;
+  /** Asserts that the element has the given explicit or implicit ARIA role. */
+  toHaveRole(role: AriaRole, options?: TimeoutOption): Promise<void>;
+  /** Compares a JavaScript property (`el[name]`) of the element using deep equality. */
+  toHaveJSProperty(name: string, value: unknown, options?: TimeoutOption): Promise<void>;
   /**
-   * Matches the element's accessibility tree against a YAML template, partially as in
-   * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
+   * Matches the element's accessibility tree against an inline YAML template or a `.aria.yml`
+   * snapshot file (auto-created on first run, updated with `--update-snapshots`).
    */
   toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
+  toMatchAriaSnapshot(options?: AriaSnapshotOptions): Promise<void>;
   /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
   toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
   /** Compares a computed CSS property (`getComputedStyle`) of the element. */
@@ -1120,8 +1487,9 @@ export interface PageAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
-  /** `toMatchAriaSnapshot` on the page's `<body>`. */
+  /** `toMatchAriaSnapshot` on the page's `<body>` (inline YAML template or `.aria.yml` snapshot file). */
   toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
+  toMatchAriaSnapshot(options?: AriaSnapshotOptions): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions

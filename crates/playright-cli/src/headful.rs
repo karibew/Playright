@@ -52,6 +52,10 @@ pub async fn run_auth_login(
                 viewport: Default::default(),
                 extra_headers: BTreeMap::new(),
                 ignore_https_errors: false,
+                is_mobile: false,
+                has_touch: false,
+                user_agent: None,
+                http_credentials: None,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -257,6 +261,10 @@ pub async fn run_record(
                 viewport: Default::default(),
                 extra_headers: BTreeMap::new(),
                 ignore_https_errors: false,
+                is_mobile: false,
+                has_touch: false,
+                user_agent: None,
+                http_credentials: None,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -1,3 +1,4 @@
+mod blob_report;
 mod client;
 mod format;
 mod headful;
@@ -353,6 +354,20 @@ enum Subcommands {
         /// Shard tests and execute only the selected shard (1-based "index/total", e.g. 1/3)
         #[arg(long, value_name = "CURRENT/TOTAL")]
         shard: Option<String>,
+    },
+    /// Merge blob reports from sharded test runs into a single report
+    MergeReports {
+        /// Directory containing blob report archives
+        blob_dir: std::path::PathBuf,
+        /// Configuration file for output reporters (only loaded when specified)
+        #[arg(short = 'c', long)]
+        config: Option<String>,
+        /// Reporter(s) to use, comma-separated (e.g. list, json, junit, github, terminal)
+        #[arg(long)]
+        reporter: Option<String>,
+        /// Folder for output artifacts (overrides `outputDir` in config)
+        #[arg(long, value_name = "DIR")]
+        output: Option<String>,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -765,6 +780,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::Install { .. }
             | Subcommands::Upgrade { .. }
             | Subcommands::Doctor
+            | Subcommands::MergeReports { .. }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
@@ -978,6 +994,30 @@ async fn real_main() -> anyhow::Result<()> {
                 last_failed,
                 only_changed,
                 shard,
+            },
+        )
+        .await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    if let Subcommands::MergeReports {
+        blob_dir,
+        config,
+        reporter,
+        output,
+    } = cli.command
+    {
+        let code = test_runner::run_merge_reports_command(
+            &paths,
+            test_runner::MergeReportsOpts {
+                blob_dir,
+                config,
+                reporter,
+                json: cli.json,
+                output_dir: output,
             },
         )
         .await?;
@@ -1315,6 +1355,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Top { .. }
         | Subcommands::Gc { .. }
         | Subcommands::Test { .. }
+        | Subcommands::MergeReports { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Init { .. }

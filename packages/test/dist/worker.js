@@ -442,17 +442,27 @@ import path4 from "node:path";
 
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
-  const lines = snapshot.split(`
-`);
-  let prefix = 100;
-  for (const line of lines) {
+  const lines = snapshot.split(/\r\n|\n|\r/);
+  let start = 0;
+  while (start < lines.length && !lines[start].trim())
+    start++;
+  let end = lines.length;
+  while (end > start && !lines[end - 1].trim())
+    end--;
+  const trimmed = lines.slice(start, end);
+  if (!trimmed.length)
+    return "";
+  let prefix = Infinity;
+  for (const line of trimmed) {
     if (!line.trim())
       continue;
     const m = line.match(/^(\s*)/);
     if (m && m[1].length < prefix)
       prefix = m[1].length;
   }
-  return lines.filter((t) => t.trim()).map((line) => line.substring(prefix)).join(`
+  if (!Number.isFinite(prefix))
+    prefix = 0;
+  return trimmed.map((line) => line.trim() ? line.substring(prefix) : "").join(`
 `);
 }
 function normalizeWhitespace(text) {
@@ -485,6 +495,21 @@ function resolvePlain(raw) {
     return NaN;
   return raw;
 }
+function applyTagToPlain(raw, tag) {
+  if (tag === "!!str" || tag === "!" || tag === "tag:yaml.org,2002:str" || tag === "!<tag:yaml.org,2002:str>") {
+    return raw;
+  }
+  if (tag === "!!null" || tag === "tag:yaml.org,2002:null" || tag === "!<tag:yaml.org,2002:null>") {
+    return null;
+  }
+  if (tag === "!!bool" || tag === "tag:yaml.org,2002:bool" || tag === "!<tag:yaml.org,2002:bool>") {
+    if (/^(true|True|TRUE)$/.test(raw))
+      return true;
+    if (/^(false|False|FALSE)$/.test(raw))
+      return false;
+  }
+  return resolvePlain(raw);
+}
 var DQ_ESCAPES = {
   "0": "\x00",
   a: "\x07",
@@ -506,80 +531,6 @@ var DQ_ESCAPES = {
   L: "\u2028",
   P: "\u2029"
 };
-function readScalar(text, pos, lineNo, asKey) {
-  const ch = text[pos];
-  if (ch === '"') {
-    let out = "";
-    let i2 = pos + 1;
-    for (;; ) {
-      if (i2 >= text.length)
-        throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
-      if (c === '"') {
-        i2++;
-        break;
-      }
-      if (c === "\\") {
-        const n = text[i2 + 1];
-        if (n === "x" || n === "u" || n === "U") {
-          const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
-          if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
-            throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
-          out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
-          continue;
-        }
-        if (n === undefined || !(n in DQ_ESCAPES))
-          throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
-        out += DQ_ESCAPES[n];
-        i2 += 2;
-        continue;
-      }
-      out += c;
-      i2++;
-    }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
-  }
-  if (ch === "'") {
-    let out = "";
-    let i2 = pos + 1;
-    for (;; ) {
-      if (i2 >= text.length)
-        throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
-          out += "'";
-          i2 += 2;
-          continue;
-        }
-        i2++;
-        break;
-      }
-      out += text[i2++];
-    }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
-  }
-  if (ch === "[" || ch === "{")
-    throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
-  if (ch === "|" || ch === ">")
-    throw new YamlError(`Block scalars are not supported in aria templates (line ${lineNo})`);
-  if (ch === "&" || ch === "*" || ch === "!")
-    throw new YamlError(`Anchors, aliases and tags are not supported in aria templates (line ${lineNo})`);
-  let i = pos;
-  while (i < text.length) {
-    if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
-      break;
-    if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
-      if (asKey)
-        break;
-      throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
-    }
-    i++;
-  }
-  const raw = text.slice(pos, i).trimEnd();
-  return { value: { kind: "scalar", value: resolvePlain(raw), line: lineNo }, end: pos + raw.length };
-}
 function skipSpaces(text, pos) {
   while (pos < text.length && (text[pos] === " " || text[pos] === "\t"))
     pos++;
@@ -589,41 +540,257 @@ function atLineEnd(text, pos) {
   const p = skipSpaces(text, pos);
   return p >= text.length || text[p] === "#";
 }
+function isSeqLine(text) {
+  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
+}
+function isDocStart(raw) {
+  return raw === "---" || /^---[\s\t]/.test(raw);
+}
+function isDocEnd(raw) {
+  return raw === "..." || /^\.\.\.[\s\t]/.test(raw);
+}
+function leadingSpaces(raw) {
+  let n = 0;
+  while (n < raw.length && raw[n] === " ")
+    n++;
+  return n;
+}
+function readProps(text, pos, lineNo) {
+  let anchor;
+  let tag;
+  let p = skipSpaces(text, pos);
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === "&") {
+      if (anchor !== undefined)
+        throw new YamlError(`Duplicate anchor at line ${lineNo}`);
+      const start = p + 1;
+      let end = start;
+      while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+        end++;
+      if (end === start)
+        throw new YamlError(`Empty anchor name at line ${lineNo}`);
+      anchor = text.slice(start, end);
+      p = skipSpaces(text, end);
+      continue;
+    }
+    if (ch === "!") {
+      if (tag !== undefined)
+        throw new YamlError(`Duplicate tag at line ${lineNo}`);
+      let end = p + 1;
+      if (text[end] === "<") {
+        end++;
+        while (end < text.length && text[end] !== ">")
+          end++;
+        if (end >= text.length)
+          throw new YamlError(`Unterminated verbatim tag at line ${lineNo}`);
+        end++;
+      } else {
+        while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+          end++;
+      }
+      tag = text.slice(p, end);
+      p = skipSpaces(text, end);
+      continue;
+    }
+    break;
+  }
+  return { anchor, tag, pos: p };
+}
+function readAliasName(text, pos, lineNo) {
+  const start = pos + 1;
+  let end = start;
+  while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+    end++;
+  if (end === start)
+    throw new YamlError(`Empty alias name at line ${lineNo}`);
+  return { name: text.slice(start, end), end };
+}
+function finalizeMapEntries(rawEntries, lineNo) {
+  const hasMerge = rawEntries.some((e) => !e.key.quoted && e.key.value === "<<");
+  if (!hasMerge)
+    return rawEntries;
+  const explicitKeys = new Set;
+  for (const e of rawEntries) {
+    if (!e.key.quoted && e.key.value === "<<")
+      continue;
+    explicitKeys.add(String(e.key.value));
+  }
+  const out = [];
+  const mergedKeys = new Set;
+  const addFromMap = (m) => {
+    for (const entry of m.entries) {
+      const k = String(entry.key.value);
+      if (!explicitKeys.has(k) && !mergedKeys.has(k)) {
+        mergedKeys.add(k);
+        out.push(entry);
+      }
+    }
+  };
+  for (const e of rawEntries) {
+    if (!e.key.quoted && e.key.value === "<<") {
+      if (e.value.kind === "map") {
+        addFromMap(e.value);
+      } else if (e.value.kind === "seq") {
+        for (const item of e.value.items) {
+          if (item.kind !== "map") {
+            throw new YamlError(`Merge key "<<" sequence must contain only mappings (line ${lineNo})`);
+          }
+          addFromMap(item);
+        }
+      } else {
+        throw new YamlError(`Merge key "<<" value must be a mapping or sequence of mappings (line ${lineNo})`);
+      }
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+function lineHasMappingColon(trimmed) {
+  if (!trimmed || trimmed.startsWith("#") || isSeqLine(trimmed))
+    return false;
+  let i = 0;
+  const ch = trimmed[0];
+  if (ch === '"') {
+    i++;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    i = skipSpaces(trimmed, i);
+    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
+  }
+  if (ch === "'") {
+    i++;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        i++;
+        break;
+      }
+      i++;
+    }
+    i = skipSpaces(trimmed, i);
+    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
+  }
+  while (i < trimmed.length) {
+    if (trimmed[i] === "#" && i > 0 && /\s/.test(trimmed[i - 1]))
+      return false;
+    if (trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1])))
+      return true;
+    i++;
+  }
+  return false;
+}
 
 class YamlReader {
-  lines;
-  i = 0;
+  rawLines;
+  lineIdx = 0;
+  overlay = null;
+  anchors = new Map;
   constructor(source) {
-    this.lines = [];
-    source.split(/\r\n|\n|\r/).forEach((raw, idx) => {
-      if (/\t/.test(raw.match(/^\s*/)[0]))
-        throw new YamlError(`Tabs are not allowed as indentation (line ${idx + 1})`);
-      const text = raw.trimEnd();
-      const trimmed = text.trimStart();
-      if (!trimmed || trimmed.startsWith("#"))
-        return;
-      this.lines.push({ indent: text.length - trimmed.length, text: trimmed, no: idx + 1 });
-    });
+    this.rawLines = source.split(/\r\n|\n|\r/);
+  }
+  advanceLine(toIdx) {
+    this.lineIdx = toIdx ?? this.lineIdx + 1;
+    this.overlay = null;
+  }
+  skipBlankAndComments() {
+    if (this.overlay && this.overlay.lineIdx === this.lineIdx)
+      return;
+    while (this.lineIdx < this.rawLines.length) {
+      const raw = this.rawLines[this.lineIdx];
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) {
+        this.lineIdx++;
+        continue;
+      }
+      break;
+    }
+  }
+  peekLine() {
+    if (this.overlay && this.overlay.lineIdx === this.lineIdx) {
+      return {
+        indent: this.overlay.indent,
+        text: this.overlay.text,
+        no: this.lineIdx + 1,
+        rawCol: this.overlay.rawCol
+      };
+    }
+    this.skipBlankAndComments();
+    if (this.lineIdx >= this.rawLines.length)
+      return null;
+    const raw = this.rawLines[this.lineIdx];
+    const leadMatch = raw.match(/^\s*/);
+    if (/\t/.test(leadMatch[0])) {
+      throw new YamlError(`Tabs are not allowed as indentation (line ${this.lineIdx + 1})`);
+    }
+    const text = raw.trimEnd();
+    const trimmed = text.trimStart();
+    const indent = text.length - trimmed.length;
+    return { indent, text: trimmed, no: this.lineIdx + 1, rawCol: indent };
+  }
+  resolveAlias(name, lineNo) {
+    const target = this.anchors.get(name);
+    if (!target)
+      throw new YamlError(`Undefined alias *${name} at line ${lineNo}`);
+    return target;
+  }
+  registerAnchor(anchor, node) {
+    if (anchor !== undefined)
+      this.anchors.set(anchor, node);
+    return node;
   }
   parseDocument() {
-    if (!this.lines.length)
+    this.skipBlankAndComments();
+    if (this.lineIdx >= this.rawLines.length)
       return null;
-    const first = this.lines[0];
-    let node;
-    if (isSeqLine(first.text))
-      node = this.parseSeq(first.indent);
-    else
-      node = this.parseMapOrScalar(first.indent);
-    if (this.i < this.lines.length) {
-      const l = this.lines[this.i];
-      throw new YamlError(`Unexpected content at line ${l.no}: ${l.text}`);
+    const firstRaw = this.rawLines[this.lineIdx];
+    if (isDocStart(firstRaw)) {
+      const rest = firstRaw.slice(3).trim();
+      if (!rest || rest.startsWith("#")) {
+        this.advanceLine();
+        this.skipBlankAndComments();
+        if (this.lineIdx >= this.rawLines.length)
+          return null;
+      } else {
+        const startCol = firstRaw.indexOf(rest, 3);
+        this.overlay = { lineIdx: this.lineIdx, indent: 0, text: rest, rawCol: startCol };
+      }
+    }
+    const first = this.peekLine();
+    if (!first || first.indent === 0 && isDocEnd(first.text))
+      return null;
+    const node = this.parseBlockNodeAt(first, -1);
+    const trailing = this.peekLine();
+    if (trailing && trailing.indent === 0 && isDocEnd(trailing.text)) {
+      return node;
+    }
+    if (trailing) {
+      throw new YamlError(`Unexpected content at line ${trailing.no}: ${trailing.text}`);
     }
     return node;
   }
   parseSeq(indent) {
-    const seq = { kind: "seq", items: [], line: this.lines[this.i].no };
-    while (this.i < this.lines.length) {
-      const l = this.lines[this.i];
+    const startLine = this.peekLine();
+    const seq = { kind: "seq", items: [], line: startLine.no };
+    for (;; ) {
+      const l = this.peekLine();
+      if (!l)
+        break;
+      if (l.indent === 0 && (isDocStart(l.text) || isDocEnd(l.text)))
+        break;
       if (l.indent < indent)
         break;
       if (l.indent > indent)
@@ -634,75 +801,777 @@ class YamlReader {
       const contentOffset = rest.length - rest.trimStart().length + 1;
       const content = l.text.slice(contentOffset);
       const itemCol = indent + contentOffset;
-      if (!content) {
-        this.i++;
-        const next = this.lines[this.i];
-        if (next && next.indent > indent) {
-          seq.items.push(isSeqLine(next.text) ? this.parseSeq(next.indent) : this.parseMapOrScalar(next.indent));
+      const itemRawCol = l.rawCol + contentOffset;
+      if (!content || content.startsWith("#")) {
+        this.advanceLine();
+        const next = this.peekLine();
+        if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+          seq.items.push(this.parseBlockNodeAt(next, indent));
         } else {
           seq.items.push({ kind: "scalar", value: null, line: l.no });
         }
         continue;
       }
-      if (isSeqLine(content))
-        throw new YamlError(`Nested sequences on one line are not supported in aria templates (line ${l.no})`);
-      this.lines[this.i] = { indent: itemCol, text: content, no: l.no };
-      seq.items.push(this.parseMapOrScalar(itemCol));
+      if (isSeqLine(content)) {
+        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
+        seq.items.push(this.parseSeq(itemCol));
+        continue;
+      }
+      if (content[0] === "&" || content[0] === "!") {
+        const props = readProps(content, 0, l.no);
+        if (atLineEnd(content, props.pos)) {
+          this.advanceLine();
+          const next = this.peekLine();
+          let itemNode;
+          if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+            itemNode = this.parseBlockNodeAt(next, indent, props.tag);
+          } else {
+            itemNode = { kind: "scalar", value: applyTagToPlain("", props.tag), line: l.no };
+          }
+          seq.items.push(this.registerAnchor(props.anchor, itemNode));
+          continue;
+        }
+        const afterProps = content.slice(props.pos);
+        const afterRawCol = itemRawCol + props.pos;
+        if (afterProps[0] === "[" || afterProps[0] === "{") {
+          const flowNode = this.parseFlowFrom(this.lineIdx, afterRawCol);
+          seq.items.push(this.registerAnchor(props.anchor, flowNode));
+          continue;
+        }
+        if (afterProps[0] === "|" || afterProps[0] === ">") {
+          const blockNode = this.parseBlockScalar(afterProps, 0, indent, l.no);
+          seq.items.push(this.registerAnchor(props.anchor, blockNode));
+          continue;
+        }
+        if (afterProps[0] === "*") {
+          const { name, end } = readAliasName(afterProps, 0, l.no);
+          if (!atLineEnd(afterProps, end))
+            throw new YamlError(`Unexpected content after alias at line ${l.no}`);
+          this.advanceLine();
+          seq.items.push(this.registerAnchor(props.anchor, this.resolveAlias(name, l.no)));
+          continue;
+        }
+        if (isSeqLine(afterProps)) {
+          this.overlay = { lineIdx: this.lineIdx, indent: itemCol + props.pos, text: afterProps, rawCol: afterRawCol };
+          seq.items.push(this.registerAnchor(props.anchor, this.parseSeq(itemCol + props.pos)));
+          continue;
+        }
+        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: afterProps, rawCol: afterRawCol };
+        const node = this.parseMapOrScalar(itemCol, indent, props.tag);
+        seq.items.push(this.registerAnchor(props.anchor, node));
+        continue;
+      }
+      if (content[0] === "*") {
+        const { name, end } = readAliasName(content, 0, l.no);
+        if (!atLineEnd(content, end)) {
+          throw new YamlError(`Unexpected content after alias at line ${l.no}`);
+        }
+        this.advanceLine();
+        seq.items.push(this.resolveAlias(name, l.no));
+        continue;
+      }
+      if (content[0] === "[" || content[0] === "{") {
+        seq.items.push(this.parseFlowFrom(this.lineIdx, itemRawCol));
+        continue;
+      }
+      if (content[0] === "|" || content[0] === ">") {
+        seq.items.push(this.parseBlockScalar(content, 0, indent, l.no));
+        continue;
+      }
+      this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
+      seq.items.push(this.parseMapOrScalar(itemCol, indent));
     }
     return seq;
   }
-  parseMapOrScalar(indent) {
-    const l = this.lines[this.i];
-    const { value: first, end } = readScalar(l.text, 0, l.no, true);
-    const afterKey = skipSpaces(l.text, end);
-    if (l.text[afterKey] !== ":") {
-      if (!atLineEnd(l.text, end))
-        throw new YamlError(`Unexpected content at line ${l.no}: ${l.text}`);
-      this.i++;
-      const next = this.lines[this.i];
-      if (next && next.indent > indent)
-        throw new YamlError(`Multi-line scalars are not supported in aria templates (line ${next.no})`);
-      return first;
-    }
-    const map = { kind: "map", entries: [], line: l.no };
-    for (;; ) {
-      const cur = this.lines[this.i];
-      const { value: key, end: keyEnd } = readScalar(cur.text, 0, cur.no, true);
-      const colon = skipSpaces(cur.text, keyEnd);
-      if (cur.text[colon] !== ":")
-        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
-      const valueStart = skipSpaces(cur.text, colon + 1);
-      this.i++;
-      let value;
-      if (valueStart < cur.text.length && cur.text[valueStart] !== "#") {
-        const read = readScalar(cur.text, valueStart, cur.no, false);
-        if (!atLineEnd(cur.text, read.end))
-          throw new YamlError(`Unexpected content at line ${cur.no}: ${cur.text}`);
-        value = read.value;
-        const next = this.lines[this.i];
-        if (next && next.indent > indent)
-          throw new YamlError(`Multi-line scalars are not supported in aria templates (line ${next.no})`);
-      } else {
-        const next = this.lines[this.i];
-        if (next && isSeqLine(next.text) && next.indent >= indent)
-          value = this.parseSeq(next.indent);
-        else if (next && next.indent > indent)
-          value = this.parseMapOrScalar(next.indent);
-        else
-          value = { kind: "scalar", value: null, line: cur.no };
+  parseBlockNodeAt(next, parentIndent, tag) {
+    if (isSeqLine(next.text))
+      return this.parseSeq(next.indent);
+    if (next.text[0] === "[" || next.text[0] === "{")
+      return this.parseFlowFrom(this.lineIdx, next.rawCol);
+    if (next.text[0] === "|" || next.text[0] === ">")
+      return this.parseBlockScalar(next.text, 0, parentIndent, next.no);
+    if (next.text[0] === "&" || next.text[0] === "!") {
+      const props = readProps(next.text, 0, next.no);
+      const effTag = props.tag ?? tag;
+      if (atLineEnd(next.text, props.pos)) {
+        this.advanceLine();
+        const deeper = this.peekLine();
+        const inner = deeper && deeper.indent > parentIndent ? this.parseBlockNodeAt(deeper, parentIndent, effTag) : { kind: "scalar", value: applyTagToPlain("", effTag), line: next.no };
+        return this.registerAnchor(props.anchor, inner);
       }
-      map.entries.push({ key, value });
-      const after = this.lines[this.i];
-      if (!after || after.indent !== indent || isSeqLine(after.text))
-        break;
+      const after = next.text.slice(props.pos);
+      const afterRawCol = next.rawCol + props.pos;
+      if (after[0] === "[" || after[0] === "{") {
+        return this.registerAnchor(props.anchor, this.parseFlowFrom(this.lineIdx, afterRawCol));
+      }
+      if (after[0] === "|" || after[0] === ">") {
+        return this.registerAnchor(props.anchor, this.parseBlockScalar(after, 0, parentIndent, next.no));
+      }
+      if (after[0] === "*") {
+        const { name, end } = readAliasName(after, 0, next.no);
+        if (!atLineEnd(after, end))
+          throw new YamlError(`Unexpected content after alias at line ${next.no}`);
+        this.advanceLine();
+        return this.registerAnchor(props.anchor, this.resolveAlias(name, next.no));
+      }
+      this.overlay = { lineIdx: this.lineIdx, indent: next.indent, text: after, rawCol: afterRawCol };
+      return this.registerAnchor(props.anchor, this.parseMapOrScalar(next.indent, parentIndent, effTag));
     }
-    return map;
+    if (next.text[0] === "*") {
+      const { name, end } = readAliasName(next.text, 0, next.no);
+      if (!atLineEnd(next.text, end))
+        throw new YamlError(`Unexpected content after alias at line ${next.no}`);
+      this.advanceLine();
+      return this.resolveAlias(name, next.no);
+    }
+    return this.parseMapOrScalar(next.indent, parentIndent, tag);
+  }
+  readQuotedScalar(startLineIdx, startCol, quote) {
+    const startLineNo = startLineIdx + 1;
+    let out = "";
+    let li = startLineIdx;
+    let col = startCol + 1;
+    const isDouble = quote === '"';
+    for (;; ) {
+      if (li >= this.rawLines.length) {
+        throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
+      }
+      const line = this.rawLines[li];
+      if (col >= line.length) {
+        out = out.replace(/[ \t]+$/, "");
+        let emptyCount = 0;
+        li++;
+        while (li < this.rawLines.length && this.rawLines[li].trim() === "") {
+          emptyCount++;
+          li++;
+        }
+        if (li >= this.rawLines.length) {
+          throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
+        }
+        out += emptyCount === 0 ? " " : `
+`.repeat(emptyCount);
+        col = skipSpaces(this.rawLines[li], 0);
+        continue;
+      }
+      const ch = line[col];
+      if (isDouble) {
+        if (ch === '"') {
+          return {
+            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
+            endLineIdx: li,
+            endCol: col + 1
+          };
+        }
+        if (ch === "\\") {
+          const n = line[col + 1];
+          if (n === undefined) {
+            li++;
+            if (li >= this.rawLines.length) {
+              throw new YamlError(`Missing closing "quote at line ${startLineNo}`);
+            }
+            col = skipSpaces(this.rawLines[li], 0);
+            continue;
+          }
+          if (n === "x" || n === "u" || n === "U") {
+            const len = n === "x" ? 2 : n === "u" ? 4 : 8;
+            const hex = line.slice(col + 2, col + 2 + len);
+            if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len) {
+              throw new YamlError(`Invalid escape sequence at line ${li + 1}`);
+            }
+            out += String.fromCodePoint(parseInt(hex, 16));
+            col += 2 + len;
+            continue;
+          }
+          if (!(n in DQ_ESCAPES)) {
+            throw new YamlError(`Invalid escape sequence \\${n} at line ${li + 1}`);
+          }
+          out += DQ_ESCAPES[n];
+          col += 2;
+          continue;
+        }
+        out += ch;
+        col++;
+      } else {
+        if (ch === "'") {
+          if (line[col + 1] === "'") {
+            out += "'";
+            col += 2;
+            continue;
+          }
+          return {
+            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
+            endLineIdx: li,
+            endCol: col + 1
+          };
+        }
+        out += ch;
+        col++;
+      }
+    }
+  }
+  readPlainSegment(text, pos, lineNo, asKey) {
+    let i = pos;
+    while (i < text.length) {
+      if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
+        break;
+      if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+        if (asKey)
+          break;
+        throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
+      }
+      i++;
+    }
+    const raw = text.slice(pos, i).trimEnd();
+    return { raw, end: pos + raw.length };
+  }
+  readPlainContinuations(firstRaw, minIndent, tag) {
+    let acc = firstRaw;
+    for (;; ) {
+      let scan = this.lineIdx;
+      let emptyCount = 0;
+      while (scan < this.rawLines.length && this.rawLines[scan].trim() === "") {
+        emptyCount++;
+        scan++;
+      }
+      if (scan >= this.rawLines.length)
+        break;
+      const raw = this.rawLines[scan];
+      const lead = raw.match(/^\s*/)[0];
+      if (/\t/.test(lead))
+        break;
+      const trimmed = raw.trimEnd().trimStart();
+      if (!trimmed || trimmed.startsWith("#"))
+        break;
+      const ind = raw.trimEnd().length - trimmed.length;
+      if (ind < minIndent)
+        break;
+      if (ind === 0 && (isDocStart(trimmed) || isDocEnd(trimmed)))
+        break;
+      if (isSeqLine(trimmed) || lineHasMappingColon(trimmed))
+        break;
+      let end = trimmed.length;
+      for (let i = 1;i < trimmed.length; i++) {
+        if (trimmed[i] === "#" && /\s/.test(trimmed[i - 1])) {
+          end = i;
+          break;
+        }
+      }
+      const part = trimmed.slice(0, end).trimEnd();
+      acc += (emptyCount === 0 ? " " : `
+`.repeat(emptyCount)) + part;
+      this.advanceLine(scan + 1);
+    }
+    return applyTagToPlain(acc, tag);
+  }
+  parseBlockScalar(headerLine, pos, parentIndent, lineNo) {
+    const style = headerLine[pos];
+    let p = pos + 1;
+    let chomp = "clip";
+    let explicitIndent = 0;
+    while (p < headerLine.length && headerLine[p] !== " " && headerLine[p] !== "\t" && headerLine[p] !== "#") {
+      const ch = headerLine[p];
+      if (ch === "-" && chomp === "clip") {
+        chomp = "strip";
+        p++;
+      } else if (ch === "+" && chomp === "clip") {
+        chomp = "keep";
+        p++;
+      } else if (ch >= "1" && ch <= "9" && explicitIndent === 0) {
+        explicitIndent = Number(ch);
+        p++;
+      } else {
+        throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
+      }
+    }
+    if (!atLineEnd(headerLine, p)) {
+      throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
+    }
+    this.advanceLine();
+    let contentIndent;
+    if (explicitIndent > 0) {
+      contentIndent = (parentIndent < 0 ? 0 : parentIndent) + explicitIndent;
+    } else {
+      let scan = this.lineIdx;
+      let maxEmptySpaces = 0;
+      contentIndent = -1;
+      while (scan < this.rawLines.length) {
+        const raw = this.rawLines[scan];
+        if (raw.trim() === "") {
+          const sp = leadingSpaces(raw);
+          if (sp > maxEmptySpaces)
+            maxEmptySpaces = sp;
+          scan++;
+          continue;
+        }
+        const ind = leadingSpaces(raw);
+        if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
+          break;
+        if (ind > parentIndent) {
+          contentIndent = ind;
+        }
+        break;
+      }
+      if (contentIndent === -1) {
+        contentIndent = Math.max(parentIndent + 1, maxEmptySpaces);
+      }
+    }
+    const collected = [];
+    while (this.lineIdx < this.rawLines.length) {
+      const raw = this.rawLines[this.lineIdx];
+      if (raw.trim() === "") {
+        collected.push({ empty: true, text: raw.length > contentIndent ? raw.slice(contentIndent) : "" });
+        this.lineIdx++;
+        continue;
+      }
+      const ind = leadingSpaces(raw);
+      if (ind < contentIndent)
+        break;
+      if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
+        break;
+      collected.push({ empty: false, text: raw.slice(contentIndent) });
+      this.lineIdx++;
+    }
+    this.overlay = null;
+    const endedAtEofTrailingEmpty = this.lineIdx === this.rawLines.length && this.rawLines.length > 0 && this.rawLines[this.rawLines.length - 1] === "";
+    let trailingEmpty = 0;
+    while (collected.length > 0 && collected[collected.length - 1].empty) {
+      collected.pop();
+      trailingEmpty++;
+    }
+    if (endedAtEofTrailingEmpty && trailingEmpty > 0) {
+      trailingEmpty--;
+    }
+    if (collected.length === 0) {
+      const val = chomp === "keep" ? `
+`.repeat(trailingEmpty) : "";
+      return { kind: "scalar", value: val, line: lineNo, quoted: true };
+    }
+    let body = "";
+    if (style === "|") {
+      body = collected.map((c) => c.empty ? c.text : c.text).join(`
+`);
+    } else {
+      let idx = 0;
+      let prevMoreIndented = false;
+      let hadContent = false;
+      while (idx < collected.length) {
+        if (collected[idx].empty) {
+          let emptyRun = 0;
+          while (idx < collected.length && collected[idx].empty) {
+            emptyRun++;
+            idx++;
+          }
+          if (!hadContent) {
+            body += `
+`.repeat(emptyRun);
+          } else if (idx < collected.length) {
+            const nextMore = collected[idx].text.startsWith(" ") || collected[idx].text.startsWith("\t");
+            body += `
+`.repeat(prevMoreIndented || nextMore ? emptyRun + 1 : emptyRun);
+          }
+          continue;
+        }
+        const curText = collected[idx].text;
+        const curMore = curText.startsWith(" ") || curText.startsWith("\t");
+        if (hadContent && !collected[idx - 1].empty) {
+          body += prevMoreIndented || curMore ? `
+` : " ";
+        }
+        body += curText;
+        hadContent = true;
+        prevMoreIndented = curMore;
+        idx++;
+      }
+    }
+    if (chomp === "clip")
+      body += `
+`;
+    else if (chomp === "keep")
+      body += `
+`.repeat(1 + trailingEmpty);
+    return { kind: "scalar", value: body, line: lineNo, quoted: true };
+  }
+  parseFlowFrom(startLineIdx, startCol) {
+    const cursor = { line: startLineIdx, col: startCol };
+    const peek = () => {
+      if (cursor.line >= this.rawLines.length)
+        return "";
+      const ln = this.rawLines[cursor.line];
+      return cursor.col < ln.length ? ln[cursor.col] : `
+`;
+    };
+    const advance = () => {
+      if (cursor.line >= this.rawLines.length)
+        return;
+      const ln = this.rawLines[cursor.line];
+      if (cursor.col < ln.length) {
+        cursor.col++;
+      } else {
+        cursor.line++;
+        cursor.col = 0;
+      }
+    };
+    const skipWsAndComments = () => {
+      while (cursor.line < this.rawLines.length) {
+        const ln = this.rawLines[cursor.line];
+        if (cursor.col >= ln.length) {
+          cursor.line++;
+          cursor.col = 0;
+          continue;
+        }
+        const ch = ln[cursor.col];
+        if (ch === " " || ch === "\t") {
+          cursor.col++;
+          continue;
+        }
+        if (ch === "#") {
+          cursor.line++;
+          cursor.col = 0;
+          continue;
+        }
+        break;
+      }
+    };
+    const isFlowIndicator = (ch) => ch === "," || ch === "[" || ch === "]" || ch === "{" || ch === "}";
+    const readFlowQuoted = (quote) => {
+      const res = this.readQuotedScalar(cursor.line, cursor.col, quote);
+      cursor.line = res.endLineIdx;
+      cursor.col = res.endCol;
+      return res.value;
+    };
+    const readFlowPlain = (tag) => {
+      const startLineNo = cursor.line + 1;
+      let acc = "";
+      let firstSegment = true;
+      for (;; ) {
+        const ln = this.rawLines[cursor.line];
+        let segStart = cursor.col;
+        let i = segStart;
+        let hitStop = false;
+        while (i < ln.length) {
+          const ch = ln[i];
+          if (isFlowIndicator(ch)) {
+            hitStop = true;
+            break;
+          }
+          if (ch === "#" && i > segStart && /\s/.test(ln[i - 1])) {
+            hitStop = true;
+            break;
+          }
+          if (ch === ":") {
+            const next = ln[i + 1];
+            if (next === undefined || /\s/.test(next) || isFlowIndicator(next)) {
+              hitStop = true;
+              break;
+            }
+          }
+          i++;
+        }
+        const seg = ln.slice(segStart, i).trimEnd();
+        if (firstSegment) {
+          acc = seg;
+          firstSegment = false;
+        } else {
+          acc += seg;
+        }
+        cursor.col = i;
+        if (hitStop || cursor.col < ln.length)
+          break;
+        let scanLine = cursor.line + 1;
+        let emptyCount = 0;
+        while (scanLine < this.rawLines.length && this.rawLines[scanLine].trim() === "") {
+          emptyCount++;
+          scanLine++;
+        }
+        if (scanLine >= this.rawLines.length)
+          break;
+        const nextLn = this.rawLines[scanLine];
+        const nextCol = skipSpaces(nextLn, 0);
+        const nextCh = nextLn[nextCol];
+        if (!nextCh || nextCh === "#" || isFlowIndicator(nextCh))
+          break;
+        if (nextCh === ":" && (nextCol + 1 >= nextLn.length || /\s/.test(nextLn[nextCol + 1]) || isFlowIndicator(nextLn[nextCol + 1])))
+          break;
+        acc += emptyCount === 0 ? " " : `
+`.repeat(emptyCount);
+        cursor.line = scanLine;
+        cursor.col = nextCol;
+      }
+      return { kind: "scalar", value: applyTagToPlain(acc, tag), line: startLineNo };
+    };
+    const readFlowNode = () => {
+      skipWsAndComments();
+      const lineNo = cursor.line + 1;
+      let anchor;
+      let tag;
+      while (cursor.line < this.rawLines.length) {
+        const ch2 = peek();
+        if (ch2 === "&") {
+          const ln = this.rawLines[cursor.line];
+          const p = readProps(ln, cursor.col, lineNo);
+          if (p.anchor !== undefined)
+            anchor = p.anchor;
+          if (p.tag !== undefined)
+            tag = p.tag;
+          cursor.col = p.pos;
+          skipWsAndComments();
+          continue;
+        }
+        if (ch2 === "!") {
+          const ln = this.rawLines[cursor.line];
+          const p = readProps(ln, cursor.col, lineNo);
+          if (p.anchor !== undefined)
+            anchor = p.anchor;
+          if (p.tag !== undefined)
+            tag = p.tag;
+          cursor.col = p.pos;
+          skipWsAndComments();
+          continue;
+        }
+        break;
+      }
+      const ch = peek();
+      if (ch === "*") {
+        const ln = this.rawLines[cursor.line];
+        const { name, end } = readAliasName(ln, cursor.col, cursor.line + 1);
+        cursor.col = end;
+        return this.registerAnchor(anchor, this.resolveAlias(name, cursor.line + 1));
+      }
+      if (ch === "[") {
+        return this.registerAnchor(anchor, readFlowSeq());
+      }
+      if (ch === "{") {
+        return this.registerAnchor(anchor, readFlowMap());
+      }
+      if (ch === '"' || ch === "'") {
+        return this.registerAnchor(anchor, readFlowQuoted(ch));
+      }
+      return this.registerAnchor(anchor, readFlowPlain(tag));
+    };
+    const readFlowSeq = () => {
+      const seqLine = cursor.line + 1;
+      advance();
+      const items = [];
+      for (;; ) {
+        skipWsAndComments();
+        if (cursor.line >= this.rawLines.length) {
+          throw new YamlError(`Unterminated flow sequence starting at line ${seqLine}`);
+        }
+        if (peek() === "]") {
+          advance();
+          break;
+        }
+        const itemLine = cursor.line + 1;
+        const node = readFlowNode();
+        skipWsAndComments();
+        if (peek() === ":") {
+          const ln = this.rawLines[cursor.line];
+          const nextCh = ln[cursor.col + 1];
+          if (nextCh === undefined || /\s/.test(nextCh) || isFlowIndicator(nextCh)) {
+            if (node.kind !== "scalar") {
+              throw new YamlError(`Complex flow mapping keys are not supported (line ${itemLine})`);
+            }
+            advance();
+            skipWsAndComments();
+            let val;
+            if (peek() === "," || peek() === "]") {
+              val = { kind: "scalar", value: null, line: cursor.line + 1 };
+            } else {
+              val = readFlowNode();
+            }
+            items.push({ kind: "map", entries: [{ key: node, value: val }], line: itemLine });
+          } else {
+            items.push(node);
+          }
+        } else {
+          items.push(node);
+        }
+        skipWsAndComments();
+        const sep = peek();
+        if (sep === ",") {
+          advance();
+          continue;
+        }
+        if (sep === "]") {
+          advance();
+          break;
+        }
+        throw new YamlError(`Expected "," or "]" in flow sequence at line ${cursor.line + 1}`);
+      }
+      return { kind: "seq", items, line: seqLine };
+    };
+    const readFlowMap = () => {
+      const mapLine = cursor.line + 1;
+      advance();
+      const rawEntries = [];
+      for (;; ) {
+        skipWsAndComments();
+        if (cursor.line >= this.rawLines.length) {
+          throw new YamlError(`Unterminated flow mapping starting at line ${mapLine}`);
+        }
+        if (peek() === "}") {
+          advance();
+          break;
+        }
+        const entryLine = cursor.line + 1;
+        const keyNode = readFlowNode();
+        if (keyNode.kind !== "scalar") {
+          throw new YamlError(`Complex flow mapping keys are not supported (line ${entryLine})`);
+        }
+        skipWsAndComments();
+        let value;
+        if (peek() === ":") {
+          advance();
+          skipWsAndComments();
+          if (peek() === "," || peek() === "}") {
+            value = { kind: "scalar", value: null, line: cursor.line + 1 };
+          } else {
+            value = readFlowNode();
+          }
+        } else if (peek() === "," || peek() === "}") {
+          value = { kind: "scalar", value: null, line: entryLine };
+        } else {
+          throw new YamlError(`Expected ":" in flow mapping at line ${cursor.line + 1}`);
+        }
+        rawEntries.push({ key: keyNode, value });
+        skipWsAndComments();
+        const sep = peek();
+        if (sep === ",") {
+          advance();
+          continue;
+        }
+        if (sep === "}") {
+          advance();
+          break;
+        }
+        throw new YamlError(`Expected "," or "}" in flow mapping at line ${cursor.line + 1}`);
+      }
+      return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
+    };
+    const result = readFlowNode();
+    if (cursor.line < this.rawLines.length) {
+      if (!atLineEnd(this.rawLines[cursor.line], cursor.col)) {
+        throw new YamlError(`Unexpected content after flow collection at line ${cursor.line + 1}`);
+      }
+      this.advanceLine(cursor.line + 1);
+    } else {
+      this.advanceLine(cursor.line);
+    }
+    return result;
+  }
+  readLineLeadingScalar(l, asKey, tag) {
+    const ch = l.text[0];
+    if (ch === '"' || ch === "'") {
+      const res = this.readQuotedScalar(this.lineIdx, l.rawCol, ch);
+      return { value: res.value, endLineIdx: res.endLineIdx, endCol: res.endCol, isQuoted: true };
+    }
+    const seg = this.readPlainSegment(l.text, 0, l.no, asKey);
+    return {
+      value: { kind: "scalar", value: applyTagToPlain(seg.raw, tag), line: l.no },
+      endLineIdx: this.lineIdx,
+      endCol: l.rawCol + seg.end,
+      isQuoted: false
+    };
+  }
+  parseMapOrScalar(indent, parentIndent, tag) {
+    const l = this.peekLine();
+    const firstRead = this.readLineLeadingScalar(l, true, tag);
+    const endRawLine = this.rawLines[firstRead.endLineIdx];
+    const afterKey = skipSpaces(endRawLine, firstRead.endCol);
+    const hasColon = endRawLine[afterKey] === ":" && (afterKey + 1 === endRawLine.length || /\s/.test(endRawLine[afterKey + 1]));
+    if (!hasColon) {
+      if (!atLineEnd(endRawLine, firstRead.endCol)) {
+        throw new YamlError(`Unexpected content at line ${firstRead.endLineIdx + 1}: ${l.text}`);
+      }
+      this.advanceLine(firstRead.endLineIdx + 1);
+      if (!firstRead.isQuoted) {
+        const rawFirst = this.readPlainSegment(l.text, 0, l.no, true).raw;
+        const minContIndent = parentIndent < 0 ? indent + 1 : Math.min(indent, parentIndent + 1);
+        const combined = this.readPlainContinuations(rawFirst, minContIndent, tag);
+        return { kind: "scalar", value: combined, line: l.no };
+      }
+      return firstRead.value;
+    }
+    const mapLine = l.no;
+    const rawEntries = [];
+    for (;; ) {
+      const cur = this.peekLine();
+      const keyRead = this.readLineLeadingScalar(cur, true);
+      const keyEndRaw = this.rawLines[keyRead.endLineIdx];
+      const colon = skipSpaces(keyEndRaw, keyRead.endCol);
+      if (keyEndRaw[colon] !== ":") {
+        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
+      }
+      const valueStart = skipSpaces(keyEndRaw, colon + 1);
+      const valueLineIdx = keyRead.endLineIdx;
+      const valueLineNo = valueLineIdx + 1;
+      let value;
+      if (valueStart < keyEndRaw.length && keyEndRaw[valueStart] !== "#") {
+        const props = readProps(keyEndRaw, valueStart, valueLineNo);
+        if (atLineEnd(keyEndRaw, props.pos)) {
+          this.advanceLine(valueLineIdx + 1);
+          const next = this.peekLine();
+          let blockVal;
+          if (next && isSeqLine(next.text) && next.indent >= indent) {
+            blockVal = this.parseSeq(next.indent);
+          } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+            blockVal = this.parseBlockNodeAt(next, indent, props.tag);
+          } else {
+            blockVal = { kind: "scalar", value: applyTagToPlain("", props.tag), line: valueLineNo };
+          }
+          value = this.registerAnchor(props.anchor, blockVal);
+        } else {
+          const valCh = keyEndRaw[props.pos];
+          if (valCh === "[" || valCh === "{") {
+            value = this.registerAnchor(props.anchor, this.parseFlowFrom(valueLineIdx, props.pos));
+          } else if (valCh === "|" || valCh === ">") {
+            this.lineIdx = valueLineIdx;
+            this.overlay = null;
+            value = this.registerAnchor(props.anchor, this.parseBlockScalar(keyEndRaw, props.pos, indent, valueLineNo));
+          } else if (valCh === "*") {
+            const { name, end } = readAliasName(keyEndRaw, props.pos, valueLineNo);
+            if (!atLineEnd(keyEndRaw, end)) {
+              throw new YamlError(`Unexpected content after alias at line ${valueLineNo}`);
+            }
+            this.advanceLine(valueLineIdx + 1);
+            value = this.registerAnchor(props.anchor, this.resolveAlias(name, valueLineNo));
+          } else if (valCh === '"' || valCh === "'") {
+            const q = this.readQuotedScalar(valueLineIdx, props.pos, valCh);
+            if (!atLineEnd(this.rawLines[q.endLineIdx], q.endCol)) {
+              throw new YamlError(`Unexpected content at line ${q.endLineIdx + 1}`);
+            }
+            this.advanceLine(q.endLineIdx + 1);
+            value = this.registerAnchor(props.anchor, q.value);
+          } else {
+            const seg = this.readPlainSegment(keyEndRaw, props.pos, valueLineNo, false);
+            if (!atLineEnd(keyEndRaw, seg.end)) {
+              throw new YamlError(`Unexpected content at line ${valueLineNo}: ${cur.text}`);
+            }
+            this.advanceLine(valueLineIdx + 1);
+            const combined = this.readPlainContinuations(seg.raw, indent + 1, props.tag);
+            value = this.registerAnchor(props.anchor, { kind: "scalar", value: combined, line: valueLineNo });
+          }
+        }
+      } else {
+        this.advanceLine(valueLineIdx + 1);
+        const next = this.peekLine();
+        if (next && isSeqLine(next.text) && next.indent >= indent) {
+          value = this.parseSeq(next.indent);
+        } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+          value = this.parseBlockNodeAt(next, indent);
+        } else {
+          value = { kind: "scalar", value: null, line: cur.no };
+        }
+      }
+      rawEntries.push({ key: keyRead.value, value });
+      const after = this.peekLine();
+      if (!after || after.indent !== indent || isSeqLine(after.text) || after.indent === 0 && (isDocStart(after.text) || isDocEnd(after.text))) {
+        break;
+      }
+    }
+    return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
   }
 }
-function isSeqLine(text) {
-  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
-}
-
 class ParserError extends Error {
   pos;
   constructor(message, pos) {
@@ -993,6 +1862,65 @@ var selectors = {
 };
 
 // src/locator.ts
+function buildScreenshotQuery(options) {
+  let type = options?.type ?? "png";
+  if (!options?.type && options?.path) {
+    const ext = path.extname(options.path).toLowerCase();
+    if (ext === ".jpg" || ext === ".jpeg") {
+      type = "jpeg";
+    }
+  }
+  if (options?.quality !== undefined) {
+    if (type !== "jpeg") {
+      throw new Error("quality is unsupported for the png screenshots");
+    }
+    if (typeof options.quality !== "number" || !Number.isFinite(options.quality) || options.quality < 0 || options.quality > 100) {
+      throw new Error("quality must be between 0 and 100");
+    }
+  }
+  if (options?.clip !== undefined) {
+    const { x, y, width, height } = options.clip;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      throw new Error("Clipped area is either empty or outside the resulting image");
+    }
+  }
+  const maskChains = (options?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
+  const query = {
+    query: "screenshot",
+    full_page: !!options?.fullPage,
+    type
+  };
+  if (options?.clip !== undefined) {
+    query.clip = {
+      x: options.clip.x,
+      y: options.clip.y,
+      width: options.clip.width,
+      height: options.clip.height
+    };
+  }
+  if (options?.quality !== undefined) {
+    query.quality = Math.round(options.quality);
+  }
+  if (options?.omitBackground !== undefined) {
+    query.omit_background = !!options.omitBackground;
+  }
+  if (maskChains.length > 0) {
+    query.mask = maskChains;
+  }
+  if (options?.maskColor !== undefined) {
+    query.mask_color = options.maskColor;
+  }
+  if (options?.animations !== undefined) {
+    query.animations = options.animations;
+  }
+  if (options?.caret !== undefined) {
+    query.caret = options.caret;
+  }
+  if (options?.scale !== undefined) {
+    query.scale = options.scale;
+  }
+  return query;
+}
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -1068,27 +1996,45 @@ var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
 function isLocatorLike(val) {
   return val instanceof LocatorImpl || typeof val === "object" && val !== null && val[LOCATOR_BRAND] === true;
 }
+var RETRYABLE_ACTION_CODES = new Set([
+  "ELEMENT_NOT_FOUND",
+  "ELEMENT_NOT_VISIBLE",
+  "ELEMENT_DISABLED",
+  "ELEMENT_OBSCURED",
+  "ELEMENT_NOT_STABLE",
+  "STALE_REF"
+]);
+function isRetryableActionError(err) {
+  if (isTestAbortedError(err))
+    return false;
+  return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
+}
 
 class LocatorImpl {
   [LOCATOR_BRAND] = true;
   chain;
   client;
   sessionId;
-  defaultTimeout;
+  defaultTimeoutProvider;
   settleMode;
   beforeAction;
   onUrlUpdate;
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate) {
+  handlerHooks;
+  get defaultTimeout() {
+    return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
+  }
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
-    this.defaultTimeout = defaultTimeout;
+    this.defaultTimeoutProvider = defaultTimeout;
     this.settleMode = settleMode;
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
+    this.handlerHooks = handlerHooks;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode, this.beforeAction, this.onUrlUpdate);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks);
   }
   locator(selector, options) {
     let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
@@ -1218,36 +2164,68 @@ class LocatorImpl {
     }
     throw err;
   }
-  async runAction(action, timeout, noWaitAfter) {
-    if (this.beforeAction) {
-      await this.beforeAction();
-    }
+  async sendLocatorAction(action, timeoutMs, noWaitAfter) {
     const resp = await this.client.send(this.sessionId, "locator_action", {
       locator: this.chain,
       action,
-      timeout_ms: timeout ?? this.defaultTimeout,
+      timeout_ms: timeoutMs,
       settle_mode: noWaitAfter ? "none" : this.settleMode
-    }).catch((err) => this.noteFailure(err));
+    });
     const payload = resp.data?.payload;
     if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
       this.onUrlUpdate?.(payload.message);
     }
     return resp.data?.payload;
   }
-  async runQuery(query, timeout) {
+  async runAction(action, timeout, noWaitAfter) {
+    if (this.beforeAction) {
+      await this.beforeAction();
+    }
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+    const force = typeof action === "object" && action !== null && action.force === true;
+    const hooks = this.handlerHooks;
+    const useHandlers = !force && !!hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler();
+    if (!useHandlers) {
+      return await this.sendLocatorAction(action, timeoutMs, noWaitAfter).catch((err) => this.noteFailure(err));
+    }
+    const deadline = Date.now() + timeoutMs;
+    const ranNoWaitAfter = new Set;
+    await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+    const SLICE_MS = 300;
+    while (true) {
+      const remaining = Math.max(1, deadline - Date.now());
+      const handlersActive = hooks.hasLocatorHandlers();
+      const attemptTimeout = handlersActive ? Math.min(remaining, SLICE_MS) : remaining;
+      try {
+        return await this.sendLocatorAction(action, attemptTimeout, noWaitAfter);
+      } catch (err) {
+        if (!handlersActive || !isRetryableActionError(err) || Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+        await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+        if (Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+      }
+    }
+  }
+  async runQuery(query, timeout, allowZero = false) {
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = allowZero && rawTimeout === 0 ? 0 : rawTimeout === 0 ? 300000 : rawTimeout;
     const resp = await this.client.send(this.sessionId, "locator_query", {
       locator: this.chain,
       query,
-      timeout_ms: timeout ?? this.defaultTimeout
+      timeout_ms: timeoutMs
     }).catch((err) => this.noteFailure(err));
     return resp.data?.payload;
   }
-  async runEvaluate(kind, fn, arg, timeout) {
+  async runEvaluate(kind, fn, arg, timeout, allowZero = false) {
     const boxed = await this.runQuery({
       query: kind,
       expression: typeof fn === "function" ? fn.toString() : fn,
       arg: arg === undefined ? null : arg
-    }, timeout);
+    }, timeout, allowZero || kind === "evaluate_all");
     if (boxed && typeof boxed === "object") {
       if (typeof boxed.__pr_eval_error === "string") {
         throw new Error(`${this.describe()}.${kind === "evaluate" ? "evaluate" : "evaluateAll"}: ${boxed.__pr_eval_error}`);
@@ -1256,6 +2234,9 @@ class LocatorImpl {
         return boxed.__pr_val;
     }
     return;
+  }
+  async evaluateImmediate(fn, arg) {
+    return this.runEvaluate("evaluate", fn, arg, 0, true);
   }
   async evaluate(fn, arg, options) {
     return this.runEvaluate("evaluate", fn, arg, options?.timeout);
@@ -1332,6 +2313,23 @@ class LocatorImpl {
   async focus(options) {
     await this.runAction({ action: "focus" }, options?.timeout);
   }
+  async blur(options) {
+    await this.runAction({ action: "blur" }, options?.timeout);
+  }
+  async tap(options) {
+    await this.runAction({
+      action: "tap",
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? [],
+      trial: !!options?.trial
+    }, options?.timeout, options?.noWaitAfter);
+  }
+  async selectText(options) {
+    await this.runAction({ action: "select_text", force: !!options?.force }, options?.timeout);
+  }
+  async highlight() {
+    await this.runAction({ action: "highlight" });
+  }
   async scrollIntoViewIfNeeded(options) {
     await this.runAction({ action: "scroll_into_view" }, options?.timeout);
   }
@@ -1354,7 +2352,13 @@ class LocatorImpl {
       });
       if (this.beforeAction)
         await this.beforeAction();
-      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: options?.timeout ?? this.defaultTimeout });
+      const rawTimeout = options?.timeout ?? this.defaultTimeout;
+      const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+      const hooks = this.handlerHooks;
+      if (hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler()) {
+        await hooks.runLocatorHandlers(Date.now() + timeoutMs, new Set);
+      }
+      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: rawTimeout });
       if (error)
         throw new Error(`${this.describe()}.setInputFiles: ${error}`);
       return;
@@ -1370,11 +2374,20 @@ class LocatorImpl {
   async textContent(options) {
     return this.runQuery({ query: "text_content" }, options?.timeout);
   }
+  async allTextContents() {
+    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.textContent ?? "")', undefined, 0);
+  }
   async ariaSnapshot(options) {
     return this.runQuery({ query: "aria_snapshot" }, options?.timeout);
   }
   async innerText(options) {
     return this.runQuery({ query: "inner_text" }, options?.timeout);
+  }
+  async allInnerTexts() {
+    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.innerText ?? "")', undefined, 0);
+  }
+  async innerHTML(options) {
+    return this.runEvaluate("evaluate", "(el) => el.innerHTML", undefined, options?.timeout);
   }
   async inputValue(options) {
     return this.runQuery({ query: "input_value" }, options?.timeout);
@@ -1423,7 +2436,8 @@ class LocatorImpl {
       default:
         throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
     }
-    const timeout = options?.timeout ?? this.defaultTimeout;
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
     await this.client.send(this.sessionId, "assert_locator", {
       locator: this.chain,
       assertion,
@@ -1451,10 +2465,7 @@ class LocatorImpl {
     return this.runQuery({ query: "bounding_box" }, options?.timeout);
   }
   async screenshot(options) {
-    const res = await this.runQuery({
-      query: "screenshot",
-      full_page: !!options?.fullPage
-    });
+    const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
@@ -1520,7 +2531,7 @@ class FrameLocatorImpl {
     this.frameOwner = frameOwner;
   }
   entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeout, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate);
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks);
   }
   locator(selector, options) {
     return this.entered().locator(selector, options);
@@ -3300,6 +4311,243 @@ class DialogImpl {
     await p;
   }
 }
+function guessFileMimeType(name) {
+  const ext = path3.extname(name).toLowerCase();
+  switch (ext) {
+    case ".txt":
+      return "text/plain";
+    case ".html":
+    case ".htm":
+      return "text/html";
+    case ".css":
+      return "text/css";
+    case ".js":
+    case ".mjs":
+      return "application/javascript";
+    case ".json":
+      return "application/json";
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".gif":
+      return "image/gif";
+    case ".svg":
+      return "image/svg+xml";
+    case ".pdf":
+      return "application/pdf";
+    case ".csv":
+      return "text/csv";
+    case ".xml":
+      return "application/xml";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+class FileChooserImpl {
+  controlClient;
+  sessionId;
+  pageRef;
+  chooserId;
+  multiple;
+  selector;
+  constructor(controlClient, sessionId, pageRef, payload) {
+    this.controlClient = controlClient;
+    this.sessionId = sessionId;
+    this.pageRef = pageRef;
+    this.chooserId = payload.chooser_id;
+    this.multiple = !!payload.is_multiple;
+    this.selector = payload.selector ?? null;
+  }
+  page() {
+    return this.pageRef;
+  }
+  element() {
+    return this.selector ? this.pageRef.locator(this.selector) : this.pageRef.locator('input[type="file"]').first();
+  }
+  isMultiple() {
+    return this.multiple;
+  }
+  async setFiles(files, _options) {
+    const list = Array.isArray(files) ? files : [files];
+    if (!this.multiple && list.length > 1) {
+      throw new Error("Non-multiple file input can only accept single file");
+    }
+    const hasPaths = list.some((f) => typeof f === "string");
+    if (hasPaths && !list.every((f) => typeof f === "string")) {
+      throw new Error("File paths cannot be mixed with buffers");
+    }
+    if (!hasPaths && list.length > 0) {
+      const payloads = list.map((f) => {
+        if (!f || typeof f !== "object" || typeof f.name !== "string" || f.buffer === undefined) {
+          throw new Error("setFiles expects file paths or { name, mimeType, buffer } objects");
+        }
+        return {
+          name: f.name,
+          mime_type: f.mimeType || guessFileMimeType(f.name),
+          base64: Buffer.from(f.buffer).toString("base64")
+        };
+      });
+      await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
+        chooser_id: this.chooserId,
+        files: [],
+        payloads
+      });
+      return;
+    }
+    const resolvedPaths = list.map((f) => {
+      if (typeof f !== "string" || !f.trim()) {
+        throw new Error("setFiles requires non-empty file path string(s)");
+      }
+      return path3.resolve(f);
+    });
+    await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
+      chooser_id: this.chooserId,
+      files: resolvedPaths,
+      payloads: []
+    });
+  }
+}
+
+class WorkerImpl {
+  workerId;
+  workerUrl;
+  client;
+  sessionId;
+  defaultTimeout;
+  onListen;
+  closed = false;
+  listeners = new Map;
+  onceListeners = new Map;
+  constructor(client, sessionId, workerId, url, defaultTimeout, onListen) {
+    this.client = client;
+    this.sessionId = sessionId;
+    this.workerId = workerId;
+    this.workerUrl = url;
+    this.defaultTimeout = defaultTimeout;
+    this.onListen = onListen;
+  }
+  hasCloseListeners() {
+    return !this.closed && ((this.listeners.get("close")?.length ?? 0) > 0 || (this.onceListeners.get("close")?.length ?? 0) > 0);
+  }
+  url() {
+    return this.workerUrl;
+  }
+  async evaluate(pageFunction, arg) {
+    if (this.closed) {
+      throw new Error("worker.evaluate: Worker has been closed");
+    }
+    const wrapBox = typeof pageFunction === "function";
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
+    const resp = await this.client.send(this.sessionId, "eval_in_worker", {
+      worker_id: this.workerId,
+      expression,
+      await_promise: true
+    });
+    const rawPayload = resp.data?.payload;
+    if (wrapBox && rawPayload && typeof rawPayload === "object") {
+      if ("__pr_undef" in rawPayload) {
+        return;
+      }
+      if ("__pr_val" in rawPayload) {
+        return rawPayload.__pr_val;
+      }
+    }
+    return rawPayload;
+  }
+  async evaluateHandle(pageFunction, arg) {
+    const val = await this.evaluate(pageFunction, arg);
+    return new JSHandleImpl(this, val);
+  }
+  on(event, listener) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === "close" && !this.closed)
+      this.onListen?.();
+    return this;
+  }
+  once(event, listener) {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === "close" && !this.closed)
+      this.onListen?.();
+    return this;
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(event, list.filter((fn) => fn !== listener));
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
+    }
+    return this;
+  }
+  async waitForEvent(event, optionsOrPredicate) {
+    if (event === "close" && this.closed) {
+      return this;
+    }
+    const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeout();
+    return await raceTestAbort(new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        resolve(val);
+      };
+      const fail = (err) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        reject(err);
+      };
+      const handler = (...args) => {
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
+          return;
+        }
+        Promise.resolve(predicate(val)).then((matched) => {
+          if (matched)
+            finish(val);
+        }).catch((err) => fail(err));
+      };
+      const timer = timeout === 0 ? null : setTimeout(() => {
+        fail(new Error(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
+      }, timeout);
+      this.on(event, handler);
+    }));
+  }
+  markClosed() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    const onceFns = [...this.onceListeners.get("close") ?? []];
+    if (onceFns.length > 0)
+      this.onceListeners.delete("close");
+    const persistentFns = [...this.listeners.get("close") ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(this);
+      } catch {}
+    }
+  }
+}
 function viewportOf(raw) {
   const vp = raw;
   return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
@@ -3315,14 +4563,18 @@ function pageErrorFrom(description) {
   err.stack = body;
   return err;
 }
+var DEFAULT_ACTION_TIMEOUT_MS = 5000;
+var DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
 
 class PageImpl {
   [PAGE_BRAND] = true;
   client;
   sessionId;
   baseURL;
-  defaultTimeout;
-  navigationTimeout;
+  initialActionTimeout;
+  initialNavigationTimeout;
+  defaultTimeoutOverride;
+  defaultNavigationTimeoutOverride;
   settleMode;
   socketPath;
   initOptions;
@@ -3341,11 +4593,23 @@ class PageImpl {
   dialogLoopActive = false;
   dialogEnablePromise = null;
   dialogWaiters = [];
+  fileChooserPollClient = null;
+  fileChooserControlClient = null;
+  fileChooserLoopActive = false;
+  fileChooserEnablePromise = null;
+  fileChooserWaiters = [];
+  workerClient = null;
+  knownWorkers = new Map;
+  workerTimer = null;
+  workerFlushing = false;
+  openerPage = null;
   popupClient = null;
   popupLoopActive = false;
   popupWaiters = [];
   listeners = new Map;
   onceListeners = new Map;
+  locatorHandlers = [];
+  activeLocatorHandlerEntry = null;
   lastWaitResponseSeq = 0;
   lastWaitRequestSeq = 0;
   claimedResponseSeqs = new Set;
@@ -3364,11 +4628,12 @@ class PageImpl {
       settleMode: options.settleMode
     };
     this.baseURL = options.baseURL;
-    this.defaultTimeout = options.actionTimeout ?? 5000;
-    this.navigationTimeout = options.navigationTimeout ?? 15000;
+    this.initialActionTimeout = options.actionTimeout;
+    this.initialNavigationTimeout = options.navigationTimeout;
     this.settleMode = options.settleMode ?? "navigation";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
     onPageUrl(sessionId, {
       listener: (url, seq) => {
@@ -3386,7 +4651,7 @@ class PageImpl {
           key,
           snap: false,
           strict_settle: false,
-          timeout_ms: this.defaultTimeout,
+          timeout_ms: this.defaultTimeout === 0 ? 300000 : this.defaultTimeout,
           ...this.settleMode === "navigation" ? { settle_mode: "navigation" } : {}
         });
         const cap = resp.data?.payload;
@@ -3506,7 +4771,12 @@ class PageImpl {
   }
   async refreshFramesAfterNavigation() {
     const refresh = this.frameTreeOf().refresh().catch(() => {});
-    await Promise.race([refresh, new Promise((r) => setTimeout(r, 300))]);
+    const workers = this.syncWorkers().catch(() => {});
+    const sw = this.browserContext?.syncServiceWorkers().catch(() => {}) ?? Promise.resolve();
+    await Promise.race([
+      Promise.all([refresh, workers, sw]),
+      new Promise((r) => setTimeout(r, 300))
+    ]);
   }
   mainFrame() {
     return this.frameTreeOf().main;
@@ -3524,6 +4794,205 @@ class PageImpl {
     if (this.dialogEnablePromise) {
       await this.dialogEnablePromise;
     }
+    if (this.fileChooserEnablePromise) {
+      await this.fileChooserEnablePromise;
+    }
+  }
+  getOrCreateFileChooserControlClient() {
+    if (!this.fileChooserControlClient) {
+      this.fileChooserControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.fileChooserControlClient;
+  }
+  hasFileChooserConsumers() {
+    return (this.listeners.get("filechooser")?.length ?? 0) > 0 || (this.onceListeners.get("filechooser")?.length ?? 0) > 0 || this.fileChooserWaiters.length > 0;
+  }
+  ensureFileChooserLoop() {
+    const ctrl = this.getOrCreateFileChooserControlClient();
+    if (!this.fileChooserEnablePromise) {
+      this.fileChooserEnablePromise = ctrl.send(this.sessionId, "set_file_chooser_interception", { enabled: true }).then(() => {
+        return;
+      }).catch(() => {
+        return;
+      });
+    }
+    if (!this.fileChooserLoopActive && !this.closed) {
+      this.fileChooserLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.fileChooserPollClient = pollClient;
+      this.runFileChooserLoop(pollClient);
+    }
+    return this.fileChooserEnablePromise;
+  }
+  async runFileChooserLoop(pollClient) {
+    try {
+      await this.fileChooserEnablePromise;
+    } catch {
+      this.fileChooserLoopActive = false;
+      pollClient.close();
+      return;
+    }
+    while (this.fileChooserLoopActive && !this.closed && this.fileChooserPollClient === pollClient) {
+      try {
+        const resp = await pollClient.send(this.sessionId, "poll_file_chooser", {
+          timeout_ms: 400
+        });
+        if (!this.fileChooserLoopActive || this.closed || this.fileChooserPollClient !== pollClient) {
+          break;
+        }
+        const payload = resp.data?.payload;
+        if (!payload || !payload.chooser_id)
+          continue;
+        const fileChooser = new FileChooserImpl(this.getOrCreateFileChooserControlClient(), this.sessionId, this, payload);
+        const waiters = [...this.fileChooserWaiters];
+        for (const waiter of waiters) {
+          try {
+            await Promise.resolve(waiter(fileChooser));
+          } catch {}
+        }
+        const onceFns = [...this.onceListeners.get("filechooser") ?? []];
+        if (onceFns.length > 0) {
+          this.onceListeners.delete("filechooser");
+        }
+        const persistentFns = [...this.listeners.get("filechooser") ?? []];
+        for (const fn of [...onceFns, ...persistentFns]) {
+          try {
+            await Promise.resolve(fn(fileChooser));
+          } catch {}
+        }
+        if (!this.hasFileChooserConsumers()) {
+          this.stopFileChooserLoop();
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+    if (this.fileChooserPollClient === pollClient) {
+      this.fileChooserLoopActive = false;
+      this.fileChooserPollClient = null;
+    }
+    pollClient.close();
+  }
+  stopFileChooserLoop() {
+    this.fileChooserLoopActive = false;
+    this.fileChooserEnablePromise = null;
+    const fcp = this.fileChooserPollClient;
+    this.fileChooserPollClient = null;
+    fcp?.close();
+    if (this.fileChooserControlClient) {
+      this.fileChooserControlClient.send(this.sessionId, "set_file_chooser_interception", { enabled: false }).catch(() => {
+        return;
+      });
+    }
+  }
+  hasWorkerListeners() {
+    if ((this.listeners.get("worker")?.length ?? 0) > 0 || (this.onceListeners.get("worker")?.length ?? 0) > 0) {
+      return true;
+    }
+    for (const w of this.knownWorkers.values()) {
+      if (w.hasCloseListeners())
+        return true;
+    }
+    return false;
+  }
+  ensureWorkerFeed() {
+    if (this.workerClient || this.closed)
+      return;
+    this.workerClient = new DaemonSocketClient(this.socketPath);
+    this.syncSessionHook();
+    this.workerTimer = setInterval(() => {
+      if (!this.workerFlushing)
+        this.flushWorkers();
+    }, 100);
+    this.workerTimer.unref?.();
+    this.flushWorkers();
+  }
+  stopWorkerFeed() {
+    if (this.workerTimer) {
+      clearInterval(this.workerTimer);
+      this.workerTimer = null;
+    }
+    const c = this.workerClient;
+    this.workerClient = null;
+    c?.close();
+    this.syncSessionHook();
+  }
+  async syncWorkers() {
+    if (this.closed)
+      return;
+    const sock = this.workerClient ?? new DaemonSocketClient(this.socketPath);
+    const ephemeral = sock !== this.workerClient;
+    try {
+      const resp = await sock.send(this.sessionId, "list_workers");
+      this.reconcileWorkers(resp.data?.payload);
+    } catch {} finally {
+      if (ephemeral)
+        sock.close();
+    }
+  }
+  async flushWorkers() {
+    const feed = this.workerClient;
+    if (!feed || this.closed || this.workerFlushing)
+      return;
+    this.workerFlushing = true;
+    try {
+      const resp = await feed.send(this.sessionId, "list_workers");
+      this.reconcileWorkers(resp.data?.payload);
+    } catch {} finally {
+      this.workerFlushing = false;
+    }
+  }
+  reconcileWorkers(raw) {
+    if (!Array.isArray(raw))
+      return;
+    const liveIds = new Set;
+    const newlyAdded = [];
+    for (const item of raw) {
+      if (!item || typeof item.worker_id !== "string" || !item.worker_id)
+        continue;
+      liveIds.add(item.worker_id);
+      if (!this.knownWorkers.has(item.worker_id)) {
+        const w = new WorkerImpl(this.client, this.sessionId, item.worker_id, typeof item.url === "string" ? item.url : "", () => this.defaultTimeout, () => this.ensureWorkerFeed());
+        this.knownWorkers.set(item.worker_id, w);
+        newlyAdded.push(w);
+      }
+    }
+    for (const [id, worker] of [...this.knownWorkers.entries()]) {
+      if (!liveIds.has(id)) {
+        this.knownWorkers.delete(id);
+        worker.markClosed();
+      }
+    }
+    for (const w of newlyAdded) {
+      this.emit("worker", w);
+    }
+  }
+  async bringToFront() {
+    if (this.closed) {
+      throw new Error("page.bringToFront: Target page, context or browser has been closed");
+    }
+    await this.client.send(this.sessionId, "bring_to_front");
+  }
+  async opener() {
+    if (this.closed || !this.openerPage || this.openerPage.isClosed()) {
+      return null;
+    }
+    try {
+      const hasOpener = await this.evaluate("Boolean(window.opener)");
+      if (!hasOpener)
+        return null;
+    } catch {
+      if (this.closed)
+        return null;
+    }
+    return this.openerPage.isClosed() ? null : this.openerPage;
+  }
+  workers() {
+    if (!this.closed) {
+      this.syncWorkers();
+    }
+    return [...this.knownWorkers.values()];
   }
   getOrCreateDialogControlClient() {
     if (!this.dialogControlClient) {
@@ -3557,7 +5026,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport));
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this);
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -3690,7 +5159,8 @@ class PageImpl {
   syncSessionHook() {
     const hasConsole = this.consoleClient !== null;
     const hasNetwork = this.networkClient !== null;
-    if (!hasConsole && !hasNetwork) {
+    const hasWorkers = this.workerClient !== null;
+    if (!hasConsole && !hasNetwork && !hasWorkers) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
@@ -3706,15 +5176,17 @@ class PageImpl {
           await this.flushConsole();
         if (this.networkClient)
           await this.flushNetwork();
+        if (this.workerClient)
+          await this.flushWorkers();
       }
     });
   }
-  ensureConsoleFeed() {
+  ensureConsoleFeed(fromStart = false) {
     if (this.consoleClient || this.closed)
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.consoleClient = feed;
-    this.consoleReady = this.readConsole(feed).then((list) => {
+    this.consoleReady = fromStart ? Promise.resolve() : this.readConsole(feed).then((list) => {
       for (const ev of list)
         this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
     }).catch(() => {
@@ -3726,6 +5198,9 @@ class PageImpl {
         this.flushConsole();
     }, 100);
     this.consoleTimer.unref?.();
+    if (fromStart) {
+      this.flushConsole();
+    }
   }
   flushConsole() {
     const run = async () => {
@@ -3792,12 +5267,12 @@ class PageImpl {
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
-  ensureNetworkFeed() {
+  ensureNetworkFeed(fromStart = false) {
     if (this.networkClient || this.closed)
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed, this.networkSeq).then((list) => {
+    this.networkReady = fromStart ? Promise.resolve() : this.readNetwork(feed, this.networkSeq).then((list) => {
       for (const ev of list)
         this.networkSeq = Math.max(this.networkSeq, ev.seq);
     }).catch(() => {
@@ -3809,6 +5284,9 @@ class PageImpl {
         this.flushNetwork();
     }, 100);
     this.networkTimer.unref?.();
+    if (fromStart) {
+      this.flushNetwork();
+    }
   }
   flushNetwork() {
     const run = async () => {
@@ -3914,8 +5392,58 @@ class PageImpl {
       this.claimedRequestSeqs.clear();
     } catch {}
   }
+  get defaultTimeout() {
+    return this.resolveActionTimeout();
+  }
+  get navigationTimeout() {
+    return this.resolveNavigationTimeoutRaw();
+  }
+  setDefaultTimeout(timeout) {
+    this.defaultTimeoutOverride = timeout;
+  }
+  setDefaultNavigationTimeout(timeout) {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+  resolveActionTimeout(override, fallback = DEFAULT_ACTION_TIMEOUT_MS) {
+    if (override !== undefined)
+      return override;
+    if (this.defaultTimeoutOverride !== undefined)
+      return this.defaultTimeoutOverride;
+    if (this.browserContext) {
+      const ctxTimeout = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxTimeout !== undefined)
+        return ctxTimeout;
+    } else if (this.initialActionTimeout !== undefined) {
+      return this.initialActionTimeout;
+    }
+    return fallback;
+  }
+  resolveNavigationTimeoutRaw(override) {
+    if (override !== undefined)
+      return override;
+    if (this.defaultNavigationTimeoutOverride !== undefined) {
+      return this.defaultNavigationTimeoutOverride;
+    }
+    if (this.defaultTimeoutOverride !== undefined) {
+      return this.defaultTimeoutOverride;
+    }
+    if (this.browserContext) {
+      const ctxNav = this.browserContext.getDefaultNavigationTimeoutOverride();
+      if (ctxNav !== undefined)
+        return ctxNav;
+      const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxDefault !== undefined)
+        return ctxDefault;
+    } else {
+      if (this.initialNavigationTimeout !== undefined)
+        return this.initialNavigationTimeout;
+      if (this.initialActionTimeout !== undefined)
+        return this.initialActionTimeout;
+    }
+    return DEFAULT_NAVIGATION_TIMEOUT_MS;
+  }
   resolveNavTimeout(override) {
-    const raw = override ?? this.navigationTimeout;
+    const raw = this.resolveNavigationTimeoutRaw(override);
     return raw === 0 ? 300000 : raw;
   }
   resolveUrl(target) {
@@ -4132,6 +5660,90 @@ ${rawExpr}
       page_only: true
     });
   }
+  async addScriptTag(options) {
+    if (!options || typeof options.url !== "string" && typeof options.path !== "string" && typeof options.content !== "string") {
+      throw new Error("page.addScriptTag: Provide an object with a `url`, `path` or `content` property");
+    }
+    if (typeof options.url === "string") {
+      const result = await this.evaluate(async ({ url, type, id }) => {
+        const script = document.createElement("script");
+        if (type)
+          script.type = type;
+        if (id)
+          script.id = id;
+        script.src = url;
+        return await new Promise((resolve) => {
+          script.addEventListener("load", () => resolve({ ok: true }), { once: true });
+          script.addEventListener("error", () => resolve({ ok: false, error: `Loading script from ${url} failed` }), { once: true });
+          (document.head || document.documentElement).appendChild(script);
+        });
+      }, { url: options.url, type: options.type, id: options.id });
+      if (!result.ok) {
+        throw new Error(`page.addScriptTag: ${result.error}`);
+      }
+      return;
+    }
+    let content = options.content ?? "";
+    if (typeof options.path === "string") {
+      const absPath = path3.resolve(options.path);
+      const raw = await fs3.readFile(absPath, "utf8");
+      content = `${raw}
+//# sourceURL=${options.path.replace(/\n/g, "")}`;
+    }
+    await this.evaluate(async ({ content: code, type, id }) => {
+      const script = document.createElement("script");
+      if (type)
+        script.type = type;
+      if (id)
+        script.id = id;
+      script.text = code;
+      (document.head || document.documentElement).appendChild(script);
+      if (type === "module") {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }, { content, type: options.type, id: options.id });
+  }
+  async addStyleTag(options) {
+    if (!options || typeof options.url !== "string" && typeof options.path !== "string" && typeof options.content !== "string") {
+      throw new Error("page.addStyleTag: Provide an object with a `url`, `path` or `content` property");
+    }
+    if (typeof options.url === "string") {
+      const result2 = await this.evaluate(async ({ url }) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = url;
+        return await new Promise((resolve) => {
+          link.addEventListener("load", () => resolve({ ok: true }), { once: true });
+          link.addEventListener("error", () => resolve({ ok: false, error: `Loading style from ${url} failed` }), { once: true });
+          (document.head || document.documentElement).appendChild(link);
+        });
+      }, { url: options.url });
+      if (!result2.ok) {
+        throw new Error(`page.addStyleTag: ${result2.error}`);
+      }
+      return;
+    }
+    let content = options.content ?? "";
+    if (typeof options.path === "string") {
+      const absPath = path3.resolve(options.path);
+      const raw = await fs3.readFile(absPath, "utf8");
+      content = `${raw}
+/*# sourceURL=${options.path.replace(/\n/g, "")} */`;
+    }
+    const result = await this.evaluate(async ({ content: css }) => {
+      const style = document.createElement("style");
+      style.type = "text/css";
+      style.appendChild(document.createTextNode(css));
+      return await new Promise((resolve) => {
+        style.addEventListener("load", () => resolve({ ok: true }), { once: true });
+        style.addEventListener("error", () => resolve({ ok: false, error: "Failed to load style tag" }), { once: true });
+        (document.head || document.documentElement).appendChild(style);
+      });
+    }, { content });
+    if (!result.ok) {
+      throw new Error(`page.addStyleTag: ${result.error}`);
+    }
+  }
   async waitForURL(url, options) {
     const timeout = this.resolveNavTimeout(options?.timeout);
     if (typeof url === "function") {
@@ -4179,7 +5791,8 @@ ${rawExpr}
       media: wire(options.media),
       color_scheme: wire(options.colorScheme),
       reduced_motion: wire(options.reducedMotion),
-      forced_colors: wire(options.forcedColors)
+      forced_colors: wire(options.forcedColors),
+      contrast: wire(options.contrast)
     });
   }
   makeStartedRequest(reqUrl, startedSeq, kind) {
@@ -4203,7 +5816,8 @@ ${rawExpr}
     });
   }
   async waitForRequestOutcome(startedSeq, reqUrl, method, requestId) {
-    const deadline = Date.now() + this.defaultTimeout;
+    const rawTimeout = this.defaultTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + rawTimeout;
     let cursor = startedSeq;
     while (!this.closed && Date.now() < deadline) {
       const resp = await this.client.send(this.sessionId, "get_network", {
@@ -4317,10 +5931,10 @@ ${rawExpr}
     return docResponse;
   }
   async waitForResponse(predicate, options) {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
@@ -4356,10 +5970,10 @@ ${rawExpr}
     throw new Error(`waitForResponse timed out after ${timeout}ms`);
   }
   async waitForRequest(predicate, options) {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
@@ -4472,7 +6086,7 @@ ${rawExpr}
                 store: async (url, setCookies) => {
                   contextStore.store(url, setCookies).catch(() => {});
                 },
-                storageState: () => contextStore.storageState()
+                storageState: (opts2) => contextStore.storageState(opts2)
               }
             });
             return fetcher.fetch(opts?.url ?? reqObj.url(), {
@@ -4588,7 +6202,12 @@ ${rawExpr}
     this.popupLoopActive = false;
     this.dialogEnablePromise = null;
     this.dialogWaiters = [];
+    this.fileChooserLoopActive = false;
+    this.fileChooserEnablePromise = null;
+    this.fileChooserWaiters = [];
     this.popupWaiters = [];
+    this.locatorHandlers = [];
+    this.activeLocatorHandlerEntry = null;
     const rc = this.routeClient;
     this.routeClient = null;
     const rcc = this.routeControlClient;
@@ -4619,6 +6238,26 @@ ${rawExpr}
     const dp = this.dialogPollClient;
     this.dialogPollClient = null;
     dp?.close();
+    const fcc = this.fileChooserControlClient;
+    this.fileChooserControlClient = null;
+    if (fcc) {
+      try {
+        await Promise.race([
+          fcc.send(this.sessionId, "set_file_chooser_interception", { enabled: false }),
+          new Promise((resolve) => setTimeout(resolve, 500))
+        ]);
+      } catch {} finally {
+        fcc.close();
+      }
+    }
+    const fcp = this.fileChooserPollClient;
+    this.fileChooserPollClient = null;
+    fcp?.close();
+    this.stopWorkerFeed();
+    for (const w of this.knownWorkers.values()) {
+      w.markClosed();
+    }
+    this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
     this.stopDownloadFeed();
@@ -4634,6 +6273,12 @@ ${rawExpr}
       return;
     this.closed = true;
     onPageUrl(this.sessionId, null);
+    this.stopFileChooserLoop();
+    this.stopWorkerFeed();
+    for (const w of this.knownWorkers.values()) {
+      w.markClosed();
+    }
+    this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
     this.stopDownloadFeed();
@@ -4664,11 +6309,13 @@ ${rawExpr}
     this.emit("close");
   }
   async screenshot(options) {
+    const query = buildScreenshotQuery(options);
     const resp = await this.client.send(this.sessionId, "locator_query", {
-      query: { query: "screenshot", full_page: !!options?.fullPage }
+      query,
+      ...options?.timeout !== undefined ? { timeout_ms: options.timeout } : {}
     });
     const res = resp.data?.payload;
-    const bytes = new Uint8Array(Buffer.from(res.base64, "base64"));
+    const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
       await fs3.writeFile(options.path, bytes);
@@ -4731,6 +6378,10 @@ ${rawExpr}
     this.listeners.set(event, list);
     if (event === "dialog") {
       this.ensureDialogLoop();
+    } else if (event === "filechooser") {
+      this.ensureFileChooserLoop();
+    } else if (event === "worker") {
+      this.ensureWorkerFeed();
     } else if (event === "popup") {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
@@ -4747,6 +6398,10 @@ ${rawExpr}
     this.onceListeners.set(event, list);
     if (event === "dialog") {
       this.ensureDialogLoop();
+    } else if (event === "filechooser") {
+      this.ensureFileChooserLoop();
+    } else if (event === "worker") {
+      this.ensureWorkerFeed();
     } else if (event === "popup") {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
@@ -4775,6 +6430,12 @@ ${rawExpr}
     if (event === "download" && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
     }
+    if (event === "worker" && !this.hasWorkerListeners()) {
+      this.stopWorkerFeed();
+    }
+    if (event === "filechooser" && !this.hasFileChooserConsumers()) {
+      this.stopFileChooserLoop();
+    }
     if (event === "dialog" && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
       this.dialogEnablePromise = null;
@@ -4793,13 +6454,58 @@ ${rawExpr}
       pc?.close();
     }
   }
-  async waitForEvent(event, options) {
-    const timeout = options?.timeout ?? this.defaultTimeout;
+  async waitForEvent(event, optionsOrPredicate) {
+    const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
+    const timeout = this.resolveActionTimeout(rawTimeout);
+    if (event === "filechooser") {
+      return await raceTestAbort(new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fc) => {
+          if (settled)
+            return;
+          settled = true;
+          if (timer)
+            clearTimeout(timer);
+          this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
+          resolve(fc);
+        };
+        const fail = (err) => {
+          if (settled)
+            return;
+          settled = true;
+          if (timer)
+            clearTimeout(timer);
+          this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
+          reject(err);
+        };
+        const timer = timeout === 0 ? null : setTimeout(() => {
+          fail(new Error(`waitForEvent('filechooser') timed out after ${timeout}ms`));
+        }, timeout);
+        const waiter = async (fc) => {
+          if (settled)
+            return;
+          if (!predicate) {
+            finish(fc);
+            return;
+          }
+          try {
+            const matched = await Promise.resolve(predicate(fc));
+            if (matched)
+              finish(fc);
+          } catch (err) {
+            fail(err);
+          }
+        };
+        this.fileChooserWaiters.push(waiter);
+        this.ensureFileChooserLoop();
+      }));
+    }
     if (event === "dialog") {
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
+        const timer = timeout === 0 ? null : setTimeout(() => {
           if (settled)
             return;
           settled = true;
@@ -4810,7 +6516,8 @@ ${rawExpr}
           if (settled)
             return;
           settled = true;
-          clearTimeout(timer);
+          if (timer)
+            clearTimeout(timer);
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
@@ -4820,7 +6527,7 @@ ${rawExpr}
       this.ensurePopupLoop();
       return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
+        const timer = timeout === 0 ? null : setTimeout(() => {
           if (settled)
             return;
           settled = true;
@@ -4831,7 +6538,8 @@ ${rawExpr}
           if (settled)
             return;
           settled = true;
-          clearTimeout(timer);
+          if (timer)
+            clearTimeout(timer);
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
@@ -4839,27 +6547,169 @@ ${rawExpr}
     }
     return await raceTestAbort(new Promise((resolve, reject) => {
       let settled = false;
+      const finish = (val) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        resolve(val);
+      };
+      const fail = (err) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        reject(err);
+      };
       const handler = (...args) => {
         if (settled)
           return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(args.length <= 1 ? args[0] : args);
-      };
-      const timer = setTimeout(() => {
-        if (settled)
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
           return;
-        settled = true;
-        this.off(event, handler);
-        reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+        }
+        Promise.resolve(predicate(val)).then((matched) => {
+          if (matched)
+            finish(val);
+        }).catch((err) => fail(err));
+      };
+      const timer = timeout === 0 ? null : setTimeout(() => {
+        fail(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
       }, timeout);
-      this.once(event, handler);
+      this.on(event, handler);
     }));
   }
-  rootLocator() {
-    return new LocatorImpl(this.client, this.sessionId, [], this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
-      this.currentUrl = u;
+  attachContextForwarder(event, listener, fromStart = false) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === "dialog") {
+      this.ensureDialogLoop();
+    } else if (event === "popup") {
+      this.ensurePopupLoop();
+    } else if (event === "console" || event === "pageerror") {
+      this.ensureConsoleFeed(fromStart);
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed(fromStart);
+    } else if (event === "download") {
+      this.ensureDownloadFeed();
+    }
+  }
+  async addLocatorHandler(locator, handler, options) {
+    if (!isLocatorLike(locator)) {
+      throw new Error("page.addLocatorHandler: locator must be a PlayRight Locator");
+    }
+    if (locator.sessionId !== this.sessionId) {
+      throw new Error("page.addLocatorHandler: locator must belong to the same Page");
+    }
+    if (typeof handler !== "function") {
+      throw new Error("page.addLocatorHandler: handler must be a function");
+    }
+    const times = options?.times;
+    if (times !== undefined) {
+      if (typeof times !== "number" || !Number.isFinite(times) || times < 0) {
+        throw new Error(`page.addLocatorHandler: times must be a non-negative number, got ${String(times)}`);
+      }
+      if (times === 0)
+        return;
+    }
+    this.locatorHandlers.push({
+      locator,
+      chainKey: JSON.stringify(locator.chain),
+      handler,
+      noWaitAfter: !!options?.noWaitAfter,
+      remainingTimes: times,
+      runningPromise: null
     });
+  }
+  async removeLocatorHandler(locator) {
+    if (!isLocatorLike(locator)) {
+      throw new Error("page.removeLocatorHandler: locator must be a PlayRight Locator");
+    }
+    const chainKey = JSON.stringify(locator.chain);
+    const removed = [];
+    this.locatorHandlers = this.locatorHandlers.filter((entry) => {
+      if (entry.chainKey === chainKey) {
+        removed.push(entry);
+        return false;
+      }
+      return true;
+    });
+    for (const entry of removed) {
+      if (entry.runningPromise && entry !== this.activeLocatorHandlerEntry) {
+        await entry.runningPromise.catch(() => {
+          return;
+        });
+      }
+    }
+  }
+  async runLocatorHandlers(deadline, ranNoWaitAfter) {
+    if (this.activeLocatorHandlerEntry !== null || this.locatorHandlers.length === 0 || this.closed) {
+      return false;
+    }
+    let anyRan = false;
+    while (!this.closed && this.locatorHandlers.length > 0 && Date.now() < deadline) {
+      let ranThisPass = false;
+      const snapshot = [...this.locatorHandlers];
+      for (const entry of snapshot) {
+        if (!this.locatorHandlers.includes(entry))
+          continue;
+        if (entry.noWaitAfter && ranNoWaitAfter.has(entry))
+          continue;
+        if (Date.now() >= deadline)
+          break;
+        const visible = await entry.locator.isVisible();
+        if (!visible)
+          continue;
+        if (!this.locatorHandlers.includes(entry))
+          continue;
+        if (entry.remainingTimes !== undefined) {
+          entry.remainingTimes -= 1;
+          if (entry.remainingTimes <= 0) {
+            this.locatorHandlers = this.locatorHandlers.filter((e) => e !== entry);
+          }
+        }
+        if (entry.noWaitAfter) {
+          ranNoWaitAfter.add(entry);
+        }
+        anyRan = true;
+        ranThisPass = true;
+        this.activeLocatorHandlerEntry = entry;
+        let resolveRun;
+        entry.runningPromise = new Promise((r) => {
+          resolveRun = r;
+        });
+        try {
+          await entry.handler(entry.locator);
+          if (!entry.noWaitAfter) {
+            const remaining = Math.max(1, deadline - Date.now());
+            await entry.locator.waitFor({ state: "hidden", timeout: remaining });
+          }
+        } finally {
+          this.activeLocatorHandlerEntry = null;
+          entry.runningPromise = null;
+          resolveRun();
+        }
+      }
+      if (!ranThisPass)
+        break;
+    }
+    return anyRan;
+  }
+  locatorHandlerHooks = {
+    hasLocatorHandlers: () => this.locatorHandlers.length > 0,
+    isRunningLocatorHandler: () => this.activeLocatorHandlerEntry !== null,
+    runLocatorHandlers: (deadline, ranNoWaitAfter) => this.runLocatorHandlers(deadline, ranNoWaitAfter)
+  };
+  rootLocator() {
+    return new LocatorImpl(this.client, this.sessionId, [], () => this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
+      this.currentUrl = u;
+    }, this.locatorHandlerHooks);
   }
   frameLocator(selector) {
     return new FrameLocatorImpl(this.locator(selector));
@@ -4892,16 +6742,41 @@ ${rawExpr}
     return this.rootLocator().getByTestId(testId);
   }
 }
+var FORWARDED_PAGE_EVENTS = new Set([
+  "console",
+  "pageerror",
+  "dialog",
+  "request",
+  "response",
+  "requestfinished",
+  "requestfailed"
+]);
 
 class BrowserContextImpl {
   request;
   primaryPage;
   openPages;
-  pageWaiters = [];
+  listeners = new Map;
+  onceListeners = new Map;
+  pageForwarders = new Map;
   primaryDeferred = false;
   contextRoutes = [];
   clockImpl = null;
+  defaultTimeoutOverride;
+  defaultNavigationTimeoutOverride;
   engineName = "chromium";
+  setDefaultTimeout(timeout) {
+    this.defaultTimeoutOverride = timeout;
+  }
+  setDefaultNavigationTimeout(timeout) {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+  getDefaultTimeoutOverride() {
+    return this.defaultTimeoutOverride;
+  }
+  getDefaultNavigationTimeoutOverride() {
+    return this.defaultNavigationTimeoutOverride;
+  }
   get clock() {
     if (!this.clockImpl) {
       this.clockImpl = new ClockImpl({
@@ -4914,6 +6789,10 @@ class BrowserContextImpl {
   }
   closeHook = null;
   closed = false;
+  serviceWorkerClient = null;
+  knownServiceWorkers = new Map;
+  serviceWorkerTimer = null;
+  serviceWorkerFlushing = false;
   routeEntries() {
     return this.contextRoutes;
   }
@@ -4947,9 +6826,15 @@ class BrowserContextImpl {
   constructor(page) {
     this.primaryPage = page;
     this.openPages = [page];
+    if (page.initOptions.actionTimeout !== undefined) {
+      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
+    }
+    if (page.initOptions.navigationTimeout !== undefined) {
+      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
+    }
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId, viewport) {
+  async attachChildSession(sessionId, viewport, opener = null) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -4959,7 +6844,8 @@ class BrowserContextImpl {
       ...this.primaryPage.initOptions,
       ownsClient: true,
       isPrimary: false,
-      viewport
+      viewport,
+      opener
     });
     child.setBrowserContext(this);
     this.openPages.push(child);
@@ -4973,22 +6859,106 @@ class BrowserContextImpl {
     } catch {}
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
-    const waiters = [...this.pageWaiters];
-    this.pageWaiters = [];
-    for (const waiter of waiters) {
-      waiter(child);
+    this.attachAllForwardersToPage(child, true);
+    if (this.hasPageWaiters()) {
+      child.ensurePopupLoop();
     }
+    this.emit("page", child);
     return child;
   }
+  hasListeners(event) {
+    return (this.listeners.get(event)?.length ?? 0) > 0 || (this.onceListeners.get(event)?.length ?? 0) > 0;
+  }
+  activePages() {
+    return this.openPages.filter((p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage));
+  }
+  attachForwarder(page, event, fromStart) {
+    if (!FORWARDED_PAGE_EVENTS.has(event) || page.isClosed())
+      return;
+    let byEvent = this.pageForwarders.get(page);
+    if (!byEvent) {
+      byEvent = new Map;
+      this.pageForwarders.set(page, byEvent);
+    }
+    if (byEvent.has(event))
+      return;
+    const fwd = event === "dialog" ? (dialog) => this.emitAsync("dialog", dialog) : (...args) => this.emit(event, ...args);
+    byEvent.set(event, fwd);
+    page.attachContextForwarder(event, fwd, fromStart);
+  }
+  attachAllForwardersToPage(page, fromStart) {
+    for (const event of FORWARDED_PAGE_EVENTS) {
+      if (this.hasListeners(event)) {
+        this.attachForwarder(page, event, fromStart);
+      }
+    }
+  }
+  detachForwarderFromAllPages(event) {
+    for (const [page, byEvent] of this.pageForwarders) {
+      const fwd = byEvent.get(event);
+      if (fwd) {
+        byEvent.delete(event);
+        page.off(event, fwd);
+      }
+      if (byEvent.size === 0) {
+        this.pageForwarders.delete(page);
+      }
+    }
+  }
+  detachAllForwardersFromPage(page) {
+    const byEvent = this.pageForwarders.get(page);
+    if (!byEvent)
+      return;
+    for (const [event, fwd] of byEvent) {
+      page.off(event, fwd);
+    }
+    this.pageForwarders.delete(page);
+  }
+  emit(event, ...args) {
+    const onceFns = [...this.onceListeners.get(event) ?? []];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...this.listeners.get(event) ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(...args);
+      } catch {}
+    }
+  }
+  async emitAsync(event, ...args) {
+    const onceFns = [...this.onceListeners.get(event) ?? []];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...this.listeners.get(event) ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        await Promise.resolve(fn(...args));
+      } catch {}
+    }
+  }
   hasPageWaiters() {
-    return this.pageWaiters.length > 0;
+    return this.hasListeners("page");
   }
   unregisterPage(page) {
+    this.detachAllForwardersFromPage(page);
     this.openPages = this.openPages.filter((p) => p !== page);
   }
   async newPage() {
     if (this.primaryDeferred) {
       this.primaryDeferred = false;
+      this.attachAllForwardersToPage(this.primaryPage, false);
+      if (this.hasPageWaiters()) {
+        this.primaryPage.ensurePopupLoop();
+      }
+      this.emit("page", this.primaryPage);
       return this.primaryPage;
     }
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_new_page");
@@ -4996,42 +6966,203 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
-    if (this.hasPageWaiters()) {
-      child.ensurePopupLoop();
-    }
-    return child;
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
   }
   pages() {
-    return this.openPages.filter((p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage));
+    return this.activePages();
   }
-  async waitForEvent(event, options) {
-    if (event !== "page") {
-      throw new Error(`Unsupported context event '${event}'`);
+  serviceWorkers() {
+    if (!this.closed) {
+      this.syncServiceWorkers();
     }
-    const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
+    return [...this.knownServiceWorkers.values()];
+  }
+  ensureServiceWorkerFeed() {
+    if (this.serviceWorkerClient || this.closed)
+      return;
+    this.serviceWorkerClient = new DaemonSocketClient(this.primaryPage.socketPath);
+    this.serviceWorkerTimer = setInterval(() => {
+      if (!this.serviceWorkerFlushing)
+        this.flushServiceWorkers();
+    }, 100);
+    this.serviceWorkerTimer.unref?.();
+    this.flushServiceWorkers();
+  }
+  stopServiceWorkerFeed() {
+    if (this.serviceWorkerTimer) {
+      clearInterval(this.serviceWorkerTimer);
+      this.serviceWorkerTimer = null;
+    }
+    const c = this.serviceWorkerClient;
+    this.serviceWorkerClient = null;
+    c?.close();
+  }
+  async syncServiceWorkers() {
+    if (this.closed || this.primaryPage.isClosed())
+      return;
+    const sock = this.serviceWorkerClient ?? new DaemonSocketClient(this.primaryPage.socketPath);
+    const ephemeral = sock !== this.serviceWorkerClient;
+    try {
+      const resp = await sock.send(this.primaryPage.sessionId, "list_service_workers");
+      this.reconcileServiceWorkers(resp.data?.payload);
+    } catch {} finally {
+      if (ephemeral)
+        sock.close();
+    }
+  }
+  async flushServiceWorkers() {
+    const feed = this.serviceWorkerClient;
+    if (!feed || this.closed || this.primaryPage.isClosed() || this.serviceWorkerFlushing)
+      return;
+    this.serviceWorkerFlushing = true;
+    try {
+      const resp = await feed.send(this.primaryPage.sessionId, "list_service_workers");
+      this.reconcileServiceWorkers(resp.data?.payload);
+    } catch {} finally {
+      this.serviceWorkerFlushing = false;
+    }
+  }
+  reconcileServiceWorkers(raw) {
+    if (!Array.isArray(raw))
+      return;
+    const liveIds = new Set;
+    const newlyAdded = [];
+    for (const item of raw) {
+      if (!item || typeof item.worker_id !== "string" || !item.worker_id)
+        continue;
+      liveIds.add(item.worker_id);
+      if (!this.knownServiceWorkers.has(item.worker_id)) {
+        const w = new WorkerImpl(this.primaryPage.client, this.primaryPage.sessionId, item.worker_id, typeof item.url === "string" ? item.url : "", () => this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS);
+        this.knownServiceWorkers.set(item.worker_id, w);
+        newlyAdded.push(w);
+      }
+    }
+    for (const [id, worker] of [...this.knownServiceWorkers.entries()]) {
+      if (!liveIds.has(id)) {
+        this.knownServiceWorkers.delete(id);
+        worker.markClosed();
+      }
+    }
+    for (const w of newlyAdded) {
+      this.emit("serviceworker", w);
+    }
+  }
+  on(event, listener) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === "page") {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (event === "serviceworker") {
+      this.ensureServiceWorkerFeed();
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+  once(event, listener) {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === "page") {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (event === "serviceworker") {
+      this.ensureServiceWorkerFeed();
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(event, list.filter((fn) => fn !== listener));
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
+    }
+    if (event === "serviceworker" && !this.hasListeners("serviceworker")) {
+      this.stopServiceWorkerFeed();
+    }
+    if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+      this.detachForwarderFromAllPages(event);
+    }
+    return this;
+  }
+  addListener(event, listener) {
+    return this.on(event, listener);
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined) {
+      this.listeners.clear();
+      this.onceListeners.clear();
+      this.stopServiceWorkerFeed();
+      for (const forwarded of FORWARDED_PAGE_EVENTS) {
+        this.detachForwarderFromAllPages(forwarded);
+      }
+    } else {
+      this.listeners.delete(event);
+      this.onceListeners.delete(event);
+      if (event === "serviceworker") {
+        this.stopServiceWorkerFeed();
+      }
+      if (FORWARDED_PAGE_EVENTS.has(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    return this;
+  }
+  async waitForEvent(event, optionsOrPredicate) {
+    const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
     return await raceTestAbort(new Promise((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      const finish = (val) => {
         if (settled)
           return;
         settled = true;
-        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
-        reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
-      }, timeout);
-      const waiter = (page) => {
-        if (settled)
-          return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(page);
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        resolve(val);
       };
-      this.pageWaiters.push(waiter);
-      for (const p of this.openPages) {
-        if (!p.isClosed()) {
-          p.ensurePopupLoop();
+      const fail = (err) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        reject(err);
+      };
+      const handler = (...args) => {
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
+          return;
         }
-      }
+        Promise.resolve(predicate(val)).then((matched) => {
+          if (matched)
+            finish(val);
+        }).catch((err) => fail(err));
+      };
+      const timer = timeout === 0 ? null : setTimeout(() => {
+        fail(new Error(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
+      }, timeout);
+      this.on(event, handler);
     }));
   }
   normalizeCookies(raw) {
@@ -5073,6 +7204,29 @@ class BrowserContextImpl {
   async clearPermissions() {
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_permissions");
   }
+  async setOffline(offline) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_offline", {
+      offline: Boolean(offline)
+    });
+  }
+  async setGeolocation(geolocation) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_geolocation", {
+      geolocation: geolocation === null ? null : {
+        latitude: geolocation.latitude,
+        longitude: geolocation.longitude,
+        ...geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}
+      }
+    });
+  }
+  async setExtraHTTPHeaders(headers) {
+    const copy = { ...headers };
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_extra_headers", {
+      headers: copy
+    });
+    if (this.request instanceof APIRequestContextImpl) {
+      this.request.setExtraHTTPHeaders(copy);
+    }
+  }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_add_init_script", {
@@ -5081,7 +7235,7 @@ class BrowserContextImpl {
     });
   }
   async storageState(options) {
-    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
+    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state", { indexed_db: !!options?.indexedDB });
     const raw = resp.data?.payload ?? {};
     const state2 = {
       cookies: this.normalizeCookies(raw.cookies),
@@ -5089,7 +7243,10 @@ class BrowserContextImpl {
     };
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      try {
+        await fs3.chmod(options.path, 384);
+      } catch {}
     }
     return state2;
   }
@@ -5110,7 +7267,14 @@ class BrowserContextImpl {
     if (this.closed)
       return;
     this.closed = true;
-    this.pageWaiters = [];
+    this.stopServiceWorkerFeed();
+    for (const sw of this.knownServiceWorkers.values()) {
+      sw.markClosed();
+    }
+    this.knownServiceWorkers.clear();
+    for (const forwarded of FORWARDED_PAGE_EVENTS) {
+      this.detachForwarderFromAllPages(forwarded);
+    }
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -5122,6 +7286,9 @@ class BrowserContextImpl {
       this.closeHook = null;
       await hook();
     }
+    this.emit("close", this);
+    this.listeners.clear();
+    this.onceListeners.clear();
   }
 }
 var REDIRECT_STATUSES = [301, 302, 303, 307, 308];
@@ -5164,7 +7331,7 @@ function contextCookieStore(context) {
       if (parsed.length)
         await context.addCookies(parsed);
     },
-    storageState: () => context.storageState()
+    storageState: (opts) => context.storageState(opts)
   };
 }
 
@@ -5202,15 +7369,21 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
-    const state2 = await this.cookieStore.storageState();
+    const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      try {
+        await fs3.chmod(options.path, 384);
+      } catch {}
     }
     return state2;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
+  }
+  setExtraHTTPHeaders(headers) {
+    this.extraHeaders = { ...headers };
   }
   async fetch(urlOrRequest, options) {
     if (this.disposed !== null) {
@@ -5469,6 +7642,10 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "runPopupLoop",
   "ensureDialogLoop",
   "runDialogLoop",
+  "ensureFileChooserLoop",
+  "runFileChooserLoop",
+  "syncWorkers",
+  "flushWorkers",
   "readConsole",
   "flushConsole",
   "deliverConsole",
@@ -5481,7 +7658,12 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "waitDialogReady",
   "cleanup"
 ]);
-instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, ["attachChildSession", "syncPageRoutes"]);
+instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
+  "attachChildSession",
+  "syncPageRoutes",
+  "syncServiceWorkers",
+  "flushServiceWorkers"
+]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
 // src/expect.ts
@@ -5931,11 +8113,38 @@ function describeAsymmetric(v) {
   return typeof d === "function" ? d.call(v) : v.toString();
 }
 function ariaSnapshotAssertion(expected) {
-  if (typeof expected !== "string") {
-    throw new Error("toMatchAriaSnapshot() needs an inline template string: snapshot files (.aria.yml) are not supported yet");
-  }
   const source = unshiftAriaTemplate(expected);
   return { assert: "to_match_aria_snapshot", template: parseAriaTemplate(source), expected: source };
+}
+function resolveAriaSnapshotPath(name, ctx) {
+  let segments;
+  if (name !== undefined) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
+    }
+    const rawSegments = name.split(/[\\/]+/).filter(Boolean);
+    if (rawSegments.length === 0) {
+      throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
+    }
+    const last = rawSegments[rawSegments.length - 1];
+    if (!path4.extname(last)) {
+      rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
+    }
+    segments = rawSegments;
+  } else {
+    const seq = ctx ? ctx.ariaSnapshotSeq = (ctx.ariaSnapshotSeq ?? 0) + 1 : 1;
+    const baseTitle = ctx?.testInfo.titlePath.join("-") || "snapshot";
+    const safeBase = baseTitle.replace(/[^a-zA-Z0-9._-]+/g, "-");
+    segments = [`${safeBase}-${seq}.aria.yml`];
+  }
+  if (typeof ctx?.testInfo.snapshotPath === "function") {
+    return ctx.testInfo.snapshotPath(...segments);
+  }
+  const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
+  const specDir = path4.dirname(specFile);
+  const specBase = path4.basename(specFile);
+  const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
+  return path4.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -5998,7 +8207,10 @@ function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
       ctx.lastExpected = negate ? `not ${expectedDesc}` : expectedDesc;
       ctx.lastActual = received;
     }
-    handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms`), soft);
+    handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms
+
+Expected: ${negate ? "not " : ""}${expectedDesc}
+Received: ${received}`), soft);
   };
   return attachCustomMatchers({
     get not() {
@@ -6006,9 +8218,9 @@ function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
     },
     toBeInViewport: (opts) => {
       const ratio = opts?.ratio;
-      return runPolled("toBeInViewport()", ratio === undefined ? "viewport ratio > 0" : `viewport ratio >= ${ratio}`, () => loc.evaluate(VIEWPORT_RATIO_FN, undefined, { timeout: 0 }), (seen) => ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 0.000000001, opts?.timeout);
+      return runPolled("toBeInViewport()", ratio === undefined ? "viewport ratio > 0" : `viewport ratio >= ${ratio}`, () => loc.evaluateImmediate(VIEWPORT_RATIO_FN, undefined), (seen) => ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 0.000000001, opts?.timeout);
     },
-    toHaveCSS: (name, value, opts) => runPolled(`toHaveCSS(${JSON.stringify(name)})`, fmtValue(value), () => loc.evaluate("(el, prop) => getComputedStyle(el).getPropertyValue(prop)", name, { timeout: 0 }), (seen) => value instanceof RegExp ? new RegExp(value.source, value.flags.replace(/g/g, "")).test(seen) : seen === value, opts?.timeout),
+    toHaveCSS: (name, value, opts) => runPolled(`toHaveCSS(${JSON.stringify(name)})`, fmtValue(value), () => loc.evaluateImmediate("(el, prop) => getComputedStyle(el).getPropertyValue(prop)", name), (seen) => value instanceof RegExp ? new RegExp(value.source, value.flags.replace(/g/g, "")).test(seen) : seen === value, opts?.timeout),
     toBeVisible: (opts) => runAssert({ assert: "to_be_visible" }, opts?.timeout),
     toBeHidden: (opts) => runAssert({ assert: "to_be_hidden" }, opts?.timeout),
     toBeEnabled: (opts) => runAssert({ assert: "to_be_enabled" }, opts?.timeout),
@@ -6066,15 +8278,87 @@ function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
       expected: toStringMatcher(description, true),
       ignore_case: !!opts?.ignoreCase
     }, opts?.timeout),
-    toMatchAriaSnapshot: async (expected, opts) => {
-      let assertion;
+    toHaveAccessibleErrorMessage: (errorMessage, opts) => runAssert({
+      assert: "to_have_accessible_error_message",
+      expected: toStringMatcher(errorMessage, true),
+      ignore_case: !!opts?.ignoreCase
+    }, opts?.timeout),
+    toHaveRole: (role, opts) => runAssert({ assert: "to_have_role", role }, opts?.timeout),
+    toHaveJSProperty: (name, value, opts) => runPolled(`toHaveJSProperty(${JSON.stringify(name)})`, fmtValue(value), async () => {
+      const res = await loc.evaluateImmediate(`(el, prop) => {
+              const v = el[prop];
+              if (typeof v === 'number') {
+                if (Number.isNaN(v)) return { __pr_num: 'NaN' };
+                if (v === Infinity) return { __pr_num: 'Infinity' };
+                if (v === -Infinity) return { __pr_num: '-Infinity' };
+                if (Object.is(v, -0)) return { __pr_num: '-0' };
+              }
+              return v;
+            }`, name);
+      if (res && typeof res === "object" && "__pr_num" in res) {
+        const tag = res.__pr_num;
+        if (tag === "NaN")
+          return NaN;
+        if (tag === "Infinity")
+          return Infinity;
+        if (tag === "-Infinity")
+          return -Infinity;
+        if (tag === "-0")
+          return -0;
+      }
+      return res;
+    }, (seen) => recursiveEquals(seen, value), opts?.timeout),
+    toMatchAriaSnapshot: async (expectedOrOpts, opts) => {
+      const ctx = getActiveExpectContext();
+      if (typeof expectedOrOpts === "string") {
+        let assertion2;
+        try {
+          assertion2 = ariaSnapshotAssertion(expectedOrOpts);
+        } catch (err) {
+          if (!soft)
+            clearTransientErrorMeta(ctx);
+          const detail = err instanceof Error ? err.message : String(err);
+          const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot(expected) failed
+
+Error: ${detail}`);
+          try {
+            recordErrorMeta(wrapped, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+          }
+          return;
+        }
+        return runAssert(assertion2, opts?.timeout);
+      }
+      if (expectedOrOpts !== undefined && (typeof expectedOrOpts !== "object" || expectedOrOpts === null || Array.isArray(expectedOrOpts))) {
+        if (!soft)
+          clearTransientErrorMeta(ctx);
+        const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot() failed
+
+Error: expected argument must be a YAML template string or an options object { name?, timeout? }`);
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+      if (negate) {
+        if (!soft)
+          clearTransientErrorMeta(ctx);
+        handleSoftOrThrow(new Error("expect(locator).not.toMatchAriaSnapshot() cannot be used with snapshot files (.aria.yml)"), soft);
+        return;
+      }
+      const fileOpts = expectedOrOpts;
+      const timeout = fileOpts?.timeout ?? opts?.timeout ?? defaultTimeout;
+      let snapshotPath;
       try {
-        assertion = ariaSnapshotAssertion(expected);
+        snapshotPath = resolveAriaSnapshotPath(fileOpts?.name, ctx);
       } catch (err) {
         if (!soft)
-          clearTransientErrorMeta(getActiveExpectContext());
+          clearTransientErrorMeta(ctx);
         const detail = err instanceof Error ? err.message : String(err);
-        const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot(expected) failed
+        const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed
 
 Error: ${detail}`);
         try {
@@ -6084,7 +8368,107 @@ Error: ${detail}`);
         }
         return;
       }
-      return runAssert(assertion, opts?.timeout);
+      if (!soft)
+        clearTransientErrorMeta(ctx);
+      const writeActualSnapshot = async () => {
+        const actual = await loc.ariaSnapshot({ timeout });
+        const normalized = actual.endsWith(`
+`) ? actual : `${actual}
+`;
+        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
+        fs4.writeFileSync(snapshotPath, normalized, "utf8");
+      };
+      if (!fs4.existsSync(snapshotPath)) {
+        try {
+          await writeActualSnapshot();
+        } catch (err) {
+          if (isTestAbortedError(err))
+            throw err;
+          try {
+            recordErrorMeta(err, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+          }
+          return;
+        }
+        if (ctx?.updateSnapshots) {
+          return;
+        }
+        handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
+        return;
+      }
+      const fileContent = fs4.readFileSync(snapshotPath, "utf8");
+      let assertion;
+      try {
+        const trimmed = fileContent.trimEnd();
+        assertion = {
+          assert: "to_match_aria_snapshot",
+          template: parseAriaTemplate(trimmed),
+          expected: trimmed
+        };
+      } catch (err) {
+        if (ctx?.updateSnapshots) {
+          try {
+            await writeActualSnapshot();
+          } catch (writeErr) {
+            if (isTestAbortedError(writeErr))
+              throw writeErr;
+            try {
+              recordErrorMeta(writeErr, loc.describe());
+            } catch (recorded) {
+              handleSoftOrThrow(recorded, soft);
+            }
+          }
+          return;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed
+
+Snapshot: ${snapshotPath}
+Error: ${detail}`);
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+      try {
+        await loc.client.send(loc.sessionId, "assert_locator", {
+          locator: loc.chain,
+          assertion,
+          negate: false,
+          timeout_ms: timeout
+        });
+        return;
+      } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
+        if (ctx?.updateSnapshots) {
+          try {
+            await writeActualSnapshot();
+          } catch (writeErr) {
+            if (isTestAbortedError(writeErr))
+              throw writeErr;
+            try {
+              recordErrorMeta(writeErr, loc.describe());
+            } catch (recorded) {
+              handleSoftOrThrow(recorded, soft);
+            }
+          }
+          return;
+        }
+        if (err instanceof Error && !err.message.includes(snapshotPath)) {
+          err.message = `${err.message}
+
+Snapshot: ${snapshotPath}`;
+        }
+        try {
+          recordErrorMeta(err, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+      }
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
@@ -6130,7 +8514,7 @@ function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
     get not() {
       return makePageAssertions(page, !negate, soft, customMatchers);
     },
-    toMatchAriaSnapshot: (expected, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expected, opts),
+    toMatchAriaSnapshot: (expectedOrOpts, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expectedOrOpts, opts),
     toHaveURL: (urlOrRegExp, opts) => {
       if (typeof urlOrRegExp === "function") {
         const predicate = urlOrRegExp;
@@ -6210,13 +8594,19 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
-  const baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+  let baselinePath;
   let playwrightBaselinePath;
-  if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
-    const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-    const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
-    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-    playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === "function") {
+    const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
+    baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
+  } else {
+    baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
+      const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
+      const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
+      playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+    }
   }
   const artifactDir = ctx?.testInfo.outputDir ?? path4.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
@@ -7450,6 +9840,45 @@ function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
 }
+function sanitizeForFilePath(s) {
+  return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
+}
+function expandSnapshotPathTemplate(opts) {
+  const relFile = path5.relative(opts.testDir, opts.absFile);
+  const testFileDir = path5.dirname(relFile);
+  const testFileName = path5.basename(opts.absFile);
+  const sanitizedProject = opts.projectName ? sanitizeForFilePath(opts.projectName) : "";
+  const sanitizedTestName = sanitizeForFilePath(opts.titlePath.join("-"));
+  const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter(Boolean);
+  let arg = "";
+  let ext = "";
+  if (flat.length > 0) {
+    const last = flat[flat.length - 1];
+    ext = path5.extname(last);
+    const lastNoExt = ext ? last.slice(0, -ext.length) : last;
+    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path5.sep);
+  }
+  const values = {
+    snapshotDir: opts.snapshotDir,
+    testDir: opts.testDir,
+    platform: process.platform,
+    snapshotSuffix: process.platform,
+    projectName: sanitizedProject,
+    testName: sanitizedTestName,
+    testFilePath: relFile,
+    testFileDir,
+    testFileName,
+    arg,
+    ext
+  };
+  const expanded = opts.template.replace(/\{(-?)(snapshotDir|testDir|platform|snapshotSuffix|projectName|testName|testFilePath|testFileDir|testFileName|arg|ext)\}/g, (_m, dash, key) => {
+    const val = values[key] ?? "";
+    if (dash)
+      return val ? `-${val}` : "";
+    return val;
+  });
+  return path5.resolve(opts.testDir, expanded);
+}
 async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
@@ -7471,7 +9900,13 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     timezone_id: useOpts.timezoneId,
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as,
-    ignore_https_errors: !!useOpts.ignoreHTTPSErrors
+    ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
+    offline: !!useOpts.offline,
+    geolocation: useOpts.geolocation ?? undefined,
+    user_agent: useOpts.userAgent,
+    is_mobile: !!useOpts.isMobile,
+    has_touch: !!useOpts.hasTouch,
+    http_credentials: useOpts.httpCredentials ?? undefined
   }, { privileged: true });
   let leaseAborted = false;
   let leaseResp;
@@ -7514,7 +9949,17 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
       await context.addCookies(rawState.cookies);
     }
     if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-      const origins = rawState.origins.filter((o) => o && typeof o.origin === "string" && Array.isArray(o.localStorage) && o.localStorage.length > 0);
+      const origins = rawState.origins.filter((o) => {
+        if (!o || typeof o.origin !== "string")
+          return false;
+        const hasLs = Array.isArray(o.localStorage) && o.localStorage.length > 0;
+        const hasIdb = Array.isArray(o.indexedDB) && o.indexedDB.length > 0;
+        return hasLs || hasIdb;
+      }).map((o) => ({
+        origin: o.origin,
+        localStorage: Array.isArray(o.localStorage) ? o.localStorage : [],
+        ...Array.isArray(o.indexedDB) && o.indexedDB.length > 0 ? { indexedDB: o.indexedDB } : {}
+      }));
       if (origins.length > 0) {
         await client.send(sessionId, "context_seed_storage_origins", { origins });
       }
@@ -7622,7 +10067,13 @@ var CONTEXT_OPTION_KEYS = [
   "deviceScaleFactor",
   "locale",
   "timezoneId",
-  "colorScheme"
+  "colorScheme",
+  "offline",
+  "geolocation",
+  "userAgent",
+  "isMobile",
+  "hasTouch",
+  "httpCredentials"
 ];
 function selectFixtures(t) {
   const defs = t.customFixtures;
@@ -8003,6 +10454,14 @@ async function main() {
     const mod = await import(pathToFileURL(job.configPath).href);
     config = mod.default ?? mod;
   }
+  if (job.metadata) {
+    config = {
+      ...config,
+      metadata: { ...config.metadata ?? {}, ...job.metadata }
+    };
+  } else if (config.metadata === undefined) {
+    config = { ...config, metadata: {} };
+  }
   const origins = job.webServerOrigins;
   const serverOrigin = origins?.length === 1 ? origins[0] : null;
   if (origins?.some(Boolean) && config.webServer) {
@@ -8118,7 +10577,13 @@ async function main() {
         viewport: fileUse.viewport,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
-        colorScheme: fileUse.colorScheme
+        colorScheme: fileUse.colorScheme,
+        offline: fileUse.offline,
+        geolocation: fileUse.geolocation,
+        userAgent: fileUse.userAgent,
+        isMobile: fileUse.isMobile,
+        hasTouch: fileUse.hasTouch,
+        httpCredentials: fileUse.httpCredentials
       };
       const workerInfo = {
         project: { name: job.projectName ?? "", use: { ...fileUse } },
@@ -8329,6 +10794,11 @@ async function main() {
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
             const outputDir = path5.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
+            const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+            const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
+            const resolvedTestDir = config.testDir ? path5.resolve(fileConfigDir, config.testDir) : fileConfigDir;
+            const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
+            const resolvedSnapshotDir = rawSnapshotDir ? path5.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -8341,7 +10811,15 @@ async function main() {
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
-              snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
+              snapshotPath: (...segments) => snapshotPathTemplate ? expandSnapshotPathTemplate({
+                template: snapshotPathTemplate,
+                testDir: resolvedTestDir,
+                snapshotDir: resolvedSnapshotDir,
+                absFile,
+                projectName,
+                titlePath: t.titlePath,
+                segments
+              }) : path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
@@ -8381,6 +10859,7 @@ async function main() {
               updateSnapshots: job.updateSnapshots,
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
+              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate),
               defaultVisualOpts: config.expect?.toMatchScreenshot,
               defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined,
@@ -8468,7 +10947,13 @@ async function main() {
                 deviceScaleFactor: useOpts.deviceScaleFactor,
                 locale: useOpts.locale,
                 timezoneId: useOpts.timezoneId,
-                colorScheme: useOpts.colorScheme
+                colorScheme: useOpts.colorScheme,
+                offline: useOpts.offline,
+                geolocation: useOpts.geolocation,
+                userAgent: useOpts.userAgent,
+                isMobile: useOpts.isMobile,
+                hasTouch: useOpts.hasTouch,
+                httpCredentials: useOpts.httpCredentials
               }, testInfo, effectiveTimeout, (err) => {
                 const ids = new Set;
                 if (sessionId)
@@ -8536,6 +11021,14 @@ ${softSummary}`);
             }
             if (failureSomPath && !fsSync.existsSync(failureSomPath))
               failureSomPath = undefined;
+            const preserveOutput = config.preserveOutput ?? "always";
+            const attemptFailed = !skippedDynamic && !!failedErr;
+            if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
+              await fs5.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              if (preserveOutput === "never") {
+                failureSomPath = undefined;
+              }
+            }
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {

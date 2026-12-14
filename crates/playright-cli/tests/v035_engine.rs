@@ -3,9 +3,9 @@
 //! 1. `page.mouse.down()` / `up()` / `move(x, y, { steps })` with held-button state (a move while
 //!    a button is down is a drag), and `page.mouse.wheel()` (native on Chromium, a page-world
 //!    shim on WebKit; issue #12);
-//! 2. `locale` / `timezoneId` emulation (native on Chromium, a page-world shim on WebKit),
-//!    including composition with the fake clock;
-//! 3. `context.grantPermissions()` / `clearPermissions()` (Chromium; a clear error on WebKit).
+//! 2. `locale` / `timezoneId` emulation (native on Chromium, a page-world + worker shim and
+//!    `Accept-Language` header injection on WebKit), including composition with the fake clock;
+//! 3. `context.grantPermissions()` / `clearPermissions()` (Chromium and WebKit).
 //!
 //! Expected values were recorded from Playwright 1.65.2 on the same markup and settings.
 //!
@@ -285,6 +285,32 @@ fn start_server() -> String {
                     "/menu" => respond(&mut socket, "200 OK", html, MENU_PAGE),
                     "/scroll" => respond(&mut socket, "200 OK", html, SCROLL_PAGE),
                     "/blank" => respond(&mut socket, "200 OK", html, BLANK),
+                    "/accept-lang" => {
+                        let al = req
+                            .split("\r\n")
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("accept-language").then(|| v.trim())
+                            })
+                            .unwrap_or("");
+                        respond(&mut socket, "200 OK", "text/plain; charset=utf-8", al);
+                    }
+                    "/locale-worker.js" => {
+                        let js = r#"
+(async () => {
+  const fetchLang = await fetch('/accept-lang').then((r) => r.text());
+  self.postMessage({
+    lang: navigator.language,
+    langs: navigator.languages.join(','),
+    locale: Intl.DateTimeFormat().resolvedOptions().locale,
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    hours: new Date('2026-03-15T12:00:00Z').getHours(),
+    fetchLang,
+  });
+})();
+"#;
+                        respond(&mut socket, "200 OK", "application/javascript; charset=utf-8", js);
+                    }
                     "/list" => respond(&mut socket, "200 OK", html, MODIFIERS_PAGE),
                     "/echo" => respond_echo(&mut socket, &req),
                     "/downloads" => respond(&mut socket, "200 OK", html, DOWNLOADS_PAGE),
@@ -784,6 +810,24 @@ test('e5 the zone composes with the fake clock', async ({ page }) => {
   await page.clock.fastForward('01:00:00');
   expect(await page.evaluate(() => new Date().getHours())).toBe(14);
 });
+
+test('e6 fr-FR: Accept-Language header and Web Worker follow the locale', async ({ page }) => {
+  await page.goto(B + '/accept-lang');
+  expect(await page.evaluate(() => document.body.textContent || '')).toContain('fr-FR');
+  await page.goto(B + '/blank');
+  expect(await page.evaluate(() => fetch('/accept-lang').then((r) => r.text()))).toContain('fr-FR');
+  const w = await page.evaluate(() => new Promise<any>((resolve, reject) => {
+    const worker = new Worker('/locale-worker.js');
+    worker.onmessage = (e) => { worker.terminate(); resolve(e.data); };
+    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || 'worker error')); };
+  }));
+  expect(w.lang).toBe('fr-FR');
+  expect(w.langs).toContain('fr-FR');
+  expect(w.locale).toBe('fr-FR');
+  expect(w.tz).toBe('Europe/Paris');
+  expect(w.hours).toBe(13);
+  expect(w.fetchLang).toContain('fr-FR');
+});
 "#;
 
 #[test]
@@ -802,6 +846,7 @@ fn test_v035_locale_and_timezone_emulation() {
             "e3 Tokyo: setters and a popup share the zone",
             "e4 fr-FR: dates, numbers and navigator follow the locale",
             "e5 the zone composes with the fake clock",
+            "e6 fr-FR: Accept-Language header and Web Worker follow the locale",
         ],
     );
 }
@@ -811,15 +856,8 @@ const B = '__BASE__';
 const state = (page, name: string) =>
   page.evaluate((n: string) => navigator.permissions.query({ name: n as PermissionName }).then((s) => s.state), name);
 
-test('p1 grantPermissions grants, clearPermissions resets', async ({ page, context, browserName }) => {
+test('p1 grantPermissions grants, clearPermissions resets', async ({ page, context }) => {
   await page.goto(B + '/blank');
-  if (browserName === 'webkit') {
-    const err = await context.grantPermissions(['geolocation']).then(() => null, (e: Error) => String(e.message));
-    expect(err).toContain('grantPermissions');
-    expect(err).toContain('not supported by the WebKit engine');
-    await context.clearPermissions();
-    return;
-  }
   expect(await state(page, 'geolocation')).toBe('prompt');
   await context.grantPermissions(['geolocation']);
   expect(await state(page, 'geolocation')).toBe('granted');
@@ -827,14 +865,8 @@ test('p1 grantPermissions grants, clearPermissions resets', async ({ page, conte
   expect(await state(page, 'geolocation')).toBe('prompt');
 });
 
-test('p2 grants are per origin and accumulate', async ({ page, context, browserName }) => {
+test('p2 grants are per origin and accumulate', async ({ page, context }) => {
   await page.goto(B + '/blank');
-  if (browserName === 'webkit') {
-    // No per-origin grants on WebKit: the call is refused, not silently ignored.
-    const err = await context.grantPermissions(['geolocation'], { origin: B }).then(() => null, (e: Error) => String(e.message));
-    expect(err).toContain('not supported by the WebKit engine');
-    return;
-  }
   await context.grantPermissions(['geolocation'], { origin: 'http://localhost:9' });
   expect(await state(page, 'geolocation')).toBe('prompt');
   await context.grantPermissions(['notifications'], { origin: B });

@@ -259,6 +259,20 @@ pub enum LocatorActionKind {
         modifiers: Vec<String>,
     },
     Focus,
+    Blur,
+    Tap {
+        #[serde(default)]
+        force: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+        #[serde(default)]
+        trial: bool,
+    },
+    SelectText {
+        #[serde(default)]
+        force: bool,
+    },
+    Highlight,
     ScrollIntoView,
     SetInputFiles {
         files: Vec<String>,
@@ -272,6 +286,46 @@ pub enum LocatorActionKind {
 
 fn default_one() -> u8 {
     1
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotImageType {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ScreenshotClip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotAnimations {
+    #[default]
+    Allow,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotCaret {
+    #[default]
+    Hide,
+    Initial,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotScale {
+    #[default]
+    Device,
+    Css,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -295,6 +349,24 @@ pub enum LocatorQueryKind {
     Screenshot {
         #[serde(default)]
         full_page: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<ScreenshotClip>,
+        #[serde(default, rename = "type")]
+        image_type: ScreenshotImageType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default)]
+        omit_background: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mask: Vec<LocatorChain>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_color: Option<String>,
+        #[serde(default)]
+        animations: ScreenshotAnimations,
+        #[serde(default)]
+        caret: ScreenshotCaret,
+        #[serde(default)]
+        scale: ScreenshotScale,
     },
     /// The single match's aria tree as YAML, as Playwright's `locator.ariaSnapshot()` prints it.
     AriaSnapshot,
@@ -391,6 +463,14 @@ pub enum LocatorAssertionKind {
         #[serde(default)]
         ignore_case: bool,
     },
+    ToHaveAccessibleErrorMessage {
+        expected: StringMatcher,
+        #[serde(default)]
+        ignore_case: bool,
+    },
+    ToHaveRole {
+        role: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -414,6 +494,25 @@ pub enum PageAssertionKind {
     ToHaveTitle { expected: StringMatcher },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeolocationSpec {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpCredentialsSpec {
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// `"unauthorized"` (default) or `"always"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LeaseContextOpts {
     #[serde(default)]
@@ -432,6 +531,18 @@ pub struct LeaseContextOpts {
     pub as_profile: Option<String>,
     #[serde(default)]
     pub ignore_https_errors: bool,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub geolocation: Option<GeolocationSpec>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub is_mobile: bool,
+    #[serde(default)]
+    pub has_touch: bool,
+    #[serde(default)]
+    pub http_credentials: Option<HttpCredentialsSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +566,29 @@ pub struct InterceptedDialogPayload {
     pub message: String,
     #[serde(default)]
     pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterceptedFileChooserPayload {
+    pub chooser_id: String,
+    pub is_multiple: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChooserPayloadFile {
+    pub name: String,
+    pub mime_type: String,
+    pub base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerTargetInfo {
+    pub worker_id: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,17 +638,173 @@ pub enum RouteResolution {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OriginStorageEntrySpec {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbIndexSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path_array: Option<Vec<String>>,
+    #[serde(default)]
+    pub multi_entry: bool,
+    #[serde(default)]
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbRecordSpec {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_encoded: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value_encoded: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbStoreSpec {
+    pub name: String,
+    #[serde(default)]
+    pub auto_increment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path_array: Option<Vec<String>>,
+    #[serde(default)]
+    pub records: Vec<IndexedDbRecordSpec>,
+    #[serde(default)]
+    pub indexes: Vec<IndexedDbIndexSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbDatabaseSpec {
+    pub name: String,
+    pub version: u64,
+    #[serde(default)]
+    pub stores: Vec<IndexedDbStoreSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OriginStorageSeedSpec {
     pub origin: String,
     #[serde(default)]
     pub local_storage: Vec<OriginStorageEntrySpec>,
+    #[serde(default, rename = "indexedDB", skip_serializing_if = "Vec::is_empty")]
+    pub indexed_db: Vec<IndexedDbDatabaseSpec>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_have_role_serde_roundtrip() {
+        let a = LocatorAssertionKind::ToHaveRole { role: "button".into() };
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json, serde_json::json!({ "assert": "to_have_role", "role": "button" }));
+        let back: LocatorAssertionKind = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+    }
+
+    #[test]
+    fn to_have_accessible_error_message_serde_roundtrip() {
+        let a = LocatorAssertionKind::ToHaveAccessibleErrorMessage {
+            expected: StringMatcher::Exact { value: "Invalid email".into() },
+            ignore_case: true,
+        };
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "assert": "to_have_accessible_error_message",
+                "expected": { "match_kind": "exact", "value": "Invalid email" },
+                "ignore_case": true
+            })
+        );
+        let back: LocatorAssertionKind = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+
+        // `ignore_case` defaults to false when omitted.
+        let minimal = serde_json::json!({
+            "assert": "to_have_accessible_error_message",
+            "expected": { "match_kind": "regex", "source": "err", "flags": "i" }
+        });
+        let parsed: LocatorAssertionKind = serde_json::from_value(minimal).unwrap();
+        assert_eq!(
+            parsed,
+            LocatorAssertionKind::ToHaveAccessibleErrorMessage {
+                expected: StringMatcher::Regex { source: "err".into(), flags: "i".into() },
+                ignore_case: false,
+            }
+        );
+    }
+
+    #[test]
+    fn origin_storage_seed_indexeddb_serde_roundtrip() {
+        let raw = serde_json::json!({
+            "origin": "https://app.example.com",
+            "localStorage": [{ "name": "theme", "value": "dark" }],
+            "indexedDB": [{
+                "name": "firebaseLocalStorageDb",
+                "version": 1,
+                "stores": [{
+                    "name": "firebaseLocalStorage",
+                    "autoIncrement": false,
+                    "keyPath": "fbase_key",
+                    "records": [
+                        { "value": { "fbase_key": "user", "token": "abc" } },
+                        { "key": "null-entry", "value": null }
+                    ],
+                    "indexes": [{
+                        "name": "by_email",
+                        "keyPathArray": ["tenant", "email"],
+                        "multiEntry": false,
+                        "unique": true
+                    }]
+                }]
+            }]
+        });
+        let spec: OriginStorageSeedSpec = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(spec.indexed_db.len(), 1);
+        assert_eq!(spec.indexed_db[0].stores[0].records[1].value, Some(serde_json::Value::Null));
+        let back = serde_json::to_value(&spec).unwrap();
+        assert_eq!(back, raw);
+    }
 }
