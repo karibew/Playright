@@ -462,9 +462,15 @@ export interface Locator {
   ): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
+  /** Returns `node.textContent` for all matching elements (no waiting). */
+  allTextContents(): Promise<string[]>;
   /** The element's accessibility tree as YAML, the form `toMatchAriaSnapshot` templates use. */
   ariaSnapshot(options?: TimeoutOption): Promise<string>;
   innerText(options?: TimeoutOption): Promise<string>;
+  /** Returns `element.innerText` for all matching elements (no waiting). */
+  allInnerTexts(): Promise<string[]>;
+  /** Returns `element.innerHTML` for the single matching element. */
+  innerHTML(options?: TimeoutOption): Promise<string>;
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;
   isVisible(options?: TimeoutOption): Promise<boolean>;
