@@ -2210,7 +2210,7 @@ pub const CAPTURE_INDEXEDDB_JS: &str = r#"(async () => {
       return { n: val };
     }
     if (t === 'bigint') return { bi: val.toString() };
-    if (val instanceof Date) return { d: val.toISOString() };
+    if (val instanceof Date) return { d: Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString() };
     if (val instanceof RegExp) return { r: { p: val.source, f: val.flags } };
     if (typeof URL !== 'undefined' && val instanceof URL) return { u: val.href };
     if (ArrayBuffer.isView(val)) {
@@ -2265,55 +2265,56 @@ pub const CAPTURE_INDEXEDDB_JS: &str = r#"(async () => {
     try {
       const storeNames = Array.from(db.objectStoreNames);
       const stores = [];
-      if (storeNames.length > 0) {
-        const tx = db.transaction(storeNames, 'readonly');
-        for (const storeName of storeNames) {
-          const store = tx.objectStore(storeName);
-          const [values, keys] = await Promise.all([
-            reqToPromise(store.getAll()),
-            reqToPromise(store.getAllKeys()),
-          ]);
-          const indexes = Array.from(store.indexNames).map((idxName) => {
-            const idx = store.index(idxName);
-            const idxOut = {
-              name: idx.name,
-              multiEntry: !!idx.multiEntry,
-              unique: !!idx.unique,
-            };
-            if (typeof idx.keyPath === 'string') {
-              idxOut.keyPath = idx.keyPath;
-            } else if (Array.isArray(idx.keyPath)) {
-              idxOut.keyPathArray = Array.from(idx.keyPath);
-            }
-            return idxOut;
-          });
-          const hasInlineKey = store.keyPath !== null;
-          const records = [];
-          for (let i = 0; i < values.length; i++) {
-            const rec = {};
-            if (!hasInlineKey) {
-              const k = keys[i];
-              if (isPlainJson(k, new Set())) rec.key = k;
-              else rec.keyEncoded = encodeValue(k, new Set());
-            }
-            const v = values[i];
-            if (isPlainJson(v, new Set())) rec.value = v;
-            else rec.valueEncoded = encodeValue(v, new Set());
-            records.push(rec);
-          }
-          const storeOut = {
-            name: store.name,
-            autoIncrement: !!store.autoIncrement,
-            records,
-            indexes,
+      for (const storeName of storeNames) {
+        const tx = db.transaction([storeName], 'readonly');
+        const store = tx.objectStore(storeName);
+        const indexes = Array.from(store.indexNames).map((idxName) => {
+          const idx = store.index(idxName);
+          const idxOut = {
+            name: idx.name,
+            multiEntry: !!idx.multiEntry,
+            unique: !!idx.unique,
           };
-          if (typeof store.keyPath === 'string') {
-            storeOut.keyPath = store.keyPath;
-          } else if (Array.isArray(store.keyPath)) {
-            storeOut.keyPathArray = Array.from(store.keyPath);
+          if (typeof idx.keyPath === 'string') {
+            idxOut.keyPath = idx.keyPath;
+          } else if (Array.isArray(idx.keyPath)) {
+            idxOut.keyPathArray = Array.from(idx.keyPath);
           }
-          stores.push(storeOut);
+          return idxOut;
+        });
+        const storeKeyPath = store.keyPath;
+        const storeAutoIncrement = !!store.autoIncrement;
+        const storeOutName = store.name;
+        const hasInlineKey = storeKeyPath !== null;
+        const [values, keys] = await Promise.all([
+          reqToPromise(store.getAll()),
+          reqToPromise(store.getAllKeys()),
+        ]);
+        const records = [];
+        for (let i = 0; i < values.length; i++) {
+          const rec = {};
+          if (!hasInlineKey) {
+            const k = keys[i];
+            if (isPlainJson(k, new Set())) rec.key = k;
+            else rec.keyEncoded = encodeValue(k, new Set());
+          }
+          const v = values[i];
+          if (isPlainJson(v, new Set())) rec.value = v;
+          else rec.valueEncoded = encodeValue(v, new Set());
+          records.push(rec);
         }
+        const storeOut = {
+          name: storeOutName,
+          autoIncrement: storeAutoIncrement,
+          records,
+          indexes,
+        };
+        if (typeof storeKeyPath === 'string') {
+          storeOut.keyPath = storeKeyPath;
+        } else if (Array.isArray(storeKeyPath)) {
+          storeOut.keyPathArray = Array.from(storeKeyPath);
+        }
+        stores.push(storeOut);
       }
       databases.push({
         name: db.name,
