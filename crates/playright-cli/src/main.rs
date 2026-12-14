@@ -350,6 +350,9 @@ enum Subcommands {
         /// Only run test files changed since the given git ref (defaults to HEAD)
         #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", value_name = "REF")]
         only_changed: Option<String>,
+        /// Shard tests and execute only the selected shard (1-based "index/total", e.g. 1/3)
+        #[arg(long, value_name = "CURRENT/TOTAL")]
+        shard: Option<String>,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -940,6 +943,7 @@ async fn real_main() -> anyhow::Result<()> {
         fail_on_flaky_tests,
         last_failed,
         only_changed,
+        shard,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -973,6 +977,7 @@ async fn real_main() -> anyhow::Result<()> {
                 fail_on_flaky_tests,
                 last_failed,
                 only_changed,
+                shard,
             },
         )
         .await?;

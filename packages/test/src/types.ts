@@ -250,6 +250,11 @@ export interface PlayRightConfig {
   retries?: number;
   /** Runs each test this many times (default 1); `--repeat-each` overrides it. */
   repeatEach?: number;
+  /** Shard tests and execute only the selected shard (1-based, e.g. `{ current: 1, total: 3 }`); `--shard` overrides it. */
+  shard?: {
+    total: number;
+    current: number;
+  } | null;
   fullyParallel?: boolean;
   forbidOnly?: boolean;
   reporter?: ReporterName | ReporterDescription[];
