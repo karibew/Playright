@@ -286,7 +286,7 @@ pub const HIT_GUARD_INSTALL_JS: &str = r#"(() => {
   const taker = window.__pr_loc_hit;
   const alt = taker && taker.isConnected ? taker : null;
   const win = el.ownerDocument.defaultView || window;
-  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
+  const types = ['touchstart', 'touchend', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
   const describe = (n) => {
     if (!n || n.nodeType !== 1) return 'another element';
     let s = '<' + n.localName;
@@ -609,6 +609,15 @@ pub trait EnginePage: Send + Sync {
         button: MouseButton,
         click_count: u8,
     ) -> Result<(), EngineError>;
+    /// `locator.tap()`: dispatches a single-point touch tap (`touchStart` + `touchEnd`) at
+    /// `(x, y)` in CSS pixels, carrying the currently held modifier keys. Chromium only.
+    async fn touchscreen_tap(&self, _x: f64, _y: f64) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "touchscreen tap is not supported by this engine".to_string(),
+            false,
+        ))
+    }
 
     async fn fill_target(
         &self,

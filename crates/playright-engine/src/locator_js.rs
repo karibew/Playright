@@ -2606,6 +2606,108 @@ pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
     )
 }
 
+/// Evaluates `chain` against the page and draws a non-intrusive visual highlight overlay
+/// over every visible matching element (replacing any previous highlight). Uses a closed
+/// shadow root on `<x-pr-highlight data-playright-highlight="true" aria-hidden="true">` so
+/// the overlay never interferes with DOM/ARIA queries or pointer events.
+pub fn build_highlight_locator_js(chain: &LocatorChain, label: &str) -> String {
+    let chain_json = json!(chain);
+    let label_json = json!(label);
+    format!(
+        r#"(() => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAIN = {chain_json};
+  const LABEL = {label_json};
+  if (typeof window.__pr_highlight_cleanup === 'function') {{
+    try {{ window.__pr_highlight_cleanup(); }} catch (_) {{}}
+    window.__pr_highlight_cleanup = null;
+  }}
+  for (const prev of document.querySelectorAll('x-pr-highlight[data-playright-highlight]')) {{
+    prev.remove();
+  }}
+  const matched = __prEvalChain([document.documentElement], CHAIN);
+  const visible = matched.filter((el) => el && el.isConnected && __prIsVisible(el));
+  if (visible.length === 0) return 0;
+
+  const host = document.createElement('x-pr-highlight');
+  host.setAttribute('data-playright-highlight', 'true');
+  host.setAttribute('data-playright-highlight-count', String(visible.length));
+  host.setAttribute('data-playright-highlight-label', LABEL);
+  host.setAttribute('aria-hidden', 'true');
+  host.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;';
+
+  const shadow = host.attachShadow({{ mode: 'closed' }});
+  const style = document.createElement('style');
+  style.textContent = `
+    .pr-hl-box {{
+      position: fixed;
+      box-sizing: border-box;
+      pointer-events: none;
+      background: rgba(111, 168, 220, 0.45);
+      border: 2px solid #2563eb;
+      border-radius: 2px;
+    }}
+    .pr-hl-label {{
+      position: fixed;
+      pointer-events: none;
+      background: #1e293b;
+      color: #f8fafc;
+      font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 2px 6px;
+      border-radius: 3px;
+      white-space: nowrap;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+    }}
+  `;
+  shadow.appendChild(style);
+
+  const container = document.createElement('div');
+  shadow.appendChild(container);
+
+  const render = () => {{
+    container.textContent = '';
+    const rects = [];
+    for (const el of visible) {{
+      if (!el.isConnected || !__prIsVisible(el)) continue;
+      const r = __prTopViewportRect(el);
+      if (r.width > 0 && r.height > 0) rects.push(r);
+    }}
+    for (const r of rects) {{
+      const box = document.createElement('div');
+      box.className = 'pr-hl-box';
+      box.style.left = `${{r.left}}px`;
+      box.style.top = `${{r.top}}px`;
+      box.style.width = `${{r.width}}px`;
+      box.style.height = `${{r.height}}px`;
+      container.appendChild(box);
+    }}
+    if (rects.length > 0) {{
+      const first = rects[0];
+      const tag = document.createElement('div');
+      tag.className = 'pr-hl-label';
+      tag.textContent = rects.length > 1 ? `${{LABEL}} (${{rects.length}})` : LABEL;
+      const top = first.top >= 26 ? first.top - 24 : first.top + first.height + 4;
+      tag.style.left = `${{Math.max(4, first.left)}}px`;
+      tag.style.top = `${{Math.max(4, top)}}px`;
+      container.appendChild(tag);
+    }}
+  }};
+
+  render();
+  (document.documentElement || document.body).appendChild(host);
+  const onUpdate = () => render();
+  window.addEventListener('scroll', onUpdate, {{ capture: true, passive: true }});
+  window.addEventListener('resize', onUpdate, {{ passive: true }});
+  window.__pr_highlight_cleanup = () => {{
+    window.removeEventListener('scroll', onUpdate, {{ capture: true }});
+    window.removeEventListener('resize', onUpdate);
+    host.remove();
+  }};
+  return visible.length;
+}})()"#
+    )
+}
+
 /// `function(fallbackCss)` called with `this` = the element: the Playwright locator a spec export
 /// writes for it. Candidates are built from the same role, name and label model the locator
 /// engine uses, and a candidate is kept only when replaying it through the engine yields exactly
@@ -2724,5 +2826,17 @@ mod tests {
         assert!(err_js.contains(r#""assert":"to_have_accessible_error_message""#));
         assert!(err_js.contains("function __prAccErrorMessage(el)"));
         assert!(err_js.contains("case 'to_have_accessible_error_message':"));
+    }
+
+    #[test]
+    fn build_highlight_locator_js_embeds_chain_and_label() {
+        let chain = LocatorChain {
+            steps: vec![LocatorStep::Css { selector: "#card".into() }],
+        };
+        let js = build_highlight_locator_js(&chain, "locator(\"#card\")");
+        assert!(js.contains("x-pr-highlight"));
+        assert!(js.contains("data-playright-highlight"));
+        assert!(js.contains("attachShadow({ mode: 'closed' })"));
+        assert!(js.contains(r#""selector":"#card""#));
     }
 }

@@ -358,6 +358,14 @@ export interface HoverOptions extends ForceTimeoutOptions {
   modifiers?: KeyModifier[];
 }
 
+export interface TapOptions extends ForceTimeoutOptions {
+  modifiers?: KeyModifier[];
+  /** Return right after the tap, without waiting for a navigation it starts. */
+  noWaitAfter?: boolean;
+  /** Perform actionability checks without actually dispatching touch events. */
+  trial?: boolean;
+}
+
 export interface ScreenshotOptions {
   fullPage?: boolean;
   path?: string;
@@ -464,6 +472,14 @@ export interface Locator {
   setChecked(checked: boolean, options?: ForceTimeoutOptions): Promise<void>;
   hover(options?: HoverOptions): Promise<void>;
   focus(options?: TimeoutOption): Promise<void>;
+  /** Calls `blur` on the matching element. */
+  blur(options?: TimeoutOption): Promise<void>;
+  /** Dispatches a touch tap on the matching element (requires `hasTouch: true` on the context). */
+  tap(options?: TapOptions): Promise<void>;
+  /** Selects all text content of the matching element. */
+  selectText(options?: ForceTimeoutOptions): Promise<void>;
+  /** Highlights the matching element(s) with a visual overlay for debugging. */
+  highlight(): Promise<void>;
   scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void>;
   /**
    * File paths, or in-memory files (not both in one call); `[]` clears the selection. Fires

@@ -259,6 +259,20 @@ pub enum LocatorActionKind {
         modifiers: Vec<String>,
     },
     Focus,
+    Blur,
+    Tap {
+        #[serde(default)]
+        force: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<String>,
+        #[serde(default)]
+        trial: bool,
+    },
+    SelectText {
+        #[serde(default)]
+        force: bool,
+    },
+    Highlight,
     ScrollIntoView,
     SetInputFiles {
         files: Vec<String>,

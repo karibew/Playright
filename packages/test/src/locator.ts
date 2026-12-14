@@ -19,6 +19,7 @@ import type {
   ScreenshotOptions,
   StringMatcherPayload,
   PressOptions,
+  TapOptions,
   TimeoutOption,
 } from './types.ts';
 
@@ -572,6 +573,34 @@ export class LocatorImpl implements Locator {
 
   async focus(options?: TimeoutOption): Promise<void> {
     await this.runAction({ action: 'focus' }, options?.timeout);
+  }
+
+  async blur(options?: TimeoutOption): Promise<void> {
+    await this.runAction({ action: 'blur' }, options?.timeout);
+  }
+
+  async tap(options?: TapOptions): Promise<void> {
+    await this.runAction(
+      {
+        action: 'tap',
+        force: !!options?.force,
+        modifiers: options?.modifiers ?? [],
+        trial: !!options?.trial,
+      },
+      options?.timeout,
+      options?.noWaitAfter
+    );
+  }
+
+  async selectText(options?: ForceTimeoutOptions): Promise<void> {
+    await this.runAction(
+      { action: 'select_text', force: !!options?.force },
+      options?.timeout
+    );
+  }
+
+  async highlight(): Promise<void> {
+    await this.runAction({ action: 'highlight' });
   }
 
   async scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void> {

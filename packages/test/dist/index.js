@@ -2198,6 +2198,23 @@ class LocatorImpl {
   async focus(options) {
     await this.runAction({ action: "focus" }, options?.timeout);
   }
+  async blur(options) {
+    await this.runAction({ action: "blur" }, options?.timeout);
+  }
+  async tap(options) {
+    await this.runAction({
+      action: "tap",
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? [],
+      trial: !!options?.trial
+    }, options?.timeout, options?.noWaitAfter);
+  }
+  async selectText(options) {
+    await this.runAction({ action: "select_text", force: !!options?.force }, options?.timeout);
+  }
+  async highlight() {
+    await this.runAction({ action: "highlight" });
+  }
   async scrollIntoViewIfNeeded(options) {
     await this.runAction({ action: "scroll_into_view" }, options?.timeout);
   }
