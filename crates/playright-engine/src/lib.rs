@@ -707,6 +707,7 @@ pub trait EnginePage: Send + Sync {
         _color_scheme: Option<&str>,
         _reduced_motion: Option<&str>,
         _forced_colors: Option<&str>,
+        _contrast: Option<&str>,
     ) -> Result<(), EngineError> {
         Err(EngineError::coded(
             ErrorCode::InvalidRequest,

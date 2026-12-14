@@ -31,6 +31,7 @@ const PAGE: &str = r#"<!doctype html><html><head><title>Fixture</title>
   body { font-family: sans-serif; padding: 24px; background: rgb(255, 255, 255); }
   @media (prefers-color-scheme: dark) { body { background: rgb(0, 0, 0); } }
   @media (prefers-reduced-motion: reduce) { #name { color: rgb(1, 2, 3); } }
+  @media (prefers-contrast: more) { #h { color: rgb(4, 5, 6); } }
   @media print { #name { color: rgb(9, 9, 9); } }
 </style></head>
 <body>
@@ -524,11 +525,20 @@ test('emulateMedia switches colour scheme, motion and media type', async ({{ pag
   await page.emulateMedia({{ reducedMotion: 'reduce' }});
   expect(await bg()).toBe('rgb(0, 0, 0)');
   await expect(page.locator('#name')).toHaveCSS('color', 'rgb(1, 2, 3)');
+  await page.emulateMedia({{ contrast: 'more' }});
+  expect(await bg()).toBe('rgb(0, 0, 0)');
+  await expect(page.locator('#h')).toHaveCSS('color', 'rgb(4, 5, 6)');
+  expect(await page.evaluate(() => matchMedia('(prefers-contrast: more)').matches)).toBe(true);
   await page.emulateMedia({{ media: 'print' }});
   await expect(page.locator('#name')).toHaveCSS('color', 'rgb(9, 9, 9)');
+  await expect(page.locator('#h')).toHaveCSS('color', 'rgb(4, 5, 6)');
+  await page.emulateMedia({{ contrast: 'no-preference' }});
+  expect(await page.evaluate(() => matchMedia('(prefers-contrast: more)').matches)).toBe(false);
+  expect(await page.evaluate(() => matchMedia('(prefers-contrast: no-preference)').matches)).toBe(true);
+  await expect(page.locator('#h')).not.toHaveCSS('color', 'rgb(4, 5, 6)');
   // `null` goes back to the system's own preference, which a CI machine may set to "reduce":
   // the preference is named here so the assertion does not depend on the host.
-  await page.emulateMedia({{ media: null, colorScheme: 'light', reducedMotion: 'no-preference' }});
+  await page.emulateMedia({{ media: null, colorScheme: 'light', reducedMotion: 'no-preference', contrast: null }});
   expect(await bg()).toBe('rgb(255, 255, 255)');
   await expect(page.locator('#name')).not.toHaveCSS('color', 'rgb(9, 9, 9)');
   await expect(page.locator('#name')).not.toHaveCSS('color', 'rgb(1, 2, 3)');
@@ -2004,6 +2014,11 @@ test('webkit colour scheme emulation', async ({{ page }}) => {{
   let message = '';
   try {{ await page.emulateMedia({{ media: 'print' }}); }} catch (e) {{ message = String((e as Error).message); }}
   expect(message).toContain('not supported by the WebKit engine');
+  let contrastMessage = '';
+  try {{ await page.emulateMedia({{ contrast: 'more' }}); }} catch (e) {{ contrastMessage = String((e as Error).message); }}
+  expect(contrastMessage).toContain('not supported by the WebKit engine');
+  expect(contrastMessage).toContain('contrast');
+  await page.emulateMedia({{ contrast: null }});
 }});
 "#
         ),

@@ -454,6 +454,8 @@ pub enum Command {
         reduced_motion: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forced_colors: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contrast: Option<String>,
     },
     /// `browserContext.newCDPSession(page)`: attaches a raw protocol session of its own to the
     /// page's target (Chromium only). Replies `{ "cdp_session_id": … }`.
@@ -1251,6 +1253,58 @@ mod frame_origin_tests {
                 include_started: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn emulate_media_contrast_roundtrip_and_default() {
+        let with_contrast: Command = serde_json::from_value(serde_json::json!({
+            "type": "emulate_media",
+            "args": {
+                "contrast": "more"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_contrast,
+            Command::EmulateMedia {
+                media: None,
+                color_scheme: None,
+                reduced_motion: None,
+                forced_colors: None,
+                contrast: Some(ref c),
+            } if c == "more"
+        ));
+
+        let without_contrast: Command = serde_json::from_value(serde_json::json!({
+            "type": "emulate_media",
+            "args": {
+                "color_scheme": "dark"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            without_contrast,
+            Command::EmulateMedia {
+                color_scheme: Some(ref cs),
+                contrast: None,
+                ..
+            } if cs == "dark"
+        ));
+
+        let reset_contrast: Command = serde_json::from_value(serde_json::json!({
+            "type": "emulate_media",
+            "args": {
+                "contrast": "null"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            reset_contrast,
+            Command::EmulateMedia {
+                contrast: Some(ref c),
+                ..
+            } if c == "null"
         ));
     }
 }

@@ -155,7 +155,8 @@ struct PageTelemetryState {
     dialog_queue: VecDeque<InterceptedDialogPayload>,
     dialog_notify: Arc<Notify>,
     origin_seeds: Option<OriginSeedMap>,
-    /// Emulated (media type, color scheme, reduced motion, forced colors) currently in force.
+    /// Emulated media state (media type, color scheme, reduced motion, forced colors, contrast)
+    /// currently in force.
     media_emulation: MediaEmulation,
     /// Ids of the frames of this page (the target id is the main frame's), to route a download
     /// reported by the browser to the page that started it.
@@ -302,7 +303,7 @@ impl PageTelemetryState {
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
             origin_seeds: None,
-            media_emulation: (None, None, None, None),
+            media_emulation: MediaEmulation::default(),
             frames: HashSet::new(),
             browser_context_id: String::new(),
         }
@@ -1606,7 +1607,55 @@ fn held_button_name(buttons: u8) -> &'static str {
     }
 }
 
-type MediaEmulation = (Option<String>, Option<String>, Option<String>, Option<String>);
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct MediaEmulation {
+    media: Option<String>,
+    color_scheme: Option<String>,
+    reduced_motion: Option<String>,
+    forced_colors: Option<String>,
+    contrast: Option<String>,
+}
+
+impl MediaEmulation {
+    fn apply(
+        &mut self,
+        media: Option<&str>,
+        color_scheme: Option<&str>,
+        reduced_motion: Option<&str>,
+        forced_colors: Option<&str>,
+        contrast: Option<&str>,
+    ) {
+        let slots = [
+            (&mut self.media, media),
+            (&mut self.color_scheme, color_scheme),
+            (&mut self.reduced_motion, reduced_motion),
+            (&mut self.forced_colors, forced_colors),
+            (&mut self.contrast, contrast),
+        ];
+        for (slot, incoming) in slots {
+            match incoming {
+                Some("null") => *slot = None,
+                Some(v) => *slot = Some(v.to_string()),
+                None => {}
+            }
+        }
+    }
+
+    fn cdp_params(&self) -> Value {
+        let mut features = Vec::new();
+        for (name, value) in [
+            ("prefers-color-scheme", &self.color_scheme),
+            ("prefers-reduced-motion", &self.reduced_motion),
+            ("forced-colors", &self.forced_colors),
+            ("prefers-contrast", &self.contrast),
+        ] {
+            if let Some(v) = value {
+                features.push(json!({ "name": name, "value": v }));
+            }
+        }
+        json!({ "media": self.media.clone().unwrap_or_default(), "features": features })
+    }
+}
 
 /// Best-effort focus emulation + active lifecycle for a freshly attached page session, so
 /// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
@@ -3162,7 +3211,7 @@ impl EnginePage for ChromiumPage {
         timezone_id: Option<&str>,
     ) -> Result<(), EngineError> {
         if let Some(cs) = color_scheme {
-            self.emulate_media(None, Some(cs), None, None).await?;
+            self.emulate_media(None, Some(cs), None, None, None).await?;
         }
         if let Some(loc) = locale {
             // `setLocaleOverride` only drives Intl/ICU formatting. `navigator.language(s)` and
@@ -3388,42 +3437,22 @@ impl EnginePage for ChromiumPage {
         color_scheme: Option<&str>,
         reduced_motion: Option<&str>,
         forced_colors: Option<&str>,
+        contrast: Option<&str>,
     ) -> Result<(), EngineError> {
         // CDP replaces the whole emulated-media state on each call, so the page keeps the merged
         // state: `Some("null")` clears a dimension, `None` keeps what was set before.
-        let merged = {
+        let params = {
             let mut guard = self.telemetry.lock().await;
-            let state = &mut guard.media_emulation;
-            let slots = [
-                (&mut state.0, media),
-                (&mut state.1, color_scheme),
-                (&mut state.2, reduced_motion),
-                (&mut state.3, forced_colors),
-            ];
-            for (slot, incoming) in slots {
-                match incoming {
-                    Some("null") => *slot = None,
-                    Some(v) => *slot = Some(v.to_string()),
-                    None => {}
-                }
-            }
-            state.clone()
+            guard
+                .media_emulation
+                .apply(media, color_scheme, reduced_motion, forced_colors, contrast);
+            guard.media_emulation.cdp_params()
         };
-        let mut features = Vec::new();
-        for (name, value) in [
-            ("prefers-color-scheme", &merged.1),
-            ("prefers-reduced-motion", &merged.2),
-            ("forced-colors", &merged.3),
-        ] {
-            if let Some(v) = value {
-                features.push(json!({ "name": name, "value": v }));
-            }
-        }
         self.conn
             .call(
                 Some(&self.cdp_session_id),
                 "Emulation.setEmulatedMedia",
-                Some(json!({ "media": merged.0.clone().unwrap_or_default(), "features": features })),
+                Some(params),
             )
             .await?;
         Ok(())
@@ -5597,5 +5626,64 @@ mod router_tests {
         })
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn media_emulation_merges_and_resets_contrast() {
+        let mut state = MediaEmulation::default();
+        assert_eq!(state.cdp_params(), json!({ "media": "", "features": [] }));
+
+        state.apply(None, Some("dark"), None, None, Some("more"));
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-contrast", "value": "more" }
+                ]
+            })
+        );
+
+        // Omitting contrast preserves it while updating another dimension.
+        state.apply(Some("print"), None, Some("reduce"), None, None);
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "print",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-reduced-motion", "value": "reduce" },
+                    { "name": "prefers-contrast", "value": "more" }
+                ]
+            })
+        );
+
+        // Changing contrast to no-preference updates only prefers-contrast.
+        state.apply(None, None, None, None, Some("no-preference"));
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "print",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-reduced-motion", "value": "reduce" },
+                    { "name": "prefers-contrast", "value": "no-preference" }
+                ]
+            })
+        );
+
+        // Resetting contrast via "null" removes prefers-contrast while keeping the rest.
+        state.apply(None, None, None, None, Some("null"));
+        assert_eq!(
+            state.cdp_params(),
+            json!({
+                "media": "print",
+                "features": [
+                    { "name": "prefers-color-scheme", "value": "dark" },
+                    { "name": "prefers-reduced-motion", "value": "reduce" }
+                ]
+            })
+        );
     }
 }

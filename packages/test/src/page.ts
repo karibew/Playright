@@ -1594,6 +1594,7 @@ ${rawExpr}
       color_scheme: wire(options.colorScheme),
       reduced_motion: wire(options.reducedMotion),
       forced_colors: wire(options.forcedColors),
+      contrast: wire(options.contrast),
     });
   }
 

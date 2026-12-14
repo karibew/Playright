@@ -626,6 +626,7 @@ export interface EmulateMediaOptions {
   colorScheme?: 'light' | 'dark' | 'no-preference' | null;
   reducedMotion?: 'reduce' | 'no-preference' | null;
   forcedColors?: 'active' | 'none' | null;
+  contrast?: 'more' | 'no-preference' | null;
 }
 
 export type LoadState = 'load' | 'domcontentloaded' | 'networkidle';
