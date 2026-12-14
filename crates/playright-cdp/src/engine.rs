@@ -4801,7 +4801,6 @@ fn derive_platform_version(user_agent: &str, platform: &str, host_ver: Option<&s
             match (ua_ver.as_deref(), host_ver) {
                 (None | Some("10.15.7"), Some(hv)) if cfg!(target_os = "macos") => hv.to_string(),
                 (Some(uv), _) => uv.to_string(),
-                (None, Some(hv)) if cfg!(target_os = "macos") => hv.to_string(),
                 (None, _) => String::new(),
             }
         }

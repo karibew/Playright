@@ -392,7 +392,9 @@ test.describe('locale', () => {{
     const plainContext = await browser.newContext({{ locale: undefined }});
     const plainPage = await plainContext.newPage();
     await plainPage.goto(B + '/page');
-    expect(await plainPage.evaluate(() => navigator.language)).not.toBe('fr-FR');
+    if (!Intl.DateTimeFormat().resolvedOptions().locale.startsWith('fr')) {{
+      expect(await plainPage.evaluate(() => navigator.language)).not.toBe('fr-FR');
+    }}
     const nativeHints = await plainPage.evaluate(async () => {{
       const d = (navigator as any).userAgentData;
       if (!d || !d.getHighEntropyValues) return null;
