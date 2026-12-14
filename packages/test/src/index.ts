@@ -40,6 +40,8 @@ export type {
   LocatorWaitForOptions,
   NewContextOptions,
   Page,
+  PdfMargin,
+  PdfOptions,
   PlaywrightFixture,
   PlayRightConfig,
   PlayRightProject,

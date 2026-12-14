@@ -1002,6 +1002,27 @@ async fn dispatch_command(
             drop(entry);
             (res, None)
         }
+        Command::PagePdf(opts) => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let bytes = live
+                    .page
+                    .print_to_pdf(&opts)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "base64": b64,
+                })))
+            }
+            .await;
+            drop(entry);
+            (res, None)
+        }
         Command::Snap(opts) => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;

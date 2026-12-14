@@ -473,6 +473,9 @@ pub enum Command {
     CdpSessionDetach {
         cdp_session_id: String,
     },
+    /// `page.pdf(options)`: renders the current page as a PDF (Chromium only; WebKit rejects
+    /// with `ErrorCode::UnsupportedByEngine`). Replies `{ "base64": … }`.
+    PagePdf(PdfOpts),
     ContextStorageState,
     ExportTest {
         #[serde(default)]
@@ -535,6 +538,50 @@ pub struct OpenOpts {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PdfMargin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PdfOpts {
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub display_header_footer: Option<bool>,
+    #[serde(default)]
+    pub header_template: Option<String>,
+    #[serde(default)]
+    pub footer_template: Option<String>,
+    #[serde(default)]
+    pub print_background: Option<bool>,
+    #[serde(default)]
+    pub landscape: Option<bool>,
+    #[serde(default)]
+    pub page_ranges: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub width: Option<String>,
+    #[serde(default)]
+    pub height: Option<String>,
+    #[serde(default)]
+    pub margin: Option<PdfMargin>,
+    #[serde(default)]
+    pub prefer_css_page_size: Option<bool>,
+    #[serde(default)]
+    pub outline: Option<bool>,
+    #[serde(default)]
+    pub tagged: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

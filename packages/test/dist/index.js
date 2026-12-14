@@ -4411,6 +4411,56 @@ class PageImpl {
     }
     return bytes;
   }
+  async pdf(options) {
+    const dim = (v) => v === undefined ? undefined : typeof v === "number" ? `${v}px` : v;
+    const args = {};
+    if (options) {
+      if (options.scale !== undefined)
+        args.scale = options.scale;
+      if (options.displayHeaderFooter !== undefined) {
+        args.display_header_footer = options.displayHeaderFooter;
+      }
+      if (options.headerTemplate !== undefined)
+        args.header_template = options.headerTemplate;
+      if (options.footerTemplate !== undefined)
+        args.footer_template = options.footerTemplate;
+      if (options.printBackground !== undefined)
+        args.print_background = options.printBackground;
+      if (options.landscape !== undefined)
+        args.landscape = options.landscape;
+      if (options.pageRanges !== undefined)
+        args.page_ranges = options.pageRanges;
+      if (options.format !== undefined)
+        args.format = options.format;
+      if (options.width !== undefined)
+        args.width = dim(options.width);
+      if (options.height !== undefined)
+        args.height = dim(options.height);
+      if (options.margin !== undefined) {
+        args.margin = {
+          ...options.margin.top !== undefined ? { top: dim(options.margin.top) } : {},
+          ...options.margin.right !== undefined ? { right: dim(options.margin.right) } : {},
+          ...options.margin.bottom !== undefined ? { bottom: dim(options.margin.bottom) } : {},
+          ...options.margin.left !== undefined ? { left: dim(options.margin.left) } : {}
+        };
+      }
+      if (options.preferCSSPageSize !== undefined) {
+        args.prefer_css_page_size = options.preferCSSPageSize;
+      }
+      if (options.outline !== undefined)
+        args.outline = options.outline;
+      if (options.tagged !== undefined)
+        args.tagged = options.tagged;
+    }
+    const resp = await this.client.send(this.sessionId, "page_pdf", args);
+    const res = resp.data?.payload;
+    const buf = Buffer.from(res.base64, "base64");
+    if (options?.path) {
+      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, buf);
+    }
+    return buf;
+  }
   on(event, listener) {
     const list = this.listeners.get(event) ?? [];
     list.push(listener);

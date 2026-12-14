@@ -403,7 +403,7 @@ pub fn run_codemod(
 }
 
 fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<CodemodWarning>) {
-    const PATTERNS: [(&str, &str); 5] = [
+    const PATTERNS: [(&str, &str); 4] = [
         (
             "chromium.launch(",
             "PlayRight manages Chromium automatically via playrightd; prefer @crewkit/playright test fixtures.",
@@ -415,10 +415,6 @@ fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<C
         (
             "webkit.launch(",
             "PlayRight manages WebKit automatically on macOS via playrightd; use engine: 'webkit'.",
-        ),
-        (
-            "page.pdf(",
-            "page.pdf() is not currently exposed in @crewkit/playright; use page.screenshot().",
         ),
         (
             "context.tracing.",

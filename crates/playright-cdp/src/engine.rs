@@ -2968,6 +2968,20 @@ impl EnginePage for ChromiumPage {
         })
     }
 
+    async fn print_to_pdf(&self, opts: &playright_protocol::PdfOpts) -> Result<Vec<u8>, EngineError> {
+        let params = build_print_to_pdf_params(opts)?;
+        let res = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.printToPDF", Some(params))
+            .await?;
+        let b64 = res["data"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing PDF base64 payload".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| EngineError::Internal(format!("PDF base64 decode error: {e}")))
+    }
+
     async fn capture_page_state(
         &self,
     ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
@@ -4976,6 +4990,129 @@ fn ua_override_params(user_agent: &str, locale: &str, metadata: Option<Value>) -
     params
 }
 
+fn parse_pdf_length_inches(raw: &str, name: &str, allow_zero: bool) -> Result<f64, EngineError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!("Failed to parse {name} value: empty string"),
+            false,
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, divisor) = if let Some(v) = lower.strip_suffix("px") {
+        (v.trim(), 96.0)
+    } else if let Some(v) = lower.strip_suffix("in") {
+        (v.trim(), 1.0)
+    } else if let Some(v) = lower.strip_suffix("cm") {
+        (v.trim(), 2.54)
+    } else if let Some(v) = lower.strip_suffix("mm") {
+        (v.trim(), 25.4)
+    } else {
+        (trimmed, 96.0)
+    };
+    let val: f64 = num_str.parse().map_err(|_| {
+        EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!("Failed to parse {name} value: {raw}"),
+            false,
+        )
+    })?;
+    if !val.is_finite() || val < 0.0 || (!allow_zero && val == 0.0) {
+        return Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!("Invalid {name} value: {raw}"),
+            false,
+        ));
+    }
+    Ok(val / divisor)
+}
+
+fn paper_format_inches(format: &str) -> Option<(f64, f64)> {
+    match format.to_ascii_lowercase().as_str() {
+        "letter" => Some((8.5, 11.0)),
+        "legal" => Some((8.5, 14.0)),
+        "tabloid" => Some((11.0, 17.0)),
+        "ledger" => Some((17.0, 11.0)),
+        "a0" => Some((33.1, 46.8)),
+        "a1" => Some((23.4, 33.1)),
+        "a2" => Some((16.54, 23.4)),
+        "a3" => Some((11.7, 16.54)),
+        "a4" => Some((8.27, 11.7)),
+        "a5" => Some((5.83, 8.27)),
+        "a6" => Some((4.13, 5.83)),
+        _ => None,
+    }
+}
+
+fn build_print_to_pdf_params(opts: &playright_protocol::PdfOpts) -> Result<Value, EngineError> {
+    let scale = opts.scale.unwrap_or(1.0);
+    if !(0.1..=2.0).contains(&scale) {
+        return Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!("scale must be between 0.1 and 2, got {scale}"),
+            false,
+        ));
+    }
+
+    let (paper_width, paper_height) = if let Some(ref fmt) = opts.format {
+        paper_format_inches(fmt).ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("Unknown paper format: {fmt}"),
+                false,
+            )
+        })?
+    } else {
+        let w = match opts.width.as_deref() {
+            Some(raw) => parse_pdf_length_inches(raw, "width", false)?,
+            None => 8.5,
+        };
+        let h = match opts.height.as_deref() {
+            Some(raw) => parse_pdf_length_inches(raw, "height", false)?,
+            None => 11.0,
+        };
+        (w, h)
+    };
+
+    let margin_top = match opts.margin.as_ref().and_then(|m| m.top.as_deref()) {
+        Some(raw) => parse_pdf_length_inches(raw, "margin.top", true)?,
+        None => 0.0,
+    };
+    let margin_right = match opts.margin.as_ref().and_then(|m| m.right.as_deref()) {
+        Some(raw) => parse_pdf_length_inches(raw, "margin.right", true)?,
+        None => 0.0,
+    };
+    let margin_bottom = match opts.margin.as_ref().and_then(|m| m.bottom.as_deref()) {
+        Some(raw) => parse_pdf_length_inches(raw, "margin.bottom", true)?,
+        None => 0.0,
+    };
+    let margin_left = match opts.margin.as_ref().and_then(|m| m.left.as_deref()) {
+        Some(raw) => parse_pdf_length_inches(raw, "margin.left", true)?,
+        None => 0.0,
+    };
+
+    Ok(json!({
+        "landscape": opts.landscape.unwrap_or(false),
+        "displayHeaderFooter": opts.display_header_footer.unwrap_or(false),
+        "printBackground": opts.print_background.unwrap_or(false),
+        "scale": scale,
+        "paperWidth": paper_width,
+        "paperHeight": paper_height,
+        "marginTop": margin_top,
+        "marginBottom": margin_bottom,
+        "marginLeft": margin_left,
+        "marginRight": margin_right,
+        "pageRanges": opts.page_ranges.as_deref().unwrap_or(""),
+        "headerTemplate": opts.header_template.as_deref().unwrap_or(""),
+        "footerTemplate": opts.footer_template.as_deref().unwrap_or(""),
+        "preferCSSPageSize": opts.prefer_css_page_size.unwrap_or(false),
+        "generateDocumentOutline": opts.outline.unwrap_or(false),
+        "generateTaggedPDF": opts.tagged.unwrap_or(false),
+        "transferMode": "ReturnAsBase64",
+    }))
+}
+
 #[cfg(test)]
 mod router_tests {
     use super::*;
@@ -5276,5 +5413,107 @@ mod router_tests {
             .unwrap()
             .iter()
             .any(|b| b["brand"] == "Google Chrome for Testing"));
+    }
+
+    #[test]
+    fn print_to_pdf_defaults_match_playwright() {
+        let params = build_print_to_pdf_params(&playright_protocol::PdfOpts::default())
+            .expect("default pdf params");
+        assert_eq!(params["landscape"], false);
+        assert_eq!(params["displayHeaderFooter"], false);
+        assert_eq!(params["printBackground"], false);
+        assert_eq!(params["scale"], 1.0);
+        assert_eq!(params["paperWidth"], 8.5);
+        assert_eq!(params["paperHeight"], 11.0);
+        assert_eq!(params["marginTop"], 0.0);
+        assert_eq!(params["marginBottom"], 0.0);
+        assert_eq!(params["marginLeft"], 0.0);
+        assert_eq!(params["marginRight"], 0.0);
+        assert_eq!(params["pageRanges"], "");
+        assert_eq!(params["headerTemplate"], "");
+        assert_eq!(params["footerTemplate"], "");
+        assert_eq!(params["preferCSSPageSize"], false);
+        assert_eq!(params["generateDocumentOutline"], false);
+        assert_eq!(params["generateTaggedPDF"], false);
+        assert_eq!(params["transferMode"], "ReturnAsBase64");
+    }
+
+    #[test]
+    fn print_to_pdf_formats_units_and_validation() {
+        // Case-insensitive paper format takes priority over width/height.
+        let a4 = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+            format: Some("a4".to_string()),
+            width: Some("200px".to_string()),
+            height: Some("300px".to_string()),
+            landscape: Some(true),
+            print_background: Some(true),
+            scale: Some(0.5),
+            margin: Some(playright_protocol::PdfMargin {
+                top: Some("1in".to_string()),
+                right: Some("2.54cm".to_string()),
+                bottom: Some("25.4mm".to_string()),
+                left: Some("96px".to_string()),
+            }),
+            page_ranges: Some("1-2".to_string()),
+            display_header_footer: Some(true),
+            header_template: Some("<span>H</span>".to_string()),
+            footer_template: Some("<span>F</span>".to_string()),
+            prefer_css_page_size: Some(true),
+            outline: Some(true),
+            tagged: Some(true),
+        })
+        .expect("a4 params");
+        assert_eq!(a4["paperWidth"], 8.27);
+        assert_eq!(a4["paperHeight"], 11.7);
+        assert_eq!(a4["landscape"], true);
+        assert_eq!(a4["printBackground"], true);
+        assert_eq!(a4["scale"], 0.5);
+        assert!((a4["marginTop"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((a4["marginRight"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((a4["marginBottom"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((a4["marginLeft"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(a4["pageRanges"], "1-2");
+        assert_eq!(a4["displayHeaderFooter"], true);
+        assert_eq!(a4["headerTemplate"], "<span>H</span>");
+        assert_eq!(a4["footerTemplate"], "<span>F</span>");
+        assert_eq!(a4["preferCSSPageSize"], true);
+        assert_eq!(a4["generateDocumentOutline"], true);
+        assert_eq!(a4["generateTaggedPDF"], true);
+
+        // Custom width/height with unitless CSS px and inches.
+        let custom = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+            width: Some("480".to_string()),
+            height: Some("6in".to_string()),
+            ..Default::default()
+        })
+        .expect("custom dimensions");
+        assert!((custom["paperWidth"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+        assert!((custom["paperHeight"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+
+        // Unknown format rejected with InvalidRequest.
+        let err = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+            format: Some("B5".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
+
+        // Out-of-range scale rejected with InvalidRequest.
+        for bad_scale in [0.05, 2.5, f64::NAN] {
+            let err = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+                scale: Some(bad_scale),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidRequest);
+        }
+
+        // Invalid unit rejected with InvalidRequest.
+        let err = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+            width: Some("10em".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
     }
 }
