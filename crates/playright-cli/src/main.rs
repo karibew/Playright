@@ -1251,6 +1251,8 @@ async fn real_main() -> anyhow::Result<()> {
                 errors_only: errors,
                 clear,
                 limit,
+                since_seq: 0,
+                include_started: false,
             }
         }
         Subcommands::Sessions { action } => {

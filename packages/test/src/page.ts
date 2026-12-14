@@ -962,12 +962,19 @@ export class PageImpl implements Page {
   }
 
   private async readNetwork(
-    feed: DaemonSocketClient
+    feed: DaemonSocketClient,
+    sinceSeq: number
   ): Promise<Array<{ seq: number; kind: Record<string, unknown> }>> {
     const resp = await feed.send(
       this.sessionId,
       'get_network',
-      { errors_only: false, clear: false, limit: 1000 },
+      {
+        errors_only: false,
+        clear: false,
+        limit: 1000,
+        since_seq: sinceSeq,
+        include_started: true,
+      },
       { privileged: true }
     );
     const list = (resp.data?.payload ?? []) as Array<{
@@ -981,7 +988,7 @@ export class PageImpl implements Page {
     if (this.networkClient || this.closed) return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed)
+    this.networkReady = this.readNetwork(feed, this.networkSeq)
       .then((list) => {
         for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
       })
@@ -1010,18 +1017,20 @@ export class PageImpl implements Page {
   }
 
   private async deliverNetwork(feed: DaemonSocketClient): Promise<void> {
-    const list = await this.readNetwork(feed);
+    const list = await this.readNetwork(feed, this.networkSeq);
     for (const ev of list) {
       if (ev.seq <= this.networkSeq) continue;
       this.networkSeq = ev.seq;
       const k = ev.kind;
       const reqUrl = String(k.url ?? '');
       if (!reqUrl) continue;
-      if (k.type === 'http_request' || k.type === 'http_failure') {
+      if (k.type === 'request_started') {
+        const reqObj = this.makeStartedRequest(reqUrl, ev.seq, k);
+        this.emit('request', reqObj);
+      } else if (k.type === 'http_request' || k.type === 'http_failure') {
         const status = Number(k.status ?? 0);
         const resObj = this.makeNetworkResponse(reqUrl, status, k);
         const reqObj = resObj.request();
-        this.emit('request', reqObj);
         this.emit('response', resObj);
         this.emit('requestfinished', reqObj);
       } else if (k.type === 'request_failed') {
@@ -1037,7 +1046,6 @@ export class PageImpl implements Page {
           response: async () => null,
           failure: () => ({ errorText }),
         });
-        this.emit('request', reqObj);
         this.emit('requestfailed', reqObj);
       }
     }
@@ -1352,6 +1360,80 @@ export class PageImpl implements Page {
     });
   }
 
+  /** Request emitted at request-start; `.response()` waits for its matching response or failure. */
+  private makeStartedRequest(
+    reqUrl: string,
+    startedSeq: number,
+    kind: Record<string, unknown>
+  ): Request {
+    const method = String(kind.method ?? 'GET');
+    const reqHeaders = headerRecord(kind.request_headers);
+    const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
+    const resourceType =
+      typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
+    let responsePromise: Promise<Response | null> | null = null;
+    const resolveResponse = (): Promise<Response | null> => {
+      responsePromise ??= this.waitForRequestOutcome(startedSeq, reqUrl, method, requestId);
+      return responsePromise;
+    };
+    return makeRequest({
+      url: () => reqUrl,
+      method: () => method,
+      headers: () => reqHeaders,
+      postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
+      resourceType: () => resourceType,
+      response: resolveResponse,
+      failure: () => null,
+    });
+  }
+
+  private async waitForRequestOutcome(
+    startedSeq: number,
+    reqUrl: string,
+    method: string,
+    requestId: string | undefined
+  ): Promise<Response | null> {
+    const deadline = Date.now() + this.defaultTimeout;
+    let cursor = startedSeq;
+    while (!this.closed && Date.now() < deadline) {
+      const resp = await this.client.send(
+        this.sessionId,
+        'get_network',
+        {
+          errors_only: false,
+          clear: false,
+          limit: 200,
+          since_seq: cursor,
+          include_started: false,
+        },
+        { privileged: true }
+      );
+      const list = (resp.data?.payload ?? []) as Array<{
+        seq?: number;
+        kind: Record<string, unknown>;
+      }>;
+      for (const ev of list) {
+        const seq = typeof ev.seq === 'number' ? ev.seq : 0;
+        if (seq > cursor) cursor = seq;
+        const k = ev.kind;
+        const evReqId = typeof k.request_id === 'string' ? k.request_id : undefined;
+        const idMatches =
+          requestId !== undefined && evReqId !== undefined && evReqId === requestId;
+        const urlMethodMatches =
+          String(k.url ?? '') === reqUrl && String(k.method ?? 'GET') === method;
+        if (!idMatches && !urlMethodMatches) continue;
+        if (k.type === 'http_request' || k.type === 'http_failure') {
+          return this.makeNetworkResponse(String(k.url ?? reqUrl), Number(k.status ?? 0), k);
+        }
+        if (k.type === 'request_failed') {
+          return null;
+        }
+      }
+      await this.waitForTimeout(30);
+    }
+    return null;
+  }
+
   /** Response whose body is fetched from the browser on demand. */
   private makeNetworkResponse(reqUrl: string, status: number, kind: Record<string, unknown>): Response {
     const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
@@ -1452,6 +1534,8 @@ export class PageImpl implements Page {
         errors_only: false,
         clear: false,
         limit: 200,
+        since_seq: startSeq,
+        include_started: false,
       });
       const list =
         (resp.data?.payload as Array<{ seq?: number; kind: Record<string, unknown> }>) ?? [];
@@ -1494,6 +1578,8 @@ export class PageImpl implements Page {
         errors_only: false,
         clear: false,
         limit: 200,
+        since_seq: startSeq,
+        include_started: true,
       });
       const list =
         (resp.data?.payload as Array<{ seq?: number; kind: Record<string, unknown> }>) ?? [];
@@ -1502,32 +1588,10 @@ export class PageImpl implements Page {
         const seq = typeof ev.seq === 'number' ? ev.seq : 0;
         if (seq <= startSeq || this.claimedRequestSeqs.has(seq)) continue;
         const k = ev.kind;
-        if (
-          k.type !== 'http_request' &&
-          k.type !== 'http_failure' &&
-          k.type !== 'request_failed'
-        ) {
-          continue;
-        }
+        if (k.type !== 'request_started') continue;
         const reqUrl = String(k.url ?? '');
         if (!reqUrl) continue;
-        const method = String(k.method ?? 'GET');
-        const reqHeaders = headerRecord(k.request_headers);
-        const reqObj: Request = makeRequest({
-          url: () => reqUrl,
-          method: () => method,
-          headers: () => reqHeaders,
-          postData: () => (typeof k.post_data === 'string' ? k.post_data : null),
-          resourceType: () => 'fetch',
-          // The engine reports a request once answered (2xx/3xx or >= 400), with its status;
-          // transport-level `request_failed` entries have none.
-          response: async () =>
-            (k.type === 'http_request' || k.type === 'http_failure') && k.status != null
-              ? this.makeNetworkResponse(reqUrl, Number(k.status), k)
-              : null,
-          failure: () =>
-            k.type === 'request_failed' ? { errorText: String(k.error_text ?? 'failed') } : null,
-        });
+        const reqObj: Request = this.makeStartedRequest(reqUrl, seq, k);
         const matched =
           typeof predicate === 'function'
             ? await predicate(reqObj)

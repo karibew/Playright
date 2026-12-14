@@ -32,7 +32,7 @@ use crate::recorder::{ActionLogEntry, RecordedActionKind};
 use crate::settle::wait_for_smart_settle;
 use crate::retention::{self, Kind};
 
-const TELEMETRY_RING_CAPACITY: usize = 512;
+const TELEMETRY_RING_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct RefTarget {

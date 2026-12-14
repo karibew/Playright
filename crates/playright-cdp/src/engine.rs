@@ -233,7 +233,23 @@ impl PageTelemetryState {
         let network_id = self.intercept_network_ids.remove(intercept_id);
         let (Some(network_id), Some(url)) = (network_id, url) else { return };
         if let Some(req) = self.in_flight.get_mut(&network_id) {
+            let changed = req.rewritten_url.as_deref().unwrap_or(&req.url) != url;
             req.rewritten_url = Some(url.to_string());
+            if changed {
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(
+                    TelemetryEventKind::RequestStarted {
+                        method: req.method.clone(),
+                        url: url.to_string(),
+                        request_id: Some(network_id),
+                        resource_type: Some(req.resource_type.to_ascii_lowercase()),
+                        detail: NetworkDetail {
+                            request_headers: req.request_headers.clone(),
+                            post_data: req.post_data.clone(),
+                            ..NetworkDetail::default()
+                        },
+                    },
+                ));
+            }
         } else if self.early_rewrites.len() < EARLY_HEADERS_MAX {
             self.early_rewrites.insert(network_id, url.to_string());
         }
@@ -4275,6 +4291,20 @@ async fn cdp_event_router(
                     }
                     let rewritten_url =
                         guard.take_early_rewrite(&req_id, !ev.params["redirectResponse"].is_null());
+                    let emit_url = rewritten_url.as_ref().unwrap_or(&url).clone();
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::RequestStarted {
+                            method: method.clone(),
+                            url: emit_url,
+                            request_id: Some(req_id.clone()),
+                            resource_type: Some(resource_type.to_ascii_lowercase()),
+                            detail: NetworkDetail {
+                                request_headers: request_headers.clone(),
+                                post_data: post_data.clone(),
+                                ..NetworkDetail::default()
+                            },
+                        },
+                    ));
                     // A redirect re-uses the request id: the new hop replaces the old one.
                     guard.in_flight.insert(
                         req_id,
@@ -4463,6 +4493,7 @@ async fn cdp_event_router(
                                 method: req.method,
                                 url: req.rewritten_url.unwrap_or(req.url),
                                 error_text,
+                                request_id: (!req_id.is_empty()).then_some(req_id),
                                 detail: NetworkDetail {
                                     request_headers: req.request_headers,
                                     post_data: req.post_data,

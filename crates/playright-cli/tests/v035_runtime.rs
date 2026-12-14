@@ -166,6 +166,14 @@ fn start_server() -> String {
                     ),
                     "/items-page" => respond(&mut socket, "200 OK", &[], html, ITEMS_PAGE),
                     "/api/items" => respond(&mut socket, "200 OK", &[], json, "[1,2]"),
+                    "/api/slow" => {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        respond(&mut socket, "200 OK", &[], json, r#"{"slow":true}"#);
+                    }
+                    "/api/hang" => {
+                        std::thread::sleep(std::time::Duration::from_secs(15));
+                        respond(&mut socket, "200 OK", &[], "text/plain", "done");
+                    }
                     "/clock" => respond(&mut socket, "200 OK", &[], html, CLOCK_PAGE),
                     "/frames" => respond(&mut socket, "200 OK", &[], html, FRAMES_PAGE),
                     "/frame-a" => respond(&mut socket, "200 OK", &[], html, FRAME_A),
@@ -1756,5 +1764,80 @@ fn test_v035_page_network_events() {
     assert_statuses(
         &report,
         &passed(&["page.on request, response, requestfinished, requestfailed"]),
+    );
+}
+
+const REQUEST_START_EVENTS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('request event fires on request-start before response arrives', async ({ page }) => {
+  await page.goto('/items-page');
+
+  // 1. Hanging fetch: waitForEvent('request') resolves well before the 15s hang.
+  const hangReqPromise = page.waitForEvent('request', { timeout: 3000 });
+  await page.evaluate(() => {
+    void fetch('/api/hang?kind=fetch').catch(() => {});
+  });
+  const hangReq = await hangReqPromise;
+  expect(hangReq.url()).toContain('/api/hang?kind=fetch');
+  expect(hangReq.method()).toBe('GET');
+
+  // 2. Hanging XHR: waitForRequest also resolves on request-start.
+  const hangXhrPromise = page.waitForRequest('**/api/hang?kind=xhr', { timeout: 3000 });
+  await page.evaluate(() => {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/hang?kind=xhr');
+    x.send('ping');
+  });
+  const hangXhr = await hangXhrPromise;
+  expect(hangXhr.method()).toBe('POST');
+  expect(hangXhr.postData()).toBe('ping');
+
+  // 3. Slow endpoint (800ms): request fires strictly before response arrives.
+  const order: string[] = [];
+  let reqAt = 0;
+  let resAt = 0;
+  let sawResponseAtReqTime = false;
+  page.on('request', (r) => {
+    if (r.url().includes('/api/slow')) {
+      reqAt = Date.now();
+      sawResponseAtReqTime = order.includes('response');
+      order.push('request');
+    }
+  });
+  page.on('response', (res) => {
+    if (res.url().includes('/api/slow')) {
+      resAt = Date.now();
+      order.push('response');
+    }
+  });
+  page.on('requestfinished', (r) => {
+    if (r.url().includes('/api/slow')) {
+      order.push('requestfinished');
+    }
+  });
+
+  await page.evaluate(() => {
+    void fetch('/api/slow').then((r) => r.text()).catch(() => {});
+  });
+  await expect.poll(() => order.includes('request'), { timeout: 3000 }).toBe(true);
+  expect(sawResponseAtReqTime).toBe(false);
+  expect(order).toEqual(['request']);
+
+  await expect.poll(() => order.includes('requestfinished'), { timeout: 5000 }).toBe(true);
+  expect(order).toEqual(['request', 'response', 'requestfinished']);
+  expect(resAt - reqAt).toBeGreaterThanOrEqual(400);
+});
+"#;
+
+/// Issue #113: `page.on('request')` and `waitForEvent('request')` fire on request-start on Chromium & WebKit.
+#[test]
+fn test_v035_request_event_fires_before_response() {
+    let base = start_server();
+    let env = RunnerEnv::new("reqstart113", &base);
+    env.write("tests/req-start.spec.ts", REQUEST_START_EVENTS_SPEC);
+    let report = env.test_json(&["tests/req-start.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&["request event fires on request-start before response arrives"]),
     );
 }

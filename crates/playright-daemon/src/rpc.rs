@@ -685,6 +685,8 @@ async fn dispatch_command(
             errors_only,
             clear,
             limit,
+            since_seq,
+            include_started,
         } => {
             let Some(fast) = state.get_fast_session(&session_id).await else {
                 return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
@@ -693,11 +695,17 @@ async fn dispatch_command(
             let mut list: Vec<_> = tel
                 .events
                 .iter()
-                .filter(|ev| match &ev.kind {
-                    TelemetryEventKind::HttpFailure { .. }
-                    | TelemetryEventKind::RequestFailed { .. } => true,
-                    TelemetryEventKind::HttpRequest { .. } => !errors_only,
-                    _ => false,
+                .filter(|ev| {
+                    ev.seq > since_seq
+                        && match &ev.kind {
+                            TelemetryEventKind::HttpFailure { .. }
+                            | TelemetryEventKind::RequestFailed { .. } => true,
+                            TelemetryEventKind::HttpRequest { .. } => !errors_only,
+                            TelemetryEventKind::RequestStarted { .. } => {
+                                include_started && !errors_only
+                            }
+                            _ => false,
+                        }
                 })
                 .cloned()
                 .collect();
@@ -711,6 +719,7 @@ async fn dispatch_command(
                         TelemetryEventKind::HttpFailure { .. }
                             | TelemetryEventKind::RequestFailed { .. }
                             | TelemetryEventKind::HttpRequest { .. }
+                            | TelemetryEventKind::RequestStarted { .. }
                     )
                 });
             }

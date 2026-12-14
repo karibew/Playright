@@ -1186,6 +1186,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             return out;
           };
+          const reportRequestStart = (id, method, url, resourceType, reqHeaders, postData) => {
+            postTel({
+              type: 'request_started',
+              request_id: id,
+              method,
+              url,
+              resource_type: resourceType,
+              request_headers: capObj(reqHeaders),
+              post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
+            });
+          };
           const reportHttp = (method, url, status, statusText, reqHeaders, postData, respHdrs, bodyId, preview) => {
             const base = {
               method, url, status,
@@ -1384,6 +1395,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             // The request itself, with `url` and a null-prototype init whose headers are `hdrs`.
             const send = (url, initObj, m, reportUrl, reportHeaders, post) => {
               postTel({ type: 'fetch_start', id, method: m, url: reportUrl });
+              reportRequestStart(id, m, reportUrl, 'fetch', reportHeaders, post);
               let p;
               try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
               promiseThen(p, (resp) => {
@@ -1410,9 +1422,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               if (rr.resolution === 'fulfill') {
                 const bytes = rr.body_base64 ? b64ToBytes(rr.body_base64) : new U8(0);
                 const resp = new ResponseC(bytes, respInit(Num(rr.status || 200), new HeadersC(rr.headers || newMap())));
+                reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
                 reportFetchResponse(method, resolvedUrl, resp, hdrs, postData, bytes);
                 resolve(resp);
               } else if (rr.resolution === 'abort') {
+                reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
                 postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted' });
                 reject(new TypeError(rr.error_reason || 'Aborted'));
               } else if (rr.resolution === 'continue') {
@@ -1434,6 +1448,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
           const attachXhrTelemetry = (xhr, id, method, url, reqHeaders, postData) => {
             postTel({ type: 'fetch_start', id, method, url });
+            reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
             // The body is copied as soon as the response is complete (readyState 4, before the
             // page's `load` handler runs): what the page holds afterwards (`xhr.response`, which it
             // can edit) does not decide what body() returns.
@@ -1563,6 +1578,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     }
                     return null;
                   };
+                  reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
                   reportHttp(method, url, status, '', reqHeaders, postData, hdrObj,
                     keepLazyBody(u8ByteLength(bytes), () => mkRes(b64, true)), sSlice(txt, 0, 512));
                   emitEvt('readystatechange');
@@ -1571,6 +1587,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                   return;
                 }
                 if (rr.resolution === 'abort') {
+                  reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
                   postTel({ type: 'request_failed', method, url, error_text: rr.error_reason || 'Aborted' });
                   fail();
                   return;
@@ -1792,9 +1809,24 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         // Playwright's signal barrier waits for a main-frame navigation an input action started.
         // A fragment-only change stays in the document: WebKit never reports it as a commit.
-        if navigationAction.targetFrame?.isMainFrame ?? false,
-           !Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url) {
+        let isFragment = Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url)
+        if navigationAction.targetFrame?.isMainFrame ?? false, !isFragment {
             server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
+        }
+        if !isFragment,
+           let urlStr = navigationAction.request.url?.absoluteString,
+           urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://") {
+            var kind: [String: Any] = [
+                "type": "request_started",
+                "method": Self.clip(navigationAction.request.httpMethod ?? "GET", 16),
+                "url": Self.clip(urlStr, 4096),
+                "resource_type": "document",
+                "request_headers": Self.clampHeaders(navigationAction.request.allHTTPHeaderFields),
+            ]
+            if let frameOrigin = navigationAction.targetFrame.flatMap({ $0.isMainFrame ? nil : Self.originString($0.securityOrigin) }) {
+                kind["frame_origin"] = frameOrigin
+            }
+            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
         }
         decisionHandler(.allow)
     }
@@ -2088,7 +2120,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             if message.frameInfo.isMainFrame, let no = (dict["no"] as? NSNumber)?.intValue, let json = dict["json"] as? String {
                 pendingBodies[no]?(json)
             }
-        case "http_failure", "http_request", "request_failed":
+        case "http_failure", "http_request", "request_failed", "request_started":
             var kind: [String: Any] = [
                 "type": kindType,
                 "method": Self.clip(dict["method"] as? String ?? "GET", 16),
@@ -2100,13 +2132,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 kind["body_preview"] = (dict["body_preview"] as? String).map { Self.clip($0, 512) } ?? NSNull()
             case "http_request":
                 kind["status"] = (dict["status"] as? NSNumber)?.intValue ?? 200
+            case "request_started":
+                if let rt = dict["resource_type"] as? String { kind["resource_type"] = Self.clip(rt, 32) }
             default:
                 kind["error_text"] = Self.clip(dict["error_text"] as? String ?? "failed", 1024)
             }
             // Request/response details gathered by the page bridge, re-bounded here.
             kind["request_headers"] = Self.clampHeaders(dict["request_headers"])
-            kind["response_headers"] = Self.clampHeaders(dict["response_headers"])
-            if let v = dict["status_text"] as? String { kind["status_text"] = Self.clip(v, 256) }
+            if kindType != "request_started" {
+                kind["response_headers"] = Self.clampHeaders(dict["response_headers"])
+                if let v = dict["status_text"] as? String { kind["status_text"] = Self.clip(v, 256) }
+            }
             if let v = dict["post_data"] as? String { kind["post_data"] = Self.clip(v, 65536) }
             if let v = dict["request_id"] as? String { kind["request_id"] = Self.clip(v, 128) }
             if let o = origin { kind["frame_origin"] = o }
