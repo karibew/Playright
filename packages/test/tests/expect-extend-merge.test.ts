@@ -328,6 +328,39 @@ describe('expect.extend()', () => {
     await assert.rejects(() => customExpect(1).toAsyncBoom(), /async boom/);
     await assert.rejects(() => customExpect(1).not.toAsyncBoom(), /async boom/);
   });
+
+  it('expect.soft captures errors thrown by result.message() in sync and async matchers', async () => {
+    const customExpect = expect.extend({
+      toFailWithBadMessage() {
+        return {
+          pass: false,
+          message: () => {
+            throw new Error('sync message boom');
+          },
+        };
+      },
+      async toAsyncFailWithBadMessage() {
+        return {
+          pass: false,
+          message: () => {
+            throw new Error('async message boom');
+          },
+        };
+      },
+    });
+
+    const ctx = makeExpectContext();
+    setActiveExpectContext(ctx);
+    try {
+      customExpect.soft(1).toFailWithBadMessage();
+      await customExpect.soft(1).toAsyncFailWithBadMessage();
+      assert.equal(ctx.softErrors?.length, 2);
+      assert.match(ctx.softErrors![0].message, /sync message boom/);
+      assert.match(ctx.softErrors![1].message, /async message boom/);
+    } finally {
+      setActiveExpectContext(null);
+    }
+  });
 });
 
 describe('mergeExpects()', () => {
@@ -567,6 +600,45 @@ describe('mergeTests() and test.mergeTests()', () => {
       ['env', 'extra', 'feature', 'logger']
     );
     assert.deepEqual(Object.keys(reg.tests[2].customFixtures), []);
+  });
+
+  it('does not clobber overridden option or option-to-fn fixtures in diamond merges', () => {
+    const base = test.extend<{ apiUrl: string }>({
+      apiUrl: ['dev', { option: true }],
+    });
+    const t1Opt = base.extend<{ apiUrl: string }>({
+      apiUrl: ['staging', { option: true }],
+    });
+    const t1Fn = base.extend({
+      apiUrl: async ({}, use) => {
+        await use('computed');
+      },
+    });
+    const t2 = base.extend<{ auth: string }>({
+      auth: async ({}, use) => {
+        await use('token');
+      },
+    });
+
+    const mergedOpt = mergeTests(t1Opt, t2);
+    const mergedFn = mergeTests(t1Fn, t2);
+    const mergedReversed = mergeTests(t2, t1Opt);
+
+    const reg = resetRegistry('diamond-option.spec.ts');
+    mergedOpt('mergedOpt', () => {});
+    mergedFn('mergedFn', () => {});
+    mergedReversed('mergedReversed', () => {});
+
+    assert.equal(reg.tests[0].customFixtures.apiUrl.isOption, true);
+    assert.equal(reg.tests[0].customFixtures.apiUrl.optionDefault, 'staging');
+    assert.equal(reg.tests[1].customFixtures.apiUrl.isOption, false);
+    assert.equal(typeof reg.tests[1].customFixtures.apiUrl.fn, 'function');
+    assert.equal(
+      collectFixtureChain(reg.tests[1].customFixtures.apiUrl).filter((l) => l.fn).length,
+      1
+    );
+    assert.equal(reg.tests[2].customFixtures.apiUrl.isOption, true);
+    assert.equal(reg.tests[2].customFixtures.apiUrl.optionDefault, 'staging');
   });
 
   it('built dist/index.js exports expect.extend, mergeExpects, mergeTests, and test.mergeTests', async () => {

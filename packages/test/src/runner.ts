@@ -572,7 +572,13 @@ function buildTestFn<Fixtures>(
         ? (raw as [unknown, FixtureOptions | undefined])
         : [raw, undefined];
       if (opts?.option || typeof value !== 'function') {
-        added[name] = { optionDefault: value, isOption: true, auto: false, deps: [] };
+        added[name] = {
+          optionDefault: value,
+          isOption: true,
+          auto: false,
+          deps: [],
+          parent: customFixtures[name],
+        };
       } else {
         added[name] = {
           fn: value as FixtureDef<Record<string, unknown>, unknown>,
@@ -580,7 +586,7 @@ function buildTestFn<Fixtures>(
           auto: !!opts?.auto,
           deps: fixtureParamNames(value),
           // Overriding an earlier override chains to it: `{ page }` is what that one provides.
-          parent: customFixtures[name] && !customFixtures[name].isOption ? customFixtures[name] : undefined,
+          parent: customFixtures[name],
         };
       }
     }
@@ -626,7 +632,7 @@ function mergeFixtureLayers(
   existing: RegisteredFixture | undefined,
   incoming: RegisteredFixture
 ): RegisteredFixture {
-  if (!existing || existing.isOption || incoming.isOption) {
+  if (!existing) {
     return incoming;
   }
   const seenOrigins = new Set<RegisteredFixture>();

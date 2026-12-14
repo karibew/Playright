@@ -6312,21 +6312,19 @@ function attachCustomMatchers(target, actual, negate, soft, inPoll, customMatche
         clearTransientErrorMeta(getActiveExpectContext());
       }
       const state2 = makeMatcherState(negate);
-      let raw;
       try {
-        raw = matcher.call(state2, actual, ...args);
+        const raw = matcher.call(state2, actual, ...args);
+        if (raw && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function") {
+          return Promise.resolve(raw).then((resolved) => {
+            handleCustomMatcherResult(resolved, negate, soft, inPoll);
+          }).catch((err) => {
+            handleSoftOrThrow(err, soft);
+          });
+        }
+        handleCustomMatcherResult(raw, negate, soft, inPoll);
       } catch (err) {
         handleSoftOrThrow(err, soft);
-        return;
       }
-      if (raw && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function") {
-        return raw.then((resolved) => {
-          handleCustomMatcherResult(resolved, negate, soft, inPoll);
-        }, (err) => {
-          handleSoftOrThrow(err, soft);
-        });
-      }
-      handleCustomMatcherResult(raw, negate, soft, inPoll);
     };
   }
   return target;
@@ -6744,14 +6742,20 @@ function buildTestFn(customFixtures, mode = {}) {
     for (const [name, raw] of Object.entries(fixtures)) {
       const [value, opts] = Array.isArray(raw) ? raw : [raw, undefined];
       if (opts?.option || typeof value !== "function") {
-        added[name] = { optionDefault: value, isOption: true, auto: false, deps: [] };
+        added[name] = {
+          optionDefault: value,
+          isOption: true,
+          auto: false,
+          deps: [],
+          parent: customFixtures[name]
+        };
       } else {
         added[name] = {
           fn: value,
           isOption: false,
           auto: !!opts?.auto,
           deps: fixtureParamNames(value),
-          parent: customFixtures[name] && !customFixtures[name].isOption ? customFixtures[name] : undefined
+          parent: customFixtures[name]
         };
       }
     }
@@ -6788,7 +6792,7 @@ function fixtureChain(def) {
   return chain;
 }
 function mergeFixtureLayers(existing, incoming) {
-  if (!existing || existing.isOption || incoming.isOption) {
+  if (!existing) {
     return incoming;
   }
   const seenOrigins = new Set;

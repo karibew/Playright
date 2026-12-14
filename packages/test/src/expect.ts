@@ -1836,28 +1836,25 @@ function attachCustomMatchers<T extends object>(
         clearTransientErrorMeta(getActiveExpectContext());
       }
       const state = makeMatcherState(negate);
-      let raw: MatcherReturnType | Promise<MatcherReturnType>;
       try {
-        raw = matcher.call(state, actual, ...args);
+        const raw = matcher.call(state, actual, ...args);
+        if (
+          raw &&
+          (typeof raw === 'object' || typeof raw === 'function') &&
+          typeof (raw as PromiseLike<MatcherReturnType>).then === 'function'
+        ) {
+          return Promise.resolve(raw)
+            .then((resolved) => {
+              handleCustomMatcherResult(resolved, negate, soft, inPoll);
+            })
+            .catch((err) => {
+              handleSoftOrThrow(err, soft);
+            });
+        }
+        handleCustomMatcherResult(raw as MatcherReturnType, negate, soft, inPoll);
       } catch (err) {
         handleSoftOrThrow(err, soft);
-        return;
       }
-      if (
-        raw &&
-        (typeof raw === 'object' || typeof raw === 'function') &&
-        typeof (raw as PromiseLike<MatcherReturnType>).then === 'function'
-      ) {
-        return (raw as PromiseLike<MatcherReturnType>).then(
-          (resolved) => {
-            handleCustomMatcherResult(resolved, negate, soft, inPoll);
-          },
-          (err) => {
-            handleSoftOrThrow(err, soft);
-          }
-        );
-      }
-      handleCustomMatcherResult(raw as MatcherReturnType, negate, soft, inPoll);
     };
   }
   return target;
