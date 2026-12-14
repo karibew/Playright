@@ -14,10 +14,11 @@ use playright_engine::{
     HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, GeolocationSpec, HttpCredentialsSpec, InterceptedDialogPayload,
-    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
-    NetworkDetail, PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind,
-    ViewportConfig,
+    EngineKind, ErrorCode, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
+    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail,
+    PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    WorkerTargetInfo,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -155,6 +156,16 @@ struct PageTelemetryState {
     active_dialog_id: Option<String>,
     dialog_queue: VecDeque<InterceptedDialogPayload>,
     dialog_notify: Arc<Notify>,
+    intercept_file_chooser: bool,
+    next_file_chooser_id: u64,
+    file_choosers: HashMap<String, Option<i64>>,
+    file_chooser_order: VecDeque<String>,
+    file_chooser_queue: VecDeque<InterceptedFileChooserPayload>,
+    file_chooser_notify: Arc<Notify>,
+    /// Active dedicated WebWorkers attached to this page via `Target.setAutoAttach`.
+    workers: Vec<WorkerTargetInfo>,
+    /// Cached CDP flattened session IDs for attached service workers (`targetId -> sessionId`).
+    service_worker_sessions: HashMap<String, String>,
     origin_seeds: Option<OriginSeedMap>,
     /// Emulated media state (media type, color scheme, reduced motion, forced colors, contrast)
     /// currently in force.
@@ -309,6 +320,14 @@ impl PageTelemetryState {
             active_dialog_id: None,
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
+            intercept_file_chooser: false,
+            next_file_chooser_id: 1,
+            file_choosers: HashMap::new(),
+            file_chooser_order: VecDeque::new(),
+            file_chooser_queue: VecDeque::new(),
+            file_chooser_notify: Arc::new(Notify::new()),
+            workers: Vec::new(),
+            service_worker_sessions: HashMap::new(),
             origin_seeds: None,
             media_emulation: MediaEmulation::default(),
             frames: HashSet::new(),
@@ -1545,6 +1564,12 @@ impl EngineContext for ChromiumContext {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = false;
             guard.dialog_queue.clear();
+            guard.intercept_file_chooser = false;
+            guard.file_chooser_queue.clear();
+            guard.file_choosers.clear();
+            guard.file_chooser_order.clear();
+            guard.workers.clear();
+            guard.service_worker_sessions.clear();
             guard.active_dialog_id.take().is_some()
         };
         if had_active_dialog {
@@ -1926,9 +1951,10 @@ impl MediaEmulation {
 
 /// Best-effort focus emulation + active lifecycle for a freshly attached page session, so
 /// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
+/// Also enables `Target.setAutoAttach` for dedicated WebWorkers so `page.workers()` sees them.
 async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) {
     let short = Duration::from_millis(1500);
-    let _ = tokio::join!(
+    let (_, _, worker_attach) = tokio::join!(
         conn.call_with_timeout(
             Some(cdp_session_id),
             "Emulation.setFocusEmulationEnabled",
@@ -1941,7 +1967,35 @@ async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) 
             Some(json!({ "state": "active" })),
             short,
         ),
+        conn.call_with_timeout(
+            Some(cdp_session_id),
+            "Target.setAutoAttach",
+            Some(json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+                "filter": [
+                    { "type": "worker", "exclude": false },
+                    { "exclude": true }
+                ]
+            })),
+            short,
+        ),
     );
+    if worker_attach.is_err() {
+        let _ = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Target.setAutoAttach",
+                Some(json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                })),
+                short,
+            )
+            .await;
+    }
 }
 
 fn is_cdp_call_timeout(err: &EngineError) -> bool {
@@ -1958,6 +2012,71 @@ impl ChromiumPage {
             .get(id)
             .cloned()
             .ok_or_else(|| raw_cdp_session_detached(None))
+    }
+
+    async fn compute_css_selector_for_backend_node(&self, bnid: i64) -> Option<String> {
+        let short = Duration::from_millis(500);
+        let res = self
+            .conn
+            .call_with_timeout(
+                Some(&self.cdp_session_id),
+                "DOM.resolveNode",
+                Some(json!({ "backendNodeId": bnid })),
+                short,
+            )
+            .await
+            .ok()?;
+        let object_id = res["object"]["objectId"].as_str()?.to_string();
+        let fn_src = r#"function() {
+          if (!this || this.nodeType !== 1 || !this.isConnected) return null;
+          if (this.id && document.querySelectorAll('#' + CSS.escape(this.id)).length === 1) {
+            return '#' + CSS.escape(this.id);
+          }
+          const parts = [];
+          let el = this;
+          while (el && el.nodeType === 1 && el !== document.documentElement) {
+            let seg = el.tagName.toLowerCase();
+            if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+              parts.unshift('#' + CSS.escape(el.id));
+              break;
+            }
+            const parent = el.parentElement;
+            if (parent) {
+              let idx = 1;
+              let sib = el.previousElementSibling;
+              while (sib) {
+                if (sib.tagName === el.tagName) idx++;
+                sib = sib.previousElementSibling;
+              }
+              seg += ':nth-of-type(' + idx + ')';
+            }
+            parts.unshift(seg);
+            el = parent;
+          }
+          const sel = parts.join(' > ');
+          try {
+            if (sel && document.querySelector(sel) === this) return sel;
+          } catch {}
+          return null;
+        }"#;
+        let call_res = self
+            .conn
+            .call_with_timeout(
+                Some(&self.cdp_session_id),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": object_id,
+                    "functionDeclaration": fn_src,
+                    "returnByValue": true,
+                })),
+                short,
+            )
+            .await
+            .ok();
+        self.release_object(&object_id).await;
+        call_res
+            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
+            .filter(|s| !s.is_empty())
     }
 
     /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
@@ -4487,6 +4606,315 @@ impl EnginePage for ChromiumPage {
             .await;
         Ok(())
     }
+
+    async fn set_file_chooser_interception(&self, enabled: bool) -> Result<(), EngineError> {
+        {
+            let mut guard = self.telemetry.lock().await;
+            guard.intercept_file_chooser = enabled;
+            if !enabled {
+                guard.file_chooser_queue.clear();
+            }
+        }
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.setInterceptFileChooserDialog",
+                Some(json!({ "enabled": enabled })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_file_chooser(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<InterceptedFileChooserPayload>, EngineError> {
+        let mut item = {
+            let mut guard = self.telemetry.lock().await;
+            guard.file_chooser_queue.pop_front()
+        };
+        if item.is_none() {
+            let notify = { self.telemetry.lock().await.file_chooser_notify.clone() };
+            let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+            item = { self.telemetry.lock().await.file_chooser_queue.pop_front() };
+        }
+        if let Some(ref mut payload) = item {
+            if let (None, Some(bnid)) = (&payload.selector, payload.backend_node_id) {
+                payload.selector = self.compute_css_selector_for_backend_node(bnid).await;
+            }
+        }
+        Ok(item)
+    }
+
+    async fn resolve_file_chooser(
+        &self,
+        chooser_id: &str,
+        files: Vec<PathBuf>,
+        payloads: Vec<FileChooserPayloadFile>,
+    ) -> Result<(), EngineError> {
+        let bnid_opt = {
+            let guard = self.telemetry.lock().await;
+            guard.file_choosers.get(chooser_id).copied()
+        };
+        let Some(bnid_inner) = bnid_opt else {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("unknown file chooser '{chooser_id}'"),
+                false,
+            ));
+        };
+        let Some(bnid) = bnid_inner else {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "file chooser has no target input element",
+                false,
+            ));
+        };
+
+        if !payloads.is_empty() {
+            let res = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "DOM.resolveNode",
+                    Some(json!({ "backendNodeId": bnid })),
+                )
+                .await?;
+            let object_id = res["object"]["objectId"]
+                .as_str()
+                .ok_or_else(|| {
+                    EngineError::coded(
+                        ErrorCode::ElementNotFound,
+                        "file chooser target element is no longer available",
+                        false,
+                    )
+                })?
+                .to_string();
+            let payload_json = serde_json::to_value(&payloads)
+                .map_err(|e| EngineError::Internal(format!("serialize file payloads: {e}")))?;
+            let fn_src = r#"function(items) {
+              if (!this || this.tagName !== 'INPUT' || this.type !== 'file') {
+                return 'Node is not an HTMLInputElement of type file';
+              }
+              if (items.length > 1 && !this.multiple) {
+                return 'Non-multiple file input can only accept single file';
+              }
+              const dt = new DataTransfer();
+              for (const f of items) {
+                const bin = atob(f.base64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                dt.items.add(new File([bytes], f.name, { type: f.mime_type || 'application/octet-stream' }));
+              }
+              this.files = dt.files;
+              this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+              this.dispatchEvent(new Event('change', { bubbles: true }));
+              return null;
+            }"#;
+            let call_res = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Runtime.callFunctionOn",
+                    Some(json!({
+                        "objectId": object_id,
+                        "functionDeclaration": fn_src,
+                        "arguments": [{ "value": payload_json }],
+                        "returnByValue": true,
+                    })),
+                )
+                .await;
+            self.release_object(&object_id).await;
+            let call_val = call_res?;
+            if let Some(exc) = call_val.get("exceptionDetails") {
+                let msg = exc["exception"]["description"]
+                    .as_str()
+                    .or_else(|| exc["text"].as_str())
+                    .unwrap_or("failed to set file chooser files");
+                return Err(EngineError::coded(
+                    ErrorCode::ScriptEvaluationError,
+                    msg.to_string(),
+                    false,
+                ));
+            }
+            if let Some(err_msg) = call_val["result"]["value"].as_str() {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    err_msg.to_string(),
+                    false,
+                ));
+            }
+            return Ok(());
+        }
+
+        let paths: Vec<String> = files
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.setFileInputFiles",
+                Some(json!({
+                    "backendNodeId": bnid,
+                    "files": paths,
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn bring_to_front(&self) -> Result<(), EngineError> {
+        self.conn
+            .call(Some(&self.cdp_session_id), "Page.bringToFront", None)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_workers(&self) -> Result<Vec<WorkerTargetInfo>, EngineError> {
+        Ok(self.telemetry.lock().await.workers.clone())
+    }
+
+    async fn list_service_workers(&self) -> Result<Vec<WorkerTargetInfo>, EngineError> {
+        let browser_context_id = { self.telemetry.lock().await.browser_context_id.clone() };
+        if browser_context_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = self
+            .conn
+            .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+            .await?;
+        let mut out = Vec::new();
+        let mut live_ids = HashSet::new();
+        if let Some(list) = res["targetInfos"].as_array() {
+            for info in list {
+                if info["type"].as_str() == Some("service_worker")
+                    && info["browserContextId"].as_str() == Some(browser_context_id.as_str())
+                {
+                    if let Some(tid) = info["targetId"].as_str().filter(|s| !s.is_empty()) {
+                        live_ids.insert(tid.to_string());
+                        out.push(WorkerTargetInfo {
+                            worker_id: tid.to_string(),
+                            url: info["url"].as_str().unwrap_or_default().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        self.telemetry
+            .lock()
+            .await
+            .service_worker_sessions
+            .retain(|tid, _| live_ids.contains(tid));
+        Ok(out)
+    }
+
+    async fn eval_in_worker(
+        &self,
+        worker_id: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<Value, EngineError> {
+        let (is_dedicated, existing_sw_sid, browser_context_id) = {
+            let guard = self.telemetry.lock().await;
+            let dedicated = guard.workers.iter().any(|w| w.worker_id == worker_id);
+            let sw_sid = guard.service_worker_sessions.get(worker_id).cloned();
+            (dedicated, sw_sid, guard.browser_context_id.clone())
+        };
+
+        let target_sid = if is_dedicated {
+            worker_id.to_string()
+        } else if let Some(sid) = existing_sw_sid {
+            sid
+        } else {
+            // Check if `worker_id` is a live service_worker target in this context and attach.
+            let res = self
+                .conn
+                .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+                .await?;
+            let is_sw = res["targetInfos"]
+                .as_array()
+                .is_some_and(|list| {
+                    list.iter().any(|info| {
+                        info["type"].as_str() == Some("service_worker")
+                            && info["targetId"].as_str() == Some(worker_id)
+                            && (browser_context_id.is_empty()
+                                || info["browserContextId"].as_str()
+                                    == Some(browser_context_id.as_str()))
+                    })
+                });
+            if !is_sw {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("worker '{worker_id}' is not attached or has closed"),
+                    false,
+                ));
+            }
+            let attach = self
+                .conn
+                .call_with_timeout(
+                    None,
+                    "Target.attachToTarget",
+                    Some(json!({ "targetId": worker_id, "flatten": true })),
+                    Duration::from_secs(5),
+                )
+                .await?;
+            let sw_sid = attach["sessionId"]
+                .as_str()
+                .ok_or_else(|| {
+                    EngineError::Internal("Target.attachToTarget returned no sessionId".into())
+                })?
+                .to_string();
+            self.telemetry
+                .lock()
+                .await
+                .service_worker_sessions
+                .insert(worker_id.to_string(), sw_sid.clone());
+            sw_sid
+        };
+
+        let res = self
+            .conn
+            .call_with_timeout(
+                Some(&target_sid),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expression,
+                    "awaitPromise": await_promise,
+                    "returnByValue": true,
+                })),
+                Duration::from_secs(30),
+            )
+            .await;
+
+        let res = match res {
+            Ok(v) => v,
+            Err(e) => {
+                if !is_dedicated {
+                    self.telemetry
+                        .lock()
+                        .await
+                        .service_worker_sessions
+                        .remove(worker_id);
+                }
+                return Err(e);
+            }
+        };
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        Ok(res["result"]["value"].clone())
+    }
 }
 
 pub fn build_hibernation_init_script(snapshots: &[OriginStorageSnapshot]) -> String {
@@ -5006,6 +5434,59 @@ async fn cdp_event_router(
             }
             "Page.javascriptDialogClosed" => {
                 state_arc.lock().await.active_dialog_id = None;
+            }
+            "Page.fileChooserOpened" => {
+                let mode = ev.params["mode"].as_str().unwrap_or("selectSingle");
+                let is_multiple = mode == "selectMultiple";
+                let backend_node_id = ev.params["backendNodeId"].as_i64();
+                let mut guard = state_arc.lock().await;
+                if guard.intercept_file_chooser {
+                    let cid = format!("cdp-fc-{}", guard.next_file_chooser_id);
+                    guard.next_file_chooser_id += 1;
+                    while guard.file_choosers.len() >= 64 {
+                        match guard.file_chooser_order.pop_front() {
+                            Some(oldest) => {
+                                guard.file_choosers.remove(&oldest);
+                            }
+                            None => break,
+                        }
+                    }
+                    guard.file_chooser_order.push_back(cid.clone());
+                    guard.file_choosers.insert(cid.clone(), backend_node_id);
+                    guard.file_chooser_queue.push_back(InterceptedFileChooserPayload {
+                        chooser_id: cid,
+                        is_multiple,
+                        backend_node_id,
+                        selector: None,
+                    });
+                    guard.file_chooser_notify.notify_one();
+                }
+            }
+            "Target.attachedToTarget"
+                if ev.params["targetInfo"]["type"].as_str() == Some("worker") =>
+            {
+                if let Some(worker_sid) = ev.params["sessionId"].as_str() {
+                    let url = ev.params["targetInfo"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let mut guard = state_arc.lock().await;
+                    if !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
+                        guard.workers.push(WorkerTargetInfo {
+                            worker_id: worker_sid.to_string(),
+                            url,
+                        });
+                    }
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(detached_sid) = ev.params["sessionId"].as_str() {
+                    state_arc
+                        .lock()
+                        .await
+                        .workers
+                        .retain(|w| w.worker_id != detached_sid);
+                }
             }
             "Page.frameAttached" => {
                 if let Some(id) = ev.params["frameId"].as_str() {
