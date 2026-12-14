@@ -10037,6 +10037,8 @@ function buildTestFn(customFixtures, mode = {}) {
     if (mode.only || scopeOnly) {
       reg.hasOnly = true;
     }
+    const serialScope = reg.scopeStack.find((s) => s.serial);
+    const modeScope = serialScope ? serialScope : [...reg.scopeStack].reverse().find((s) => s.mode !== undefined);
     reg.tests.push({
       id: reg.nextId++,
       title: titleOrCond,
@@ -10056,7 +10058,9 @@ function buildTestFn(customFixtures, mode = {}) {
       afterAllHooks: allAfterAll,
       scopes,
       fn: fnOrReason,
-      serialScopeId: reg.scopeStack.find((s) => s.serial)?.scopeId,
+      serialScopeId: serialScope?.scopeId,
+      mode: serialScope ? "serial" : modeScope?.mode,
+      modeScopeId: modeScope?.scopeId ?? reg.scopeStack[0].scopeId,
       retries: [...reg.scopeStack].reverse().find((s) => s.retries !== undefined)?.retries,
       tags: [
         ...reg.scopeStack.flatMap((s) => s.tags ?? []),
@@ -10088,6 +10092,7 @@ function buildTestFn(customFixtures, mode = {}) {
       only: !!mode.only || !!dMode.only,
       fixme: !!mode.fixme || !!dMode.fixme,
       serial: !!dMode.serial,
+      mode: dMode.mode,
       tags: [...detailList(details?.tag), ...title.match(/@[\w-]+/g) ?? []],
       annotations: detailList(details?.annotation)
     });
@@ -10105,12 +10110,18 @@ function buildTestFn(customFixtures, mode = {}) {
     return pushDescribe(a, c, dMode, b);
   };
   const describeFn = describeWith({});
-  describeFn.serial = describeWith({ serial: true });
-  describeFn.parallel = describeWith({});
+  describeFn.serial = describeWith({ serial: true, mode: "serial" });
+  describeFn.parallel = describeWith({ mode: "parallel" });
   describeFn.configure = (options) => {
     const scope = topScope();
-    if (options?.mode === "serial")
+    if (options?.mode === "serial") {
       scope.serial = true;
+      scope.mode = "serial";
+    } else if (options?.mode === "parallel") {
+      scope.mode = "parallel";
+    } else if (options?.mode === "default") {
+      scope.mode = "default";
+    }
     if (options?.retries !== undefined)
       scope.retries = options.retries;
     if (options?.timeout !== undefined)

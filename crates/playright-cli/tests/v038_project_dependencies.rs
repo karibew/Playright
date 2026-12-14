@@ -84,6 +84,30 @@ impl RunnerEnv {
         ran.sort();
         (ran, text)
     }
+
+    /// Runs `playright test --list … --json` and returns the `[project] title` of every listed
+    /// test (sorted), with the command's output for assertion messages.
+    fn listed(&self, args: &[&str]) -> (Vec<String>, String) {
+        let mut full = vec!["test", "--list"];
+        full.extend_from_slice(args);
+        full.push("--json");
+        let out = self.run(&full);
+        let text = Self::text(&out);
+        assert!(out.status.success(), "--list failed for {args:?}:\n{text}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let report: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("bad --list JSON for {args:?}: {e}\n{text}"));
+        let mut items: Vec<String> = report["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                format!("[{}] {}", t["projectName"].as_str().unwrap(), t["title"].as_str().unwrap())
+            })
+            .collect();
+        items.sort();
+        (items, text)
+    }
 }
 
 impl Drop for RunnerEnv {
@@ -168,4 +192,60 @@ export default defineConfig({
     // A line that does pulls the dependency in, whole.
     let (ran, text) = env.ran(&["specs/b.spec.ts:15"]);
     assert_eq!(ran, [&all_a[..], &["[b] beta two"]].concat(), "{text}");
+}
+
+#[test]
+fn test_list_agrees_with_run_on_grep_invert_for_dependencies() {
+    let env = RunnerEnv::new("list-grep-invert");
+    env.write(
+        "playright.config.ts",
+        r#"import { defineConfig } from '@crewkit/playright';
+export default defineConfig({
+  testDir: './specs',
+  workers: 1,
+  projects: [
+    { name: 'setup', testMatch: /setup\.spec\.ts$/ },
+    { name: 'app', testMatch: /app\.spec\.ts$/, dependencies: ['setup'] },
+  ],
+});
+"#,
+    );
+    env.write("specs/setup.spec.ts", &spec(&["setup login", "setup seed"]));
+    env.write("specs/app.spec.ts", &spec(&["app home", "app checkout"]));
+
+    // Issue #117: `--grep-invert setup` excludes setup's own titles, but `app` still has
+    // selected tests so `setup` runs unfiltered. `--list` must agree with the run.
+    let (ran, ran_text) = env.ran(&["--grep-invert", "setup"]);
+    let (listed, list_text) = env.listed(&["--grep-invert", "setup"]);
+    let expected = [
+        "[app] app checkout",
+        "[app] app home",
+        "[setup] setup login",
+        "[setup] setup seed",
+    ];
+    assert_eq!(ran, expected, "{ran_text}");
+    assert_eq!(listed, ran, "list disagreed with run:\nlist:\n{list_text}\nrun:\n{ran_text}");
+
+    // When `--grep-invert` empties the dependent project, the dependency is NOT expanded
+    // unfiltered: both `--list` and the run filter `setup` normally.
+    let (ran, ran_text) = env.ran(&["--grep-invert", "app"]);
+    let (listed, list_text) = env.listed(&["--grep-invert", "app"]);
+    assert_eq!(ran, ["[setup] setup login", "[setup] setup seed"], "{ran_text}");
+    assert_eq!(listed, ran, "list disagreed with run:\nlist:\n{list_text}\nrun:\n{ran_text}");
+
+    // Excluding everything empties both `--list` and the run.
+    let (ran, ran_text) = env.ran(&["--grep-invert", "setup|app"]);
+    let (listed, list_text) = env.listed(&["--grep-invert", "setup|app"]);
+    assert!(ran.is_empty(), "{ran:?}\n{ran_text}");
+    assert_eq!(listed, ran, "list disagreed with run:\nlist:\n{list_text}\nrun:\n{ran_text}");
+
+    // Positive `--grep` targeting the dependent project also agrees between `--list` and run.
+    let (ran, ran_text) = env.ran(&["--grep", "checkout"]);
+    let (listed, list_text) = env.listed(&["--grep", "checkout"]);
+    assert_eq!(
+        ran,
+        ["[app] app checkout", "[setup] setup login", "[setup] setup seed"],
+        "{ran_text}"
+    );
+    assert_eq!(listed, ran, "list disagreed with run:\nlist:\n{list_text}\nrun:\n{ran_text}");
 }

@@ -167,6 +167,8 @@ export interface PlayRightProject {
   snapshotDir?: string;
   /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored (overrides `config.snapshotPathTemplate`). */
   snapshotPathTemplate?: string;
+  /** Run tests in files in parallel across workers (overrides `config.fullyParallel`). */
+  fullyParallel?: boolean;
   use?: PlayRightUseOptions;
 }
 
@@ -1838,7 +1840,7 @@ export interface DescribeFn {
   fixme(title: string, fn: () => void): void;
   /** Tests of the group run in order; after a failure the rest of the group is skipped. */
   serial: DescribeFn;
-  /** Accepted for compatibility: tests of a file always run in order here. */
+  /** Tests of the group may run in parallel across workers. */
   parallel: DescribeFn;
   configure(options: { mode?: 'default' | 'parallel' | 'serial'; retries?: number; timeout?: number }): void;
 }
