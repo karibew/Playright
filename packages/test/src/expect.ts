@@ -23,6 +23,7 @@ export interface ActiveExpectContext {
   updateSnapshots: boolean;
   defaultExpectTimeout: number;
   snapshotDir: string;
+  hasSnapshotPathTemplate?: boolean;
   defaultToPass?: { timeout?: number; intervals?: number[] };
   defaultVisualOpts?: {
     threshold?: number;
@@ -1235,20 +1236,26 @@ async function runMatchScreenshot(
   const safeName = rawName
     .replace(/\.(png|webp)$/i, '')
     .replace(/[^a-zA-Z0-9._-]+/g, '-');
-  const baselinePath = path.join(
-    specDir,
-    snapshotDir,
-    specBase,
-    `${engine}-${safeName}.webp`
-  );
-  // Playwright's default baseline for a named screenshot, kept by a migrated suite:
-  // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
+  let baselinePath: string;
   let playwrightBaselinePath: string | undefined;
-  if (typeof nameOrOpts === 'string' && /\.png$/i.test(rawName)) {
-    const sanitize = (v: string) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
-    const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitize).join(path.sep);
-    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : '';
-    playwrightBaselinePath = path.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === 'function') {
+    const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
+    baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
+  } else {
+    baselinePath = path.join(
+      specDir,
+      snapshotDir,
+      specBase,
+      `${engine}-${safeName}.webp`
+    );
+    // Playwright's default baseline for a named screenshot, kept by a migrated suite:
+    // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
+    if (typeof nameOrOpts === 'string' && /\.png$/i.test(rawName)) {
+      const sanitize = (v: string) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
+      const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitize).join(path.sep);
+      const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : '';
+      playwrightBaselinePath = path.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+    }
   }
   const artifactDir =
     ctx?.testInfo.outputDir ?? path.join(process.cwd(), 'test-results', safeName);

@@ -93,6 +93,22 @@ where
     Ok(Some(Option::<RawReportSlowTests>::deserialize(deserializer)?))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PreserveOutput {
+    #[default]
+    Always,
+    Never,
+    FailuresOnly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureGitInfoConfig {
+    commit: Option<bool>,
+    diff: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LoadedConfigMeta {
@@ -108,6 +124,13 @@ struct LoadedConfigMeta {
     global_setup: Option<String>,
     global_teardown: Option<String>,
     output_dir: Option<String>,
+    snapshot_dir: Option<String>,
+    snapshot_path_template: Option<String>,
+    #[serde(default)]
+    preserve_output: Option<PreserveOutput>,
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    capture_git_info: Option<CaptureGitInfoConfig>,
+    tsconfig: Option<String>,
     max_failures: Option<usize>,
     global_timeout: Option<u64>,
     shard: Option<serde_json::Value>,
@@ -411,6 +434,9 @@ struct WorkerJobPayload {
     /// CLI `--timeout` override (ms), superseding `config.timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+    /// Resolved config metadata (user `config.metadata` merged with `captureGitInfo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +515,8 @@ struct JsLauncher {
     is_bun: bool,
     node_modules_root: PathBuf,
     pkg_dir: PathBuf,
+    /// Optional custom `tsconfig.json` from `config.tsconfig`.
+    tsconfig_path: Option<PathBuf>,
     /// Environment exported by the config's `globalSetup`, inherited by every worker.
     extra_env: HashMap<String, String>,
 }
@@ -500,9 +528,15 @@ impl JsLauncher {
         cmd.envs(&self.extra_env);
         if self.is_bun {
             cmd.arg("--no-install");
+            if let Some(ref tc) = self.tsconfig_path {
+                cmd.arg("--tsconfig-override").arg(tc);
+            }
         } else {
             let pkg_index = resolve_index_entrypoint(&self.pkg_dir, false);
-            cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
+            cmd.arg(build_node_register_hooks_import_arg(
+                &pkg_index,
+                self.tsconfig_path.as_deref(),
+            ));
         }
         cmd
     }
@@ -1053,6 +1087,31 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         .and_then(|p| p.parent())
         .unwrap_or(&cwd)
         .to_path_buf();
+    let tsconfig_path = match cfg_meta.tsconfig.as_deref() {
+        Some(raw) => {
+            let p = Path::new(raw);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                config_dir.join(p)
+            };
+            if !resolved.is_file() {
+                anyhow::bail!("tsconfig file does not exist: {}", resolved.display());
+            }
+            Some(resolved)
+        }
+        None => None,
+    };
+    let resolved_metadata = if opts.list {
+        cfg_meta.metadata.clone().unwrap_or_default()
+    } else {
+        build_resolved_metadata(
+            &config_dir,
+            cfg_meta.metadata.as_ref(),
+            cfg_meta.capture_git_info.as_ref(),
+        )
+        .await
+    };
     let mut managed_servers = Vec::new();
     let mut web_server_origins = Vec::new();
     let mut extra_env = HashMap::new();
@@ -1156,6 +1215,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         is_bun,
         node_modules_root: node_modules_root.clone(),
         pkg_dir: pkg_dir.clone(),
+        tsconfig_path,
         extra_env,
     };
 
@@ -1320,6 +1380,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                         machine_stdout,
                         true,
                         slow_tests_cfg.as_ref(),
+                        &resolved_metadata,
                     )?;
                 }
             }
@@ -1362,6 +1423,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                     machine_stdout,
                     true,
                     slow_tests_cfg.as_ref(),
+                    &resolved_metadata,
                 )?;
             }
             shutdown_servers(managed_servers).await;
@@ -1399,6 +1461,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         list_only: false,
         repeat_each_index: 0,
         timeout_ms: opts.timeout_ms,
+        metadata: (!resolved_metadata.is_empty()).then(|| resolved_metadata.clone()),
     };
 
     if opts.list {
@@ -1768,6 +1831,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             machine_stdout,
             true,
             slow_tests_cfg.as_ref(),
+            &resolved_metadata,
         )?;
     }
 
@@ -1864,6 +1928,7 @@ pub async fn run_merge_reports_command(
         },
     };
 
+    let merge_metadata = cfg_meta.metadata.clone().unwrap_or_default();
     for reporter_kind in &reporters {
         render_report(
             paths,
@@ -1878,6 +1943,7 @@ pub async fn run_merge_reports_command(
             machine_stdout,
             false,
             slow_tests_cfg.as_ref(),
+            &merge_metadata,
         )?;
     }
 
@@ -1905,7 +1971,123 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
+const TSCONFIG_PATH = __PR_TSCONFIG_JSON__;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
+function stripJsonc(text) {
+  let out = '';
+  let i = 0;
+  let inStr = false;
+  let esc = false;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inStr) {
+      out += ch;
+      if (esc) { esc = false; }
+      else if (ch === '\\') { esc = true; }
+      else if (ch === '"') { inStr = false; }
+      i++;
+    } else if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i++;
+    } else if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i += 2;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+function loadTsconfig(filePath, seen = new Set()) {
+  const abs = path.resolve(filePath);
+  if (seen.has(abs) || !fs.existsSync(abs)) return { baseDir: path.dirname(abs), hasBaseUrl: false, paths: [] };
+  seen.add(abs);
+  let data;
+  try {
+    data = JSON.parse(stripJsonc(fs.readFileSync(abs, 'utf8')));
+  } catch {
+    return { baseDir: path.dirname(abs), hasBaseUrl: false, paths: [] };
+  }
+  const dir = path.dirname(abs);
+  let inherited = { baseDir: dir, hasBaseUrl: false, paths: [] };
+  if (typeof data.extends === 'string') {
+    const extPath = data.extends;
+    if (extPath.startsWith('./') || extPath.startsWith('../') || path.isAbsolute(extPath)) {
+      let resolvedExt = path.resolve(dir, extPath);
+      if (!fs.existsSync(resolvedExt) && fs.existsSync(resolvedExt + '.json')) resolvedExt += '.json';
+      inherited = loadTsconfig(resolvedExt, seen);
+    }
+  }
+  const co = data.compilerOptions || {};
+  const hasBaseUrl = typeof co.baseUrl === 'string' || inherited.hasBaseUrl;
+  const baseDir = typeof co.baseUrl === 'string' ? path.resolve(dir, co.baseUrl) : (inherited.hasBaseUrl ? inherited.baseDir : dir);
+  const rawPaths = co.paths && typeof co.paths === 'object' ? Object.entries(co.paths) : null;
+  const paths = rawPaths
+    ? rawPaths.map(([pat, targets]) => [pat, Array.isArray(targets) ? targets : [], baseDir])
+    : inherited.paths;
+  return { baseDir, hasBaseUrl, paths };
+}
+const TS_CFG = TSCONFIG_PATH ? loadTsconfig(TSCONFIG_PATH) : null;
+function resolveTsFile(raw) {
+  const candidates = [
+    raw,
+    raw + '.ts',
+    raw + '.tsx',
+    raw + '.mts',
+    raw + '.cts',
+    raw + '.js',
+    raw + '.mjs',
+    raw + '.json',
+    path.join(raw, 'index.ts'),
+    path.join(raw, 'index.tsx'),
+    path.join(raw, 'index.mts'),
+    path.join(raw, 'index.js'),
+  ];
+  if (raw.endsWith('.js')) candidates.push(raw.slice(0, -3) + '.ts');
+  if (raw.endsWith('.mjs')) candidates.push(raw.slice(0, -4) + '.mts');
+  if (raw.endsWith('.jsx')) candidates.push(raw.slice(0, -4) + '.tsx');
+  for (const c of candidates) {
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch {}
+  }
+  return null;
+}
+function resolveTsPathMapping(specifier) {
+  if (!TS_CFG) return null;
+  if (
+    specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/') ||
+    specifier.startsWith('node:') || specifier.startsWith('file:') || specifier.startsWith('data:')
+  ) return null;
+  for (const [pat, targets, pBase] of TS_CFG.paths) {
+    const star = pat.indexOf('*');
+    let matched = null;
+    if (star === -1) {
+      if (specifier === pat) matched = '';
+    } else {
+      const pre = pat.slice(0, star);
+      const suf = pat.slice(star + 1);
+      if (specifier.startsWith(pre) && specifier.endsWith(suf) && specifier.length >= pre.length + suf.length) {
+        matched = specifier.slice(pre.length, specifier.length - suf.length);
+      }
+    }
+    if (matched !== null) {
+      for (const target of targets) {
+        const mapped = target.includes('*') ? target.replace('*', matched) : target;
+        const found = resolveTsFile(path.resolve(pBase, mapped));
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
 const isUserFile = (url) => url.startsWith('file:') && !url.includes('/node_modules/');
 // The file of whoever is reading the global (`getter`'s caller) when it is the user's own
 // ES module; `undefined` for packages, so `typeof __dirname` stays as Node defines it there.
@@ -1947,6 +2129,14 @@ registerHooks({
     if (PR_SPECS.has(specifier)) {
       return { url: TARGET_URL, shortCircuit: true };
     }
+    const mapped = resolveTsPathMapping(specifier);
+    if (mapped) {
+      const url = pathToFileURL(mapped).href;
+      if (ctx.importAttributes?.type === undefined && mapped.endsWith('.json')) {
+        return { url, shortCircuit: true, importAttributes: { ...ctx.importAttributes, type: 'json' } };
+      }
+      return { url, shortCircuit: true };
+    }
     try {
       const result = next(specifier, ctx);
       // `import data from './data.json'` with no `with { type: 'json' }`, as transpiled
@@ -1960,6 +2150,20 @@ registerHooks({
       }
       return result;
     } catch (err) {
+      if (
+        TS_CFG?.hasBaseUrl &&
+        !specifier.startsWith('./') && !specifier.startsWith('../') && !specifier.startsWith('/') &&
+        !specifier.startsWith('node:') && !specifier.startsWith('file:') && !specifier.startsWith('data:')
+      ) {
+        const found = resolveTsFile(path.resolve(TS_CFG.baseDir, specifier));
+        if (found) {
+          const url = pathToFileURL(found).href;
+          if (ctx.importAttributes?.type === undefined && found.endsWith('.json')) {
+            return { url, shortCircuit: true, importAttributes: { ...ctx.importAttributes, type: 'json' } };
+          }
+          return { url, shortCircuit: true };
+        }
+      }
       if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {
         const parentDir = path.dirname(fileURLToPath(ctx.parentURL));
         const raw = path.resolve(parentDir, specifier);
@@ -1986,14 +2190,119 @@ registerHooks({
   }
 });"#;
 
-fn build_node_register_hooks_import_arg(pkg_index: &Path) -> String {
+fn build_node_register_hooks_import_arg(pkg_index: &Path, tsconfig_path: Option<&Path>) -> String {
     let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
         .unwrap_or_else(|_| "\"\"".to_string());
-    let hook_code = NODE_REGISTER_HOOKS.replace("__PR_INDEX_JSON__", &index_json);
+    let tsconfig_json = match tsconfig_path {
+        Some(p) => serde_json::to_string(&p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    };
+    let hook_code = NODE_REGISTER_HOOKS
+        .replace("__PR_INDEX_JSON__", &index_json)
+        .replace("__PR_TSCONFIG_JSON__", &tsconfig_json);
     format!(
         "--import=data:text/javascript;base64,{}",
         encode_base64(hook_code.as_bytes())
     )
+}
+
+const GIT_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const GIT_DIFF_LIMIT: usize = 100_000;
+
+fn is_ci_env() -> bool {
+    std::env::var("CI")
+        .ok()
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+async fn run_git_capture(dir: &Path, args: &[&str]) -> Option<String> {
+    let fut = TokioCommand::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let out = tokio::time::timeout(GIT_INFO_TIMEOUT, fut).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+async fn capture_git_commit(dir: &Path) -> Option<serde_json::Value> {
+    let raw = run_git_capture(
+        dir,
+        &["show", "-s", "--format=%H%x00%ct%x00%s%x00%b%x00%an%x00%ae%x00%cn%x00%ce", "HEAD"],
+    )
+    .await?;
+    let fields: Vec<&str> = raw.split('\0').collect();
+    if fields.len() < 8 {
+        return None;
+    }
+    let ts_sec = fields[1].trim().parse::<i64>().unwrap_or(0);
+    let mut commit = serde_json::Map::new();
+    commit.insert("hash".into(), serde_json::json!(fields[0].trim()));
+    commit.insert("timestamp".into(), serde_json::json!(ts_sec * 1000));
+    commit.insert("subject".into(), serde_json::json!(fields[2]));
+    commit.insert("body".into(), serde_json::json!(fields[3].trim_end()));
+    commit.insert(
+        "author".into(),
+        serde_json::json!({ "name": fields[4], "email": fields[5] }),
+    );
+    commit.insert(
+        "committer".into(),
+        serde_json::json!({ "name": fields[6], "email": fields[7].trim_end() }),
+    );
+    if let Some(branch) = run_git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+        let trimmed = branch.trim();
+        if !trimmed.is_empty() && trimmed != "HEAD" {
+            commit.insert("branch".into(), serde_json::json!(trimmed));
+        }
+    }
+    Some(serde_json::Value::Object(commit))
+}
+
+async fn capture_git_diff(dir: &Path) -> Option<String> {
+    let raw = match run_git_capture(dir, &["diff", "HEAD"]).await {
+        Some(s) => s,
+        None => run_git_capture(dir, &["diff"]).await?,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() > GIT_DIFF_LIMIT {
+        let mut end = GIT_DIFF_LIMIT;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(raw[..end].to_string())
+    } else {
+        Some(raw)
+    }
+}
+
+async fn build_resolved_metadata(
+    config_dir: &Path,
+    user_metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+    capture: Option<&CaptureGitInfoConfig>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = user_metadata.cloned().unwrap_or_default();
+    let want_commit = capture.and_then(|c| c.commit).unwrap_or_else(is_ci_env);
+    let want_diff = capture.and_then(|c| c.diff).unwrap_or(false);
+    if want_commit && !map.contains_key("gitCommit") {
+        if let Some(commit) = capture_git_commit(config_dir).await {
+            map.insert("gitCommit".into(), commit);
+        }
+    }
+    if want_diff && !map.contains_key("gitDiff") {
+        if let Some(diff) = capture_git_diff(config_dir).await {
+            map.insert("gitDiff".into(), serde_json::Value::String(diff));
+        }
+    }
+    map
 }
 
 /// The projects that run whole, unfiltered, as Playwright's project closure has it: everything
@@ -3056,7 +3365,7 @@ async fn load_config_metadata(
         cmd.arg("--no-install");
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        cmd.arg(build_node_register_hooks_import_arg(&pkg_index));
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
     }
     let script = format!(
         "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); \
@@ -3793,6 +4102,7 @@ fn render_report(
     machine_stdout: bool,
     streamed_list: bool,
     slow_tests_cfg: Option<&ReportSlowTestsConfig>,
+    metadata: &serde_json::Map<String, serde_json::Value>,
 ) -> anyhow::Result<()> {
     let save_report = |name: &str, data: &[u8]| {
         let path = results_dir.join(name);
@@ -3928,17 +4238,40 @@ fn render_report(
             }
         }
         "json" => {
-            let payload = serde_json::json!({
-                "stats": {
-                    "passed": passed,
-                    "failed": failed,
-                    "skipped": skipped,
-                    "interrupted": interrupted,
-                    "durationMs": elapsed_ms,
-                    "daemonTotalRssMb": total_rss_mb,
+            // Keep `stats` first so JSON starts with `{\n  "stats"` (preserving compatibility
+            // with consumers scanning stdout for the report header).
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct JsonReportStats {
+                passed: usize,
+                failed: usize,
+                skipped: usize,
+                interrupted: usize,
+                duration_ms: u64,
+                daemon_total_rss_mb: Option<f64>,
+            }
+            #[derive(Serialize)]
+            struct JsonReportConfig<'a> {
+                metadata: &'a serde_json::Map<String, serde_json::Value>,
+            }
+            #[derive(Serialize)]
+            struct JsonReport<'a> {
+                stats: JsonReportStats,
+                config: JsonReportConfig<'a>,
+                tests: &'a [TestResultEvent],
+            }
+            let payload = JsonReport {
+                stats: JsonReportStats {
+                    passed,
+                    failed,
+                    skipped,
+                    interrupted,
+                    duration_ms: elapsed_ms,
+                    daemon_total_rss_mb: total_rss_mb,
                 },
-                "tests": results,
-            });
+                config: JsonReportConfig { metadata },
+                tests: results,
+            };
             let _ = std::fs::create_dir_all(results_dir);
             let body = serde_json::to_string_pretty(&payload)?;
             save_report("results.json", body.as_bytes());
@@ -4439,6 +4772,43 @@ mod tests {
             partial.slow_tests_config(),
             Some(ReportSlowTestsConfig { max: 5, threshold_ms: 250 })
         );
+    }
+
+    #[test]
+    fn issue_71_config_options_deserialization() {
+        let meta: LoadedConfigMeta = serde_json::from_str(
+            r#"{
+                "snapshotDir": "__snaps__",
+                "snapshotPathTemplate": "{snapshotDir}/{testFilePath}/{arg}{ext}",
+                "preserveOutput": "failures-only",
+                "metadata": { "env": "staging", "build": 42 },
+                "captureGitInfo": { "commit": true, "diff": false },
+                "tsconfig": "./tsconfig.e2e.json"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(meta.snapshot_dir.as_deref(), Some("__snaps__"));
+        assert_eq!(
+            meta.snapshot_path_template.as_deref(),
+            Some("{snapshotDir}/{testFilePath}/{arg}{ext}")
+        );
+        assert_eq!(meta.preserve_output, Some(PreserveOutput::FailuresOnly));
+        let md = meta.metadata.as_ref().unwrap();
+        assert_eq!(md.get("env"), Some(&serde_json::json!("staging")));
+        assert_eq!(md.get("build"), Some(&serde_json::json!(42)));
+        assert_eq!(
+            meta.capture_git_info,
+            Some(CaptureGitInfoConfig { commit: Some(true), diff: Some(false) })
+        );
+        assert_eq!(meta.tsconfig.as_deref(), Some("./tsconfig.e2e.json"));
+
+        let always: LoadedConfigMeta = serde_json::from_str(r#"{"preserveOutput": "always"}"#).unwrap();
+        assert_eq!(always.preserve_output, Some(PreserveOutput::Always));
+        let never: LoadedConfigMeta = serde_json::from_str(r#"{"preserveOutput": "never"}"#).unwrap();
+        assert_eq!(never.preserve_output, Some(PreserveOutput::Never));
+        let invalid: Result<LoadedConfigMeta, _> =
+            serde_json::from_str(r#"{"preserveOutput": "bogus"}"#);
+        assert!(invalid.is_err());
     }
 
     #[test]

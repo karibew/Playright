@@ -6427,13 +6427,19 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
-  const baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+  let baselinePath;
   let playwrightBaselinePath;
-  if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
-    const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-    const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
-    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-    playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === "function") {
+    const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
+    baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
+  } else {
+    baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
+      const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
+      const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
+      playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+    }
   }
   const artifactDir = ctx?.testInfo.outputDir ?? path4.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
@@ -7667,6 +7673,45 @@ function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
 }
+function sanitizeForFilePath(s) {
+  return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
+}
+function expandSnapshotPathTemplate(opts) {
+  const relFile = path5.relative(opts.testDir, opts.absFile);
+  const testFileDir = path5.dirname(relFile);
+  const testFileName = path5.basename(opts.absFile);
+  const sanitizedProject = opts.projectName ? sanitizeForFilePath(opts.projectName) : "";
+  const sanitizedTestName = sanitizeForFilePath(opts.titlePath.join("-"));
+  const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter(Boolean);
+  let arg = "";
+  let ext = "";
+  if (flat.length > 0) {
+    const last = flat[flat.length - 1];
+    ext = path5.extname(last);
+    const lastNoExt = ext ? last.slice(0, -ext.length) : last;
+    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path5.sep);
+  }
+  const values = {
+    snapshotDir: opts.snapshotDir,
+    testDir: opts.testDir,
+    platform: process.platform,
+    snapshotSuffix: process.platform,
+    projectName: sanitizedProject,
+    testName: sanitizedTestName,
+    testFilePath: relFile,
+    testFileDir,
+    testFileName,
+    arg,
+    ext
+  };
+  const expanded = opts.template.replace(/\{(-?)(snapshotDir|testDir|platform|snapshotSuffix|projectName|testName|testFilePath|testFileDir|testFileName|arg|ext)\}/g, (_m, dash, key) => {
+    const val = values[key] ?? "";
+    if (dash)
+      return val ? `-${val}` : "";
+    return val;
+  });
+  return path5.resolve(opts.testDir, expanded);
+}
 async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
@@ -8220,6 +8265,14 @@ async function main() {
     const mod = await import(pathToFileURL(job.configPath).href);
     config = mod.default ?? mod;
   }
+  if (job.metadata) {
+    config = {
+      ...config,
+      metadata: { ...config.metadata ?? {}, ...job.metadata }
+    };
+  } else if (config.metadata === undefined) {
+    config = { ...config, metadata: {} };
+  }
   const origins = job.webServerOrigins;
   const serverOrigin = origins?.length === 1 ? origins[0] : null;
   if (origins?.some(Boolean) && config.webServer) {
@@ -8546,6 +8599,11 @@ async function main() {
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
             const outputDir = path5.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
+            const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+            const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
+            const resolvedTestDir = config.testDir ? path5.resolve(fileConfigDir, config.testDir) : fileConfigDir;
+            const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
+            const resolvedSnapshotDir = rawSnapshotDir ? path5.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -8558,7 +8616,15 @@ async function main() {
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
-              snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
+              snapshotPath: (...segments) => snapshotPathTemplate ? expandSnapshotPathTemplate({
+                template: snapshotPathTemplate,
+                testDir: resolvedTestDir,
+                snapshotDir: resolvedSnapshotDir,
+                absFile,
+                projectName,
+                titlePath: t.titlePath,
+                segments
+              }) : path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
@@ -8598,6 +8664,7 @@ async function main() {
               updateSnapshots: job.updateSnapshots,
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
+              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate),
               defaultVisualOpts: config.expect?.toMatchScreenshot,
               defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined,
@@ -8753,6 +8820,14 @@ ${softSummary}`);
             }
             if (failureSomPath && !fsSync.existsSync(failureSomPath))
               failureSomPath = undefined;
+            const preserveOutput = config.preserveOutput ?? "always";
+            const attemptFailed = !skippedDynamic && !!failedErr;
+            if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
+              await fs5.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              if (preserveOutput === "never") {
+                failureSomPath = undefined;
+              }
+            }
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {

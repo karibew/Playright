@@ -6368,13 +6368,19 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
-  const baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+  let baselinePath;
   let playwrightBaselinePath;
-  if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
-    const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-    const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
-    const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-    playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+  if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === "function") {
+    const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
+    baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
+  } else {
+    baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
+      const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
+      const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
+      playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+    }
   }
   const artifactDir = ctx?.testInfo.outputDir ?? path4.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);

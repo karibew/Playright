@@ -183,6 +183,10 @@ export interface PlayRightProject {
   grep?: RegExp | RegExp[];
   /** Filter out tests matching this pattern (overrides the config's `grepInvert`). */
   grepInvert?: RegExp | RegExp[];
+  /** Base directory for snapshot files for this project (overrides `config.snapshotDir`). */
+  snapshotDir?: string;
+  /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored (overrides `config.snapshotPathTemplate`). */
+  snapshotPathTemplate?: string;
   use?: PlayRightUseOptions;
 }
 
@@ -210,6 +214,15 @@ export interface ReportSlowTestsConfig {
   threshold?: number;
 }
 
+export interface CaptureGitInfoConfig {
+  /** Capture git commit info into `config.metadata['gitCommit']` (defaults to `true` on CI, `false` locally). */
+  commit?: boolean;
+  /** Capture git diff into `config.metadata['gitDiff']` (defaults to `false`). */
+  diff?: boolean;
+}
+
+export type PreserveOutputMode = 'always' | 'never' | 'failures-only';
+
 export interface PlayRightWebServer {
   command: string;
   /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
@@ -235,6 +248,18 @@ export interface PlayRightConfig {
   globalTeardown?: string;
   /** Directory for failure artifacts (default: `test-results`). */
   outputDir?: string;
+  /** Base directory for snapshot files (used by `{snapshotDir}` in `snapshotPathTemplate`). */
+  snapshotDir?: string;
+  /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored. */
+  snapshotPathTemplate?: string;
+  /** Whether to preserve test output directories in `outputDir` (`'always'` | `'never'` | `'failures-only'`; default `'always'`). */
+  preserveOutput?: PreserveOutputMode;
+  /** Arbitrary metadata attached to the test config and included in the JSON report. */
+  metadata?: Record<string, unknown>;
+  /** Capture git commit and/or diff information into `config.metadata`. */
+  captureGitInfo?: CaptureGitInfoConfig;
+  /** Path to a custom `tsconfig.json` used for TypeScript path mapping (`baseUrl`, `paths`). */
+  tsconfig?: string;
   timeout?: number;
   /** Maximum time in milliseconds for the whole test suite (`0` disables). */
   globalTimeout?: number;
