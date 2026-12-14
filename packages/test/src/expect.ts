@@ -646,7 +646,8 @@ export interface PollValueAssertions {
 function makeLocatorAssertions(
   loc: LocatorImpl,
   negate: boolean,
-  soft = false
+  soft = false,
+  customMatchers: CustomMatchers = {}
 ): LocatorAssertions {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
@@ -723,10 +724,11 @@ function makeLocatorAssertions(
     );
   };
 
-  return {
-    get not() {
-      return makeLocatorAssertions(loc, !negate, soft);
-    },
+  return attachCustomMatchers(
+    {
+      get not() {
+        return makeLocatorAssertions(loc, !negate, soft, customMatchers);
+      },
     toBeInViewport: (opts) => {
       const ratio = opts?.ratio;
       return runPolled<number>(
@@ -893,13 +895,20 @@ function makeLocatorAssertions(
         negate,
         soft
       ),
-  };
+    },
+    loc,
+    negate,
+    soft,
+    false,
+    customMatchers
+  );
 }
 
 function makePageAssertions(
   page: PageImpl,
   negate: boolean,
-  soft = false
+  soft = false,
+  customMatchers: CustomMatchers = {}
 ): PageAssertions {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
@@ -941,10 +950,11 @@ function makePageAssertions(
     }
   };
 
-  return {
-    get not() {
-      return makePageAssertions(page, !negate, soft);
-    },
+  return attachCustomMatchers(
+    {
+      get not() {
+        return makePageAssertions(page, !negate, soft, customMatchers);
+      },
     toMatchAriaSnapshot: (expected, opts) =>
       makeLocatorAssertions(page.locator('body') as unknown as LocatorImpl, negate, soft).toMatchAriaSnapshot(expected, opts),
     toHaveURL: (urlOrRegExp, opts) => {
@@ -1031,7 +1041,13 @@ function makePageAssertions(
         negate,
         soft
       ),
-  };
+    },
+    page,
+    negate,
+    soft,
+    false,
+    customMatchers
+  );
 }
 
 async function runMatchScreenshot(
@@ -1118,7 +1134,8 @@ function makeValueAssertions(
   actual: unknown,
   negate: boolean,
   soft = false,
-  inPoll = false
+  inPoll = false,
+  customMatchers: CustomMatchers = {}
 ): ValueAssertions {
   const check = (cond: boolean, message: string) => {
     const ctx = getActiveExpectContext();
@@ -1170,10 +1187,11 @@ function makeValueAssertions(
     handleSoftOrThrow(err, soft);
   };
 
-  return {
-    get not() {
-      return makeValueAssertions(actual, !negate, soft, inPoll);
-    },
+  return attachCustomMatchers(
+    {
+      get not() {
+        return makeValueAssertions(actual, !negate, soft, inPoll, customMatchers);
+      },
     toBe(expected) {
       equality('toBe', expected, Object.is(actual, expected));
     },
@@ -1472,7 +1490,13 @@ function makeValueAssertions(
           : timeoutMessage;
       handleSoftOrThrow(new Error(message), soft);
     },
-  };
+    },
+    actual,
+    negate,
+    soft,
+    inPoll,
+    customMatchers
+  );
 }
 
 const HTTP_STATUS_TEXT: Record<number, string | undefined> = STATUS_CODES;
@@ -1487,23 +1511,115 @@ function isTextualMimeType(mimeType: string): boolean {
   );
 }
 
-export interface ExpectFn {
-  (actual: Locator, message?: ExpectMessage): LocatorAssertions;
-  (actual: Page, message?: ExpectMessage): PageAssertions;
-  (actual: unknown, message?: ExpectMessage): ValueAssertions;
+export interface MatcherReturnType {
+  message: () => string;
+  pass: boolean;
+  name?: string;
+  expected?: unknown;
+  actual?: unknown;
+  log?: string[];
+}
+
+export interface ExpectMatcherUtils {
+  matcherHint(
+    matcherName: string,
+    received?: string,
+    expected?: string,
+    options?: {
+      isNot?: boolean;
+      promise?: string;
+      secondArgument?: string;
+      comment?: string;
+    }
+  ): string;
+  printReceived(object: unknown): string;
+  printExpected(value: unknown): string;
+  stringify(object: unknown): string;
+  printDiffOrStringify(
+    expected: unknown,
+    received: unknown,
+    expectedLabel?: string,
+    receivedLabel?: string
+  ): string;
+  diff(a: unknown, b: unknown): string | null;
+  pluralize(word: string, count: number): string;
+  EXPECTED_COLOR: (str: string) => string;
+  RECEIVED_COLOR: (str: string) => string;
+  DIM_COLOR: (str: string) => string;
+  INVERTED_COLOR: (str: string) => string;
+  BOLD_WEIGHT: (str: string) => string;
+}
+
+export interface ExpectMatcherState {
+  isNot: boolean;
+  promise: string;
+  timeout: number;
+  expand?: boolean;
+  equals: (a: unknown, b: unknown, customTesters?: unknown[], strictCheck?: boolean) => boolean;
+  utils: ExpectMatcherUtils;
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export type CustomMatcher = (
+  this: ExpectMatcherState,
+  received: any,
+  ...args: any[]
+) => MatcherReturnType | Promise<MatcherReturnType>;
+
+export type CustomMatchers = Record<string, CustomMatcher>;
+
+export type BoundCustomMatchers<M extends CustomMatchers> = {
+  [K in keyof M]: M[K] extends (this: any, received: any, ...args: infer Args) => infer R
+    ? R extends PromiseLike<unknown>
+      ? (...args: Args) => Promise<void>
+      : (...args: Args) => void
+    : never;
+};
+
+export type PollBoundCustomMatchers<M extends CustomMatchers> = {
+  [K in keyof M]: M[K] extends (this: any, received: any, ...args: infer Args) => unknown
+    ? (...args: Args) => Promise<void>
+    : never;
+};
+
+export type ExtendedAssertions<Base, M extends CustomMatchers> = Omit<Base, 'not' | keyof M> &
+  BoundCustomMatchers<M> & {
+    readonly not: ExtendedAssertions<Base, M>;
+  };
+
+export type ExtendedPollAssertions<M extends CustomMatchers> = Omit<PollValueAssertions, 'not' | keyof M> &
+  PollBoundCustomMatchers<M> & {
+    readonly not: ExtendedPollAssertions<M>;
+  };
+
+export type ExpectMatchersOf<E> = E extends ExpectFn<infer M> ? M : Record<never, never>;
+
+export type MergeExpectMatchers<T extends readonly ExpectFn<any>[]> =
+  T extends readonly [infer Head, ...infer Tail extends readonly ExpectFn<any>[]]
+    ? Omit<ExpectMatchersOf<Head>, keyof MergeExpectMatchers<Tail>> & MergeExpectMatchers<Tail>
+    : Record<never, never>;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+export interface ExpectFn<M extends CustomMatchers = Record<never, never>> {
+  (actual: Locator, message?: ExpectMessage): ExtendedAssertions<LocatorAssertions, M>;
+  (actual: Page, message?: ExpectMessage): ExtendedAssertions<PageAssertions, M>;
+  (actual: unknown, message?: ExpectMessage): ExtendedAssertions<ValueAssertions, M>;
   soft: {
-    (actual: Locator, message?: ExpectMessage): LocatorAssertions;
-    (actual: Page, message?: ExpectMessage): PageAssertions;
-    (actual: unknown, message?: ExpectMessage): ValueAssertions;
+    (actual: Locator, message?: ExpectMessage): ExtendedAssertions<LocatorAssertions, M>;
+    (actual: Page, message?: ExpectMessage): ExtendedAssertions<PageAssertions, M>;
+    (actual: unknown, message?: ExpectMessage): ExtendedAssertions<ValueAssertions, M>;
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => PollValueAssertions;
+    ) => ExtendedPollAssertions<M>;
   };
   poll: <T>(
     fn: () => T | Promise<T>,
     options?: { timeout?: number; intervals?: number[]; message?: string }
-  ) => PollValueAssertions;
+  ) => ExtendedPollAssertions<M>;
+  extend<Added extends CustomMatchers>(
+    matchers: Added & ThisType<ExpectMatcherState>
+  ): ExpectFn<Omit<M, keyof Added> & Added>;
   // Asymmetric matchers, usable in `toEqual`, `toStrictEqual`, `toMatchObject`, `toContainEqual`
   // (at any depth) or as the whole expected value. Typed `any` to fit any expected shape.
   /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -1536,9 +1652,10 @@ function makePollAssertions<T>(
   fn: () => T | Promise<T>,
   negate: boolean,
   options?: { timeout?: number; intervals?: number[]; message?: string },
-  soft = false
+  soft = false,
+  customMatchers: CustomMatchers = {}
 ): PollValueAssertions {
-  const pollRun = async (op: (v: ValueAssertions) => void): Promise<void> => {
+  const pollRun = async (op: (v: Record<string, unknown>) => unknown): Promise<void> => {
     const ctx = getActiveExpectContext();
     if (!soft) {
       clearTransientErrorMeta(ctx);
@@ -1556,8 +1673,8 @@ function makePollAssertions<T>(
         await refreshPageUrls();
         const val = await fn();
         lastVal = val;
-        const assertions = makeValueAssertions(val, negate, false, true);
-        op(assertions);
+        const assertions = makeValueAssertions(val, negate, false, true, customMatchers);
+        await op(assertions as unknown as Record<string, unknown>);
         return;
       } catch (err) {
         if (isTestAbortedError(err)) throw err;
@@ -1585,29 +1702,162 @@ function makePollAssertions<T>(
     }
   };
 
-  return {
+  const assertions: PollValueAssertions = {
     get not() {
-      return makePollAssertions(fn, !negate, options, soft);
+      return makePollAssertions(fn, !negate, options, soft, customMatchers);
     },
-    toBe: (expected) => pollRun((v) => v.toBe(expected)),
-    toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
-    toStrictEqual: (expected) => pollRun((v) => v.toStrictEqual(expected)),
-    toContain: (expected) => pollRun((v) => v.toContain(expected)),
-    toMatch: (expected) => pollRun((v) => v.toMatch(expected)),
-    toBeTruthy: () => pollRun((v) => v.toBeTruthy()),
-    toBeFalsy: () => pollRun((v) => v.toBeFalsy()),
-    toBeNull: () => pollRun((v) => v.toBeNull()),
-    toBeUndefined: () => pollRun((v) => v.toBeUndefined()),
-    toBeDefined: () => pollRun((v) => v.toBeDefined()),
-    toBeGreaterThan: (n) => pollRun((v) => v.toBeGreaterThan(n)),
-    toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
-    toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
-    toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
-    toBeCloseTo: (expected, numDigits) => pollRun((v) => v.toBeCloseTo(expected, numDigits)),
-    toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
-    toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
-    toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected)),
+    toBe: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toBe(expected)),
+    toEqual: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toEqual(expected)),
+    toStrictEqual: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toStrictEqual(expected)),
+    toContain: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toContain(expected)),
+    toMatch: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toMatch(expected)),
+    toBeTruthy: () => pollRun((v) => (v as unknown as ValueAssertions).toBeTruthy()),
+    toBeFalsy: () => pollRun((v) => (v as unknown as ValueAssertions).toBeFalsy()),
+    toBeNull: () => pollRun((v) => (v as unknown as ValueAssertions).toBeNull()),
+    toBeUndefined: () => pollRun((v) => (v as unknown as ValueAssertions).toBeUndefined()),
+    toBeDefined: () => pollRun((v) => (v as unknown as ValueAssertions).toBeDefined()),
+    toBeGreaterThan: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeGreaterThan(n)),
+    toBeGreaterThanOrEqual: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeGreaterThanOrEqual(n)),
+    toBeLessThan: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeLessThan(n)),
+    toBeLessThanOrEqual: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeLessThanOrEqual(n)),
+    toBeCloseTo: (expected, numDigits) => pollRun((v) => (v as unknown as ValueAssertions).toBeCloseTo(expected, numDigits)),
+    toHaveLength: (len) => pollRun((v) => (v as unknown as ValueAssertions).toHaveLength(len)),
+    toMatchObject: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toMatchObject(expected)),
+    toContainEqual: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toContainEqual(expected)),
   };
+
+  const out = assertions as unknown as Record<string, unknown>;
+  for (const name of Object.keys(customMatchers)) {
+    if (typeof customMatchers[name] !== 'function') continue;
+    out[name] = (...args: unknown[]) =>
+      pollRun((v) => (v[name] as (...a: unknown[]) => unknown)(...args));
+  }
+
+  return assertions;
+}
+
+const CUSTOM_MATCHERS = Symbol.for('playright.customMatchers');
+
+const identityColor = (str: string) => str;
+
+function makeMatcherUtils(): ExpectMatcherUtils {
+  return {
+    matcherHint(
+      matcherName: string,
+      received = 'received',
+      expected = 'expected',
+      options?: {
+        isNot?: boolean;
+        promise?: string;
+        secondArgument?: string;
+        comment?: string;
+      }
+    ): string {
+      const clean = matcherName.startsWith('.') ? matcherName.slice(1) : matcherName;
+      let hint = `expect(${received})`;
+      if (options?.promise) hint += `.${options.promise}`;
+      if (options?.isNot) hint += '.not';
+      hint += `.${clean}(`;
+      if (expected) {
+        hint += expected;
+        if (options?.secondArgument) hint += `, ${options.secondArgument}`;
+      }
+      hint += ')';
+      if (options?.comment) hint += ` // ${options.comment}`;
+      return hint;
+    },
+    printReceived: (object: unknown) => fmtValue(object),
+    printExpected: (value: unknown) => fmtValue(value),
+    stringify: (object: unknown) => fmtValue(object),
+    printDiffOrStringify: (
+      expected: unknown,
+      received: unknown,
+      expectedLabel = 'Expected',
+      receivedLabel = 'Received'
+    ) => `${expectedLabel}: ${fmtValue(expected)}\n${receivedLabel}: ${fmtValue(received)}`,
+    diff: (a: unknown, b: unknown) => `Expected: ${fmtValue(a)}\nReceived: ${fmtValue(b)}`,
+    pluralize: (word: string, count: number) => `${count} ${word}${count === 1 ? '' : 's'}`,
+    EXPECTED_COLOR: identityColor,
+    RECEIVED_COLOR: identityColor,
+    DIM_COLOR: identityColor,
+    INVERTED_COLOR: identityColor,
+    BOLD_WEIGHT: identityColor,
+  };
+}
+
+function makeMatcherState(negate: boolean): ExpectMatcherState {
+  return {
+    isNot: negate,
+    promise: '',
+    timeout: getActiveExpectContext()?.defaultExpectTimeout ?? 5000,
+    expand: true,
+    equals: (a: unknown, b: unknown, _customTesters?: unknown[], strictCheck?: boolean) =>
+      recursiveEquals(a, b, new Map(), !!strictCheck),
+    utils: makeMatcherUtils(),
+  };
+}
+
+function handleCustomMatcherResult(
+  result: MatcherReturnType,
+  negate: boolean,
+  soft: boolean,
+  inPoll: boolean
+): void {
+  const passed = negate ? !result.pass : result.pass;
+  if (passed) return;
+  const ctx = getActiveExpectContext();
+  if (ctx && !inPoll) {
+    if (result.expected !== undefined) ctx.lastExpected = fmtValue(result.expected);
+    if (result.actual !== undefined) ctx.lastActual = fmtValue(result.actual);
+  }
+  const msg =
+    typeof result.message === 'function'
+      ? result.message()
+      : String(result.message ?? 'Custom matcher failed');
+  handleSoftOrThrow(new Error(msg), soft);
+}
+
+function attachCustomMatchers<T extends object>(
+  target: T,
+  actual: unknown,
+  negate: boolean,
+  soft: boolean,
+  inPoll: boolean,
+  customMatchers: CustomMatchers
+): T {
+  const keys = Object.keys(customMatchers);
+  if (keys.length === 0) return target;
+  const out = target as Record<string, unknown>;
+  for (const name of keys) {
+    const matcher = customMatchers[name];
+    if (typeof matcher !== 'function') continue;
+    out[name] = (...args: unknown[]) => {
+      if (!soft && !inPoll) {
+        clearTransientErrorMeta(getActiveExpectContext());
+      }
+      const state = makeMatcherState(negate);
+      try {
+        const raw = matcher.call(state, actual, ...args);
+        if (
+          raw &&
+          (typeof raw === 'object' || typeof raw === 'function') &&
+          typeof (raw as PromiseLike<MatcherReturnType>).then === 'function'
+        ) {
+          return Promise.resolve(raw)
+            .then((resolved) => {
+              handleCustomMatcherResult(resolved, negate, soft, inPoll);
+            })
+            .catch((err) => {
+              handleSoftOrThrow(err, soft);
+            });
+        }
+        handleCustomMatcherResult(raw as MatcherReturnType, negate, soft, inPoll);
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+      }
+    };
+  }
+  return target;
 }
 
 /**
@@ -1683,35 +1933,73 @@ function withMessage<T extends object>(target: T, message: unknown): T {
 function expectImpl(
   actual: unknown,
   soft = false,
-  message?: unknown
+  message?: unknown,
+  customMatchers: CustomMatchers = {}
 ): LocatorAssertions | PageAssertions | ValueAssertions {
   if (isLocatorLike(actual)) {
-    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), 'expect', actual), message);
+    return withMessage(
+      trackAssertions(makeLocatorAssertions(actual, false, soft, customMatchers), 'expect', actual),
+      message
+    );
   }
   if (isPageLike(actual)) {
-    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), 'expect'), message);
+    return withMessage(
+      trackAssertions(makePageAssertions(actual, false, soft, customMatchers), 'expect'),
+      message
+    );
   }
-  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), 'expect'), message);
+  return withMessage(
+    trackAssertions(makeValueAssertions(actual, false, soft, false, customMatchers), 'expect'),
+    message
+  );
 }
 
-const softExpect = Object.assign(
-  (actual: unknown, message?: unknown) => expectImpl(actual, true, message),
-  {
-    poll: <T>(
-      fn: () => T | Promise<T>,
-      options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => trackAssertions(makePollAssertions(fn, false, options, true), 'expect.poll'),
-  }
-) as ExpectFn['soft'];
+function createExpect<M extends CustomMatchers>(customMatchers: M): ExpectFn<M> {
+  const softFn = Object.assign(
+    (actual: unknown, message?: unknown) => expectImpl(actual, true, message, customMatchers),
+    {
+      poll: <T>(
+        fn: () => T | Promise<T>,
+        options?: { timeout?: number; intervals?: number[]; message?: string }
+      ) => trackAssertions(makePollAssertions(fn, false, options, true, customMatchers), 'expect.poll'),
+    }
+  ) as ExpectFn<M>['soft'];
 
-export const expect: ExpectFn = Object.assign(
-  ((actual: unknown, message?: unknown) => expectImpl(actual, false, message)) as ExpectFn,
-  {
-    soft: softExpect,
-    poll: <T>(
-      fn: () => T | Promise<T>,
-      options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => trackAssertions(makePollAssertions(fn, false, options), 'expect.poll'),
-    ...asymmetricFactories,
+  const fn = Object.assign(
+    ((actual: unknown, message?: unknown) =>
+      expectImpl(actual, false, message, customMatchers)) as ExpectFn<M>,
+    {
+      soft: softFn,
+      poll: <T>(
+        fn: () => T | Promise<T>,
+        options?: { timeout?: number; intervals?: number[]; message?: string }
+      ) => trackAssertions(makePollAssertions(fn, false, options, false, customMatchers), 'expect.poll'),
+      extend: <Added extends CustomMatchers>(matchers: Added & ThisType<ExpectMatcherState>) =>
+        createExpect({ ...customMatchers, ...matchers } as Omit<M, keyof Added> & Added),
+      ...asymmetricFactories,
+    }
+  );
+  Object.defineProperty(fn, CUSTOM_MATCHERS, {
+    value: customMatchers,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return fn;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function mergeExpects<T extends readonly ExpectFn<any>[]>(
+  ...expects: T
+): ExpectFn<MergeExpectMatchers<T>> {
+  const merged: CustomMatchers = {};
+  for (const exp of expects) {
+    const matchers = (exp as unknown as Record<symbol, CustomMatchers | undefined>)?.[CUSTOM_MATCHERS];
+    if (matchers) {
+      Object.assign(merged, matchers);
+    }
   }
-);
+  return createExpect(merged as MergeExpectMatchers<T>);
+}
+
+export const expect: ExpectFn = createExpect({});
