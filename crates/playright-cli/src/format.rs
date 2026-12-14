@@ -41,7 +41,7 @@ pub fn redact_url_secrets(text: &str) -> String {
         let (head, tail) = remaining.split_at(start);
         without_userinfo.push_str(head);
         let authority_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | '`'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
             .unwrap_or(tail.len());
         match tail[..authority_end].rfind('@') {
             Some(at) => {
@@ -453,6 +453,11 @@ mod tests {
         assert_eq!(redact_url_secrets("mail me@host.test about https://host.test/x"), "mail me@host.test about https://host.test/x");
         assert!(!redact_url_secrets("https://h.test/cb?user[token]=abc123").contains("abc123"));
         assert_eq!(redact_url_secrets("https://alice:s3cr,et@example.com/"), "https://[REDACTED]@example.com/");
+        // S-82-8: `)` and `'` inside userinfo passwords must not terminate authority early.
+        assert_eq!(redact_url_secrets("https://admin:pa)ss@host.test/"), "https://[REDACTED]@host.test/");
+        assert_eq!(redact_url_secrets("https://admin:pa'ss@host.test/x"), "https://[REDACTED]@host.test/x");
+        assert_eq!(redact_url_secrets("(https://admin:pa)ss@host.test)"), "(https://[REDACTED]@host.test)");
+        assert_eq!(redact_url_secrets("(https://host.test)"), "(https://host.test)");
         assert!(!redact_url_secrets("https://h.test/cb?%74oken=abc123").contains("abc123"));
         assert_eq!(redact_url_secrets("https://h.test/list?page=2"), "https://h.test/list?page=2");
     }

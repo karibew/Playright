@@ -845,9 +845,84 @@ pub fn resolve_modifiers(names: &[String]) -> Result<Vec<&'static str>, EngineEr
         .collect())
 }
 
+/// CDP/engine modifier bitmask for a single modifier token (case-insensitive):
+/// `Alt` = 1, `Control` = 2, `Meta` = 4, `Shift` = 8, `ControlOrMeta` = Meta on macOS / Control
+/// elsewhere. Returns `0` for any unrecognized token.
+pub fn modifier_bit_for_token(token: &str) -> u32 {
+    match token.to_ascii_lowercase().as_str() {
+        "alt" | "altleft" | "altright" | "option" | "altgraph" | "altgr" => 1,
+        "control" | "controlleft" | "controlright" | "ctrl" => 2,
+        "meta" | "metaleft" | "metaright" | "cmd" | "command" => 4,
+        "shift" | "shiftleft" | "shiftright" => 8,
+        "controlormeta" => {
+            if cfg!(target_os = "macos") {
+                4
+            } else {
+                2
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parsed keyboard chord (`Shift+A`, `ControlOrMeta+v`, `Shift++`, `Enter`, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedKeyChord<'a> {
+    /// Final key token (e.g. `"A"`, `"+"`, `"Enter"`).
+    pub key: &'a str,
+    /// Bitmask of recognized modifiers (Alt=1, Control=2, Meta=4, Shift=8).
+    pub modifiers: u32,
+    /// True if any modifier token before the final `+` was not a recognized modifier name.
+    pub has_unknown_modifier: bool,
+}
+
+impl<'a> ParsedKeyChord<'a> {
+    pub fn has_alt(self) -> bool {
+        self.modifiers & 1 != 0
+    }
+    pub fn has_control(self) -> bool {
+        self.modifiers & 2 != 0
+    }
+    pub fn has_meta(self) -> bool {
+        self.modifiers & 4 != 0
+    }
+    pub fn has_shift(self) -> bool {
+        self.modifiers & 8 != 0
+    }
+}
+
+/// Single chord parser shared between the engine (`key_press`) and the recorder (`is_character_key`)
+/// so both agree on modifier tokens, `Shift++`, and unknown modifiers.
+pub fn parse_key_chord(key_chord: &str) -> ParsedKeyChord<'_> {
+    let (mods_raw, key) = if key_chord == "+" {
+        ("", "+")
+    } else if let Some(prefix) = key_chord.strip_suffix("++") {
+        (prefix, "+")
+    } else if let Some((prefix, tail)) = key_chord.rsplit_once('+') {
+        (prefix, tail)
+    } else {
+        ("", key_chord)
+    };
+    let mut modifiers = 0u32;
+    let mut has_unknown_modifier = false;
+    for m in mods_raw.split('+').filter(|m| !m.is_empty()) {
+        let bit = modifier_bit_for_token(m);
+        if bit == 0 {
+            has_unknown_modifier = true;
+        } else {
+            modifiers |= bit;
+        }
+    }
+    ParsedKeyChord {
+        key,
+        modifiers,
+        has_unknown_modifier,
+    }
+}
+
 #[cfg(test)]
 mod modifier_tests {
-    use super::resolve_modifiers;
+    use super::{parse_key_chord, resolve_modifiers};
 
     #[test]
     fn resolves_like_playwright() {
@@ -858,5 +933,24 @@ mod modifier_tests {
         let err = resolve_modifiers(&v(&["meta"])).unwrap_err().to_string();
         assert!(err.contains("Unknown modifier meta"), "{err}");
         assert!(resolve_modifiers(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_key_chords_consistently() {
+        let c = parse_key_chord("Shift++");
+        assert_eq!(c.key, "+");
+        assert!(c.has_shift() && !c.has_unknown_modifier);
+
+        let c = parse_key_chord("+");
+        assert_eq!(c.key, "+");
+        assert_eq!(c.modifiers, 0);
+
+        let c = parse_key_chord("ShiftLeft+AltRight+a");
+        assert_eq!(c.key, "a");
+        assert!(c.has_shift() && c.has_alt() && !c.has_unknown_modifier);
+
+        let c = parse_key_chord("Foo+3");
+        assert_eq!(c.key, "3");
+        assert!(c.has_unknown_modifier);
     }
 }

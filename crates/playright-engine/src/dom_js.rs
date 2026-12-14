@@ -1181,8 +1181,8 @@ macro_rules! secret_field_fn_js {
           subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
         });
       } catch (_) {}
+      sweepNode(root);
     }
-    sweepNode(root);
   };
   const sweepNode = (node) => {
     try {
@@ -1205,6 +1205,10 @@ macro_rules! secret_field_fn_js {
     }
   }
   if (!el || el.nodeType !== 1 || !el.getAttribute) return false;
+  // Walk up to the contenteditable editing host so children of a secret editable are classified the same.
+  if (el.isContentEditable) {
+    while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+  }
   // Only controls that take typed or chosen input can hold a secret.
   const tag = el.tagName;
   const attr = (n) => (el.getAttribute(n) || '').toLowerCase();
@@ -1222,10 +1226,79 @@ macro_rules! secret_field_fn_js {
     const masked = getComputedStyle(el).webkitTextSecurity;
     if (masked && masked !== 'none') return mark();
   } catch (_) {}
-  // name / id, with camelCase split so `newPassword` and `cardCvv` are recognised.
-  const words = (n) => (el.getAttribute(n) || '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
-  const named = /(^|[^a-z])(password|passwd|passcode|passphrase|pwd|otp|totp|cvv|cvc|csc|pin(?![-_]?code)|secret)([^a-z]|$)|(^|[^a-z])(card|cc)[-_ ]?(number|num|no)([^a-z]|$)|(security|verification|mfa|auth|sms)[-_ ]?code/;
-  if (named.test(words('name')) || named.test(words('id'))) return mark();
+  // name / id / aria-label / placeholder / associated label text, with camelCase split.
+  const splitCamel = (s) => (s || '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+  const namedRe = /(^|[^a-z])(password|passwd|passcode|passphrase|pwd|otp|totp|cvv|cvc|csc|pin|secret|token|apikey|ssn|credential|jwt|hmac)([^a-z]|$)|(^|[^a-z])(api[-_ ]?key|social[-_ ]?security|pin[-_ ]?code|(card|cc)[-_ ]?(number|num|no))([^a-z]|$)/;
+  const bareCodeRe = /(^|[^a-z])code([^a-z]|$)/;
+  const nonSecretCodeRe = /(^|[^a-z])(postal|zip|country|area|currency|lang|language|locale)[-_ ]?code([^a-z]|$)/;
+  const matchesSecretName = (raw) => {
+    if (!raw) return false;
+    const s = splitCamel(raw);
+    if (namedRe.test(s)) return true;
+    return bareCodeRe.test(s) && !nonSecretCodeRe.test(s);
+  };
+  if (
+    matchesSecretName(el.getAttribute('name')) ||
+    matchesSecretName(el.getAttribute('id')) ||
+    matchesSecretName(el.getAttribute('aria-label')) ||
+    matchesSecretName(el.getAttribute('placeholder'))
+  ) return mark();
+  try {
+    if (el.labels && el.labels.length) {
+      for (const lbl of el.labels) {
+        if (matchesSecretName(lbl.textContent)) return mark();
+      }
+    }
+    const lb = el.getAttribute('aria-labelledby');
+    if (lb) {
+      const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+      const doc = el.ownerDocument || document;
+      for (const id of lb.trim().split(/\s+/)) {
+        const ref = (root.getElementById && root.getElementById(id)) || (doc.getElementById && doc.getElementById(id));
+        if (ref && matchesSecretName(ref.textContent)) return mark();
+      }
+    }
+  } catch (_) {}
+  // Value-shape check: redact fields holding secret-prefixed keys or opaque tokens.
+  const rawVal = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')
+    ? (typeof el.value === 'string' ? el.value : '')
+    : (el.isContentEditable ? (el.textContent || '') : '');
+  if (rawVal) {
+    const prefixRe = /^(?:sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|whsec_|cs_live_|cs_test_|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|npm_|shpat_|shpca_|shppa_|shpss_|glpat-|xox[bpoars]-|pypi-)[A-Za-z0-9_-]{6,}$/;
+    const awsRe = /^(?:AKIA|ASIA)[A-Z0-9]{16}$/;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const cuidRe = /^c[a-z0-9]{24}$/;
+    const ulidRe = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
+    const pubPrefixRe = /^(?:acct|acc|app|ast|ba|bld|card|cat|ch|chn|cmt|col|cus|cust|dep|doc|dpl|ent|env|evt|file|fld|img|in|inv|invoice|iss|item|itm|job|mem|member|msg|ntf|ord|order|org|pay|pi|plan|pm|price|prj|prod|proj|py|rec|rel|req|row|run|seti|src|sub|task|team|thr|tsk|tx|txn|user|usr|ver|ws)_[A-Za-z0-9]{8,36}$/;
+    for (const piece of rawVal.trim().split(/\s+/)) {
+      const tok = piece.replace(/^[.,:;'"()\[\]{}<>]+|[.,:;'"()\[\]{}<>]+$/g, '');
+      if (!tok) continue;
+      if (prefixRe.test(tok) || awsRe.test(tok)) return true;
+      if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s?#]+@[^/\s?#]+/i.test(tok)) return true;
+      const unpad = tok.replace(/(?:=|%3[dD])+$/, '');
+      if (unpad.length < 16) continue;
+      if (!/^[A-Za-z0-9._~%+/-]+$/.test(unpad) || !/[A-Za-z]/.test(unpad)) continue;
+      if (uuidRe.test(unpad)) continue;
+      if (cuidRe.test(unpad) && /[0-9]/.test(unpad) && /[g-z]/.test(unpad)) continue;
+      if (ulidRe.test(unpad) && /[0-9]/.test(unpad) && /[A-Za-z]/.test(unpad)) continue;
+      if (pubPrefixRe.test(unpad) && /[0-9]/.test(unpad)) continue;
+      if (/[0-9]/.test(unpad)) {
+        // Avoid redacting simple word-slugs like `2024-01-15-release-notes`.
+        const parts = unpad.split(/[-_]/);
+        const looksSlug = parts.length >= 2 && parts.every((p) => p.length > 0 && p.length <= 20 && (/^[A-Za-z]{2,}$/.test(p) || /^\d{1,4}$/.test(p) || /^v\d+(?:\.\d+)*$/i.test(p)));
+        if (!looksSlug) return true;
+      } else {
+        const hasUpper = /[A-Z]/.test(unpad);
+        const hasLower = /[a-z]/.test(unpad);
+        if (unpad.length < tok.length && hasUpper && hasLower) return true;
+        if (unpad.length >= 20 && hasUpper && hasLower && !/[-_]/.test(unpad)) {
+          const l2u = (unpad.match(/[a-z][A-Z]/g) || []).length;
+          const upperRuns = (unpad.match(/[A-Z]{2,}/g) || []).length;
+          if (l2u >= 4 || upperRuns >= 2 || /[+/]/.test(unpad)) return true;
+        }
+      }
+    }
+  }
   return false;
 })"#
     };
@@ -1252,11 +1325,54 @@ pub fn focused_field_is_secret_js() -> String {
     break;
   }}
   if (steps >= 12) return true;
+  try {{ window.__prLastFocusedEl = el || null; }} catch (_) {{}}
   if (el) {{
     // Closed hosts are recorded by the window that owns them (a frame has its own set), and
     // only when script attached the root. A declarative root or an unseen frame leaves no
     // trace, so any focused element that is neither a native control nor shows an open root
     // is a host whose inner focus cannot be seen: fail closed, whatever the set says.
+    const doc = el.ownerDocument || document;
+    let owner = window;
+    try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+    if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+    if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
+      const customEl = typeof el.tagName === 'string' && el.tagName.includes('-') && !el.isContentEditable;
+      const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary,[tabindex]'));
+      if (customEl || !nativeFocusable) return true;
+    }}
+  }}
+  return isSecret(el);
+}})()"#
+    )
+}
+
+/// Post-`key_press` companion to `focused_field_is_secret_js`: checks both the element that had
+/// focus before the key (in case `keydown` mutated it into a secret field and moved focus away)
+/// and the element that has focus after the key (in case the key moved focus into a secret field
+/// or closed shadow host).
+pub fn focused_field_is_secret_after_press_js() -> String {
+    format!(
+        r#"(() => {{
+  const isSecret = {SECRET_FIELD_FN_JS};
+  let prev = null;
+  try {{ prev = window.__prLastFocusedEl || null; window.__prLastFocusedEl = null; }} catch (_) {{}}
+  let el = document.activeElement;
+  let steps = 0;
+  for (; steps < 12 && el; steps++) {{
+    if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
+      let doc = null;
+      try {{ doc = el.contentDocument; }} catch (_) {{}}
+      if (!doc) return true;
+      if (doc.activeElement) {{ el = doc.activeElement; continue; }}
+    }}
+    break;
+  }}
+  if (steps >= 12) return true;
+  if (prev && prev !== el) {{
+    try {{ if (isSecret(prev)) return true; }} catch (_) {{ return true; }}
+  }}
+  if (el) {{
     const doc = el.ownerDocument || document;
     let owner = window;
     try {{ owner = doc.defaultView || window; }} catch (_) {{}}

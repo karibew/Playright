@@ -2651,12 +2651,10 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
-        let parts: Vec<&str> = key_chord.split('+').collect();
-        let mut modifiers = self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed);
-        let key_token = *parts.last().unwrap_or(&"");
-        for &m in &parts[..parts.len().saturating_sub(1)] {
-            modifiers |= modifier_bit_for_token(m);
-        }
+        let parsed = playright_engine::parse_key_chord(key_chord);
+        let modifiers = self.held_modifiers.load(std::sync::atomic::Ordering::Relaxed)
+            | parsed.modifiers;
+        let key_token = parsed.key;
 
         let (key, code, vk, text) = map_key_descriptor(key_token);
         let text = if modifiers & 8 != 0 {
@@ -4578,20 +4576,7 @@ async fn cdp_event_router(
 }
 
 fn modifier_bit_for_token(token: &str) -> u32 {
-    match token.to_lowercase().as_str() {
-        "alt" | "altleft" | "altright" | "option" => 1,
-        "control" | "controlleft" | "controlright" | "ctrl" => 2,
-        "meta" | "metaleft" | "metaright" | "cmd" | "command" => 4,
-        "shift" | "shiftleft" | "shiftright" => 8,
-        "controlormeta" => {
-            if cfg!(target_os = "macos") {
-                4
-            } else {
-                2
-            }
-        }
-        _ => 0,
-    }
+    playright_engine::modifier_bit_for_token(token)
 }
 
 fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {

@@ -2008,7 +2008,9 @@ impl DaemonState {
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.value);
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
@@ -2038,11 +2040,15 @@ impl DaemonState {
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret_focused_before = typed_field_is_secret(live.page.as_ref(), None).await;
                 live.page
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || secret_focused_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.text);
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
@@ -2071,12 +2077,16 @@ impl DaemonState {
                 }
                 let (settle, url_after, secret_key) = {
                     let live = entry.live.as_ref().unwrap();
-                    let secret_key = is_character_key(&opts.key)
+                    let char_key = is_character_key(&opts.key);
+                    let mut secret_key = char_key
                         && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                     live.page
                         .key_press(&opts.key)
                         .await
                         .map_err(CodedAppError::from_engine)?;
+                    if char_key && !secret_key {
+                        secret_key = focused_field_is_secret_after_press(live.page.as_ref()).await;
+                    }
                     let settle = wait_for_smart_settle(
                         live.page.as_ref(),
                         &self.config.settle.ignore_url_patterns,
@@ -3178,64 +3188,100 @@ pub async fn focused_field_is_secret(page: &dyn playright_engine::EnginePage) ->
         .unwrap_or(false)
 }
 
+/// Post-`key_press` companion to `typed_field_is_secret(..., None)` (S-82-5): checks both the
+/// previously focused element and the newly focused element so keys that mutate a field into a
+/// secret or move focus into a secret field are never exported in clear.
+pub async fn focused_field_is_secret_after_press(page: &dyn playright_engine::EnginePage) -> bool {
+    page.eval_internal_json(&crate::recorder::focused_field_is_secret_after_press_js(), false)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn is_non_typing_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "enter"
+            | "numpadenter"
+            | "tab"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "arrowup"
+            | "arrowdown"
+            | "arrowleft"
+            | "arrowright"
+            | "shift"
+            | "shiftleft"
+            | "shiftright"
+            | "control"
+            | "controlleft"
+            | "controlright"
+            | "ctrl"
+            | "alt"
+            | "altleft"
+            | "altright"
+            | "option"
+            | "altgraph"
+            | "altgr"
+            | "meta"
+            | "metaleft"
+            | "metaright"
+            | "cmd"
+            | "command"
+            | "controlormeta"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "contextmenu"
+            | "pause"
+            | "printscreen"
+    ) || (lower.len() >= 2
+        && lower.starts_with('f')
+        && lower[1..].chars().all(|c| c.is_ascii_digit()))
+}
+
 /// A key press that may type a character, asked only about a secret field: there everything
-/// that is not plainly navigation or editing counts as typing (fail closed). `Shift+A`,
-/// `Shift++`, `Alt+3` (Option / AltGr layers type characters), `Numpad4`, `IntlBackslash`
-/// and any key name this list does not know are typing; `Control+A` / `Meta+V` shortcuts,
-/// arrows, Enter, Tab, Escape, Backspace, Delete, Home / End / Page keys and F-keys are not.
+/// that is not plainly navigation or an allowlisted editing shortcut counts as typing (fail
+/// closed). Uses the same chord parser as the engine (`parse_key_chord`).
+///
+/// - Any unknown modifier (`Foo+3`) counts as typing.
+/// - `Control+Alt+<key>` (AltGr) counts as typing unless `<key>` is non-typing.
+/// - Standard editing shortcuts (`Control`/`Meta` + `a`/`c`/`v`/`x`/`z`/`y`, `Arrow*`,
+///   `Backspace`, `Delete`, `Home`, `End`) are kept; other `Control`/`Meta+<char>` fail closed.
+/// - `Enter`, `enter`, `NumpadEnter`, `Tab`, `Escape`, arrows, F-keys are non-typing.
 pub fn is_character_key(key: &str) -> bool {
     if key.chars().count() == 1 {
         return true;
     }
-    let (mods_raw, last) = if let Some(prefix) = key.strip_suffix("++") {
-        (prefix, "+")
-    } else if let Some((prefix, tail)) = key.rsplit_once('+') {
-        (prefix, tail)
-    } else {
-        ("", key)
-    };
-    // Only Shift and the Alt family reach the character layer: Control / Meta make a shortcut.
-    let types_with_modifiers = mods_raw.split('+').filter(|m| !m.is_empty()).all(|m| {
-        ["shift", "alt", "option", "altgraph", "altgr"].iter().any(|ok| m.eq_ignore_ascii_case(ok))
-    });
-    if !types_with_modifiers {
-        return false;
-    }
-    if last.chars().count() == 1 {
+    let chord = playright_engine::parse_key_chord(key);
+    if chord.has_unknown_modifier {
         return true;
     }
-    let non_typing = matches!(
-        last,
-        "Enter"
-            | "Tab"
-            | "Escape"
-            | "Esc"
-            | "Backspace"
-            | "Delete"
-            | "Insert"
-            | "Home"
-            | "End"
-            | "PageUp"
-            | "PageDown"
-            | "ArrowUp"
-            | "ArrowDown"
-            | "ArrowLeft"
-            | "ArrowRight"
-            | "Shift"
-            | "Control"
-            | "Alt"
-            | "AltGraph"
-            | "Meta"
-            | "ControlOrMeta"
-            | "CapsLock"
-            | "NumLock"
-            | "ScrollLock"
-            | "ContextMenu"
-            | "Pause"
-            | "PrintScreen"
-    ) || (last.len() >= 2
-        && last.starts_with('F')
-        && last[1..].chars().all(|c| c.is_ascii_digit()));
+    let non_typing = is_non_typing_key(chord.key);
+    if chord.has_control() && chord.has_alt() {
+        return !non_typing;
+    }
+    if chord.has_control() || chord.has_meta() {
+        if non_typing {
+            return false;
+        }
+        let is_editing_shortcut = !chord.has_alt()
+            && chord.key.len() == 1
+            && matches!(
+                chord.key.as_bytes()[0].to_ascii_lowercase(),
+                b'a' | b'c' | b'v' | b'x' | b'z' | b'y'
+            );
+        return !is_editing_shortcut;
+    }
     !non_typing
 }
 
@@ -3675,6 +3721,70 @@ mod target_parsing_tests {
 
             let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
             assert_eq!(err.code, ErrorCode::StaleRef, "landing_url={landing_url}");
+        }
+    }
+
+    #[test]
+    fn is_character_key_classifies_chords_and_fails_closed() {
+        for key in [
+            "a",
+            "1",
+            "+",
+            "Shift+A",
+            "ShiftLeft+a",
+            "ShiftRight+z",
+            "Shift++",
+            "Alt+3",
+            "AltLeft+3",
+            "AltRight+e",
+            "Option+3",
+            "AltGr+e",
+            "AltGraph+2",
+            "Foo+3",
+            "Control+Alt+2",
+            "Control+Alt+q",
+            "Control+q",
+            "Meta+1",
+            "ControlOrMeta+k",
+            "Numpad4",
+            "IntlBackslash",
+            "SomeUnknownKey",
+        ] {
+            assert!(is_character_key(key), "expected {key:?} to count as typing");
+        }
+        for key in [
+            "Enter",
+            "enter",
+            "NumpadEnter",
+            "numpadenter",
+            "Tab",
+            "Escape",
+            "Esc",
+            "Backspace",
+            "Delete",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "ArrowUp",
+            "ArrowDown",
+            "F1",
+            "F12",
+            "f5",
+            "Control+a",
+            "Control+A",
+            "Meta+v",
+            "ControlOrMeta+c",
+            "Control+Shift+z",
+            "Meta+x",
+            "Control+y",
+            "Control+ArrowLeft",
+            "Control+Backspace",
+            "Control+Alt+Delete",
+        ] {
+            assert!(!is_character_key(key), "expected {key:?} to be non-typing");
         }
     }
 }

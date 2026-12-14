@@ -424,7 +424,8 @@ async fn drain_recorder_step(
                 if ev.kind == "fill" {
                     if let Some(prev) = collected.last_mut() {
                         if prev.kind == "fill" && prev.locator == ev.locator && prev.url == ev.url {
-                            prev.value = ev.value;
+                            prev.secret |= ev.secret;
+                            prev.value = if prev.secret { Some(String::new()) } else { ev.value };
                             continue;
                         }
                     }
