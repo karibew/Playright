@@ -2534,7 +2534,7 @@ pub fn build_restore_drafts_js(scroll_x: f64, scroll_y: f64, drafts: &[FormField
 
 #[cfg(test)]
 mod tests {
-    use super::build_resolve_selector_js;
+    use super::*;
     use std::process::Command;
 
     #[test]

@@ -988,7 +988,7 @@ impl ChromiumContext {
         }
 
         let headers = merge_always_auth_headers(
-            &self.extra_headers.lock().await,
+            &*self.extra_headers.lock().await,
             self.http_credentials.as_ref(),
         );
         if !headers.is_empty() {
@@ -4703,9 +4703,9 @@ impl EnginePage for ChromiumPage {
             guard.file_chooser_queue.pop_front()
         };
         if item.is_none() {
-            let notify = { self.telemetry.lock().await.file_chooser_notify.clone() };
+            let notify = self.telemetry.lock().await.file_chooser_notify.clone();
             let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-            item = { self.telemetry.lock().await.file_chooser_queue.pop_front() };
+            item = self.telemetry.lock().await.file_chooser_queue.pop_front();
         }
         if let Some(ref mut payload) = item {
             if let (None, Some(bnid)) = (&payload.selector, payload.backend_node_id) {

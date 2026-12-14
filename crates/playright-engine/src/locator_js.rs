@@ -2864,6 +2864,6 @@ mod tests {
         assert!(js.contains("x-pr-highlight"));
         assert!(js.contains("data-playright-highlight"));
         assert!(js.contains("attachShadow({ mode: 'closed' })"));
-        assert!(js.contains(r#""selector":"#card""#));
+        assert!(js.contains(r##""selector":"#card""##));
     }
 }
