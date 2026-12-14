@@ -45,6 +45,7 @@ pub struct TestCmdOpts {
     pub fail_on_flaky_tests: bool,
     pub last_failed: bool,
     pub only_changed: Option<String>,
+    pub shard: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +70,7 @@ struct LoadedConfigMeta {
     output_dir: Option<String>,
     max_failures: Option<usize>,
     global_timeout: Option<u64>,
+    shard: Option<serde_json::Value>,
     /// Set by the loader when the config or a project declares `testMatch` / `testIgnore`.
     #[serde(rename = "__hasMatchers", default)]
     has_matchers: bool,
@@ -83,6 +85,144 @@ struct LoadedProjectMeta {
     dependencies: Vec<String>,
     #[serde(rename = "repeatEach", default)]
     repeat_each: Option<usize>,
+}
+
+struct ProjectRun {
+    name: Option<String>,
+    r#use: Option<serde_json::Value>,
+    dependencies: Vec<String>,
+    files: Vec<String>,
+    /// Every file the project matches, ignoring what the command line narrowed.
+    all_files: Vec<String>,
+    /// Runs as a dependency: file targets, line filters and `--grep` do not apply.
+    unfiltered: bool,
+}
+
+/// 1-based shard selector (`current` in `1..=total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShardSpec {
+    current: usize,
+    total: usize,
+}
+
+impl ShardSpec {
+    fn new(current: usize, total: usize) -> anyhow::Result<Self> {
+        if total == 0 {
+            anyhow::bail!("invalid shard '{current}/{total}': total must be >= 1");
+        }
+        if current == 0 || current > total {
+            anyhow::bail!(
+                "invalid shard '{current}/{total}': index must be between 1 and {total}"
+            );
+        }
+        Ok(Self { current, total })
+    }
+
+    /// Balanced contiguous slice `start..end` of `len` items assigned to this shard.
+    /// Every item in `0..len` belongs to exactly one shard across `1..=total`, with the
+    /// first `len % total` shards receiving `len / total + 1` items and the rest `len / total`.
+    fn range(self, len: usize) -> std::ops::Range<usize> {
+        let idx = self.current - 1;
+        let base = len / self.total;
+        let rem = len % self.total;
+        let start = idx * base + idx.min(rem);
+        let count = base + usize::from(idx < rem);
+        start..start + count
+    }
+}
+
+fn parse_shard_arg(raw: &str) -> anyhow::Result<ShardSpec> {
+    let parts: Vec<&str> = raw.split('/').collect();
+    if parts.len() != 2
+        || parts[0].is_empty()
+        || parts[1].is_empty()
+        || !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        anyhow::bail!(
+            "invalid --shard value '{raw}': expected 'index/total' with positive integers (e.g. '1/3')"
+        );
+    }
+    let current: usize = parts[0]
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --shard value '{raw}': index is out of range"))?;
+    let total: usize = parts[1]
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --shard value '{raw}': total is out of range"))?;
+    ShardSpec::new(current, total)
+}
+
+fn parse_shard_config(val: &serde_json::Value) -> anyhow::Result<Option<ShardSpec>> {
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(map) => {
+            let current = map
+                .get("current")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid config `shard`: expected `{{ current, total }}` with positive integers"
+                    )
+                })?;
+            let total = map
+                .get("total")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid config `shard`: expected `{{ current, total }}` with positive integers"
+                    )
+                })?;
+            Ok(Some(ShardSpec::new(current, total)?))
+        }
+        _ => anyhow::bail!(
+            "invalid config `shard`: expected `{{ current, total }}` or null"
+        ),
+    }
+}
+
+/// Applies `shard` across all non-dependency `(project, file)` pairs in deterministic order.
+/// Projects that are active dependencies of another project with files are excluded from
+/// sharding here (their `files` are cleared so the dependency closure step restores them
+/// whole if and only if a dependent project still has files on this shard).
+/// Returns the names of projects that had files before sharding and were emptied by it.
+fn apply_shard(project_runs: &mut [ProjectRun], shard: ShardSpec) -> HashSet<String> {
+    let dep_projects = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+        Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
+    }));
+
+    for run in project_runs.iter_mut() {
+        run.files.sort();
+    }
+
+    let mut shardable: Vec<(usize, usize)> = Vec::new();
+    for (pi, run) in project_runs.iter().enumerate() {
+        if run.name.as_deref().is_some_and(|n| dep_projects.contains(n)) {
+            continue;
+        }
+        for fi in 0..run.files.len() {
+            shardable.push((pi, fi));
+        }
+    }
+
+    let selected_range = shard.range(shardable.len());
+    let mut kept_per_project: Vec<Vec<String>> = vec![Vec::new(); project_runs.len()];
+    for &(pi, fi) in &shardable[selected_range] {
+        kept_per_project[pi].push(project_runs[pi].files[fi].clone());
+    }
+
+    let mut emptied = HashSet::new();
+    for (run, kept) in project_runs.iter_mut().zip(kept_per_project) {
+        let had_files = !run.files.is_empty();
+        run.files = kept;
+        if had_files && run.files.is_empty() {
+            if let Some(name) = &run.name {
+                emptied.insert(name.clone());
+            }
+        }
+    }
+    emptied
 }
 
 /// Orders `projects` so that every project comes after its dependencies, keeping only the
@@ -775,6 +915,8 @@ struct DiffPathsMeta {
 }
 
 pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow::Result<i32> {
+    let cli_shard = opts.shard.as_deref().map(parse_shard_arg).transpose()?;
+
     // The runner owns globalSetup and workers. The daemon owns webServer groups.
     crate::reaper::start();
     let suite_started = Instant::now();
@@ -802,6 +944,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     } else {
         LoadedConfigMeta::default()
     };
+
+    let cfg_shard = match cfg_meta.shard.as_ref() {
+        Some(v) => parse_shard_config(v)?,
+        None => None,
+    };
+    let shard = cli_shard.or(cfg_shard);
 
     // Ensure warm playrightd is already running before spawning worker processes
     // (`--list` only loads spec files and never touches a browser or webServer).
@@ -942,14 +1090,15 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         },
         _ => None,
     };
-    // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, and `--only-changed`
-    // narrow what the user asked to run. A project that is only there because another one depends
-    // on it (auth setup…) still runs whole.
+    // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, `--only-changed`,
+    // and `--shard` narrow what the user asked to run. A project that is only there because
+    // another one depends on it (auth setup…) still runs whole.
     let narrowed = !opts.targets.is_empty()
         || opts.grep.is_some()
         || opts.grep_invert.is_some()
         || opts.last_failed
-        || opts.only_changed.is_some();
+        || opts.only_changed.is_some()
+        || shard.is_some();
     let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
     let (all_spec_files, all_project_files) =
         if narrowed && has_dependencies && (!opts.targets.is_empty() || opts.only_changed.is_some()) {
@@ -989,16 +1138,6 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         Some(map) => map.get("").cloned().unwrap_or_default(),
         None => spec_files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
     };
-    struct ProjectRun {
-        name: Option<String>,
-        r#use: Option<serde_json::Value>,
-        dependencies: Vec<String>,
-        files: Vec<String>,
-        /// Every file the project matches, ignoring what the command line narrowed.
-        all_files: Vec<String>,
-        /// Runs as a dependency: file targets, line filters and `--grep` do not apply.
-        unfiltered: bool,
-    }
     let mut project_runs: Vec<ProjectRun> = if ordered_projects.is_empty() {
         vec![ProjectRun {
             name: opts.project.clone(),
@@ -1096,6 +1235,39 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         return Ok(1);
     }
 
+    // Projects whose files hold no test the filters (or shard) select: nothing to run or report.
+    let mut emptied_by_filters: HashSet<String> = HashSet::new();
+    if let Some(shard) = shard {
+        emptied_by_filters.extend(apply_shard(&mut project_runs, shard));
+        if project_runs.iter().all(|p| p.files.is_empty()) {
+            if opts.list {
+                if opts.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "tests": [], "total": 0 }))?
+                    );
+                } else {
+                    println!("Total: 0 tests in 0 files");
+                }
+                return Ok(0);
+            }
+            let elapsed_ms = suite_started.elapsed().as_millis() as u64;
+            for reporter_kind in &reporters {
+                render_report(
+                    paths,
+                    reporter_kind,
+                    &[],
+                    elapsed_ms,
+                    None,
+                    &results_dir,
+                    machine_stdout,
+                )?;
+            }
+            shutdown_servers(managed_servers).await;
+            return Ok(0);
+        }
+    }
+
     let mut all_results: Vec<TestResultEvent> = Vec::new();
     let mut worker_crashed = false;
     let worker_script = resolve_worker_entrypoint(&pkg_dir, is_bun);
@@ -1129,21 +1301,42 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
 
     if opts.list {
+        if shard.is_some() && has_dependencies {
+            let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+                Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
+            }));
+            for run in &mut project_runs {
+                if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
+                    run.files = std::mem::take(&mut run.all_files);
+                    run.unfiltered = true;
+                }
+            }
+        }
         let mut listed_all: Vec<ListedTest> = Vec::new();
         let mut unique_files: HashSet<String> = HashSet::new();
         for run in &project_runs {
             if run.files.is_empty() {
                 continue;
             }
-            let job = WorkerJobPayload {
+            let mut job = WorkerJobPayload {
                 spec_files: run.files.clone(),
                 project_name: run.name.clone(),
                 project_use: run.r#use.clone(),
-                include_tests: last_failed_for(&last_failed_by_project, run.name.as_deref()),
+                include_tests: if run.unfiltered {
+                    Vec::new()
+                } else {
+                    last_failed_for(&last_failed_by_project, run.name.as_deref())
+                },
                 collect_only: true,
                 list_only: true,
                 ..job_template.clone()
             };
+            if run.unfiltered {
+                job.grep = None;
+                job.grep_invert = None;
+                job.line_filter = None;
+                job.line_filters = HashMap::new();
+            }
             let items = collect_listed_tests(&launcher, &worker_script, &job).await?;
             for item in items {
                 unique_files.insert(item.file.clone());
@@ -1215,8 +1408,6 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
 
     let mut run_whole: Option<HashSet<String>> = None;
-    // Projects whose files hold no test the filters select: nothing to run or report.
-    let mut emptied_by_filters: HashSet<String> = HashSet::new();
     if narrowed && has_dependencies {
         // As in Playwright, a project brings in its dependencies only when the filters leave
         // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
@@ -3607,5 +3798,118 @@ mod tests {
         assert!(err(&[project("a", &["b"]), project("b", &["a"])], None).contains("cycle"));
         assert!(err(&[project("a", &["a"])], None).contains("cycle"));
         assert!(err(&[project("a", &[])], Some("nope")).contains("not found"));
+    }
+
+    #[test]
+    fn parse_shard_arg_validates_syntax_and_bounds() {
+        assert_eq!(parse_shard_arg("1/1").unwrap(), ShardSpec { current: 1, total: 1 });
+        assert_eq!(parse_shard_arg("2/5").unwrap(), ShardSpec { current: 2, total: 5 });
+        assert_eq!(parse_shard_arg("5/5").unwrap(), ShardSpec { current: 5, total: 5 });
+
+        for bad in [
+            "",
+            "1",
+            "1/",
+            "/3",
+            "1/2/3",
+            "a/b",
+            "1.5/3",
+            "-1/3",
+            "1/-3",
+            "+1/3",
+            " 1/3",
+            "0/3",
+            "4/3",
+            "1/0",
+            "0/0",
+        ] {
+            assert!(parse_shard_arg(bad).is_err(), "expected '{bad}' to be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_shard_config_validates_json_shape_and_bounds() {
+        assert_eq!(parse_shard_config(&serde_json::Value::Null).unwrap(), None);
+        assert_eq!(
+            parse_shard_config(&serde_json::json!({ "current": 2, "total": 4 })).unwrap(),
+            Some(ShardSpec { current: 2, total: 4 })
+        );
+        for bad in [
+            serde_json::json!("1/3"),
+            serde_json::json!(1),
+            serde_json::json!({}),
+            serde_json::json!({ "current": 1 }),
+            serde_json::json!({ "total": 3 }),
+            serde_json::json!({ "current": 0, "total": 3 }),
+            serde_json::json!({ "current": 4, "total": 3 }),
+            serde_json::json!({ "current": 1, "total": 0 }),
+            serde_json::json!({ "current": -1, "total": 3 }),
+            serde_json::json!({ "current": 1.5, "total": 3 }),
+            serde_json::json!({ "current": "1", "total": "3" }),
+        ] {
+            assert!(parse_shard_config(&bad).is_err(), "expected {bad} to be rejected");
+        }
+    }
+
+    #[test]
+    fn shard_range_partitions_deterministically_and_evenly() {
+        for total in 1..=6 {
+            for len in 0..=12 {
+                let mut seen = Vec::new();
+                let mut sizes = Vec::new();
+                for current in 1..=total {
+                    let r = ShardSpec::new(current, total).unwrap().range(len);
+                    sizes.push(r.len());
+                    seen.extend(r);
+                }
+                let expected: Vec<usize> = (0..len).collect();
+                assert_eq!(seen, expected, "total={total} len={len}");
+                let min = *sizes.iter().min().unwrap();
+                let max = *sizes.iter().max().unwrap();
+                assert!(max - min <= 1, "unbalanced sizes {sizes:?} for total={total} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_shard_balances_across_projects_and_defers_dependencies() {
+        let mk = |name: &str, deps: &[&str], files: &[&str]| ProjectRun {
+            name: Some(name.to_string()),
+            r#use: None,
+            dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            files: files.iter().map(|s| s.to_string()).collect(),
+            all_files: files.iter().map(|s| s.to_string()).collect(),
+            unfiltered: false,
+        };
+
+        // Two independent projects with 1 file each across 2 shards: each shard gets 1 project.
+        let mut p1 = vec![mk("a", &[], &["1.spec.ts"]), mk("b", &[], &["2.spec.ts"])];
+        let emptied1 = apply_shard(&mut p1, ShardSpec { current: 1, total: 2 });
+        assert_eq!(p1[0].files, ["1.spec.ts"]);
+        assert!(p1[1].files.is_empty());
+        assert!(emptied1.contains("b"));
+
+        let mut p2 = vec![mk("a", &[], &["1.spec.ts"]), mk("b", &[], &["2.spec.ts"])];
+        let emptied2 = apply_shard(&mut p2, ShardSpec { current: 2, total: 2 });
+        assert!(p2[0].files.is_empty());
+        assert_eq!(p2[1].files, ["2.spec.ts"]);
+        assert!(emptied2.contains("a"));
+
+        // Dependency project is cleared by apply_shard so dependency closure restores it whole
+        // only when its dependent has files on this shard.
+        let mut dep_runs = vec![
+            mk("setup", &[], &["auth.setup.ts"]),
+            mk("app", &["setup"], &["b.spec.ts", "a.spec.ts"]),
+        ];
+        apply_shard(&mut dep_runs, ShardSpec { current: 1, total: 2 });
+        assert!(dep_runs[0].files.is_empty());
+        assert_eq!(dep_runs[1].files, ["a.spec.ts"]);
+
+        let mut dep_empty = vec![
+            mk("setup", &[], &["auth.setup.ts"]),
+            mk("app", &["setup"], &["b.spec.ts", "a.spec.ts"]),
+        ];
+        apply_shard(&mut dep_empty, ShardSpec { current: 3, total: 3 });
+        assert!(dep_empty.iter().all(|p| p.files.is_empty()));
     }
 }
