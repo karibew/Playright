@@ -95,6 +95,8 @@ interface WorkerJob {
   repeatEachIndex?: number;
   /** CLI `--timeout` override (ms), superseding `config.timeout`. */
   timeoutMs?: number | null;
+  /** Resolved config metadata (user `config.metadata` merged with `captureGitInfo`). */
+  metadata?: Record<string, unknown> | null;
 }
 
 interface TestResultEvent {
@@ -145,6 +147,57 @@ const WARMUP_MIN_BOUND_MS = 60_000;
 
 function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
+}
+
+function sanitizeForFilePath(s: string): string {
+  return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
+}
+
+function expandSnapshotPathTemplate(opts: {
+  template: string;
+  testDir: string;
+  snapshotDir: string;
+  absFile: string;
+  projectName: string;
+  titlePath: string[];
+  segments: string[];
+}): string {
+  const relFile = path.relative(opts.testDir, opts.absFile);
+  const testFileDir = path.dirname(relFile);
+  const testFileName = path.basename(opts.absFile);
+  const sanitizedProject = opts.projectName ? sanitizeForFilePath(opts.projectName) : '';
+  const sanitizedTestName = sanitizeForFilePath(opts.titlePath.join('-'));
+  const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter(Boolean);
+  let arg = '';
+  let ext = '';
+  if (flat.length > 0) {
+    const last = flat[flat.length - 1];
+    ext = path.extname(last);
+    const lastNoExt = ext ? last.slice(0, -ext.length) : last;
+    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path.sep);
+  }
+  const values: Record<string, string> = {
+    snapshotDir: opts.snapshotDir,
+    testDir: opts.testDir,
+    platform: process.platform,
+    snapshotSuffix: process.platform,
+    projectName: sanitizedProject,
+    testName: sanitizedTestName,
+    testFilePath: relFile,
+    testFileDir,
+    testFileName,
+    arg,
+    ext,
+  };
+  const expanded = opts.template.replace(
+    /\{(-?)(snapshotDir|testDir|platform|snapshotSuffix|projectName|testName|testFilePath|testFileDir|testFileName|arg|ext)\}/g,
+    (_m, dash: string, key: string) => {
+      const val = values[key] ?? '';
+      if (dash) return val ? `-${val}` : '';
+      return val;
+    }
+  );
+  return path.resolve(opts.testDir, expanded);
 }
 
 /** Reads a `storageState` option: a path (relative to the config's directory) or an object. */
@@ -847,6 +900,14 @@ async function main(): Promise<void> {
     const mod = await import(pathToFileURL(job.configPath).href);
     config = (mod.default ?? mod) as PlayRightConfig;
   }
+  if (job.metadata) {
+    config = {
+      ...config,
+      metadata: { ...(config.metadata ?? {}), ...job.metadata },
+    };
+  } else if (config.metadata === undefined) {
+    config = { ...config, metadata: {} };
+  }
 
   const origins = job.webServerOrigins;
   const serverOrigin = origins?.length === 1 ? origins[0] : null;
@@ -1252,6 +1313,19 @@ async function main(): Promise<void> {
             // As in Playwright, each repetition has its own directory (the suffix is never cut).
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : '';
             const outputDir = path.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
+            const projectCfg = job.projectName
+              ? config.projects?.find((p) => p.name === job.projectName)
+              : undefined;
+            const snapshotPathTemplate =
+              projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
+            const resolvedTestDir = config.testDir
+              ? path.resolve(fileConfigDir, config.testDir)
+              : fileConfigDir;
+            const rawSnapshotDir =
+              projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
+            const resolvedSnapshotDir = rawSnapshotDir
+              ? path.resolve(fileConfigDir, rawSnapshotDir)
+              : resolvedTestDir;
             const testInfo: TestInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -1265,12 +1339,22 @@ async function main(): Promise<void> {
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments: string[]) =>
-                path.join(
-                  path.dirname(absFile),
-                  useOpts.snapshotDir ?? '__screenshots__',
-                  path.basename(absFile),
-                  ...segments
-                ),
+                snapshotPathTemplate
+                  ? expandSnapshotPathTemplate({
+                      template: snapshotPathTemplate,
+                      testDir: resolvedTestDir,
+                      snapshotDir: resolvedSnapshotDir,
+                      absFile,
+                      projectName,
+                      titlePath: t.titlePath,
+                      segments,
+                    })
+                  : path.join(
+                      path.dirname(absFile),
+                      useOpts.snapshotDir ?? '__screenshots__',
+                      path.basename(absFile),
+                      ...segments
+                    ),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000,
               expectedStatus: 'passed',
               annotations: [...t.annotations],
@@ -1318,6 +1402,7 @@ async function main(): Promise<void> {
               updateSnapshots: job.updateSnapshots,
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? '__screenshots__',
+              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate),
               defaultVisualOpts: config.expect?.toMatchScreenshot,
               defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined as string | undefined,
@@ -1498,6 +1583,17 @@ async function main(): Promise<void> {
             }
 
             if (failureSomPath && !fsSync.existsSync(failureSomPath)) failureSomPath = undefined;
+            const preserveOutput = config.preserveOutput ?? 'always';
+            const attemptFailed = !skippedDynamic && !!failedErr;
+            if (
+              preserveOutput === 'never' ||
+              (preserveOutput === 'failures-only' && !attemptFailed)
+            ) {
+              await fs.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              if (preserveOutput === 'never') {
+                failureSomPath = undefined;
+              }
+            }
             const durationMs = Date.now() - started;
 
             if (skippedDynamic) {
