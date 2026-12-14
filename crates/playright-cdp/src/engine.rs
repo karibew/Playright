@@ -186,6 +186,10 @@ struct PageTelemetryState {
     /// Paused intercept headers that received origin-scoped `send: 'always'` Basic `Authorization`,
     /// preserved across `RouteResolution::Continue` when the caller omits `headers`.
     pending_auth_intercept_headers: HashMap<String, BTreeMap<String, String>>,
+    /// Emulation settings propagated to newly attached dedicated Web Workers.
+    worker_ua_override: Option<Value>,
+    worker_locale: Option<String>,
+    worker_timezone: Option<String>,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -343,6 +347,9 @@ impl PageTelemetryState {
             attempted_auth_order: VecDeque::new(),
             has_user_routes: false,
             pending_auth_intercept_headers: HashMap::new(),
+            worker_ua_override: None,
+            worker_locale: None,
+            worker_timezone: None,
         }
     }
 }
@@ -1990,7 +1997,7 @@ async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) 
             "Target.setAutoAttach",
             Some(json!({
                 "autoAttach": true,
-                "waitForDebuggerOnStart": false,
+                "waitForDebuggerOnStart": true,
                 "flatten": true,
                 "filter": [
                     { "type": "worker", "exclude": false },
@@ -3679,16 +3686,20 @@ impl EnginePage for ChromiumPage {
                     )
                 })?;
             if let Some(ref custom_ua) = self.user_agent {
+                let ua_params = json!({
+                    "userAgent": custom_ua,
+                    "acceptLanguage": loc,
+                });
                 self.conn
                     .call(
                         Some(&self.cdp_session_id),
                         "Emulation.setUserAgentOverride",
-                        Some(json!({
-                            "userAgent": custom_ua,
-                            "acceptLanguage": loc,
-                        })),
+                        Some(ua_params.clone()),
                     )
                     .await?;
+                let mut guard = self.telemetry.lock().await;
+                guard.worker_locale = Some(loc.to_string());
+                guard.worker_ua_override = Some(ua_params);
             } else {
                 let user_agent = self
                     .eval_json("navigator.userAgent", false)
@@ -3725,13 +3736,17 @@ impl EnginePage for ChromiumPage {
                         true,
                     ));
                 };
+                let ua_params = ua_override_params(&user_agent, loc, ua_metadata);
                 self.conn
                     .call(
                         Some(&self.cdp_session_id),
                         "Emulation.setUserAgentOverride",
-                        Some(ua_override_params(&user_agent, loc, ua_metadata)),
+                        Some(ua_params.clone()),
                     )
                     .await?;
+                let mut guard = self.telemetry.lock().await;
+                guard.worker_locale = Some(loc.to_string());
+                guard.worker_ua_override = Some(ua_params);
             }
         }
         if let Some(tz) = timezone_id {
@@ -3749,6 +3764,7 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
+            self.telemetry.lock().await.worker_timezone = Some(tz.to_string());
         }
         Ok(())
     }
@@ -5544,11 +5560,66 @@ async fn cdp_event_router(
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    let mut guard = state_arc.lock().await;
-                    if !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
-                        guard.workers.push(WorkerTargetInfo {
-                            worker_id: worker_sid.to_string(),
-                            url,
+                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                    let (ua_ov, loc_ov, tz_ov) = {
+                        let mut guard = state_arc.lock().await;
+                        if !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
+                            guard.workers.push(WorkerTargetInfo {
+                                worker_id: worker_sid.to_string(),
+                                url,
+                            });
+                        }
+                        (
+                            guard.worker_ua_override.clone(),
+                            guard.worker_locale.clone(),
+                            guard.worker_timezone.clone(),
+                        )
+                    };
+                    if waiting || ua_ov.is_some() || loc_ov.is_some() || tz_ov.is_some() {
+                        let conn_w = Arc::clone(&conn);
+                        let wsid = worker_sid.to_string();
+                        tokio::spawn(async move {
+                            let short = Duration::from_millis(1500);
+                            if let Some(loc) = loc_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setLocaleOverride",
+                                        Some(json!({ "locale": loc })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if let Some(ua) = ua_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setUserAgentOverride",
+                                        Some(ua),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if let Some(tz) = tz_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setTimezoneOverride",
+                                        Some(json!({ "timezoneId": tz })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if waiting {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        None,
+                                        short,
+                                    )
+                                    .await;
+                            }
                         });
                     }
                 }
