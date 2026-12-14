@@ -422,6 +422,25 @@ pub enum PageAssertionKind {
     ToHaveTitle { expected: StringMatcher },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeolocationSpec {
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpCredentialsSpec {
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// `"unauthorized"` (default) or `"always"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LeaseContextOpts {
     #[serde(default)]
@@ -440,6 +459,18 @@ pub struct LeaseContextOpts {
     pub as_profile: Option<String>,
     #[serde(default)]
     pub ignore_https_errors: bool,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub geolocation: Option<GeolocationSpec>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub is_mobile: bool,
+    #[serde(default)]
+    pub has_touch: bool,
+    #[serde(default)]
+    pub http_credentials: Option<HttpCredentialsSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

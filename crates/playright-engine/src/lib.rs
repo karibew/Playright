@@ -18,9 +18,9 @@ pub fn next_url_seq() -> u64 {
     URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
-    LocatorQueryKind, MouseButton, PageAssertionKind, RouteResolution, SelectOptionSpec,
-    TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, GeolocationSpec, HttpCredentialsSpec, InterceptedRequestPayload,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
+    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -54,6 +54,14 @@ pub struct ContextOptions {
     pub extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub ignore_https_errors: bool,
+    #[serde(default)]
+    pub is_mobile: bool,
+    #[serde(default)]
+    pub has_touch: bool,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub http_credentials: Option<HttpCredentialsSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,6 +503,22 @@ pub trait EngineContext: Send + Sync {
     /// `context.clearPermissions()`.
     async fn clear_permissions(&self) -> Result<(), EngineError> {
         Ok(())
+    }
+    /// `context.setOffline(offline)`.
+    async fn set_offline(&self, _offline: bool) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setOffline() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+    /// `context.setGeolocation(geolocation)` (`None` clears the override).
+    async fn set_geolocation(&self, _geolocation: Option<GeolocationSpec>) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setGeolocation() is not supported by this engine".to_string(),
+            false,
+        ))
     }
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn claim_popup_context(&self, timeout_ms: u64) -> Result<Option<Box<dyn EngineContext>>, EngineError>;

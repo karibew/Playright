@@ -6419,6 +6419,29 @@ class BrowserContextImpl {
   async clearPermissions() {
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_permissions");
   }
+  async setOffline(offline) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_offline", {
+      offline: Boolean(offline)
+    });
+  }
+  async setGeolocation(geolocation) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_geolocation", {
+      geolocation: geolocation === null ? null : {
+        latitude: geolocation.latitude,
+        longitude: geolocation.longitude,
+        ...geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}
+      }
+    });
+  }
+  async setExtraHTTPHeaders(headers) {
+    const copy = { ...headers };
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_extra_headers", {
+      headers: copy
+    });
+    if (this.request instanceof APIRequestContextImpl) {
+      this.request.setExtraHTTPHeaders(copy);
+    }
+  }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_add_init_script", {
@@ -6562,6 +6585,9 @@ class APIRequestContextImpl {
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
+  }
+  setExtraHTTPHeaders(headers) {
+    this.extraHeaders = { ...headers };
   }
   async fetch(urlOrRequest, options) {
     if (this.disposed !== null) {

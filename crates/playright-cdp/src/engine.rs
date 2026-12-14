@@ -14,9 +14,10 @@ use playright_engine::{
     HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail, PageAssertionKind,
-    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, GeolocationSpec, HttpCredentialsSpec, InterceptedDialogPayload,
+    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
+    NetworkDetail, PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind,
+    ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -163,6 +164,12 @@ struct PageTelemetryState {
     frames: HashSet<String>,
     /// The browser context this page lives in, for the download directory.
     browser_context_id: String,
+    /// HTTP Basic/Digest credentials configured on the context, if any.
+    http_credentials: Option<HttpCredentialsSpec>,
+    /// `Fetch.authRequired` request IDs we already supplied credentials for (prevents infinite 401 loops).
+    attempted_auth_requests: HashSet<String>,
+    /// Whether `page.route()` / `context.route()` has active user patterns on this page.
+    has_user_routes: bool,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -306,8 +313,58 @@ impl PageTelemetryState {
             media_emulation: MediaEmulation::default(),
             frames: HashSet::new(),
             browser_context_id: String::new(),
+            http_credentials: None,
+            attempted_auth_requests: HashSet::new(),
+            has_user_routes: false,
         }
     }
+}
+
+fn origins_match(expected: &str, actual: &str) -> bool {
+    match (extract_url_origin(expected), extract_url_origin(actual)) {
+        (Some(a), Some(b)) => a == b,
+        _ => expected.trim().trim_end_matches('/').eq_ignore_ascii_case(actual.trim().trim_end_matches('/')),
+    }
+}
+
+fn basic_auth_header(username: &str, password: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    format!("Basic {encoded}")
+}
+
+fn merge_always_auth_headers(
+    headers: &BTreeMap<String, String>,
+    http_credentials: Option<&HttpCredentialsSpec>,
+) -> BTreeMap<String, String> {
+    let mut out = headers.clone();
+    if let Some(creds) = http_credentials {
+        if creds.send.as_deref() == Some("always")
+            && creds.origin.is_none()
+            && !out.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+        {
+            out.insert(
+                "Authorization".to_string(),
+                basic_auth_header(&creds.username, &creds.password),
+            );
+        }
+    }
+    out
+}
+
+fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
+    if creds.send.as_deref() == Some("always") {
+        if let Some(ref origin) = creds.origin {
+            let pattern = format!("{}*", origin.trim_end_matches('/'));
+            return json!({
+                "handleAuthRequests": true,
+                "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
+            });
+        }
+    }
+    json!({
+        "handleAuthRequests": true,
+        "patterns": [],
+    })
 }
 
 struct PrewarmedSlot {
@@ -527,7 +584,11 @@ impl BrowserEngine for ChromiumEngine {
         let mut sessions = HashSet::new();
         sessions.insert(slot.cdp_session_id.clone());
         let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
-        slot.telemetry.lock().await.origin_seeds = Some(Arc::clone(&origin_seeds));
+        {
+            let mut tel = slot.telemetry.lock().await;
+            tel.origin_seeds = Some(Arc::clone(&origin_seeds));
+            tel.http_credentials = opts.http_credentials.clone();
+        }
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
             browser_context_id: slot.browser_context_id,
@@ -548,11 +609,57 @@ impl BrowserEngine for ChromiumEngine {
             binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
             ignore_https_errors: opts.ignore_https_errors,
+            offline: Arc::new(AtomicBool::new(false)),
+            geolocation: Arc::new(Mutex::new(None)),
+            is_mobile: opts.is_mobile,
+            has_touch: opts.has_touch,
+            user_agent: opts.user_agent.clone(),
+            http_credentials: opts.http_credentials.clone(),
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
-        if !opts.extra_headers.is_empty() {
+        if ctx.has_touch {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setTouchEmulationEnabled",
+                    Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                )
+                .await?;
+            let _ = ctx
+                .conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setEmitTouchEventsForMouse",
+                    Some(json!({
+                        "enabled": true,
+                        "configuration": if ctx.is_mobile { "mobile" } else { "desktop" },
+                    })),
+                )
+                .await;
+        }
+        if let Some(ref ua) = ctx.user_agent {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setUserAgentOverride",
+                    Some(json!({ "userAgent": ua })),
+                )
+                .await?;
+        }
+        let effective_headers =
+            merge_always_auth_headers(&opts.extra_headers, opts.http_credentials.as_ref());
+        if !effective_headers.is_empty() {
             ctx.set_extra_headers(opts.extra_headers).await?;
+        }
+        if let Some(ref creds) = ctx.http_credentials {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Fetch.enable",
+                    Some(fetch_enable_params_for_auth(creds)),
+                )
+                .await?;
         }
         if opts.ignore_https_errors {
             ctx.conn
@@ -702,6 +809,12 @@ pub struct ChromiumContext {
     /// browser holds for that origin, so each call re-sends the accumulated list, as Playwright does.
     permissions: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     ignore_https_errors: bool,
+    offline: Arc<AtomicBool>,
+    geolocation: Arc<Mutex<Option<GeolocationSpec>>>,
+    is_mobile: bool,
+    has_touch: bool,
+    user_agent: Option<String>,
+    http_credentials: Option<HttpCredentialsSpec>,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -736,7 +849,7 @@ impl ChromiumContext {
                     "width": vp.width,
                     "height": vp.height,
                     "deviceScaleFactor": vp.device_scale_factor,
-                    "mobile": false,
+                    "mobile": self.is_mobile,
                 })),
             )
             .await?;
@@ -764,6 +877,7 @@ impl ChromiumContext {
         telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
         telemetry_state.frames.insert(target_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
+        telemetry_state.http_credentials = self.http_credentials.clone();
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
@@ -836,7 +950,10 @@ impl ChromiumContext {
             }
         }
 
-        let headers = self.extra_headers.lock().await.clone();
+        let headers = merge_always_auth_headers(
+            &self.extra_headers.lock().await,
+            self.http_credentials.as_ref(),
+        );
         if !headers.is_empty() {
             let _ = self
                 .conn
@@ -844,6 +961,76 @@ impl ChromiumContext {
                     Some(&cdp_session_id),
                     "Network.setExtraHTTPHeaders",
                     Some(json!({ "headers": headers })),
+                )
+                .await;
+        }
+        if self.offline.load(Ordering::Relaxed) {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Network.emulateNetworkConditions",
+                    Some(json!({
+                        "offline": true,
+                        "latency": 0,
+                        "downloadThroughput": -1,
+                        "uploadThroughput": -1,
+                    })),
+                )
+                .await;
+        }
+        if let Some(geo) = self.geolocation.lock().await.clone() {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setGeolocationOverride",
+                    Some(json!({
+                        "latitude": geo.latitude,
+                        "longitude": geo.longitude,
+                        "accuracy": geo.accuracy.unwrap_or(0.0),
+                    })),
+                )
+                .await;
+        }
+        if self.has_touch {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setTouchEmulationEnabled",
+                    Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                )
+                .await;
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setEmitTouchEventsForMouse",
+                    Some(json!({
+                        "enabled": true,
+                        "configuration": if self.is_mobile { "mobile" } else { "desktop" },
+                    })),
+                )
+                .await;
+        }
+        if let Some(ref ua) = self.user_agent {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setUserAgentOverride",
+                    Some(json!({ "userAgent": ua })),
+                )
+                .await;
+        }
+        if let Some(ref creds) = self.http_credentials {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Fetch.enable",
+                    Some(fetch_enable_params_for_auth(creds)),
                 )
                 .await;
         }
@@ -879,6 +1066,12 @@ impl ChromiumContext {
             binary_path: Arc::clone(&self.binary_path),
             permissions: Arc::clone(&self.permissions),
             ignore_https_errors: self.ignore_https_errors,
+            offline: Arc::clone(&self.offline),
+            geolocation: Arc::clone(&self.geolocation),
+            is_mobile: self.is_mobile,
+            has_touch: self.has_touch,
+            user_agent: self.user_agent.clone(),
+            http_credentials: self.http_credentials.clone(),
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))
@@ -904,6 +1097,9 @@ impl EngineContext for ChromiumContext {
             mouse: std::sync::Mutex::new(MouseState::default()),
             browser_context_id: self.browser_context_id.clone(),
             raw_sessions: Mutex::new(HashMap::new()),
+            is_mobile: self.is_mobile,
+            user_agent: self.user_agent.clone(),
+            http_credentials: self.http_credentials.clone(),
         }))
     }
 
@@ -1063,6 +1259,7 @@ impl EngineContext for ChromiumContext {
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         *self.extra_headers.lock().await = headers.clone();
+        let effective = merge_always_auth_headers(&headers, self.http_credentials.as_ref());
         let sids: Vec<String> = {
             let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
             if !s.contains(&self.cdp_session_id) {
@@ -1076,9 +1273,76 @@ impl EngineContext for ChromiumContext {
                 .call(
                     Some(&sid),
                     "Network.setExtraHTTPHeaders",
-                    Some(json!({ "headers": &headers })),
+                    Some(json!({ "headers": &effective })),
                 )
                 .await;
+            if sid == self.cdp_session_id {
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_offline(&self, offline: bool) -> Result<(), EngineError> {
+        self.offline.store(offline, Ordering::Relaxed);
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for sid in sids {
+            let res = self
+                .conn
+                .call(
+                    Some(&sid),
+                    "Network.emulateNetworkConditions",
+                    Some(json!({
+                        "offline": offline,
+                        "latency": 0,
+                        "downloadThroughput": -1,
+                        "uploadThroughput": -1,
+                    })),
+                )
+                .await;
+            if sid == self.cdp_session_id {
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_geolocation(&self, geolocation: Option<GeolocationSpec>) -> Result<(), EngineError> {
+        *self.geolocation.lock().await = geolocation.clone();
+        let sids: Vec<String> = {
+            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+            if !s.contains(&self.cdp_session_id) {
+                s.push(self.cdp_session_id.clone());
+            }
+            s
+        };
+        for sid in sids {
+            let res = match &geolocation {
+                Some(geo) => {
+                    self.conn
+                        .call(
+                            Some(&sid),
+                            "Emulation.setGeolocationOverride",
+                            Some(json!({
+                                "latitude": geo.latitude,
+                                "longitude": geo.longitude,
+                                "accuracy": geo.accuracy.unwrap_or(0.0),
+                            })),
+                        )
+                        .await
+                }
+                None => {
+                    self.conn
+                        .call(Some(&sid), "Emulation.clearGeolocationOverride", None)
+                        .await
+                }
+            };
             if sid == self.cdp_session_id {
                 res?;
             }
@@ -1489,6 +1753,9 @@ pub struct ChromiumPage {
     browser_context_id: String,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
     raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+    is_mobile: bool,
+    user_agent: Option<String>,
+    http_credentials: Option<HttpCredentialsSpec>,
 }
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
@@ -2204,7 +2471,7 @@ impl EnginePage for ChromiumPage {
                     "width": viewport.width,
                     "height": viewport.height,
                     "deviceScaleFactor": viewport.device_scale_factor,
-                    "mobile": false,
+                    "mobile": self.is_mobile,
                 })),
             )
             .await?;
@@ -3230,48 +3497,61 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
-            let user_agent = self
-                .eval_json("navigator.userAgent", false)
-                .await
-                .ok()
-                .and_then(|v| v.as_str().map(ToString::to_string))
-                .filter(|ua| !ua.is_empty());
-            // Overriding the user agent drops the client hints (`navigator.userAgentData`,
-            // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
-            let mut ua_metadata = self
-                .eval_json(UA_METADATA_JS, true)
-                .await
-                .ok()
-                .filter(|v| v.is_object());
-            // The page is often still `about:blank` here, where the hints are not exposed
-            // (not a secure context): rebuild them from the browser's own version.
-            if ua_metadata.is_none() {
-                if let (Some(ua), Ok(version)) = (
-                    user_agent.as_deref(),
-                    self.conn.call(None, "Browser.getVersion", None).await,
-                ) {
-                    ua_metadata = derive_ua_metadata(
-                        ua,
-                        version["product"].as_str().unwrap_or_default(),
-                        Some(self.binary_path.as_ref()),
-                        host_os_version(),
-                    );
+            if let Some(ref custom_ua) = self.user_agent {
+                self.conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Emulation.setUserAgentOverride",
+                        Some(json!({
+                            "userAgent": custom_ua,
+                            "acceptLanguage": loc,
+                        })),
+                    )
+                    .await?;
+            } else {
+                let user_agent = self
+                    .eval_json("navigator.userAgent", false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToString::to_string))
+                    .filter(|ua| !ua.is_empty());
+                // Overriding the user agent drops the client hints (`navigator.userAgentData`,
+                // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
+                let mut ua_metadata = self
+                    .eval_json(UA_METADATA_JS, true)
+                    .await
+                    .ok()
+                    .filter(|v| v.is_object());
+                // The page is often still `about:blank` here, where the hints are not exposed
+                // (not a secure context): rebuild them from the browser's own version.
+                if ua_metadata.is_none() {
+                    if let (Some(ua), Ok(version)) = (
+                        user_agent.as_deref(),
+                        self.conn.call(None, "Browser.getVersion", None).await,
+                    ) {
+                        ua_metadata = derive_ua_metadata(
+                            ua,
+                            version["product"].as_str().unwrap_or_default(),
+                            Some(self.binary_path.as_ref()),
+                            host_os_version(),
+                        );
+                    }
                 }
+                let Some(user_agent) = user_agent else {
+                    return Err(EngineError::coded(
+                        ErrorCode::EngineUnavailable,
+                        "could not read the current user agent to apply the locale".to_string(),
+                        true,
+                    ));
+                };
+                self.conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Emulation.setUserAgentOverride",
+                        Some(ua_override_params(&user_agent, loc, ua_metadata)),
+                    )
+                    .await?;
             }
-            let Some(user_agent) = user_agent else {
-                return Err(EngineError::coded(
-                    ErrorCode::EngineUnavailable,
-                    "could not read the current user agent to apply the locale".to_string(),
-                    true,
-                ));
-            };
-            self.conn
-                .call(
-                    Some(&self.cdp_session_id),
-                    "Emulation.setUserAgentOverride",
-                    Some(ua_override_params(&user_agent, loc, ua_metadata)),
-                )
-                .await?;
         }
         if let Some(tz) = timezone_id {
             self.conn
@@ -3874,6 +4154,7 @@ impl EnginePage for ChromiumPage {
         if patterns.is_empty() {
             let drained = {
                 let mut guard = self.telemetry.lock().await;
+                guard.has_user_routes = false;
                 let drained: Vec<InterceptedRequestPayload> = guard.intercept_queue.drain(..).collect();
                 for item in &drained {
                     guard.settle_intercept(&item.intercept_id, None);
@@ -3890,12 +4171,24 @@ impl EnginePage for ChromiumPage {
                     )
                     .await;
             }
-            let _ = self
-                .conn
-                .call(Some(&self.cdp_session_id), "Fetch.disable", None)
-                .await;
+            if let Some(ref creds) = self.http_credentials {
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Fetch.enable",
+                        Some(fetch_enable_params_for_auth(creds)),
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .conn
+                    .call(Some(&self.cdp_session_id), "Fetch.disable", None)
+                    .await;
+            }
             return Ok(());
         }
+        self.telemetry.lock().await.has_user_routes = true;
         let cdp_patterns: Vec<Value> = patterns
             .into_iter()
             .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
@@ -3904,7 +4197,10 @@ impl EnginePage for ChromiumPage {
             .call(
                 Some(&self.cdp_session_id),
                 "Fetch.enable",
-                Some(json!({ "patterns": cdp_patterns })),
+                Some(json!({
+                    "patterns": cdp_patterns,
+                    "handleAuthRequests": self.http_credentials.is_some(),
+                })),
             )
             .await?;
         Ok(())
@@ -4736,23 +5032,106 @@ async fn cdp_event_router(
                     }
                 }
                 if !intercept_id.is_empty() {
-                    let payload = InterceptedRequestPayload {
-                        intercept_id,
-                        url,
-                        method,
-                        resource_type,
-                        headers,
-                        post_data,
-                        frame_origin: None,
-                    };
                     let mut guard = state_arc.lock().await;
-                    if let Some(network_id) = ev.params["networkId"].as_str() {
-                        guard
-                            .intercept_network_ids
-                            .insert(payload.intercept_id.clone(), network_id.to_string());
+                    // Internal pause for origin-scoped `httpCredentials: { send: 'always' }`
+                    // when no user route handlers are active.
+                    if !guard.has_user_routes {
+                        if let Some(ref creds) = guard.http_credentials {
+                            if creds.send.as_deref() == Some("always")
+                                && creds
+                                    .origin
+                                    .as_deref()
+                                    .is_none_or(|o| origins_match(o, &url))
+                                && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                            {
+                                headers.insert(
+                                    "Authorization".to_string(),
+                                    basic_auth_header(&creds.username, &creds.password),
+                                );
+                            }
+                        }
+                        drop(guard);
+                        let cdp_headers: Vec<Value> = headers
+                            .into_iter()
+                            .map(|(name, value)| json!({ "name": name, "value": value }))
+                            .collect();
+                        let conn_clone = Arc::clone(&conn);
+                        let sid_clone = sid.clone();
+                        tokio::spawn(async move {
+                            let _ = conn_clone
+                                .call(
+                                    Some(&sid_clone),
+                                    "Fetch.continueRequest",
+                                    Some(json!({
+                                        "requestId": intercept_id,
+                                        "headers": cdp_headers,
+                                    })),
+                                )
+                                .await;
+                        });
+                    } else {
+                        let payload = InterceptedRequestPayload {
+                            intercept_id,
+                            url,
+                            method,
+                            resource_type,
+                            headers,
+                            post_data,
+                            frame_origin: None,
+                        };
+                        if let Some(network_id) = ev.params["networkId"].as_str() {
+                            guard
+                                .intercept_network_ids
+                                .insert(payload.intercept_id.clone(), network_id.to_string());
+                        }
+                        guard.intercept_queue.push_back(payload);
+                        guard.intercept_notify.notify_one();
                     }
-                    guard.intercept_queue.push_back(payload);
-                    guard.intercept_notify.notify_one();
+                }
+            }
+            "Fetch.authRequired" => {
+                let request_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if !request_id.is_empty() {
+                    let challenge_origin = ev.params["authChallenge"]["origin"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let response = {
+                        let mut guard = state_arc.lock().await;
+                        let st = &mut *guard;
+                        let creds_match = st.http_credentials.as_ref().and_then(|creds| {
+                            let origin_ok = match creds.origin.as_deref() {
+                                None => true,
+                                Some(expected) => origins_match(expected, challenge_origin),
+                            };
+                            if origin_ok && st.attempted_auth_requests.insert(request_id.clone()) {
+                                Some((creds.username.clone(), creds.password.clone()))
+                            } else {
+                                None
+                            }
+                        });
+                        match creds_match {
+                            Some((username, password)) => json!({
+                                "response": "ProvideCredentials",
+                                "username": username,
+                                "password": password,
+                            }),
+                            None => json!({ "response": "CancelAuth" }),
+                        }
+                    };
+                    let conn_clone = Arc::clone(&conn);
+                    let sid_clone = sid.clone();
+                    tokio::spawn(async move {
+                        let _ = conn_clone
+                            .call(
+                                Some(&sid_clone),
+                                "Fetch.continueWithAuth",
+                                Some(json!({
+                                    "requestId": request_id,
+                                    "authChallengeResponse": response,
+                                })),
+                            )
+                            .await;
+                    });
                 }
             }
             _ => {}
@@ -5683,6 +6062,49 @@ mod router_tests {
                     { "name": "prefers-color-scheme", "value": "dark" },
                     { "name": "prefers-reduced-motion", "value": "reduce" }
                 ]
+            })
+        );
+    }
+
+    #[test]
+    fn http_credentials_helpers_handle_origins_and_always_headers() {
+        assert!(origins_match("http://localhost:8080", "http://localhost:8080/api"));
+        assert!(origins_match("HTTP://EXAMPLE.COM:80", "http://example.com"));
+        assert!(!origins_match("http://localhost:8080", "http://localhost:8081"));
+        assert!(!origins_match("https://example.com", "http://example.com"));
+
+        let always_all = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+            origin: None,
+            send: Some("always".to_string()),
+        };
+        let merged = merge_always_auth_headers(&BTreeMap::new(), Some(&always_all));
+        assert_eq!(
+            merged.get("Authorization").map(String::as_str),
+            Some("Basic YWxpY2U6czNjcjN0")
+        );
+
+        // Explicit Authorization header is not overwritten.
+        let mut custom = BTreeMap::new();
+        custom.insert("authorization".to_string(), "Bearer tok".to_string());
+        let merged_custom = merge_always_auth_headers(&custom, Some(&always_all));
+        assert_eq!(merged_custom.len(), 1);
+        assert_eq!(merged_custom.get("authorization").map(String::as_str), Some("Bearer tok"));
+
+        // Origin-scoped send: always uses Fetch pattern rather than global extra headers.
+        let always_scoped = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+            origin: Some("http://127.0.0.1:9000".to_string()),
+            send: Some("always".to_string()),
+        };
+        assert!(merge_always_auth_headers(&BTreeMap::new(), Some(&always_scoped)).is_empty());
+        assert_eq!(
+            fetch_enable_params_for_auth(&always_scoped),
+            json!({
+                "handleAuthRequests": true,
+                "patterns": [{ "urlPattern": "http://127.0.0.1:9000*", "requestStage": "Request" }],
             })
         );
     }

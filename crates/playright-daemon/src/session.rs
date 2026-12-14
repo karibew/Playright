@@ -197,6 +197,10 @@ pub struct SessionEntry {
     pub child_sessions: Vec<String>,
     pub allow_popups: bool,
     pub ignore_https_errors: bool,
+    pub is_mobile: bool,
+    pub has_touch: bool,
+    pub user_agent: Option<String>,
+    pub http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -321,6 +325,10 @@ impl SessionEntry {
             child_sessions: Vec::new(),
             allow_popups: false,
             ignore_https_errors: false,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -1398,6 +1406,10 @@ impl DaemonState {
                         viewport: entry.viewport.clone(),
                         extra_headers: BTreeMap::new(),
                         ignore_https_errors: entry.ignore_https_errors,
+                        is_mobile: entry.is_mobile,
+                        has_touch: entry.has_touch,
+                        user_agent: entry.user_agent.clone(),
+                        http_credentials: entry.http_credentials.clone(),
                     })
                     .await
                 {
@@ -3506,6 +3518,10 @@ async fn capture_engine_for_diff(
             viewport: viewport.clone(),
             extra_headers: BTreeMap::new(),
             ignore_https_errors: false,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -4037,6 +4053,10 @@ mod engine_recovery_tests {
                 viewport: ViewportConfig::default(),
                 extra_headers: BTreeMap::new(),
                 ignore_https_errors: false,
+                is_mobile: false,
+                has_touch: false,
+                user_agent: None,
+                http_credentials: None,
             })
             .await
             .unwrap();

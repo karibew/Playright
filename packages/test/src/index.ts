@@ -41,6 +41,8 @@ export type {
   DialogType,
   Frame,
   FrameLocator,
+  Geolocation,
+  HttpCredentials,
   JSHandle,
   Locator,
   LocatorWaitForOptions,
