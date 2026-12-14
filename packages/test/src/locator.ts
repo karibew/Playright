@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
+import { isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { getTestIdAttribute } from './selectors.ts';
 import type {
@@ -97,6 +97,26 @@ export function isLocatorLike(val: unknown): val is LocatorImpl {
   );
 }
 
+export interface LocatorHandlerHooks {
+  hasLocatorHandlers: () => boolean;
+  isRunningLocatorHandler: () => boolean;
+  runLocatorHandlers: (deadline: number, ranNoWaitAfter: Set<object>) => Promise<boolean>;
+}
+
+const RETRYABLE_ACTION_CODES = new Set([
+  'ELEMENT_NOT_FOUND',
+  'ELEMENT_NOT_VISIBLE',
+  'ELEMENT_DISABLED',
+  'ELEMENT_OBSCURED',
+  'ELEMENT_NOT_STABLE',
+  'STALE_REF',
+]);
+
+function isRetryableActionError(err: unknown): boolean {
+  if (isTestAbortedError(err)) return false;
+  return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
+}
+
 export class LocatorImpl implements Locator {
   readonly [LOCATOR_BRAND] = true;
   readonly chain: LocatorChainPayload;
@@ -106,6 +126,7 @@ export class LocatorImpl implements Locator {
   readonly settleMode: string;
   readonly beforeAction?: () => Promise<void>;
   readonly onUrlUpdate?: (url: string) => void;
+  readonly handlerHooks?: LocatorHandlerHooks;
 
   get defaultTimeout(): number {
     return typeof this.defaultTimeoutProvider === 'function'
@@ -120,7 +141,8 @@ export class LocatorImpl implements Locator {
     defaultTimeout: number | (() => number) = 5000,
     settleMode = 'navigation',
     beforeAction?: () => Promise<void>,
-    onUrlUpdate?: (url: string) => void
+    onUrlUpdate?: (url: string) => void,
+    handlerHooks?: LocatorHandlerHooks
   ) {
     this.client = client;
     this.sessionId = sessionId;
@@ -129,6 +151,7 @@ export class LocatorImpl implements Locator {
     this.settleMode = settleMode;
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
+    this.handlerHooks = handlerHooks;
   }
 
   private append(step: LocatorStepPayload): LocatorImpl {
@@ -139,7 +162,8 @@ export class LocatorImpl implements Locator {
       this.defaultTimeoutProvider,
       this.settleMode,
       this.beforeAction,
-      this.onUrlUpdate
+      this.onUrlUpdate,
+      this.handlerHooks
     );
   }
 
@@ -306,21 +330,17 @@ export class LocatorImpl implements Locator {
     throw err;
   }
 
-  /** `noWaitAfter`: the action returns without waiting for anything after it. */
-  private async runAction(action: unknown, timeout?: number, noWaitAfter?: boolean): Promise<unknown> {
-    if (this.beforeAction) {
-      await this.beforeAction();
-    }
-    const rawTimeout = timeout ?? this.defaultTimeout;
-    const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
-    const resp = await this.client
-      .send(this.sessionId, 'locator_action', {
-        locator: this.chain,
-        action,
-        timeout_ms: timeoutMs,
-        settle_mode: noWaitAfter ? 'none' : this.settleMode,
-      })
-      .catch((err) => this.noteFailure(err));
+  private async sendLocatorAction(
+    action: unknown,
+    timeoutMs: number,
+    noWaitAfter?: boolean
+  ): Promise<unknown> {
+    const resp = await this.client.send(this.sessionId, 'locator_action', {
+      locator: this.chain,
+      action,
+      timeout_ms: timeoutMs,
+      settle_mode: noWaitAfter ? 'none' : this.settleMode,
+    });
     const payload = resp.data?.payload as { message?: string } | undefined;
     if (
       payload &&
@@ -330,6 +350,51 @@ export class LocatorImpl implements Locator {
       this.onUrlUpdate?.(payload.message);
     }
     return resp.data?.payload;
+  }
+
+  /** `noWaitAfter`: the action returns without waiting for anything after it. */
+  private async runAction(action: unknown, timeout?: number, noWaitAfter?: boolean): Promise<unknown> {
+    if (this.beforeAction) {
+      await this.beforeAction();
+    }
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
+    const force =
+      typeof action === 'object' &&
+      action !== null &&
+      (action as { force?: boolean }).force === true;
+
+    const hooks = this.handlerHooks;
+    const useHandlers =
+      !force && !!hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler();
+
+    if (!useHandlers) {
+      return await this.sendLocatorAction(action, timeoutMs, noWaitAfter).catch((err) =>
+        this.noteFailure(err)
+      );
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    const ranNoWaitAfter = new Set<object>();
+    await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+
+    const SLICE_MS = 300;
+    while (true) {
+      const remaining = Math.max(1, deadline - Date.now());
+      const handlersActive = hooks.hasLocatorHandlers();
+      const attemptTimeout = handlersActive ? Math.min(remaining, SLICE_MS) : remaining;
+      try {
+        return await this.sendLocatorAction(action, attemptTimeout, noWaitAfter);
+      } catch (err) {
+        if (!handlersActive || !isRetryableActionError(err) || Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+        await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+        if (Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+      }
+    }
   }
 
   private async runQuery<T>(query: unknown, timeout?: number, allowZero = false): Promise<T> {
@@ -535,10 +600,16 @@ export class LocatorImpl implements Locator {
         };
       });
       if (this.beforeAction) await this.beforeAction();
+      const rawTimeout = options?.timeout ?? this.defaultTimeout;
+      const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
+      const hooks = this.handlerHooks;
+      if (hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler()) {
+        await hooks.runLocatorHandlers(Date.now() + timeoutMs, new Set<object>());
+      }
       const error = await this.evaluate<string | null, typeof payloads>(
         SET_INPUT_FILES_FN,
         payloads,
-        { timeout: options?.timeout ?? this.defaultTimeout }
+        { timeout: rawTimeout }
       );
       if (error) throw new Error(`${this.describe()}.setInputFiles: ${error}`);
       return;
@@ -785,7 +856,8 @@ export class FrameLocatorImpl implements FrameLocator {
       this.frameOwner.defaultTimeoutProvider,
       this.frameOwner.settleMode,
       this.frameOwner.beforeAction,
-      this.frameOwner.onUrlUpdate
+      this.frameOwner.onUrlUpdate,
+      this.frameOwner.handlerHooks
     );
   }
 

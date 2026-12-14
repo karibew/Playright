@@ -15,6 +15,7 @@ export { selectors } from './selectors.ts';
 export type { Selectors } from './selectors.ts';
 export type {
   AddCookieInput,
+  AddLocatorHandlerOptions,
   AddScriptTagOptions,
   AddStyleTagOptions,
   APIRequestContext,
@@ -32,6 +33,7 @@ export type {
   PressOptions,
   KeyModifier,
   Clock,
+  ConsoleMessage,
   Cookie,
   Dialog,
   Download,
@@ -61,6 +63,7 @@ export type {
   TestInfo,
   ViewportSize,
   VisualDiffOptions,
+  WaitForEventOptions,
   WaitForFunctionOptions,
   WorkerInfo,
 } from './types.ts';

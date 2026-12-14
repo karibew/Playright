@@ -729,6 +729,20 @@ export interface AddStyleTagOptions {
   content?: string;
 }
 
+export interface AddLocatorHandlerOptions {
+  /**
+   * By default, after the handler finishes PlayRight waits until the locator becomes hidden.
+   * Set to `true` to opt out of waiting.
+   */
+  noWaitAfter?: boolean;
+  /** Maximum number of times this handler should be run. Defaults to unlimited. */
+  times?: number;
+}
+
+export type WaitForEventOptions<T = unknown> =
+  | (TimeoutOption & { predicate?: (arg: T) => boolean | Promise<boolean> })
+  | ((arg: T) => boolean | Promise<boolean>);
+
 export interface Page {
   goto(
     url: string,
@@ -854,6 +868,17 @@ export interface Page {
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
+  /**
+   * Registers a handler that runs when `locator` becomes visible and may block an action.
+   * Actions with `force: true` and actions inside a handler do not trigger locator handlers.
+   */
+  addLocatorHandler(
+    locator: Locator,
+    handler: (locator: Locator) => Promise<void> | void,
+    options?: AddLocatorHandlerOptions
+  ): Promise<void>;
+  /** Removes all locator handlers previously registered for `locator`. */
+  removeLocatorHandler(locator: Locator): Promise<void>;
   close(): Promise<void>;
   isClosed(): boolean;
   context(): BrowserContext;
@@ -904,7 +929,67 @@ export interface BrowserContext {
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
   pages(): Page[];
-  waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page>;
+  on(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  on(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  once(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  off(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  addListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  addListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  removeListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeAllListeners(event?: string): this;
+  waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<BrowserContext>): Promise<BrowserContext>;
+  waitForEvent(event: 'console', optionsOrPredicate?: WaitForEventOptions<ConsoleMessage>): Promise<ConsoleMessage>;
+  waitForEvent(event: 'pageerror', optionsOrPredicate?: WaitForEventOptions<Error>): Promise<Error>;
+  waitForEvent(event: 'dialog', optionsOrPredicate?: WaitForEventOptions<Dialog>): Promise<Dialog>;
+  waitForEvent(event: 'request', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'response', optionsOrPredicate?: WaitForEventOptions<Response>): Promise<Response>;
+  waitForEvent(event: 'requestfinished', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'requestfailed', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
   cookies(urls?: string | string[]): Promise<Cookie[]>;
   addCookies(cookies: AddCookieInput[]): Promise<void>;
   clearCookies(): Promise<void>;

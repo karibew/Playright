@@ -1068,6 +1068,19 @@ var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
 function isLocatorLike(val) {
   return val instanceof LocatorImpl || typeof val === "object" && val !== null && val[LOCATOR_BRAND] === true;
 }
+var RETRYABLE_ACTION_CODES = new Set([
+  "ELEMENT_NOT_FOUND",
+  "ELEMENT_NOT_VISIBLE",
+  "ELEMENT_DISABLED",
+  "ELEMENT_OBSCURED",
+  "ELEMENT_NOT_STABLE",
+  "STALE_REF"
+]);
+function isRetryableActionError(err) {
+  if (isTestAbortedError(err))
+    return false;
+  return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
+}
 
 class LocatorImpl {
   [LOCATOR_BRAND] = true;
@@ -1078,10 +1091,11 @@ class LocatorImpl {
   settleMode;
   beforeAction;
   onUrlUpdate;
+  handlerHooks;
   get defaultTimeout() {
     return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
   }
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate) {
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
@@ -1089,9 +1103,10 @@ class LocatorImpl {
     this.settleMode = settleMode;
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
+    this.handlerHooks = handlerHooks;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks);
   }
   locator(selector, options) {
     let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
@@ -1221,23 +1236,51 @@ class LocatorImpl {
     }
     throw err;
   }
+  async sendLocatorAction(action, timeoutMs, noWaitAfter) {
+    const resp = await this.client.send(this.sessionId, "locator_action", {
+      locator: this.chain,
+      action,
+      timeout_ms: timeoutMs,
+      settle_mode: noWaitAfter ? "none" : this.settleMode
+    });
+    const payload = resp.data?.payload;
+    if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
+      this.onUrlUpdate?.(payload.message);
+    }
+    return resp.data?.payload;
+  }
   async runAction(action, timeout, noWaitAfter) {
     if (this.beforeAction) {
       await this.beforeAction();
     }
     const rawTimeout = timeout ?? this.defaultTimeout;
     const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
-    const resp = await this.client.send(this.sessionId, "locator_action", {
-      locator: this.chain,
-      action,
-      timeout_ms: timeoutMs,
-      settle_mode: noWaitAfter ? "none" : this.settleMode
-    }).catch((err) => this.noteFailure(err));
-    const payload = resp.data?.payload;
-    if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
-      this.onUrlUpdate?.(payload.message);
+    const force = typeof action === "object" && action !== null && action.force === true;
+    const hooks = this.handlerHooks;
+    const useHandlers = !force && !!hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler();
+    if (!useHandlers) {
+      return await this.sendLocatorAction(action, timeoutMs, noWaitAfter).catch((err) => this.noteFailure(err));
     }
-    return resp.data?.payload;
+    const deadline = Date.now() + timeoutMs;
+    const ranNoWaitAfter = new Set;
+    await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+    const SLICE_MS = 300;
+    while (true) {
+      const remaining = Math.max(1, deadline - Date.now());
+      const handlersActive = hooks.hasLocatorHandlers();
+      const attemptTimeout = handlersActive ? Math.min(remaining, SLICE_MS) : remaining;
+      try {
+        return await this.sendLocatorAction(action, attemptTimeout, noWaitAfter);
+      } catch (err) {
+        if (!handlersActive || !isRetryableActionError(err) || Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+        await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+        if (Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+      }
+    }
   }
   async runQuery(query, timeout, allowZero = false) {
     const rawTimeout = timeout ?? this.defaultTimeout;
@@ -1364,7 +1407,13 @@ class LocatorImpl {
       });
       if (this.beforeAction)
         await this.beforeAction();
-      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: options?.timeout ?? this.defaultTimeout });
+      const rawTimeout = options?.timeout ?? this.defaultTimeout;
+      const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+      const hooks = this.handlerHooks;
+      if (hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler()) {
+        await hooks.runLocatorHandlers(Date.now() + timeoutMs, new Set);
+      }
+      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: rawTimeout });
       if (error)
         throw new Error(`${this.describe()}.setInputFiles: ${error}`);
       return;
@@ -1540,7 +1589,7 @@ class FrameLocatorImpl {
     this.frameOwner = frameOwner;
   }
   entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate);
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks);
   }
   locator(selector, options) {
     return this.entered().locator(selector, options);
@@ -3370,6 +3419,8 @@ class PageImpl {
   popupWaiters = [];
   listeners = new Map;
   onceListeners = new Map;
+  locatorHandlers = [];
+  activeLocatorHandlerEntry = null;
   lastWaitResponseSeq = 0;
   lastWaitRequestSeq = 0;
   claimedResponseSeqs = new Set;
@@ -3733,12 +3784,12 @@ class PageImpl {
       }
     });
   }
-  ensureConsoleFeed() {
+  ensureConsoleFeed(fromStart = false) {
     if (this.consoleClient || this.closed)
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.consoleClient = feed;
-    this.consoleReady = this.readConsole(feed).then((list) => {
+    this.consoleReady = fromStart ? Promise.resolve() : this.readConsole(feed).then((list) => {
       for (const ev of list)
         this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
     }).catch(() => {
@@ -3750,6 +3801,9 @@ class PageImpl {
         this.flushConsole();
     }, 100);
     this.consoleTimer.unref?.();
+    if (fromStart) {
+      this.flushConsole();
+    }
   }
   flushConsole() {
     const run = async () => {
@@ -3816,12 +3870,12 @@ class PageImpl {
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
-  ensureNetworkFeed() {
+  ensureNetworkFeed(fromStart = false) {
     if (this.networkClient || this.closed)
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed, this.networkSeq).then((list) => {
+    this.networkReady = fromStart ? Promise.resolve() : this.readNetwork(feed, this.networkSeq).then((list) => {
       for (const ev of list)
         this.networkSeq = Math.max(this.networkSeq, ev.seq);
     }).catch(() => {
@@ -3833,6 +3887,9 @@ class PageImpl {
         this.flushNetwork();
     }, 100);
     this.networkTimer.unref?.();
+    if (fromStart) {
+      this.flushNetwork();
+    }
   }
   flushNetwork() {
     const run = async () => {
@@ -4749,6 +4806,8 @@ ${rawExpr}
     this.dialogEnablePromise = null;
     this.dialogWaiters = [];
     this.popupWaiters = [];
+    this.locatorHandlers = [];
+    this.activeLocatorHandlerEntry = null;
     const rc = this.routeClient;
     this.routeClient = null;
     const rcc = this.routeControlClient;
@@ -5019,10 +5078,132 @@ ${rawExpr}
       this.once(event, handler);
     }));
   }
+  attachContextForwarder(event, listener, fromStart = false) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === "dialog") {
+      this.ensureDialogLoop();
+    } else if (event === "popup") {
+      this.ensurePopupLoop();
+    } else if (event === "console" || event === "pageerror") {
+      this.ensureConsoleFeed(fromStart);
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed(fromStart);
+    } else if (event === "download") {
+      this.ensureDownloadFeed();
+    }
+  }
+  async addLocatorHandler(locator, handler, options) {
+    if (!isLocatorLike(locator)) {
+      throw new Error("page.addLocatorHandler: locator must be a PlayRight Locator");
+    }
+    if (locator.sessionId !== this.sessionId) {
+      throw new Error("page.addLocatorHandler: locator must belong to the same Page");
+    }
+    if (typeof handler !== "function") {
+      throw new Error("page.addLocatorHandler: handler must be a function");
+    }
+    const times = options?.times;
+    if (times !== undefined) {
+      if (typeof times !== "number" || !Number.isFinite(times) || times < 0) {
+        throw new Error(`page.addLocatorHandler: times must be a non-negative number, got ${String(times)}`);
+      }
+      if (times === 0)
+        return;
+    }
+    this.locatorHandlers.push({
+      locator,
+      chainKey: JSON.stringify(locator.chain),
+      handler,
+      noWaitAfter: !!options?.noWaitAfter,
+      remainingTimes: times,
+      runningPromise: null
+    });
+  }
+  async removeLocatorHandler(locator) {
+    if (!isLocatorLike(locator)) {
+      throw new Error("page.removeLocatorHandler: locator must be a PlayRight Locator");
+    }
+    const chainKey = JSON.stringify(locator.chain);
+    const removed = [];
+    this.locatorHandlers = this.locatorHandlers.filter((entry) => {
+      if (entry.chainKey === chainKey) {
+        removed.push(entry);
+        return false;
+      }
+      return true;
+    });
+    for (const entry of removed) {
+      if (entry.runningPromise && entry !== this.activeLocatorHandlerEntry) {
+        await entry.runningPromise.catch(() => {
+          return;
+        });
+      }
+    }
+  }
+  async runLocatorHandlers(deadline, ranNoWaitAfter) {
+    if (this.activeLocatorHandlerEntry !== null || this.locatorHandlers.length === 0 || this.closed) {
+      return false;
+    }
+    let anyRan = false;
+    while (!this.closed && this.locatorHandlers.length > 0 && Date.now() < deadline) {
+      let ranThisPass = false;
+      const snapshot = [...this.locatorHandlers];
+      for (const entry of snapshot) {
+        if (!this.locatorHandlers.includes(entry))
+          continue;
+        if (entry.noWaitAfter && ranNoWaitAfter.has(entry))
+          continue;
+        if (Date.now() >= deadline)
+          break;
+        const visible = await entry.locator.isVisible();
+        if (!visible)
+          continue;
+        if (!this.locatorHandlers.includes(entry))
+          continue;
+        if (entry.remainingTimes !== undefined) {
+          entry.remainingTimes -= 1;
+          if (entry.remainingTimes <= 0) {
+            this.locatorHandlers = this.locatorHandlers.filter((e) => e !== entry);
+          }
+        }
+        if (entry.noWaitAfter) {
+          ranNoWaitAfter.add(entry);
+        }
+        anyRan = true;
+        ranThisPass = true;
+        this.activeLocatorHandlerEntry = entry;
+        let resolveRun;
+        entry.runningPromise = new Promise((r) => {
+          resolveRun = r;
+        });
+        try {
+          await entry.handler(entry.locator);
+          if (!entry.noWaitAfter) {
+            const remaining = Math.max(1, deadline - Date.now());
+            await entry.locator.waitFor({ state: "hidden", timeout: remaining });
+          }
+        } finally {
+          this.activeLocatorHandlerEntry = null;
+          entry.runningPromise = null;
+          resolveRun();
+        }
+      }
+      if (!ranThisPass)
+        break;
+    }
+    return anyRan;
+  }
+  locatorHandlerHooks = {
+    hasLocatorHandlers: () => this.locatorHandlers.length > 0,
+    isRunningLocatorHandler: () => this.activeLocatorHandlerEntry !== null,
+    runLocatorHandlers: (deadline, ranNoWaitAfter) => this.runLocatorHandlers(deadline, ranNoWaitAfter)
+  };
   rootLocator() {
     return new LocatorImpl(this.client, this.sessionId, [], () => this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
       this.currentUrl = u;
-    });
+    }, this.locatorHandlerHooks);
   }
   frameLocator(selector) {
     return new FrameLocatorImpl(this.locator(selector));
@@ -5055,12 +5236,23 @@ ${rawExpr}
     return this.rootLocator().getByTestId(testId);
   }
 }
+var FORWARDED_PAGE_EVENTS = new Set([
+  "console",
+  "pageerror",
+  "dialog",
+  "request",
+  "response",
+  "requestfinished",
+  "requestfailed"
+]);
 
 class BrowserContextImpl {
   request;
   primaryPage;
   openPages;
-  pageWaiters = [];
+  listeners = new Map;
+  onceListeners = new Map;
+  pageForwarders = new Map;
   primaryDeferred = false;
   contextRoutes = [];
   clockImpl = null;
@@ -5156,22 +5348,106 @@ class BrowserContextImpl {
     } catch {}
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
-    const waiters = [...this.pageWaiters];
-    this.pageWaiters = [];
-    for (const waiter of waiters) {
-      waiter(child);
+    this.attachAllForwardersToPage(child, true);
+    if (this.hasPageWaiters()) {
+      child.ensurePopupLoop();
     }
+    this.emit("page", child);
     return child;
   }
+  hasListeners(event) {
+    return (this.listeners.get(event)?.length ?? 0) > 0 || (this.onceListeners.get(event)?.length ?? 0) > 0;
+  }
+  activePages() {
+    return this.openPages.filter((p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage));
+  }
+  attachForwarder(page, event, fromStart) {
+    if (!FORWARDED_PAGE_EVENTS.has(event) || page.isClosed())
+      return;
+    let byEvent = this.pageForwarders.get(page);
+    if (!byEvent) {
+      byEvent = new Map;
+      this.pageForwarders.set(page, byEvent);
+    }
+    if (byEvent.has(event))
+      return;
+    const fwd = event === "dialog" ? (dialog) => this.emitAsync("dialog", dialog) : (...args) => this.emit(event, ...args);
+    byEvent.set(event, fwd);
+    page.attachContextForwarder(event, fwd, fromStart);
+  }
+  attachAllForwardersToPage(page, fromStart) {
+    for (const event of FORWARDED_PAGE_EVENTS) {
+      if (this.hasListeners(event)) {
+        this.attachForwarder(page, event, fromStart);
+      }
+    }
+  }
+  detachForwarderFromAllPages(event) {
+    for (const [page, byEvent] of this.pageForwarders) {
+      const fwd = byEvent.get(event);
+      if (fwd) {
+        byEvent.delete(event);
+        page.off(event, fwd);
+      }
+      if (byEvent.size === 0) {
+        this.pageForwarders.delete(page);
+      }
+    }
+  }
+  detachAllForwardersFromPage(page) {
+    const byEvent = this.pageForwarders.get(page);
+    if (!byEvent)
+      return;
+    for (const [event, fwd] of byEvent) {
+      page.off(event, fwd);
+    }
+    this.pageForwarders.delete(page);
+  }
+  emit(event, ...args) {
+    const onceFns = [...this.onceListeners.get(event) ?? []];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...this.listeners.get(event) ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(...args);
+      } catch {}
+    }
+  }
+  async emitAsync(event, ...args) {
+    const onceFns = [...this.onceListeners.get(event) ?? []];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...this.listeners.get(event) ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        await Promise.resolve(fn(...args));
+      } catch {}
+    }
+  }
   hasPageWaiters() {
-    return this.pageWaiters.length > 0;
+    return this.hasListeners("page");
   }
   unregisterPage(page) {
+    this.detachAllForwardersFromPage(page);
     this.openPages = this.openPages.filter((p) => p !== page);
   }
   async newPage() {
     if (this.primaryDeferred) {
       this.primaryDeferred = false;
+      this.attachAllForwardersToPage(this.primaryPage, false);
+      if (this.hasPageWaiters()) {
+        this.primaryPage.ensurePopupLoop();
+      }
+      this.emit("page", this.primaryPage);
       return this.primaryPage;
     }
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_new_page");
@@ -5179,43 +5455,116 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
-    if (this.hasPageWaiters()) {
-      child.ensurePopupLoop();
-    }
-    return child;
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
   }
   pages() {
-    return this.openPages.filter((p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage));
+    return this.activePages();
   }
-  async waitForEvent(event, options) {
-    if (event !== "page") {
-      throw new Error(`Unsupported context event '${event}'`);
+  on(event, listener) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === "page") {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
     }
-    const timeout = options?.timeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
+    return this;
+  }
+  once(event, listener) {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === "page") {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(event, list.filter((fn) => fn !== listener));
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
+    }
+    if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+      this.detachForwarderFromAllPages(event);
+    }
+    return this;
+  }
+  addListener(event, listener) {
+    return this.on(event, listener);
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined) {
+      this.listeners.clear();
+      this.onceListeners.clear();
+      for (const forwarded of FORWARDED_PAGE_EVENTS) {
+        this.detachForwarderFromAllPages(forwarded);
+      }
+    } else {
+      this.listeners.delete(event);
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    return this;
+  }
+  async waitForEvent(event, optionsOrPredicate) {
+    const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
     return await raceTestAbort(new Promise((resolve, reject) => {
       let settled = false;
-      const timer = timeout === 0 ? null : setTimeout(() => {
-        if (settled)
-          return;
-        settled = true;
-        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
-        reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
-      }, timeout);
-      const waiter = (page) => {
+      const finish = (val) => {
         if (settled)
           return;
         settled = true;
         if (timer)
           clearTimeout(timer);
-        resolve(page);
+        this.off(event, handler);
+        resolve(val);
       };
-      this.pageWaiters.push(waiter);
-      for (const p of this.openPages) {
-        if (!p.isClosed()) {
-          p.ensurePopupLoop();
+      const fail = (err) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        reject(err);
+      };
+      const handler = (...args) => {
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
+          return;
         }
-      }
+        Promise.resolve(predicate(val)).then((matched) => {
+          if (matched)
+            finish(val);
+        }).catch((err) => fail(err));
+      };
+      const timer = timeout === 0 ? null : setTimeout(() => {
+        fail(new Error(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
+      }, timeout);
+      this.on(event, handler);
     }));
   }
   normalizeCookies(raw) {
@@ -5294,7 +5643,9 @@ class BrowserContextImpl {
     if (this.closed)
       return;
     this.closed = true;
-    this.pageWaiters = [];
+    for (const forwarded of FORWARDED_PAGE_EVENTS) {
+      this.detachForwarderFromAllPages(forwarded);
+    }
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -5306,6 +5657,9 @@ class BrowserContextImpl {
       this.closeHook = null;
       await hook();
     }
+    this.emit("close", this);
+    this.listeners.clear();
+    this.onceListeners.clear();
   }
 }
 var REDIRECT_STATUSES = [301, 302, 303, 307, 308];

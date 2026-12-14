@@ -15,9 +15,10 @@ import {
   raceTestAbort,
 } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
-import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
+import { FrameLocatorImpl, isLocatorLike, LocatorImpl, type LocatorHandlerHooks } from './locator.ts';
 import type {
   AddCookieInput,
+  AddLocatorHandlerOptions,
   AddScriptTagOptions,
   AddStyleTagOptions,
   APIRequestContext,
@@ -54,6 +55,7 @@ import type {
   StorageState,
   TimeoutOption,
   ViewportSize,
+  WaitForEventOptions,
   WaitForFunctionOptions,
 } from './types.ts';
 
@@ -496,6 +498,15 @@ function pageErrorFrom(description: string): Error {
 const DEFAULT_ACTION_TIMEOUT_MS = 5000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
 
+interface LocatorHandlerEntry {
+  locator: LocatorImpl;
+  chainKey: string;
+  handler: (locator: Locator) => Promise<void> | void;
+  noWaitAfter: boolean;
+  remainingTimes: number | undefined;
+  runningPromise: Promise<void> | null;
+}
+
 export class PageImpl implements Page {
   readonly [PAGE_BRAND] = true;
   readonly client: DaemonSocketClient;
@@ -534,6 +545,8 @@ export class PageImpl implements Page {
   private popupWaiters: Array<(page: Page) => void> = [];
   private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private locatorHandlers: LocatorHandlerEntry[] = [];
+  private activeLocatorHandlerEntry: LocatorHandlerEntry | null = null;
   private lastWaitResponseSeq = 0;
   private lastWaitRequestSeq = 0;
   private claimedResponseSeqs = new Set<number>();
@@ -994,22 +1007,28 @@ export class PageImpl implements Page {
     });
   }
 
-  private ensureConsoleFeed(): void {
+  private ensureConsoleFeed(fromStart = false): void {
     if (this.consoleClient || this.closed) return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.consoleClient = feed;
-    // Only what is logged from now on is delivered: start after what is already recorded.
-    this.consoleReady = this.readConsole(feed)
-      .then((list) => {
-        for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
-      })
-      .catch(() => undefined);
+    // Only what is logged from now on is delivered, unless `fromStart` (a brand-new child page
+    // whose context already had listeners before it opened).
+    this.consoleReady = fromStart
+      ? Promise.resolve()
+      : this.readConsole(feed)
+          .then((list) => {
+            for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
+          })
+          .catch(() => undefined);
     this.syncSessionHook();
     this.consoleTimer = setInterval(() => {
       // Never queue a read behind one that is still running.
       if (!this.consoleFlushing) void this.flushConsole();
     }, 100);
     (this.consoleTimer as { unref?: () => void }).unref?.();
+    if (fromStart) {
+      void this.flushConsole();
+    }
   }
 
   private flushConsole(): Promise<void> {
@@ -1097,20 +1116,25 @@ export class PageImpl implements Page {
     return [...list].sort((a, b) => a.seq - b.seq);
   }
 
-  private ensureNetworkFeed(): void {
+  private ensureNetworkFeed(fromStart = false): void {
     if (this.networkClient || this.closed) return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed, this.networkSeq)
-      .then((list) => {
-        for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
-      })
-      .catch(() => undefined);
+    this.networkReady = fromStart
+      ? Promise.resolve()
+      : this.readNetwork(feed, this.networkSeq)
+          .then((list) => {
+            for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
+          })
+          .catch(() => undefined);
     this.syncSessionHook();
     this.networkTimer = setInterval(() => {
       if (!this.networkFlushing) void this.flushNetwork();
     }, 100);
     (this.networkTimer as { unref?: () => void }).unref?.();
+    if (fromStart) {
+      void this.flushNetwork();
+    }
   }
 
   private flushNetwork(): Promise<void> {
@@ -2285,6 +2309,8 @@ ${rawExpr}
     this.dialogEnablePromise = null;
     this.dialogWaiters = [];
     this.popupWaiters = [];
+    this.locatorHandlers = [];
+    this.activeLocatorHandlerEntry = null;
     const rc = this.routeClient;
     this.routeClient = null;
     const rcc = this.routeControlClient;
@@ -2620,6 +2646,148 @@ ${rawExpr}
     }));
   }
 
+  /** Internal: used by BrowserContextImpl to forward page events without skipping initial events on new child tabs. */
+  attachContextForwarder(
+    event: string,
+    listener: (...args: any[]) => unknown,
+    fromStart = false
+  ): void {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === 'dialog') {
+      void this.ensureDialogLoop();
+    } else if (event === 'popup') {
+      this.ensurePopupLoop();
+    } else if (event === 'console' || event === 'pageerror') {
+      this.ensureConsoleFeed(fromStart);
+    } else if (
+      event === 'request' ||
+      event === 'response' ||
+      event === 'requestfinished' ||
+      event === 'requestfailed'
+    ) {
+      this.ensureNetworkFeed(fromStart);
+    } else if (event === 'download') {
+      this.ensureDownloadFeed();
+    }
+  }
+
+  async addLocatorHandler(
+    locator: Locator,
+    handler: (locator: Locator) => Promise<void> | void,
+    options?: AddLocatorHandlerOptions
+  ): Promise<void> {
+    if (!isLocatorLike(locator)) {
+      throw new Error('page.addLocatorHandler: locator must be a PlayRight Locator');
+    }
+    if (locator.sessionId !== this.sessionId) {
+      throw new Error('page.addLocatorHandler: locator must belong to the same Page');
+    }
+    if (typeof handler !== 'function') {
+      throw new Error('page.addLocatorHandler: handler must be a function');
+    }
+    const times = options?.times;
+    if (times !== undefined) {
+      if (typeof times !== 'number' || !Number.isFinite(times) || times < 0) {
+        throw new Error(
+          `page.addLocatorHandler: times must be a non-negative number, got ${String(times)}`
+        );
+      }
+      if (times === 0) return;
+    }
+    this.locatorHandlers.push({
+      locator,
+      chainKey: JSON.stringify(locator.chain),
+      handler,
+      noWaitAfter: !!options?.noWaitAfter,
+      remainingTimes: times,
+      runningPromise: null,
+    });
+  }
+
+  async removeLocatorHandler(locator: Locator): Promise<void> {
+    if (!isLocatorLike(locator)) {
+      throw new Error('page.removeLocatorHandler: locator must be a PlayRight Locator');
+    }
+    const chainKey = JSON.stringify(locator.chain);
+    const removed: LocatorHandlerEntry[] = [];
+    this.locatorHandlers = this.locatorHandlers.filter((entry) => {
+      if (entry.chainKey === chainKey) {
+        removed.push(entry);
+        return false;
+      }
+      return true;
+    });
+    for (const entry of removed) {
+      // Avoid self-deadlock when a handler calls removeLocatorHandler for itself.
+      if (entry.runningPromise && entry !== this.activeLocatorHandlerEntry) {
+        await entry.runningPromise.catch(() => undefined);
+      }
+    }
+  }
+
+  private async runLocatorHandlers(
+    deadline: number,
+    ranNoWaitAfter: Set<object>
+  ): Promise<boolean> {
+    if (this.activeLocatorHandlerEntry !== null || this.locatorHandlers.length === 0 || this.closed) {
+      return false;
+    }
+    let anyRan = false;
+    while (!this.closed && this.locatorHandlers.length > 0 && Date.now() < deadline) {
+      let ranThisPass = false;
+      const snapshot = [...this.locatorHandlers];
+      for (const entry of snapshot) {
+        if (!this.locatorHandlers.includes(entry)) continue;
+        if (entry.noWaitAfter && ranNoWaitAfter.has(entry)) continue;
+        if (Date.now() >= deadline) break;
+
+        const visible = await entry.locator.isVisible();
+        if (!visible) continue;
+        if (!this.locatorHandlers.includes(entry)) continue;
+
+        if (entry.remainingTimes !== undefined) {
+          entry.remainingTimes -= 1;
+          if (entry.remainingTimes <= 0) {
+            this.locatorHandlers = this.locatorHandlers.filter((e) => e !== entry);
+          }
+        }
+        if (entry.noWaitAfter) {
+          ranNoWaitAfter.add(entry);
+        }
+
+        anyRan = true;
+        ranThisPass = true;
+        this.activeLocatorHandlerEntry = entry;
+        let resolveRun!: () => void;
+        entry.runningPromise = new Promise<void>((r) => {
+          resolveRun = r;
+        });
+        try {
+          await entry.handler(entry.locator);
+          if (!entry.noWaitAfter) {
+            const remaining = Math.max(1, deadline - Date.now());
+            await entry.locator.waitFor({ state: 'hidden', timeout: remaining });
+          }
+        } finally {
+          this.activeLocatorHandlerEntry = null;
+          entry.runningPromise = null;
+          resolveRun();
+        }
+      }
+      if (!ranThisPass) break;
+    }
+    return anyRan;
+  }
+
+  private readonly locatorHandlerHooks: LocatorHandlerHooks = {
+    hasLocatorHandlers: () => this.locatorHandlers.length > 0,
+    isRunningLocatorHandler: () => this.activeLocatorHandlerEntry !== null,
+    runLocatorHandlers: (deadline, ranNoWaitAfter) =>
+      this.runLocatorHandlers(deadline, ranNoWaitAfter),
+  };
+
   private rootLocator(): LocatorImpl {
     return new LocatorImpl(
       this.client,
@@ -2630,7 +2798,8 @@ ${rawExpr}
       () => this.waitDialogReady(),
       (u) => {
         this.currentUrl = u;
-      }
+      },
+      this.locatorHandlerHooks
     );
   }
 
@@ -2679,12 +2848,24 @@ ${rawExpr}
   }
 }
 
+const FORWARDED_PAGE_EVENTS = new Set([
+  'console',
+  'pageerror',
+  'dialog',
+  'request',
+  'response',
+  'requestfinished',
+  'requestfailed',
+]);
+
 export class BrowserContextImpl implements BrowserContext {
   /** Set by the runner right after the context is created. */
   request!: APIRequestContext;
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
-  private pageWaiters: Array<(page: Page) => void> = [];
+  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private pageForwarders: Map<PageImpl, Map<string, (...args: any[]) => unknown>> = new Map();
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
@@ -2811,25 +2992,126 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
-    const waiters = [...this.pageWaiters];
-    this.pageWaiters = [];
-    for (const waiter of waiters) {
-      waiter(child);
+    this.attachAllForwardersToPage(child, true);
+    if (this.hasPageWaiters()) {
+      child.ensurePopupLoop();
     }
+    this.emit('page', child);
     return child;
   }
 
+  private hasListeners(event: string): boolean {
+    return (
+      (this.listeners.get(event)?.length ?? 0) > 0 ||
+      (this.onceListeners.get(event)?.length ?? 0) > 0
+    );
+  }
+
+  private activePages(): PageImpl[] {
+    return this.openPages.filter(
+      (p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage)
+    );
+  }
+
+  private attachForwarder(page: PageImpl, event: string, fromStart: boolean): void {
+    if (!FORWARDED_PAGE_EVENTS.has(event) || page.isClosed()) return;
+    let byEvent = this.pageForwarders.get(page);
+    if (!byEvent) {
+      byEvent = new Map();
+      this.pageForwarders.set(page, byEvent);
+    }
+    if (byEvent.has(event)) return;
+    const fwd =
+      event === 'dialog'
+        ? (dialog: Dialog) => this.emitAsync('dialog', dialog)
+        : (...args: unknown[]) => this.emit(event, ...args);
+    byEvent.set(event, fwd);
+    page.attachContextForwarder(event, fwd, fromStart);
+  }
+
+  private attachAllForwardersToPage(page: PageImpl, fromStart: boolean): void {
+    for (const event of FORWARDED_PAGE_EVENTS) {
+      if (this.hasListeners(event)) {
+        this.attachForwarder(page, event, fromStart);
+      }
+    }
+  }
+
+  private detachForwarderFromAllPages(event: string): void {
+    for (const [page, byEvent] of this.pageForwarders) {
+      const fwd = byEvent.get(event);
+      if (fwd) {
+        byEvent.delete(event);
+        page.off(event, fwd);
+      }
+      if (byEvent.size === 0) {
+        this.pageForwarders.delete(page);
+      }
+    }
+  }
+
+  private detachAllForwardersFromPage(page: PageImpl): void {
+    const byEvent = this.pageForwarders.get(page);
+    if (!byEvent) return;
+    for (const [event, fwd] of byEvent) {
+      page.off(event, fwd);
+    }
+    this.pageForwarders.delete(page);
+  }
+
+  private emit(event: string, ...args: unknown[]): void {
+    const onceFns = [...(this.onceListeners.get(event) ?? [])];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...(this.listeners.get(event) ?? [])];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(...args);
+      } catch {
+        // Listener error ignored
+      }
+    }
+  }
+
+  private async emitAsync(event: string, ...args: unknown[]): Promise<void> {
+    const onceFns = [...(this.onceListeners.get(event) ?? [])];
+    if (onceFns.length > 0) {
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    const persistentFns = [...(this.listeners.get(event) ?? [])];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        await Promise.resolve(fn(...args));
+      } catch {
+        // Listener error ignored
+      }
+    }
+  }
+
   hasPageWaiters(): boolean {
-    return this.pageWaiters.length > 0;
+    return this.hasListeners('page');
   }
 
   unregisterPage(page: PageImpl): void {
+    this.detachAllForwardersFromPage(page);
     this.openPages = this.openPages.filter((p) => p !== page);
   }
 
   async newPage(): Promise<Page> {
     if (this.primaryDeferred) {
       this.primaryDeferred = false;
+      this.attachAllForwardersToPage(this.primaryPage, false);
+      if (this.hasPageWaiters()) {
+        this.primaryPage.ensurePopupLoop();
+      }
+      this.emit('page', this.primaryPage);
       return this.primaryPage;
     }
     const resp = await this.primaryPage.client.send(
@@ -2840,49 +3122,200 @@ export class BrowserContextImpl implements BrowserContext {
     if (!payload?.session_id) {
       throw new Error('context_new_page did not return a child session_id');
     }
-    const child = await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
-    if (this.hasPageWaiters()) {
-      child.ensurePopupLoop();
-    }
-    return child;
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
   }
 
   pages(): Page[] {
-    return this.openPages.filter(
-      (p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage)
-    );
+    return this.activePages();
   }
 
-  async waitForEvent(event: 'page', options?: TimeoutOption): Promise<Page> {
-    if (event !== 'page') {
-      throw new Error(`Unsupported context event '${event}'`);
-    }
-    const timeout =
-      options?.timeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
-    return await raceTestAbort(new Promise<Page>((resolve, reject) => {
-      let settled = false;
-      const timer =
-        timeout === 0
-          ? null
-          : setTimeout(() => {
-              if (settled) return;
-              settled = true;
-              this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
-              reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
-            }, timeout);
-      const waiter = (page: Page) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        resolve(page);
-      };
-      this.pageWaiters.push(waiter);
-      for (const p of this.openPages) {
-        if (!p.isClosed()) {
-          p.ensurePopupLoop();
-        }
+  on(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  on(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  on(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    if (event === 'page') {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
       }
-    }));
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+
+  once(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  once(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    if (event === 'page') {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+
+  off(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  off(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: string, listener: (...args: any[]) => unknown): this {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(
+        event,
+        list.filter((fn) => fn !== listener)
+      );
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(
+        event,
+        onceList.filter((fn) => fn !== listener)
+      );
+    }
+    if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
+      this.detachForwarderFromAllPages(event);
+    }
+    return this;
+  }
+
+  addListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  addListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  addListener(event: string, listener: (...args: unknown[]) => void): this;
+  addListener(event: string, listener: (...args: any[]) => unknown): this {
+    return this.on(event, listener);
+  }
+
+  removeListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  removeListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeListener(event: string, listener: (...args: any[]) => unknown): this {
+    return this.off(event, listener);
+  }
+
+  removeAllListeners(event?: string): this {
+    if (event === undefined) {
+      this.listeners.clear();
+      this.onceListeners.clear();
+      for (const forwarded of FORWARDED_PAGE_EVENTS) {
+        this.detachForwarderFromAllPages(forwarded);
+      }
+    } else {
+      this.listeners.delete(event);
+      this.onceListeners.delete(event);
+      if (FORWARDED_PAGE_EVENTS.has(event)) {
+        this.detachForwarderFromAllPages(event);
+      }
+    }
+    return this;
+  }
+
+  waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<BrowserContext>): Promise<BrowserContext>;
+  waitForEvent(event: 'console', optionsOrPredicate?: WaitForEventOptions<ConsoleMessage>): Promise<ConsoleMessage>;
+  waitForEvent(event: 'pageerror', optionsOrPredicate?: WaitForEventOptions<Error>): Promise<Error>;
+  waitForEvent(event: 'dialog', optionsOrPredicate?: WaitForEventOptions<Dialog>): Promise<Dialog>;
+  waitForEvent(event: 'request', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'response', optionsOrPredicate?: WaitForEventOptions<Response>): Promise<Response>;
+  waitForEvent(event: 'requestfinished', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: 'requestfailed', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
+  async waitForEvent(
+    event: string,
+    optionsOrPredicate?: WaitForEventOptions<any>
+  ): Promise<any> {
+    const predicate =
+      typeof optionsOrPredicate === 'function'
+        ? optionsOrPredicate
+        : optionsOrPredicate?.predicate;
+    const rawTimeout =
+      typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
+    return await raceTestAbort(
+      new Promise<unknown>((resolve, reject) => {
+        let settled = false;
+        const finish = (val: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.off(event, handler);
+          resolve(val);
+        };
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.off(event, handler);
+          reject(err);
+        };
+        const handler = (...args: unknown[]) => {
+          const val = args.length <= 1 ? args[0] : args;
+          if (!predicate) {
+            finish(val);
+            return;
+          }
+          Promise.resolve(predicate(val))
+            .then((matched) => {
+              if (matched) finish(val);
+            })
+            .catch((err) => fail(err));
+        };
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                fail(new Error(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
+              }, timeout);
+        this.on(event, handler);
+      })
+    );
   }
 
   private normalizeCookies(raw: unknown): Cookie[] {
@@ -2988,7 +3421,9 @@ export class BrowserContextImpl implements BrowserContext {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.pageWaiters = [];
+    for (const forwarded of FORWARDED_PAGE_EVENTS) {
+      this.detachForwarderFromAllPages(forwarded);
+    }
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -3000,6 +3435,9 @@ export class BrowserContextImpl implements BrowserContext {
       this.closeHook = null;
       await hook();
     }
+    this.emit('close', this);
+    this.listeners.clear();
+    this.onceListeners.clear();
   }
 }
 
