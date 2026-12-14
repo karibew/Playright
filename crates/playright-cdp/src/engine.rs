@@ -229,27 +229,13 @@ impl PageTelemetryState {
     /// request is reported under that URL from now on, as in Playwright.
     /// Chrome may report the request (`requestWillBeSent`) only after the handler is done: the
     /// rewrite then waits for it. Bounded like `early_request_headers`.
+    /// When `requestWillBeSent` already ran for `network_id`, `RequestStarted` was already emitted
+    /// once for that `request_id`, so we only update `rewritten_url` and do not emit a duplicate.
     fn settle_intercept(&mut self, intercept_id: &str, url: Option<&str>) {
         let network_id = self.intercept_network_ids.remove(intercept_id);
         let (Some(network_id), Some(url)) = (network_id, url) else { return };
         if let Some(req) = self.in_flight.get_mut(&network_id) {
-            let changed = req.rewritten_url.as_deref().unwrap_or(&req.url) != url;
             req.rewritten_url = Some(url.to_string());
-            if changed {
-                let _ = self.events_tx.send(EngineRawEvent::Telemetry(
-                    TelemetryEventKind::RequestStarted {
-                        method: req.method.clone(),
-                        url: url.to_string(),
-                        request_id: Some(network_id),
-                        resource_type: Some(req.resource_type.to_ascii_lowercase()),
-                        detail: NetworkDetail {
-                            request_headers: req.request_headers.clone(),
-                            post_data: req.post_data.clone(),
-                            ..NetworkDetail::default()
-                        },
-                    },
-                ));
-            }
         } else if self.early_rewrites.len() < EARLY_HEADERS_MAX {
             self.early_rewrites.insert(network_id, url.to_string());
         }
@@ -5216,6 +5202,7 @@ mod router_tests {
     #[test]
     fn a_continue_to_another_url_is_kept_for_its_request_only() {
         let mut st = PageTelemetryState::new();
+        let mut rx = st.events_tx.subscribe();
         track(&mut st, "N1", "MAIN", "L1");
         track(&mut st, "N2", "MAIN", "L1");
         st.intercept_network_ids.insert("I1".into(), "N1".into());
@@ -5227,6 +5214,10 @@ mod router_tests {
         assert_eq!(st.in_flight["N1"].rewritten_url.as_deref(), Some("http://x/rewritten"));
         assert_eq!(st.in_flight["N2"].rewritten_url, None);
         assert!(st.intercept_network_ids.is_empty(), "a settled intercept is forgotten");
+        assert!(
+            rx.try_recv().is_err(),
+            "settle_intercept must not emit a duplicate RequestStarted for an in-flight request"
+        );
     }
 
     #[test]

@@ -114,6 +114,9 @@ struct LoadedConfigMeta {
     /// Set by the loader when the config or a project declares `testMatch` / `testIgnore`.
     #[serde(rename = "__hasMatchers", default)]
     has_matchers: bool,
+    /// Set by the loader when any project declares `grep` / `grepInvert`.
+    #[serde(rename = "__hasProjectGrep", default)]
+    has_project_grep: bool,
 }
 
 fn resolve_slow_tests_config(
@@ -805,30 +808,50 @@ async fn lease_server(
         held,
     };
     write_frame(&mut stream, MsgPack, &request).await?;
-    // A reply this runner cannot decode comes from an older daemon that is still running.
-    let stale = |e: anyhow::Error| {
-        anyhow::anyhow!("unexpected webServer manager reply ({e}). Restart playrightd with `playright daemon stop` and retry")
-    };
-    let mut reply: Reply = read_frame(&mut stream, MsgPack).await.map_err(|e| stale(e.into()))?
-        .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected during startup"))?;
+    let mut reply = read_lease_reply(
+        &mut stream,
+        deadline,
+        "global timeout reached while starting webServer",
+        "webServer manager disconnected during startup",
+    )
+    .await?;
     if matches!(reply, Reply::Queued) {
         eprintln!("[playright] waiting for a webServer slot (daemon.max_web_servers)");
         // Dropping the stream (deadline, Ctrl+C, kill) leaves the daemon's queue.
-        let queued = read_frame(&mut stream, MsgPack);
-        reply = match deadline {
-            Some(at) => tokio::time::timeout_at(at, queued).await.map_err(|_| {
-                anyhow::anyhow!("global timeout reached while waiting for a webServer slot")
-            })?,
-            None => queued.await,
-        }
-        .map_err(|e| stale(e.into()))?
-        .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected while queued"))?;
+        reply = read_lease_reply(
+            &mut stream,
+            deadline,
+            "global timeout reached while waiting for a webServer slot",
+            "webServer manager disconnected while queued",
+        )
+        .await?;
     }
     match reply {
         Reply::Ready(address) => Ok((stream, address)),
         Reply::Failed(err) => Err(anyhow::anyhow!(err)),
         Reply::Queued => Err(anyhow::anyhow!("unexpected webServer manager reply")),
     }
+}
+
+async fn read_lease_reply(
+    stream: &mut UnixStream,
+    deadline: Option<tokio::time::Instant>,
+    timeout_msg: &str,
+    eof_msg: &str,
+) -> anyhow::Result<Reply> {
+    // A reply this runner cannot decode comes from an older daemon that is still running.
+    let stale = |e: anyhow::Error| {
+        anyhow::anyhow!("unexpected webServer manager reply ({e}). Restart playrightd with `playright daemon stop` and retry")
+    };
+    let read = read_frame(stream, MsgPack);
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, read)
+            .await
+            .map_err(|_| anyhow::anyhow!("{timeout_msg}"))?,
+        None => read.await,
+    }
+    .map_err(|e| stale(e.into()))?
+    .ok_or_else(|| anyhow::anyhow!("{eof_msg}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1482,9 +1505,31 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut run_whole: Option<HashSet<String>> = None;
     if narrowed && has_dependencies {
         // As in Playwright, a project brings in its dependencies only when the filters leave
-        // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
-        // need the files loaded (after globalSetup, whose env they may read at import).
-        let selected_files = if opts.grep.is_some()
+        // it a test to run. Files alone tell that for file targets; `--grep`, `file:line`, and
+        // project-level `grep`/`grepInvert` need the files loaded (after globalSetup, whose env
+        // they may read at import).
+        let selected_files = if cfg_meta.has_project_grep {
+            let mut per_project = HashMap::new();
+            for p in &project_runs {
+                if p.dependencies.is_empty() {
+                    continue;
+                }
+                let Some(name) = p.name.as_ref() else { continue };
+                let collected = if p.files.is_empty() {
+                    Some(HashSet::new())
+                } else {
+                    let job = WorkerJobPayload {
+                        spec_files: p.files.clone(),
+                        project_name: Some(name.clone()),
+                        collect_only: true,
+                        ..job_template.clone()
+                    };
+                    collect_selected_files(&launcher, &worker_script, &job).await
+                };
+                per_project.insert(name.clone(), collected);
+            }
+            SelectedFiles::PerProject(per_project)
+        } else if opts.grep.is_some()
             || opts.grep_invert.is_some()
             || !line_filters.is_empty()
         {
@@ -1496,13 +1541,13 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 .into_iter()
                 .collect();
             let job = WorkerJobPayload { spec_files: files, collect_only: true, ..job_template.clone() };
-            collect_selected_files(&launcher, &worker_script, &job).await
+            SelectedFiles::Shared(collect_selected_files(&launcher, &worker_script, &job).await)
         } else {
-            None
+            SelectedFiles::None
         };
         let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
             let name = p.name.as_deref()?;
-            let selects = match &selected_files {
+            let selects = match selected_files.for_project(Some(name)) {
                 Some(selected) => p.files.iter().any(|f| selected.contains(f)),
                 None => !p.files.is_empty(),
             };
@@ -1512,14 +1557,16 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
                 run.files = std::mem::take(&mut run.all_files);
                 run.unfiltered = true;
-            } else if let (Some(selected), false) = (&selected_files, run.dependencies.is_empty()) {
-                // The collect pass loaded these files: a file the filters leave no test in
-                // would only start workers (once per repetition) that run nothing.
-                let before = run.files.len();
-                run.files.retain(|f| selected.contains(f));
-                if before > 0 && run.files.is_empty() {
-                    if let Some(name) = &run.name {
-                        emptied_by_filters.insert(name.clone());
+            } else if !run.dependencies.is_empty() {
+                if let Some(selected) = selected_files.for_project(run.name.as_deref()) {
+                    // The collect pass loaded these files: a file the filters leave no test in
+                    // would only start workers (once per repetition) that run nothing.
+                    let before = run.files.len();
+                    run.files.retain(|f| selected.contains(f));
+                    if before > 0 && run.files.is_empty() {
+                        if let Some(name) = &run.name {
+                            emptied_by_filters.insert(name.clone());
+                        }
                     }
                 }
             }
@@ -1879,6 +1926,24 @@ fn dependencies_to_run_whole<'a>(
         }
     }
     needed
+}
+
+/// Files holding at least one selected test for dependency closure, either shared across
+/// projects or collected per project when any project configures `grep`/`grepInvert`.
+enum SelectedFiles {
+    None,
+    Shared(Option<HashSet<String>>),
+    PerProject(HashMap<String, Option<HashSet<String>>>),
+}
+
+impl SelectedFiles {
+    fn for_project(&self, name: Option<&str>) -> Option<&HashSet<String>> {
+        match self {
+            Self::None => None,
+            Self::Shared(set) => set.as_ref(),
+            Self::PerProject(map) => name.and_then(|n| map.get(n)).and_then(|s| s.as_ref()),
+        }
+    }
 }
 
 /// The spec files of `job` holding at least one test its filters (`.only`, `--grep`,
@@ -2907,6 +2972,8 @@ async fn load_config_metadata(
          const cfg = {{ ...(m.default ?? m) }}; \
          const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined); \
          cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has); \
+         const hasGrep = (o) => !!o && (o.grep !== undefined || o.grepInvert !== undefined); \
+         cfg.__hasProjectGrep = (cfg.projects ?? []).some(hasGrep); \
          console.log('__PR_CONFIG__:' + JSON.stringify(cfg));",
         config_path.to_string_lossy()
     );
@@ -4382,5 +4449,90 @@ mod tests {
         ];
         apply_shard(&mut dep_empty, ShardSpec { current: 3, total: 3 });
         assert!(dep_empty.iter().all(|p| p.files.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn read_lease_reply_respects_global_timeout_deadline() {
+        // Hanging server during initial startup hits the global deadline.
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
+        let err = match read_lease_reply(
+            &mut client,
+            Some(deadline),
+            "global timeout reached while starting webServer",
+            "webServer manager disconnected during startup",
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected global timeout error"),
+        };
+        assert!(
+            err.to_string().contains("global timeout reached while starting webServer"),
+            "unexpected error: {err}"
+        );
+
+        // Ready reply before deadline succeeds.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let addr = Address {
+            origin: "http://127.0.0.1:4321".to_string(),
+            port: 4321,
+            dynamic: false,
+            managed: true,
+        };
+        write_frame(&mut server, MsgPack, &Reply::Ready(addr)).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let reply = read_lease_reply(&mut client, Some(deadline), "timeout", "eof")
+            .await
+            .unwrap();
+        match reply {
+            Reply::Ready(got) => {
+                assert_eq!(got.origin, "http://127.0.0.1:4321");
+                assert_eq!(got.port, 4321);
+            }
+            Reply::Failed(e) => panic!("expected Reply::Ready, got Failed({e})"),
+            Reply::Queued => panic!("expected Reply::Ready, got Queued"),
+        }
+
+        // Disconnected server reports the startup EOF message.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        drop(server);
+        let err = match read_lease_reply(&mut client, None, "timeout", "disconnected during startup").await {
+            Err(err) => err,
+            Ok(_) => panic!("expected EOF error"),
+        };
+        assert!(err.to_string().contains("disconnected during startup"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn selected_files_per_project_scopes_dependency_closure() {
+        let mut map = HashMap::new();
+        // Project "smoke" has a matching file; project "full" has none (filtered out by project grep).
+        map.insert("smoke".to_string(), Some(HashSet::from(["a.spec.ts".to_string()])));
+        map.insert("full".to_string(), Some(HashSet::new()));
+        let selected = SelectedFiles::PerProject(map);
+
+        let projects: Vec<(&str, Vec<String>, Vec<&str>)> = vec![
+            ("setup-a", vec![], vec!["a.setup.ts"]),
+            ("setup-b", vec![], vec!["b.setup.ts"]),
+            ("smoke", vec!["setup-a".to_string()], vec!["a.spec.ts"]),
+            ("full", vec!["setup-b".to_string()], vec!["a.spec.ts"]),
+        ];
+        let needed = dependencies_to_run_whole(projects.iter().map(|(name, deps, files)| {
+            let selects = match selected.for_project(Some(name)) {
+                Some(sel) => files.iter().any(|f| sel.contains(*f)),
+                None => !files.is_empty(),
+            };
+            (*name, deps.as_slice(), selects)
+        }));
+        assert!(needed.contains("setup-a"), "setup-a needed by smoke");
+        assert!(!needed.contains("setup-b"), "setup-b must not be pulled in when full selects no tests");
+
+        // Config loader flag defaults to false and deserializes true.
+        let default_meta: LoadedConfigMeta = serde_json::from_str("{}").unwrap();
+        assert!(!default_meta.has_project_grep);
+        let with_grep: LoadedConfigMeta =
+            serde_json::from_str(r#"{"__hasProjectGrep": true}"#).unwrap();
+        assert!(with_grep.has_project_grep);
     }
 }
