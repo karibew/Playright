@@ -73,7 +73,7 @@ final class ShmRing {
         slots.removeAll()
     }
 
-    func writeCGImage(_ cgImage: CGImage, slotIdx requestedSlot: Int?, targetWidth: Int, targetHeight: Int) throws -> (Int, String, Int, Int, Int) {
+    func writeCGImage(_ cgImage: CGImage, slotIdx requestedSlot: Int?, targetWidth: Int, targetHeight: Int, omitBackground: Bool = false) throws -> (Int, String, Int, Int, Int) {
         guard !slots.isEmpty else {
             throw NSError(domain: "ShmRing", code: 1, userInfo: [NSLocalizedDescriptionKey: "shm ring uninitialized"])
         }
@@ -107,9 +107,31 @@ final class ShmRing {
         }
 
         ctx.interpolationQuality = .high
-        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        if omitBackground {
+            ctx.clear(rect)
+        } else {
+            ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            ctx.fill(rect)
+        }
+        ctx.draw(cgImage, in: rect)
+        if omitBackground {
+            // CGContext only supports premultiplied alpha; unpremultiply semi-transparent
+            // pixels in-place so the RGBA8 SHM buffer carries straight alpha for PNG encoding.
+            let bytes = slot.ptr.assumingMemoryBound(to: UInt8.self)
+            let count = w * h * 4
+            var i = 0
+            while i < count {
+                let a = bytes[i + 3]
+                if a > 0 && a < 255 {
+                    let ai = Int(a)
+                    bytes[i] = UInt8(min(255, (Int(bytes[i]) * 255 + ai / 2) / ai))
+                    bytes[i + 1] = UInt8(min(255, (Int(bytes[i + 1]) * 255 + ai / 2) / ai))
+                    bytes[i + 2] = UInt8(min(255, (Int(bytes[i + 2]) * 255 + ai / 2) / ai))
+                }
+                i += 4
+            }
+        }
         return (slotIdx, slot.name, w, h, stride)
     }
 }
@@ -383,7 +405,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     static func acceptLanguageHeader(for locale: String) -> String {
-        let trimmed = locale.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = locale
+            .components(separatedBy: .newlines)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if trimmed.contains(",") || trimmed.contains(";") {
             return trimmed
@@ -2245,6 +2270,32 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return "\(scheme)://\(host):\(p)"
     }
 
+    /// Normalize a caller-supplied origin string to `scheme://host[:port]` (lowercase scheme/host,
+    /// no trailing slash, default `:80`/`:443` omitted) so it matches `location.origin` and `originString`.
+    static func normalizeOrigin(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let comps = URLComponents(string: trimmed),
+           let rawScheme = comps.scheme, !rawScheme.isEmpty,
+           let rawHost = comps.host, !rawHost.isEmpty {
+            let scheme = rawScheme.lowercased()
+            let lowerHost = rawHost.lowercased()
+            let host = (lowerHost.contains(":") && !lowerHost.hasPrefix("[")) ? "[\(lowerHost)]" : lowerHost
+            if let port = comps.port,
+               port != 0,
+               !(scheme == "http" && port == 80),
+               !(scheme == "https" && port == 443) {
+                return "\(scheme)://\(host):\(port)"
+            }
+            return "\(scheme)://\(host)"
+        }
+        var fallback = trimmed
+        while fallback.hasSuffix("/") {
+            fallback.removeLast()
+        }
+        return fallback
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "prTelemetry", let dict = message.body as? [String: Any] else { return }
         let kindType = clipType(dict["type"])
@@ -3109,7 +3160,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     // MARK: - Snapshot Capture to POSIX SHM
 
-    func captureRgba(fullPage: Bool, slotIdx: Int?, ring: ShmRing, completion: @escaping (Result<[String: Any], Error>) -> Void) {
+    func captureRgba(fullPage: Bool, omitBackground: Bool = false, slotIdx: Int?, ring: ShmRing, completion: @escaping (Result<[String: Any], Error>) -> Void) {
         let baseW = viewportWidth
         let baseH = viewportHeight
         let dpr = deviceScaleFactor
@@ -3121,8 +3172,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             snapshotCfg.snapshotWidth = NSNumber(value: Int((Double(baseW) * dpr).rounded()))
             snapshotCfg.afterScreenUpdates = true
 
+            let prevDrawsBackground: Bool?
+            if omitBackground {
+                prevDrawsBackground = (self.webView.value(forKey: "drawsBackground") as? Bool) ?? true
+                self.webView.setValue(false, forKey: "drawsBackground")
+            } else {
+                prevDrawsBackground = nil
+            }
+
             self.webView.takeSnapshot(with: snapshotCfg) { image, error in
-                defer { onDone?() }
+                defer {
+                    if let prev = prevDrawsBackground {
+                        self.webView.setValue(prev, forKey: "drawsBackground")
+                    }
+                    onDone?()
+                }
                 if let error = error {
                     completion(.failure(error))
                     return
@@ -3135,7 +3199,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 let tw = Int((Double(baseW) * dpr).rounded())
                 let th = Int((Double(maxCssH) * dpr).rounded())
                 do {
-                    let (actualSlot, shmName, w, h, stride) = try ring.writeCGImage(cgImage, slotIdx: slotIdx, targetWidth: tw, targetHeight: th)
+                    let (actualSlot, shmName, w, h, stride) = try ring.writeCGImage(
+                        cgImage,
+                        slotIdx: slotIdx,
+                        targetWidth: tw,
+                        targetHeight: th,
+                        omitBackground: omitBackground
+                    )
                     completion(.success([
                         "slot": actualSlot,
                         "shm_name": shmName,
@@ -4085,8 +4155,9 @@ final class WebKitServer {
         case "capture_rgba":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let fullPage = (params["full_page"] as? Bool) ?? false
+            let omitBackground = (params["omit_background"] as? Bool) ?? false
             let slotIdx = (params["slot"] as? NSNumber)?.intValue
-            page.captureRgba(fullPage: fullPage, slotIdx: slotIdx, ring: shmRing) { res in
+            page.captureRgba(fullPage: fullPage, omitBackground: omitBackground, slotIdx: slotIdx, ring: shmRing) { res in
                 switch res {
                 case .success(let info):
                     self.sendOk(id: reqId, result: info, to: clientFd)
@@ -4209,8 +4280,9 @@ final class WebKitServer {
             }
             let perms = params["permissions"] as? [String] ?? []
             let originKey: String
-            if let orig = params["origin"] as? String, !orig.isEmpty {
-                originKey = orig
+            if let orig = params["origin"] as? String {
+                let normalized = WebKitPageHost.normalizeOrigin(orig)
+                originKey = normalized.isEmpty ? "*" : normalized
             } else {
                 originKey = "*"
             }
