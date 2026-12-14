@@ -130,6 +130,8 @@ const PAGE_SECRETS2: &str = r#"<!doctype html><html><body>
   <input id="pinCode" placeholder="PIN">
   <label for="lbl-tok">API key</label><input id="lbl-tok">
   <input id="postal_code" placeholder="Postal">
+  <label for="code">Promo code</label><input id="code">
+  <label for="vcode">Verification code</label><input id="vcode">
   <input id="plain-box" placeholder="Plain box">
   <div role="status" id="toast">API key created: sk_live_51MowQVLkdIwHu7ix</div>
   <script>
@@ -1423,6 +1425,9 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
         let v_val = json_ok(&["fill", "#plain-box", "sk_live_9999999999999999"]);
         assert!(!v_val.to_string().contains("sk_live_9999999999999999"), "{engine}: {v_val:#}");
         json_ok(&["fill", "#postal_code", "94107"]);
+        json_ok(&["fill", "#code", "SAVE20"]);
+        let v_vcode = json_ok(&["fill", "#vcode", "774199"]);
+        assert!(!v_vcode.to_string().contains("774199"), "{engine}: {v_vcode:#}");
 
         let spec_toast = env.project_dir.join(format!("tests/closed-toast-{engine}.spec.ts"));
         json_ok(&["export-test", spec_toast.to_str().unwrap(), "--name", "toast flow"]);
@@ -1464,6 +1469,7 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
             "\"1234\"",
             "lbl-S3cret!",
             "sk_live_9999999999999999",
+            "774199",
             "note2-S3cret!",
             "Alt+3",
             "Alt+KeyA",
@@ -1476,6 +1482,7 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
             assert!(!code.contains(leaked), "{engine}: {leaked:?} leaked into the spec:\n{code}");
         }
         assert!(code.contains("\"94107\""), "{engine}: postal_code was over-redacted:\n{code}");
+        assert!(code.contains("\"SAVE20\""), "{engine}: promo code was over-redacted:\n{code}");
         assert!(code.contains(r#".press("x")"#), "{engine}: a plain key lost its value:\n{code}");
         if engine == "chromium" {
             assert!(

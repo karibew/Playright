@@ -1230,23 +1230,17 @@ macro_rules! secret_field_fn_js {
   const splitCamel = (s) => (s || '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
   const namedRe = /(^|[^a-z])(password|passwd|passcode|passphrase|pwd|otp|totp|cvv|cvc|csc|pin|secret|token|apikey|ssn|credential|jwt|hmac)([^a-z]|$)|(^|[^a-z])(api[-_ ]?key|social[-_ ]?security|pin[-_ ]?code|(card|cc)[-_ ]?(number|num|no))([^a-z]|$)/;
   const bareCodeRe = /(^|[^a-z])code([^a-z]|$)/;
-  const nonSecretCodeRe = /(^|[^a-z])(postal|zip|country|area|currency|lang|language|locale)[-_ ]?code([^a-z]|$)/;
-  const matchesSecretName = (raw) => {
-    if (!raw) return false;
-    const s = splitCamel(raw);
-    if (namedRe.test(s)) return true;
-    return bareCodeRe.test(s) && !nonSecretCodeRe.test(s);
-  };
-  if (
-    matchesSecretName(el.getAttribute('name')) ||
-    matchesSecretName(el.getAttribute('id')) ||
-    matchesSecretName(el.getAttribute('aria-label')) ||
-    matchesSecretName(el.getAttribute('placeholder'))
-  ) return mark();
+  const nonSecretCodeRe = /(^|[^a-z])(promo|coupon|discount|referral|postal|zip|country|area|currency|lang|language|locale)[-_ ]?code([^a-z]|$)/;
+  const meta = [
+    el.getAttribute('name'),
+    el.getAttribute('id'),
+    el.getAttribute('aria-label'),
+    el.getAttribute('placeholder'),
+  ];
   try {
     if (el.labels && el.labels.length) {
       for (const lbl of el.labels) {
-        if (matchesSecretName(lbl.textContent)) return mark();
+        meta.push(lbl.textContent);
       }
     }
     const lb = el.getAttribute('aria-labelledby');
@@ -1255,10 +1249,20 @@ macro_rules! secret_field_fn_js {
       const doc = el.ownerDocument || document;
       for (const id of lb.trim().split(/\s+/)) {
         const ref = (root.getElementById && root.getElementById(id)) || (doc.getElementById && doc.getElementById(id));
-        if (ref && matchesSecretName(ref.textContent)) return mark();
+        if (ref) meta.push(ref.textContent);
       }
     }
   } catch (_) {}
+  let hasBareCode = false;
+  let hasNonSecretCode = false;
+  for (const raw of meta) {
+    if (!raw) continue;
+    const s = splitCamel(raw);
+    if (namedRe.test(s)) return mark();
+    if (bareCodeRe.test(s)) hasBareCode = true;
+    if (nonSecretCodeRe.test(s)) hasNonSecretCode = true;
+  }
+  if (hasBareCode && !hasNonSecretCode) return mark();
   // Value-shape check: redact fields holding secret-prefixed keys or opaque tokens.
   const rawVal = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')
     ? (typeof el.value === 'string' ? el.value : '')
