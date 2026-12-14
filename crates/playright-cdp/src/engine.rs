@@ -2247,24 +2247,19 @@ impl ChromiumPage {
         // Tier 2 & 3: role+name -> fallback_css -> text query (or resolved iframe locator handle)
         let expr = if fallback_css.is_none() && role_name.is_none() && text_query.is_none() {
             "(window.__prAmbiguousTarget = 0, window.__pr_loc_target || null)".to_string()
+        } else if backend_node_id.is_some() {
+            // The ref's own DOM node is gone (the document was rebuilt or the node was replaced):
+            // refuse positional CSS fallbacks and apply bound identity recovery.
+            let Some(rebound_role) = playright_engine::dom_js::rebound_role_for_lost_node(
+                role_name,
+                fallback_css,
+                text_query,
+            ) else {
+                return Ok(None);
+            };
+            let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
+            build_resolve_selector_js(fallback_css, role_pair, text_query)
         } else {
-            // The ref's own DOM node is gone (the document was rebuilt): its CSS path is only
-            // a position now. A control without a name cannot be found again by position.
-            if let (Some(_), None, None, Some(css)) = (backend_node_id, role_name, text_query, fallback_css) {
-                let own_path = (css.starts_with('#') && !css.contains(' ')) || css.starts_with("[data-testid");
-                if !own_path {
-                    return Ok(None);
-                }
-            }
-            // With a name, it must designate a single live control (`[bound]`).
-            let bound_role = match (backend_node_id, role_name) {
-                (Some(_), Some((role, _))) if !role.ends_with("[bound]") => Some(format!("{role}[bound]")),
-                _ => None,
-            };
-            let role_name = match (&bound_role, role_name) {
-                (Some(role), Some((_, name))) => Some((role.as_str(), name)),
-                (_, other) => other,
-            };
             build_resolve_selector_js(fallback_css, role_name, text_query)
         };
         let eval_res = self

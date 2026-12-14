@@ -1,6 +1,219 @@
 use crate::{FormFieldDraft, OriginStorageSnapshot};
 use serde_json::json;
 
+const POSITIONAL_PSEUDOS: &[&str] = &[
+    ":nth-of-type(",
+    ":nth-child(",
+    ":nth-last-of-type(",
+    ":nth-last-child(",
+    ":first-child",
+    ":last-child",
+    ":first-of-type",
+    ":last-of-type",
+];
+
+fn has_top_level_comma(css: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut br: usize = 0;
+    let mut pr: usize = 0;
+    for ch in css.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => br += 1,
+            ']' => br = br.saturating_sub(1),
+            '(' => pr += 1,
+            ')' => pr = pr.saturating_sub(1),
+            ',' if br == 0 && pr == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_positional_pseudo(css: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut br: usize = 0;
+    let bytes = css.as_bytes();
+    for (idx, ch) in css.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => br += 1,
+            ']' => br = br.saturating_sub(1),
+            ':' if br == 0 => {
+                let tail = &css[idx..];
+                for pseudo in POSITIONAL_PSEUDOS {
+                    if tail.len() >= pseudo.len()
+                        && tail[..pseudo.len()].eq_ignore_ascii_case(pseudo)
+                    {
+                        let end = idx + pseudo.len();
+                        let boundary = pseudo.ends_with('(')
+                            || end == bytes.len()
+                            || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'-';
+                        if boundary {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn first_selector_segment(css: &str) -> &str {
+    let trimmed = css.trim();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut br: usize = 0;
+    let mut pr: usize = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => br += 1,
+            ']' => br = br.saturating_sub(1),
+            '(' => pr += 1,
+            ')' => pr = pr.saturating_sub(1),
+            c if br == 0
+                && pr == 0
+                && (c.is_whitespace() || matches!(c, '>' | '+' | '~' | ',')) =>
+            {
+                return &trimmed[..idx];
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+fn is_stable_anchor_segment(seg: &str) -> bool {
+    if seg.is_empty() || has_positional_pseudo(seg) {
+        return false;
+    }
+    if let Some(rest) = seg.strip_prefix('#') {
+        return !rest.is_empty();
+    }
+    const ATTR_PREFIXES: &[&str] = &[
+        "[data-testid=",
+        "[data-test=",
+        "[data-cy=",
+        "[data-qa=",
+        "[data-row-id=",
+        "[data-item-id=",
+        "[data-key=",
+        "[data-id=",
+        "input[name=",
+        "select[name=",
+        "textarea[name=",
+        "button[name=",
+        "form[name=",
+        "a[href=",
+    ];
+    ATTR_PREFIXES.iter().any(|p| seg.starts_with(p))
+}
+
+/// Returns the leading non-positional identity anchor of a CSS selector (e.g. `#row-2`,
+/// `[data-testid="card-2"]`, `input[name="email"]`, `a[href="/items/42"]`), if any.
+pub fn stable_css_anchor(css: &str) -> Option<&str> {
+    let trimmed = css.trim();
+    if trimmed.is_empty() || has_top_level_comma(trimmed) {
+        return None;
+    }
+    let first = first_selector_segment(trimmed);
+    is_stable_anchor_segment(first).then_some(first)
+}
+
+/// Whether `css` names a control by stable identity (an `#id`, test/row id attribute, form
+/// `[name=...]`, safe `a[href=...]`, or a non-positional descendant of such an anchor) rather
+/// than by DOM position (`:nth-of-type`, `:nth-child`, etc.).
+pub fn is_stable_css_selector(css: &str) -> bool {
+    stable_css_anchor(css).is_some() && !has_positional_pseudo(css)
+}
+
+/// Computes the fallback `(role, name)` pair to pass into [`build_resolve_selector_js`] when a
+/// ref's live DOM node handle (`backend_node_id`) is no longer attached (document reloaded or
+/// node replaced). Returns `None` when resolution must fail immediately rather than falling back
+/// to a positional CSS path.
+pub fn rebound_role_for_lost_node(
+    role_name: Option<(&str, &str)>,
+    fallback_css: Option<&str>,
+    text_query: Option<&str>,
+) -> Option<Option<(String, String)>> {
+    match role_name {
+        Some((role, name)) => {
+            if role.ends_with("[bound]")
+                || role.ends_with("[bound-css]")
+                || role.ends_with("[bound-anchor]")
+            {
+                Some(Some((role.to_string(), name.to_string())))
+            } else if let Some(base) = role.strip_suffix("[rebind-css]") {
+                if fallback_css.is_some_and(is_stable_css_selector) {
+                    Some(Some((format!("{base}[bound-css]"), name.to_string())))
+                } else {
+                    None
+                }
+            } else if let Some(base) = role.strip_suffix("[rebind-anchor]") {
+                if fallback_css.and_then(stable_css_anchor).is_some() && !name.is_empty() {
+                    Some(Some((format!("{base}[bound-anchor]"), name.to_string())))
+                } else {
+                    None
+                }
+            } else {
+                Some(Some((format!("{role}[bound]"), name.to_string())))
+            }
+        }
+        None => {
+            if text_query.is_none() {
+                if fallback_css.is_some_and(is_stable_css_selector) {
+                    Some(None)
+                } else {
+                    None
+                }
+            } else {
+                Some(None)
+            }
+        }
+    }
+}
+
 /// Injected via `Page.addScriptToEvaluateOnNewDocument` on every context/page.
 pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   if (window.__pr_bootstrapped) return;
@@ -266,12 +479,53 @@ pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {
 
 /// Single-pass interactive DOM/ShadowDOM/iframe extractor storing `window.__pr_last_nodes` for backendNodeId binding.
 pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> String {
+    build_extract_interactive_js_inner(full_page, max_badges, false)
+}
+
+/// Same as [`build_extract_interactive_js`], plus assigns per-document DOM node IDs in
+/// `window.__pr_el_ids` / `window.__pr_node_map` so engines without CDP `backendNodeId`
+/// (WebKit) still have real node identity and detect same-URL reloads.
+pub fn build_extract_interactive_with_node_ids_js(full_page: bool, max_badges: usize) -> String {
+    build_extract_interactive_js_inner(full_page, max_badges, true)
+}
+
+fn build_extract_interactive_js_inner(
+    full_page: bool,
+    max_badges: usize,
+    assign_js_node_ids: bool,
+) -> String {
+    let bind_node_ids_js = if assign_js_node_ids {
+        r#"  const elIds = (window.__pr_el_ids = window.__pr_el_ids || new WeakMap());
+  const nodeMap = (window.__pr_node_map = window.__pr_node_map || new Map());
+  if (!window.__pr_node_base) {
+    window.__pr_node_base = (Math.floor(Math.random() * 8000000) + 1) * 1000000;
+    window.__pr_node_seq = 0;
+  }
+  if (nodeMap.size > 512) {
+    for (const [k, v] of nodeMap) {
+      const live = v && typeof v.deref === 'function' ? v.deref() : v;
+      if (!live || !live.isConnected) nodeMap.delete(k);
+    }
+  }
+  for (const item of capped) {
+    let id = elIds.get(item.el);
+    if (!id) {
+      id = window.__pr_node_base + (++window.__pr_node_seq);
+      elIds.set(item.el, id);
+    }
+    nodeMap.set(id, typeof WeakRef === 'function' ? new WeakRef(item.el) : item.el);
+    item.meta.backend_node_id = id;
+  }"#
+    } else {
+        ""
+    };
     format!(
         r#"(() => {{
   const FULL_PAGE = {full_page};
   const MAX_BADGES = {max_badges};
   const VW = window.innerWidth || 1280;
   const VH = window.innerHeight || 800;
+  const __prIsSecret = {SECRET_FIELD_FN_JS};
 
   const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
 {ROLE_INFERENCE_JS}
@@ -329,26 +583,159 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
     return txt.slice(0, 80);
   }}
 
+  const STABLE_ATTRS = ['data-testid', 'data-test', 'data-cy', 'data-qa'];
+  const ANCHOR_ATTRS = ['data-testid', 'data-test', 'data-cy', 'data-qa', 'data-row-id', 'data-item-id', 'data-key', 'data-id'];
+
+  function safeAttrVal(v, maxLen) {{
+    if (!v || v.length > maxLen || /[\r\n\t]/.test(v)) return null;
+    return v;
+  }}
+
+  function safeHrefVal(raw) {{
+    if (!raw || raw.length > 120) return null;
+    if (/[\s?@=&]/.test(raw)) return null;
+    if (/^(?:javascript|data|blob|vbscript):/i.test(raw)) return null;
+    for (const seg of raw.split(/[\/#]/)) {{
+      if (seg.length >= 24 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)) return null;
+    }}
+    return raw;
+  }}
+
+  function directStableSelector(el, uniqueInScope) {{
+    for (const attr of STABLE_ATTRS) {{
+      const v = safeAttrVal(el.getAttribute(attr), 80);
+      if (v) {{
+        const sel = `[${{attr}}="${{CSS.escape(v)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    if (el.id && safeAttrVal(el.id, 80)) {{
+      const sel = `#${{CSS.escape(el.id)}}`;
+      if (uniqueInScope(sel)) return sel;
+    }}
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {{
+      const nm = safeAttrVal(el.getAttribute('name'), 80);
+      if (nm) {{
+        const sel = `${{tag}}[name="${{CSS.escape(nm)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+        if (tag === 'input') {{
+          const t = (el.getAttribute('type') || '').toLowerCase();
+          // Never put user-typed or secret values into a selector; only static radio/checkbox options.
+          if ((t === 'radio' || t === 'checkbox') && !__prIsSecret(el)) {{
+            const val = safeAttrVal(el.getAttribute('value'), 64);
+            if (val) {{
+              const selVal = `input[name="${{CSS.escape(nm)}}"][value="${{CSS.escape(val)}}"]`;
+              if (uniqueInScope(selVal)) return selVal;
+            }}
+          }}
+        }}
+      }}
+    }}
+    if (tag === 'a') {{
+      const href = safeHrefVal(el.getAttribute('href'));
+      if (href) {{
+        const sel = `a[href="${{CSS.escape(href)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    return null;
+  }}
+
+  function anchorSelector(cur, uniqueInScope) {{
+    for (const attr of ANCHOR_ATTRS) {{
+      const v = safeAttrVal(cur.getAttribute(attr), 80);
+      if (v) {{
+        const sel = `[${{attr}}="${{CSS.escape(v)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    if (cur.id && safeAttrVal(cur.id, 80)) {{
+      const sel = `#${{CSS.escape(cur.id)}}`;
+      if (uniqueInScope(sel)) return sel;
+    }}
+    if (cur.tagName === 'FORM') {{
+      const nm = safeAttrVal(cur.getAttribute('name'), 80);
+      if (nm) {{
+        const sel = `form[name="${{CSS.escape(nm)}}"]`;
+        if (uniqueInScope(sel)) return sel;
+      }}
+    }}
+    return null;
+  }}
+
   function buildUniqueCss(el, doc) {{
     const rootNode = (el.getRootNode && el.getRootNode()) || doc;
     const inShadow = rootNode !== doc && !!rootNode.host;
     const uniqueInScope = (sel) => {{
-      const inRoot = rootNode && rootNode.querySelectorAll ? rootNode.querySelectorAll(sel).length : 0;
-      const inDoc = inShadow ? doc.querySelectorAll(sel).length : 0;
-      return inRoot === 1 && inDoc === 0;
+      try {{
+        const inRoot = rootNode && rootNode.querySelectorAll ? rootNode.querySelectorAll(sel).length : 0;
+        const inDoc = inShadow ? doc.querySelectorAll(sel).length : 0;
+        return inRoot === 1 && inDoc === 0;
+      }} catch (_) {{
+        return false;
+      }}
     }};
-    const testId = el.getAttribute('data-testid');
-    if (testId) {{
-      const sel = `[data-testid="${{CSS.escape(testId)}}"]`;
-      if (uniqueInScope(sel)) return sel;
+    const wrapShadow = (localSel) => {{
+      if (inShadow && rootNode.host) {{
+        const hostSel = buildUniqueCss(rootNode.host, doc);
+        return hostSel ? `${{hostSel}} ${{localSel}}` : localSel;
+      }}
+      return localSel;
+    }};
+
+    const direct = directStableSelector(el, uniqueInScope);
+    if (direct) return inShadow ? wrapShadow(direct) : direct;
+
+    // Look for the nearest stable ancestor (row/card/form) and try a non-positional
+    // descendant selector before falling back to an `:nth-of-type` path.
+    let anc = el.parentElement;
+    for (let hops = 0; anc && anc !== doc.documentElement && hops < 8; hops++) {{
+      const ancSel = anchorSelector(anc, uniqueInScope);
+      if (ancSel) {{
+        const tag = el.tagName.toLowerCase();
+        const leaves = [];
+        if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {{
+          const nm = safeAttrVal(el.getAttribute('name'), 80);
+          if (nm) {{
+            leaves.push(`${{tag}}[name="${{CSS.escape(nm)}}"]`);
+            if (tag === 'input') {{
+              const t = (el.getAttribute('type') || '').toLowerCase();
+              if ((t === 'radio' || t === 'checkbox') && !__prIsSecret(el)) {{
+                const val = safeAttrVal(el.getAttribute('value'), 64);
+                if (val) leaves.push(`input[name="${{CSS.escape(nm)}}"][value="${{CSS.escape(val)}}"]`);
+              }}
+            }}
+          }}
+        }}
+        if (tag === 'a') {{
+          const href = safeHrefVal(el.getAttribute('href'));
+          if (href) leaves.push(`a[href="${{CSS.escape(href)}}"]`);
+        }}
+        if (tag === 'input') {{
+          const t = safeAttrVal((el.getAttribute('type') || '').toLowerCase(), 32);
+          if (t) leaves.push(`input[type="${{CSS.escape(t)}}"]`);
+        }}
+        leaves.push(tag);
+        for (const leaf of leaves) {{
+          const cand = `${{ancSel}} ${{leaf}}`;
+          if (uniqueInScope(cand)) return wrapShadow(cand);
+        }}
+        break;
+      }}
+      anc = anc.parentElement;
     }}
-    if (el.id) {{
-      const sel = `#${{CSS.escape(el.id)}}`;
-      if (uniqueInScope(sel)) return sel;
-    }}
+
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== doc.documentElement && parts.length < 5) {{
+    while (cur && cur.nodeType === 1 && cur !== doc.documentElement && parts.length < 6) {{
+      if (cur !== el) {{
+        const ancSel = anchorSelector(cur, uniqueInScope);
+        if (ancSel) {{
+          parts.unshift(ancSel);
+          break;
+        }}
+      }}
       let part = cur.tagName.toLowerCase();
       if (cur.id) {{
         part = `#${{CSS.escape(cur.id)}}`;
@@ -367,12 +754,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
       parts.unshift(part);
       cur = parent;
     }}
-    const localSel = parts.join(' > ');
-    if (inShadow && rootNode.host) {{
-      const hostSel = buildUniqueCss(rootNode.host, doc);
-      return hostSel ? `${{hostSel}} ${{localSel}}` : localSel;
-    }}
-    return localSel;
+    return wrapShadow(parts.join(' > '));
   }}
 
   const FIELD_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
@@ -433,13 +815,13 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
           let value = null;
           if (node.tagName === 'INPUT') {{
             const t = (node.type || 'text').toLowerCase();
-            if (({SECRET_FIELD_FN_JS})(node) || t === 'password') {{
+            if (__prIsSecret(node) || t === 'password') {{
               value = node.value ? '••••' : '';
             }} else if (t !== 'checkbox' && t !== 'radio' && t !== 'submit' && t !== 'button') {{
               value = node.value ?? '';
             }}
           }} else if (node.tagName === 'TEXTAREA' || node.tagName === 'SELECT') {{
-            value = ({SECRET_FIELD_FN_JS})(node) ? (node.value ? '••••' : '') : (node.value ?? '');
+            value = __prIsSecret(node) ? (node.value ? '••••' : '') : (node.value ?? '');
           }}
           let checked = null;
           if (role === 'checkbox' || role === 'radio' || role === 'switch') {{
@@ -458,7 +840,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
                 if (!node.isContentEditable || !nm) return nm;
                 const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
                 if (norm(nm) !== norm(node.innerText)) return nm;
-                return ({SECRET_FIELD_FN_JS})(node) ? '' : nm;
+                return __prIsSecret(node) ? '' : nm;
               }})(),
               value: value === '' ? null : value,
               placeholder: node.getAttribute('placeholder') || null,
@@ -558,6 +940,7 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
 
   const capped = items.slice(0, MAX_BADGES);
   window.__pr_last_nodes = capped.map(x => x.el);
+{bind_node_ids_js}
   return capped.map(x => x.meta);
 }})()"#
     )
@@ -757,6 +1140,77 @@ pub fn build_resolve_selector_js(
     return null;
   }}
 
+  function deepQueryAll(selector, root = document) {{
+    if (!selector) return [];
+    const out = [];
+    const seen = new Set();
+    for (const branch of splitCommaCss(selector)) {{
+      for (const hit of deepQueryAllBranch(branch, root)) {{
+        if (hit && !seen.has(hit)) {{ seen.add(hit); out.push(hit); }}
+      }}
+    }}
+    return out;
+  }}
+
+  function hasPositionalPseudo(sel) {{
+    const pseudos = [
+      ':nth-of-type(', ':nth-child(', ':nth-last-of-type(', ':nth-last-child(',
+      ':first-child', ':last-child', ':first-of-type', ':last-of-type',
+    ];
+    let q = '', br = 0;
+    for (let i = 0; i < sel.length; i++) {{
+      const c = sel[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (br === 0 && c === ':') {{
+        const tail = sel.slice(i).toLowerCase();
+        for (const p of pseudos) {{
+          if (tail.startsWith(p)) {{
+            const next = tail[p.length] || '';
+            if (p.endsWith('(') || !/[a-z0-9-]/i.test(next)) return true;
+          }}
+        }}
+      }}
+    }}
+    return false;
+  }}
+
+  function stableCssAnchor(sel) {{
+    if (typeof sel !== 'string') return null;
+    const s = sel.trim();
+    if (!s || splitCommaCss(s).length !== 1) return null;
+    let q = '', br = 0, pr = 0, stop = s.length;
+    for (let i = 0; i < s.length; i++) {{
+      const c = s[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (c === '(') {{ pr++; continue; }}
+      if (c === ')') {{ if (pr > 0) pr--; continue; }}
+      if (br === 0 && pr === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~' || c === ',')) {{
+        stop = i;
+        break;
+      }}
+    }}
+    const first = s.slice(0, stop);
+    if (!first || hasPositionalPseudo(first)) return null;
+    if (first.startsWith('#') && first.length > 1) return first;
+    const prefixes = [
+      '[data-testid=', '[data-test=', '[data-cy=', '[data-qa=',
+      '[data-row-id=', '[data-item-id=', '[data-key=', '[data-id=',
+      'input[name=', 'select[name=', 'textarea[name=', 'button[name=', 'form[name=',
+      'a[href=',
+    ];
+    return prefixes.some(p => first.startsWith(p)) ? first : null;
+  }}
+
+  function isStableCss(sel) {{
+    return !!stableCssAnchor(sel) && !hasPositionalPseudo(sel);
+  }}
+
   function deepQuerySelector(selector, root = document) {{
     if (!selector) return null;
     try {{
@@ -847,24 +1301,91 @@ pub fn build_resolve_selector_js(
   const cssEl = css ? deepQuerySelector(css) : null;
 
   if (role !== null && accName !== null) {{
-    // `[bound]`: the ref comes from a document that was rebuilt since (hibernation, daemon
-    // restart). Its CSS path is positional there, so the element must still bear its name.
-    const boundOnly = role.endsWith('[bound]');
-    const roleSpec = boundOnly ? role.slice(0, -7) : role;
+    // Rebound ref modes (document rebuilt by hibernation, daemon restart, or reload):
+    // - `[bound]`: unique `(role, name)` at capture; match via unique stable CSS or unique `(role, name)`.
+    // - `[bound-css]`: unnamed or namesake at capture; match ONLY via unique stable CSS + role + name.
+    // - `[bound-anchor]`: namesake disambiguated by a unique stable ancestor; match ONLY inside that anchor.
+    // - `[rebind-css]` / `[rebind-anchor]`: live-ref markers stripped when no reload occurred.
+    let roleSpec = role;
+    let boundOnly = false;
+    let cssOnly = false;
+    let anchorOnly = false;
+    if (roleSpec.endsWith('[bound-css]')) {{
+      boundOnly = true;
+      cssOnly = true;
+      roleSpec = roleSpec.slice(0, -11);
+    }} else if (roleSpec.endsWith('[bound-anchor]')) {{
+      boundOnly = true;
+      anchorOnly = true;
+      roleSpec = roleSpec.slice(0, -14);
+    }} else if (roleSpec.endsWith('[bound]')) {{
+      boundOnly = true;
+      roleSpec = roleSpec.slice(0, -7);
+    }} else if (roleSpec.endsWith('[rebind-css]')) {{
+      roleSpec = roleSpec.slice(0, -12);
+    }} else if (roleSpec.endsWith('[rebind-anchor]')) {{
+      roleSpec = roleSpec.slice(0, -15);
+    }}
     const exactOnly = roleSpec.endsWith('[exact]');
     const wantRole = exactOnly ? roleSpec.slice(0, -7) : roleSpec;
     const want = norm(accName);
     const wantLc = want.toLowerCase();
+    const roleMatches = (el) => {{
+      const r = inferRole(el);
+      return r === wantRole || (wantRole === 'button' && r === '' && isInteractive(el));
+    }};
+
+    // `[bound-anchor]`: find the single stable ancestor and match `(wantRole, want)` inside it.
+    if (anchorOnly) {{
+      const anchor = stableCssAnchor(css);
+      if (!anchor || want === '') return null;
+      const anchors = deepQueryAll(anchor);
+      if (anchors.length !== 1) {{
+        if (anchors.length > 1) window.__prAmbiguousTarget = anchors.length;
+        return null;
+      }}
+      const scoped = allElements(anchors[0]).filter(el => !isRootEl(el) && roleMatches(el));
+      const describeScoped = (el) => ({{ el, name: norm(getAccName(el)), vis: isVisible(el) }});
+      const described = scoped.map(describeScoped);
+      for (const visOnly of [true, false]) {{
+        const pool = described.filter(c => c.vis === visOnly && c.name === want);
+        if (pool.length === 1) return pool[0].el;
+        if (pool.length > 1) {{
+          window.__prAmbiguousTarget = pool.length;
+          return null;
+        }}
+      }}
+      return null;
+    }}
 
     // `@N` carries the element's own CSS path: when that element still bears the expected
     // name it is the target, whatever else on the page shares that name.
-    // Not for a `[bound]` ref: its CSS path is positional in a rebuilt document, so another
-    // control with the same name may sit there now; it must be the only one of that name.
-    // A path that names the element itself (an id, a test id) stays good in any document.
-    const ownPath = typeof css === 'string' && (/^#[^\s>+~]+$/.test(css) || css.startsWith('[data-testid'));
-    // …as long as it still names one element only.
-    const ownOnce = ownPath && document.querySelectorAll(css).length <= 1;
-    if ((!boundOnly || ownOnce) && cssEl && want !== '' && norm(getAccName(cssEl)) === want) return cssEl;
+    // For a `[bound]` / `[bound-css]` ref, positional CSS paths are rejected; only a stable
+    // identity selector that still matches a single element of the expected role and name works.
+    const ownPath = isStableCss(css);
+    const ownHits = ownPath ? deepQueryAll(css) : [];
+    const ownOnce = ownPath && ownHits.length === 1;
+    if (cssOnly) {{
+      if (ownHits.length > 1) {{
+        window.__prAmbiguousTarget = ownHits.length;
+        return null;
+      }}
+      if (ownOnce && roleMatches(ownHits[0]) && norm(getAccName(ownHits[0])) === want) {{
+        return ownHits[0];
+      }}
+      return null;
+    }}
+    if (boundOnly) {{
+      if (ownOnce && roleMatches(ownHits[0]) && norm(getAccName(ownHits[0])) === want) {{
+        return ownHits[0];
+      }}
+      if (want === '') {{
+        if (ownHits.length > 1) window.__prAmbiguousTarget = ownHits.length;
+        return null;
+      }}
+    }} else if (cssEl && want !== '' && norm(getAccName(cssEl)) === want) {{
+      return cssEl;
+    }}
 
     const tiers = want === ''
       ? [() => true]
@@ -1779,5 +2300,90 @@ console.log(resolved.id);
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "save-btn");
+    }
+
+    #[test]
+    fn stable_css_selector_and_anchor_classify_identity_vs_positional() {
+        for stable in [
+            "#submit",
+            r#"[data-testid="save"]"#,
+            r#"[data-testid="save btn"]"#,
+            r#"[data-test="ok"]"#,
+            r#"[data-cy="row-2"]"#,
+            r#"[data-qa="cta"]"#,
+            r#"[data-row-id="42"] button"#,
+            r#"[data-item-id="x"] > a"#,
+            r#"input[name="email"]"#,
+            r#"input[name="plan"][value="pro"]"#,
+            r#"select[name="country"]"#,
+            r#"textarea[name="bio"]"#,
+            r#"button[name="save"]"#,
+            r#"form[name="billing"] input[type="email"]"#,
+            r#"a[href="/items/42"]"#,
+            "#row-2 button",
+            "#row-2 > button",
+            "#card2 #save",
+        ] {
+            assert!(is_stable_css_selector(stable), "expected stable: {stable}");
+            assert!(stable_css_anchor(stable).is_some(), "expected anchor: {stable}");
+        }
+
+        // Anchored positional paths: NOT stable as full CSS, but HAVE a stable leading anchor.
+        for (sel, expected_anchor) in [
+            ("#row-2 > button:nth-of-type(2)", "#row-2"),
+            (r#"[data-testid="row-2"] > td:nth-of-type(2) > button"#, r#"[data-testid="row-2"]"#),
+            (r#"[data-row-id="7"] > div:first-child > button"#, r#"[data-row-id="7"]"#),
+            (r#"form[name="checkout"] > button:nth-child(3)"#, r#"form[name="checkout"]"#),
+        ] {
+            assert!(!is_stable_css_selector(sel), "positional path must not be stable CSS: {sel}");
+            assert_eq!(stable_css_anchor(sel), Some(expected_anchor), "{sel}");
+        }
+
+        // Purely positional or unanchored selectors: neither stable nor anchored.
+        for positional in [
+            "",
+            "body > div:nth-of-type(2) > button",
+            "div > button",
+            "button",
+            "#a, #b",
+            "#foo:nth-child(2)",
+            r#"[class="btn"]"#,
+        ] {
+            assert!(!is_stable_css_selector(positional), "must not be stable: {positional}");
+            assert!(stable_css_anchor(positional).is_none(), "must have no anchor: {positional}");
+        }
+    }
+
+    #[test]
+    fn rebound_role_for_lost_node_enforces_bound_modes() {
+        // Unique named ref -> upgrades to [bound].
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("button", "Beta")), Some("body > button:nth-of-type(2)"), None),
+            Some(Some(("button[bound]".into(), "Beta".into())))
+        );
+        // [rebind-css] with stable CSS -> upgrades to [bound-css].
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("textbox[rebind-css]", "")), Some(r#"input[name="email"]"#), None),
+            Some(Some(("textbox[bound-css]".into(), String::new())))
+        );
+        // [rebind-css] with positional CSS -> fails closed (None).
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("button[rebind-css]", "Delete")), Some("body > div:nth-of-type(2) > button"), None),
+            None
+        );
+        // [rebind-anchor] with stable anchor + name -> upgrades to [bound-anchor].
+        assert_eq!(
+            rebound_role_for_lost_node(Some(("button[rebind-anchor]", "Delete")), Some("#row-2 > button:nth-of-type(2)"), None),
+            Some(Some(("button[bound-anchor]".into(), "Delete".into())))
+        );
+        // Unnamed without role: only allowed if stable CSS.
+        assert_eq!(
+            rebound_role_for_lost_node(None, Some("#icon-btn"), None),
+            Some(None)
+        );
+        assert_eq!(
+            rebound_role_for_lost_node(None, Some("body > div:nth-of-type(3) > button"), None),
+            None
+        );
     }
 }

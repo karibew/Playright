@@ -3095,10 +3095,8 @@ fn stale_ref_error(entry: &mut SessionEntry, ref_id: u32, target: &str) -> Coded
                 if !o.name.is_empty() {
                     return None;
                 }
-                // …and only when that path names the element itself, not its position.
-                let stable = (o.fallback_css.starts_with('#') && !o.fallback_css.contains(' '))
-                    || o.fallback_css.starts_with("[data-testid");
-                if !stable {
+                // …and only when that path names the element by stable identity, not its position.
+                if !playright_engine::dom_js::is_stable_css_selector(&o.fallback_css) {
                     return None;
                 }
                 entry
@@ -3199,27 +3197,78 @@ fn parse_target_descriptor(entry: &mut SessionEntry, target: &str) -> Result<Par
                 return Err(Box::new(stale_ref_error(entry, ref_id, target)));
             }
         }
-        // The document was rebuilt (hibernation, daemon restart): the ref can only be found
-        // again by role and name. That is not enough when it has no name (unless its CSS path
-        // is an id or a test id), when another ref shares that role and name, or when the page
-        // supplied an odd role string.
-        if entry.refs_rebound {
-            let stable_css = (rt.fallback_css.starts_with('#') && !rt.fallback_css.contains(' '))
-                || rt.fallback_css.starts_with("[data-testid");
-            let namesakes = entry
+        let stable_css = playright_engine::dom_js::is_stable_css_selector(&rt.fallback_css);
+        let stable_anchor = playright_engine::dom_js::stable_css_anchor(&rt.fallback_css);
+        let namesakes = entry
+            .ref_map
+            .values()
+            .filter(|other| other.role == rt.role && other.name == rt.name)
+            .count();
+        let anchor_unique = stable_anchor.is_some_and(|anc| {
+            entry
                 .ref_map
                 .values()
-                .filter(|other| other.role == rt.role && other.name == rt.name)
-                .count();
-            if rt.role.contains('[') || (rt.name.is_empty() && !stable_css) || (namesakes > 1 && !stable_css) {
+                .filter(|other| {
+                    other.role == rt.role
+                        && other.name == rt.name
+                        && playright_engine::dom_js::stable_css_anchor(&other.fallback_css)
+                            == Some(anc)
+                })
+                .count()
+                == 1
+        });
+
+        // The document was rebuilt (hibernation, daemon restart): recover by unique `(role, name)`,
+        // by a stable non-positional CSS identity (`#id`, `[data-testid]`, `[name]`, safe `a[href]`,
+        // or a non-positional descendant of a stable container), or by a unique `(anchor, role, name)`.
+        // Genuinely positional unnamed controls or ambiguous namesakes are refused with `STALE_REF`.
+        if entry.refs_rebound {
+            if rt.role.contains('[') {
                 return Err(Box::new(stale_ref_error(entry, ref_id, target)));
             }
+            let role_name = if rt.name.is_empty() {
+                if !stable_css {
+                    return Err(Box::new(stale_ref_error(entry, ref_id, target)));
+                }
+                Some((format!("{}[bound-css]", rt.role), String::new()))
+            } else if namesakes > 1 {
+                if stable_css {
+                    Some((format!("{}[bound-css]", rt.role), rt.name.clone()))
+                } else if anchor_unique {
+                    Some((format!("{}[bound-anchor]", rt.role), rt.name.clone()))
+                } else {
+                    return Err(Box::new(stale_ref_error(entry, ref_id, target)));
+                }
+            } else {
+                Some((format!("{}[bound]", rt.role), rt.name.clone()))
+            };
+            return Ok(ParsedTarget {
+                backend_node_id: rt.backend_node_id,
+                fallback_css: Some(rt.fallback_css.clone()),
+                role_name,
+                text_query: None,
+            });
         }
-        let role_name = if !rt.name.is_empty() {
-            let role = if entry.refs_rebound { format!("{}[bound]", rt.role) } else { rt.role.clone() };
-            Some((role, rt.name.clone()))
+
+        // Live session: carry `[rebind-css]` / `[rebind-anchor]` hints so if the DOM node handle
+        // is lost (e.g. a same-URL reload), both Chromium and WebKit enforce the same non-positional
+        // recovery rules as after hibernation.
+        let role_name = if rt.name.is_empty() {
+            if rt.backend_node_id.is_some() && !rt.role.contains('[') {
+                Some((format!("{}[rebind-css]", rt.role), String::new()))
+            } else {
+                None
+            }
+        } else if namesakes > 1 && !rt.role.contains('[') {
+            if stable_css {
+                Some((format!("{}[rebind-css]", rt.role), rt.name.clone()))
+            } else if anchor_unique {
+                Some((format!("{}[rebind-anchor]", rt.role), rt.name.clone()))
+            } else {
+                Some((format!("{}[rebind-css]", rt.role), rt.name.clone()))
+            }
         } else {
-            None
+            Some((rt.role.clone(), rt.name.clone()))
         };
         return Ok(ParsedTarget {
             backend_node_id: rt.backend_node_id,
@@ -3861,6 +3910,68 @@ mod target_parsing_tests {
             let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
             assert_eq!(err.code, ErrorCode::StaleRef, "landing_url={landing_url}");
         }
+    }
+
+    #[test]
+    fn rebound_refs_recover_by_stable_css_or_anchor_and_refuse_positional() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+        let rt = |id: u32, role: &str, name: &str, css: &str| RefTarget {
+            ref_id: id,
+            backend_node_id: None,
+            role: role.into(),
+            name: name.into(),
+            fallback_css: css.into(),
+            last_center: (0.0, 0.0),
+        };
+        entry.refs_rebound = true;
+        // 1: unique named positional button -> [bound]
+        entry.ref_map.insert(1, rt(1, "button", "Save all", "body > button:nth-of-type(1)"));
+        // 2: unnamed input with stable [name] -> [bound-css]
+        entry.ref_map.insert(2, rt(2, "textbox", "", r#"input[name="email"]"#));
+        // 3: unnamed positional button -> STALE_REF
+        entry.ref_map.insert(3, rt(3, "button", "", "body > div:nth-of-type(3) > button"));
+        // 4, 5: namesake "Delete" buttons inside distinct stable containers (non-positional) -> [bound-css]
+        entry.ref_map.insert(4, rt(4, "button", "Delete", "#row-1 button"));
+        entry.ref_map.insert(5, rt(5, "button", "Delete", "#row-2 button"));
+        // 6, 7: namesake "Edit" buttons with positional path inside distinct stable anchors -> [bound-anchor]
+        entry.ref_map.insert(6, rt(6, "button", "Edit", "#row-1 > button:nth-of-type(1)"));
+        entry.ref_map.insert(7, rt(7, "button", "Edit", "#row-2 > button:nth-of-type(1)"));
+        // 8, 9: namesake "Copy" buttons inside the SAME anchor -> STALE_REF
+        entry.ref_map.insert(8, rt(8, "button", "Copy", "#row-1 > button:nth-of-type(2)"));
+        entry.ref_map.insert(9, rt(9, "button", "Copy", "#row-1 > button:nth-of-type(3)"));
+        // 10, 11: namesake "Remove" buttons with no stable anchor -> STALE_REF
+        entry.ref_map.insert(10, rt(10, "button", "Remove", "body > div:nth-of-type(1) > button"));
+        entry.ref_map.insert(11, rt(11, "button", "Remove", "body > div:nth-of-type(2) > button"));
+
+        let p1 = parse_target_descriptor(&mut entry, "@1").unwrap();
+        assert_eq!(p1.role_name, Some(("button[bound]".into(), "Save all".into())));
+
+        let p2 = parse_target_descriptor(&mut entry, "@2").unwrap();
+        assert_eq!(p2.role_name, Some(("textbox[bound-css]".into(), String::new())));
+
+        assert_eq!(parse_target_descriptor(&mut entry, "@3").err().unwrap().code, ErrorCode::StaleRef);
+
+        let p5 = parse_target_descriptor(&mut entry, "@5").unwrap();
+        assert_eq!(p5.role_name, Some(("button[bound-css]".into(), "Delete".into())));
+
+        let p7 = parse_target_descriptor(&mut entry, "@7").unwrap();
+        assert_eq!(p7.role_name, Some(("button[bound-anchor]".into(), "Edit".into())));
+        assert_eq!(p7.fallback_css.as_deref(), Some("#row-2 > button:nth-of-type(1)"));
+
+        assert_eq!(parse_target_descriptor(&mut entry, "@8").err().unwrap().code, ErrorCode::StaleRef);
+        assert_eq!(parse_target_descriptor(&mut entry, "@10").err().unwrap().code, ErrorCode::StaleRef);
+
+        // Live (non-rebound) refs carry [rebind-css] / [rebind-anchor] hints for reload safety.
+        entry.refs_rebound = false;
+        entry.ref_map.get_mut(&2).unwrap().backend_node_id = Some(102);
+        entry.ref_map.get_mut(&3).unwrap().backend_node_id = Some(103);
+        let live2 = parse_target_descriptor(&mut entry, "@2").unwrap();
+        assert_eq!(live2.role_name, Some(("textbox[rebind-css]".into(), String::new())));
+        let live3 = parse_target_descriptor(&mut entry, "@3").unwrap();
+        assert_eq!(live3.role_name, Some(("button[rebind-css]".into(), String::new())));
+        let live7 = parse_target_descriptor(&mut entry, "@7").unwrap();
+        assert_eq!(live7.role_name, Some(("button[rebind-anchor]".into(), "Edit".into())));
     }
 
     #[test]

@@ -6,8 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::dom_js::{
-    build_extract_interactive_js, build_resolve_selector_js, CAPTURE_PAGE_STATE_JS,
-    CHECK_ACTIONABILITY_FN_JS, EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
+    build_extract_interactive_with_node_ids_js, build_resolve_selector_js,
+    rebound_role_for_lost_node, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
+    EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
 };
 use playright_engine::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
@@ -1136,7 +1137,7 @@ impl EnginePage for WebKitPage {
         full_page: bool,
         max_badges: usize,
     ) -> Result<Vec<InteractiveElementRaw>, EngineError> {
-        let js = build_extract_interactive_js(full_page, max_badges);
+        let js = build_extract_interactive_with_node_ids_js(full_page, max_badges);
         let val = self.eval_in_world("playright", &js, false).await?;
         let items: Vec<InteractiveElementRaw> = serde_json::from_value(val).unwrap_or_default();
         Ok(items)
@@ -1144,7 +1145,7 @@ impl EnginePage for WebKitPage {
 
     async fn check_actionability(
         &self,
-        _backend_node_id: Option<i64>,
+        backend_node_id: Option<i64>,
         fallback_css: Option<&str>,
         role_name: Option<(&str, &str)>,
         text_query: Option<&str>,
@@ -1152,9 +1153,36 @@ impl EnginePage for WebKitPage {
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let resolve_js = build_resolve_selector_js(fallback_css, role_name, text_query);
-        let combined_js = format!(
-            r#"(async () => {{
+        let combined_js = if let Some(bnid) = backend_node_id {
+            let fallback_js = match rebound_role_for_lost_node(role_name, fallback_css, text_query) {
+                Some(rebound_role) => {
+                    let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
+                    build_resolve_selector_js(fallback_css, role_pair, text_query)
+                }
+                None => "(window.__prAmbiguousTarget = 0, null)".to_string(),
+            };
+            format!(
+                r#"(async () => {{
+  const __prById = (id) => {{
+    const m = window.__pr_node_map;
+    if (!m) return null;
+    const entry = m.get(id);
+    const node = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    return (node && node.isConnected) ? node : null;
+  }};
+  const el = __prById({bnid}) || ({fallback_js});
+  if (!el) {{
+    const n = window.__prAmbiguousTarget | 0;
+    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
+  }}
+  window.__pr_loc_target = el;
+  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__);
+}})()"#
+            )
+        } else {
+            let resolve_js = build_resolve_selector_js(fallback_css, role_name, text_query);
+            format!(
+                r#"(async () => {{
   const el = ({resolve_js});
   if (!el) {{
     const n = window.__prAmbiguousTarget | 0;
@@ -1163,7 +1191,8 @@ impl EnginePage for WebKitPage {
   window.__pr_loc_target = el;
   return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__);
 }})()"#
-        );
+            )
+        };
         let strict_js = combined_js.replace("__PR_LENIENT__", "false");
         let lenient_js = combined_js.replace("__PR_LENIENT__", "true");
         // See ChromiumPage::check_actionability: ambient motion gets one hit-test-only probe
