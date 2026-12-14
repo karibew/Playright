@@ -9906,7 +9906,8 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     user_agent: useOpts.userAgent,
     is_mobile: !!useOpts.isMobile,
     has_touch: !!useOpts.hasTouch,
-    http_credentials: useOpts.httpCredentials ?? undefined
+    http_credentials: useOpts.httpCredentials ?? undefined,
+    javascript_enabled: useOpts.javaScriptEnabled ?? true
   }, { privileged: true });
   let leaseAborted = false;
   let leaseResp;
@@ -10073,7 +10074,8 @@ var CONTEXT_OPTION_KEYS = [
   "userAgent",
   "isMobile",
   "hasTouch",
-  "httpCredentials"
+  "httpCredentials",
+  "javaScriptEnabled"
 ];
 function selectFixtures(t) {
   const defs = t.customFixtures;
@@ -10146,9 +10148,6 @@ ${frames}`;
   return err;
 }
 async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions) {
-  if (useOptions.javaScriptEnabled === false) {
-    throw new Error("`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.");
-  }
   const { ordered: keys, optionPrefix } = selectFixtures(t);
   const createBrowserFixtures = builtin.__createBrowserFixtures;
   const resolved = { ...builtin };
@@ -10953,7 +10952,8 @@ async function main() {
                 userAgent: useOpts.userAgent,
                 isMobile: useOpts.isMobile,
                 hasTouch: useOpts.hasTouch,
-                httpCredentials: useOpts.httpCredentials
+                httpCredentials: useOpts.httpCredentials,
+                javaScriptEnabled: useOpts.javaScriptEnabled
               }, testInfo, effectiveTimeout, (err) => {
                 const ids = new Set;
                 if (sessionId)

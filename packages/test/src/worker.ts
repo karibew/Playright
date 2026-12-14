@@ -244,6 +244,7 @@ async function leaseBrowserContext(
       is_mobile: !!useOpts.isMobile,
       has_touch: !!useOpts.hasTouch,
       http_credentials: useOpts.httpCredentials ?? undefined,
+      javascript_enabled: useOpts.javaScriptEnabled ?? true,
     },
     { privileged: true }
   );
@@ -457,6 +458,7 @@ const CONTEXT_OPTION_KEYS = [
   'isMobile',
   'hasTouch',
   'httpCredentials',
+  'javaScriptEnabled',
 ] as const;
 
 function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
@@ -534,12 +536,6 @@ async function runWithFixtures(
   onTimeout: (err: TestAbortedError) => void,
   useOptions: Record<string, unknown>
 ): Promise<void> {
-  // Running such a test with scripts on would check nothing it means to check: fail it.
-  if (useOptions.javaScriptEnabled === false) {
-    throw new Error(
-      '`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.'
-    );
-  }
   const { ordered: keys, optionPrefix } = selectFixtures(t);
   const createBrowserFixtures = builtin.__createBrowserFixtures as
     | ((options: Record<string, unknown>) => Promise<Record<string, unknown>>)
@@ -1530,6 +1526,7 @@ async function main(): Promise<void> {
                   isMobile: useOpts.isMobile,
                   hasTouch: useOpts.hasTouch,
                   httpCredentials: useOpts.httpCredentials,
+                  javaScriptEnabled: useOpts.javaScriptEnabled,
                 },
                 testInfo,
                 effectiveTimeout,

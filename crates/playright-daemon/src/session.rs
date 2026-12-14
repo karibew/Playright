@@ -201,6 +201,7 @@ pub struct SessionEntry {
     pub has_touch: bool,
     pub user_agent: Option<String>,
     pub http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
+    pub javascript_enabled: bool,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -329,6 +330,7 @@ impl SessionEntry {
             has_touch: false,
             user_agent: None,
             http_credentials: None,
+            javascript_enabled: true,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -1229,6 +1231,7 @@ impl DaemonState {
             ignore_https_errors,
             user_agent,
             http_credentials,
+            javascript_enabled,
         ) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
@@ -1244,9 +1247,10 @@ impl DaemonState {
                         root.ignore_https_errors,
                         root.user_agent.clone(),
                         root.http_credentials.clone(),
+                        root.javascript_enabled,
                     )
                 }
-                None => (None, None, None, false, false, false, None, None),
+                None => (None, None, None, false, false, false, None, None, true),
             }
         };
 
@@ -1293,6 +1297,7 @@ impl DaemonState {
         entry.ignore_https_errors = ignore_https_errors;
         entry.user_agent = user_agent;
         entry.http_credentials = http_credentials;
+        entry.javascript_enabled = javascript_enabled;
 
         let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
@@ -1433,6 +1438,7 @@ impl DaemonState {
                         has_touch: entry.has_touch,
                         user_agent: entry.user_agent.clone(),
                         http_credentials: entry.http_credentials.clone(),
+                        javascript_enabled: entry.javascript_enabled,
                     })
                     .await
                 {
@@ -1642,7 +1648,7 @@ impl DaemonState {
                 .push(TelemetryEventKind::FrameworkErrorOverlay { framework, message });
         }
 
-        if full_page {
+        if full_page && entry.javascript_enabled {
             // Walk the page once so IntersectionObserver / lazy sections below the fold are
             // revealed before refs and pixels are captured. Bounded and best-effort.
             let _ = tokio::time::timeout(
@@ -3597,6 +3603,7 @@ async fn capture_engine_for_diff(
             has_touch: false,
             user_agent: None,
             http_credentials: None,
+            javascript_enabled: true,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -4363,6 +4370,7 @@ mod engine_recovery_tests {
                 has_touch: false,
                 user_agent: None,
                 http_credentials: None,
+                javascript_enabled: true,
             })
             .await
             .unwrap();

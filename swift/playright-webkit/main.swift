@@ -240,6 +240,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// A popup (a fresh realm cannot be proven for its first document): no header state in it.
     let isPopup: Bool
     let ignoreHttpsErrors: Bool
+    let javascriptEnabled: Bool
     static func newToken() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
@@ -310,7 +311,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         server: WebKitServer,
         sharedDataStore: WKWebsiteDataStore? = nil,
         injectedConfiguration: WKWebViewConfiguration? = nil,
-        ignoreHttpsErrors: Bool = false
+        ignoreHttpsErrors: Bool = false,
+        javascriptEnabled: Bool = true
     ) {
         self.contextId = contextId
         self.rootContextId = contextId
@@ -321,6 +323,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.extraHeaders = extraHeaders
         self.isPopup = injectedConfiguration != nil
         self.ignoreHttpsErrors = ignoreHttpsErrors
+        self.javascriptEnabled = javascriptEnabled
         self.server = server
 
         if let injected = injectedConfiguration {
@@ -344,6 +347,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 self.config.preferences.isElementFullscreenEnabled = false
             }
         }
+        self.config.defaultWebpagePreferences.allowsContentJavaScript = javascriptEnabled
 
         let headedEnv = ProcessInfo.processInfo.environment["PLAYRIGHT_HEADED"] ?? ""
         let isHeaded = headedEnv == "1" || headedEnv.lowercased() == "true"
@@ -1997,7 +2001,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         completePendingNavigation(.failure(error))
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        preferences.allowsContentJavaScript = javascriptEnabled
         // Extra HTTP headers also apply to a link the user clicks (the page bridge only covers
         // fetch/XHR): reissue the request with them, as a download if it was one.
         // Left to WebKit: fragment-only links (re-issuing would reload the page and lose the
@@ -2008,7 +2013,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
            navigationAction.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
            !Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url),
            let mutated = requestWithExtraHeaders(navigationAction.request) {
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             if navigationAction.shouldPerformDownload {
                 webView.startDownload(using: mutated) { [weak self] download in
                     self?.registerDownload(download, fallbackURL: mutated.url)
@@ -2021,7 +2026,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         // `<a download>` (also blob: URLs).
         if navigationAction.shouldPerformDownload {
-            decisionHandler(.download)
+            decisionHandler(.download, preferences)
             return
         }
         if Self.isNonBlankUrl(navigationAction.request.url?.absoluteString) {
@@ -2033,7 +2038,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                reqUrl.absoluteString != "about:blank" {
                 webView.load(navigationAction.request)
             }
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             return
         }
         // Playwright's signal barrier waits for a main-frame navigation an input action started.
@@ -2057,7 +2062,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
         }
-        decisionHandler(.allow)
+        decisionHandler(.allow, preferences)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
@@ -3557,7 +3562,8 @@ final class WebKitServer {
             server: self,
             sharedDataStore: parent.dataStore,
             injectedConfiguration: configuration,
-            ignoreHttpsErrors: parent.ignoreHttpsErrors
+            ignoreHttpsErrors: parent.ignoreHttpsErrors,
+            javascriptEnabled: parent.javascriptEnabled
         )
         host.emulatedLocale = parent.emulatedLocale
         host.emulationScript = parent.emulationScript
@@ -3639,6 +3645,7 @@ final class WebKitServer {
             let dpr = (params["device_scale_factor"] as? NSNumber)?.doubleValue ?? 1.0
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
             let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false
+            let jsEnabled = (params["javascript_enabled"] as? Bool) ?? true
             let host = WebKitPageHost(
                 contextId: ctxId,
                 pageId: pageId,
@@ -3647,7 +3654,8 @@ final class WebKitServer {
                 deviceScaleFactor: dpr,
                 extraHeaders: hdrs,
                 server: self,
-                ignoreHttpsErrors: ignoreHttps
+                ignoreHttpsErrors: ignoreHttps,
+                javascriptEnabled: jsEnabled
             )
             contexts[ctxId] = host
             pages[pageId] = host
@@ -3795,7 +3803,8 @@ final class WebKitServer {
                 extraHeaders: parent.extraHeaders,
                 server: self,
                 sharedDataStore: parent.dataStore,
-                ignoreHttpsErrors: parent.ignoreHttpsErrors
+                ignoreHttpsErrors: parent.ignoreHttpsErrors,
+                javascriptEnabled: parent.javascriptEnabled
             )
             childHost.emulatedLocale = parent.emulatedLocale
             childHost.emulationScript = parent.emulationScript
