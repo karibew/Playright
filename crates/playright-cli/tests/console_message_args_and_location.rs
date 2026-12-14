@@ -236,7 +236,7 @@ test('console message exposes primitive and object args and source location', as
   const primMsg = received[0];
   expect(primMsg.type()).toBe('log');
   expect(primMsg.text()).toContain('hello');
-  expect(primMsg.page()).toBe(page);
+  expect(primMsg.page() === page).toBe(true);
 
   const primArgs = primMsg.args();
   expect(primArgs.length).toBe(5);
