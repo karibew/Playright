@@ -3608,6 +3608,110 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::ListFrames => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .list_frames()
+                    .await
+                    .map(|frames| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(frames)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::json!([]))),
+            };
+            (res, None)
+        }
+        Command::GetFrameEvents { since_seq } => {
+            let Some(fast) = state.get_fast_session(&session_id).await else {
+                return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
+            };
+            let tel = fast.telemetry.lock().await;
+            let list: Vec<_> = tel
+                .events
+                .iter()
+                .filter(|ev| {
+                    ev.seq > since_seq
+                        && matches!(
+                            ev.kind,
+                            TelemetryEventKind::FrameAttached { .. }
+                                | TelemetryEventKind::FrameNavigated { .. }
+                                | TelemetryEventKind::FrameDetached { .. }
+                        )
+                })
+                .cloned()
+                .collect();
+            (Ok(ResponsePayload::TelemetryList(list)), None)
+        }
+        Command::EvalInFrame {
+            frame_id,
+            expression,
+            await_promise,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .eval_in_frame(&frame_id, &expression, await_promise, timeout_ms)
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session is not hot for frame.evaluate()",
+                    false,
+                )),
+            };
+            (res, None)
+        }
+        Command::NavigateFrame {
+            frame_id,
+            url,
+            wait_until,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .navigate_frame(&frame_id, &url, wait_until.as_deref(), timeout_ms)
+                    .await
+                    .map(|final_url| {
+                        ResponsePayload::QueryResult(serde_json::json!({ "url": final_url }))
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session is not hot for frame.goto()",
+                    false,
+                )),
+            };
+            (res, None)
+        }
+        Command::WaitForFrameLoadState {
+            frame_id,
+            state: load_state,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .wait_for_frame_load_state(&frame_id, &load_state, timeout_ms)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "frame load state reached".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session is not hot for frame.waitForLoadState()",
+                    false,
+                )),
+            };
+            (res, None)
+        }
         Command::ContextNewPage => {
             let arc = state.get_or_create_session(&session_id).await;
             let res = async {

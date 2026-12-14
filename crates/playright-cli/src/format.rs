@@ -432,6 +432,15 @@ fn format_telemetry_line(ev: &TelemetryEvent) -> String {
             state,
             ..
         } => format!("download {state}: {suggested_filename} ({url})"),
+        TelemetryEventKind::FrameAttached { frame_id, url, .. } => {
+            format!("frame attached: {frame_id} ({url})")
+        }
+        TelemetryEventKind::FrameNavigated { frame_id, url, .. } => {
+            format!("frame navigated: {frame_id} ({url})")
+        }
+        TelemetryEventKind::FrameDetached { frame_id } => {
+            format!("frame detached: {frame_id}")
+        }
     }
 }
 

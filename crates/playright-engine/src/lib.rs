@@ -963,6 +963,56 @@ pub trait EnginePage: Send + Sync {
             false,
         ))
     }
+
+    /// Lists all live frames of the page (main frame + same-origin + cross-origin iframes).
+    async fn list_frames(&self) -> Result<Vec<playright_protocol::FrameInfo>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Evaluates a JavaScript expression inside a specific frame (including cross-origin iframes).
+    async fn eval_in_frame(
+        &self,
+        _frame_id: &str,
+        _expression: &str,
+        _await_promise: bool,
+        _timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "frame.evaluate() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Navigates a specific frame to `url` and waits until `wait_until` (`load` | `domcontentloaded` | `commit` | `networkidle`).
+    /// Returns the final URL of the frame.
+    async fn navigate_frame(
+        &self,
+        _frame_id: &str,
+        _url: &str,
+        _wait_until: Option<&str>,
+        _timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "frame.goto() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Waits for a specific frame to reach `state` (`load` | `domcontentloaded` | `networkidle`).
+    async fn wait_for_frame_load_state(
+        &self,
+        _frame_id: &str,
+        _state: &str,
+        _timeout_ms: Option<u64>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "frame.waitForLoadState() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
 }
 
 fn cdp_sessions_unsupported() -> EngineError {

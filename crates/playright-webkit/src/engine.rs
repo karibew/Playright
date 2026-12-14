@@ -23,7 +23,7 @@ use playright_engine::{
     SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
+    EngineKind, ErrorCode, FrameInfo, InterceptedDialogPayload, InterceptedRequestPayload,
     LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
     RouteResolution, SelectOptionSpec, ViewportConfig,
 };
@@ -2646,6 +2646,147 @@ impl EnginePage for WebKitPage {
             )
             .await;
         Ok(())
+    }
+
+    async fn list_frames(&self) -> Result<Vec<FrameInfo>, EngineError> {
+        let res = self
+            .transport
+            .call_with_timeout(
+                "list_frames",
+                json!({ "page_id": self.page_id }),
+                Duration::from_secs(5),
+            )
+            .await?;
+        let frames: Vec<FrameInfo> = serde_json::from_value(res["frames"].clone()).unwrap_or_default();
+        Ok(frames)
+    }
+
+    async fn eval_in_frame(
+        &self,
+        frame_id: &str,
+        expression: &str,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let total_ms = timeout_ms.unwrap_or(if await_promise { 20_000 } else { 5_000 });
+        let res = self
+            .transport
+            .call_with_timeout(
+                "eval_in_frame",
+                json!({
+                    "page_id": self.page_id,
+                    "frame_id": frame_id,
+                    "script": expression,
+                    "await_promise": await_promise,
+                    "timeout_ms": total_ms,
+                }),
+                Duration::from_millis(total_ms.saturating_add(2_000)),
+            )
+            .await?;
+        let raw = res["value_json"].as_str().unwrap_or("null");
+        Ok(serde_json::from_str(raw).unwrap_or(Value::Null))
+    }
+
+    async fn navigate_frame(
+        &self,
+        frame_id: &str,
+        url: &str,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        let total_ms = timeout_ms.unwrap_or(30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
+        self.transport
+            .call_with_timeout(
+                "navigate_frame",
+                json!({
+                    "page_id": self.page_id,
+                    "frame_id": frame_id,
+                    "url": url,
+                    "timeout_ms": total_ms,
+                }),
+                Duration::from_millis(total_ms.saturating_add(2_000)),
+            )
+            .await?;
+
+        let target_state = wait_until.unwrap_or("load");
+        if target_state != "commit" {
+            // Brief settle tick so the outgoing document starts unloading before readyState poll.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            self.wait_for_frame_load_state(frame_id, target_state, Some(remaining.max(100)))
+                .await?;
+        }
+        let frames = self.list_frames().await.unwrap_or_default();
+        let final_url = frames
+            .into_iter()
+            .find(|f| f.frame_id == frame_id)
+            .map(|f| f.url)
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| url.to_string());
+        Ok(final_url)
+    }
+
+    async fn wait_for_frame_load_state(
+        &self,
+        frame_id: &str,
+        state: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let state = if state.is_empty() { "load" } else { state };
+        if !matches!(state, "load" | "domcontentloaded" | "networkidle" | "commit") {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("unknown load state '{state}': expected 'load', 'domcontentloaded', or 'networkidle'"),
+                false,
+            ));
+        }
+        if state == "commit" {
+            return Ok(());
+        }
+        let total_ms = timeout_ms.unwrap_or(30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
+        let mut idle_since: Option<tokio::time::Instant> = None;
+
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    format!("frame.waitForLoadState('{state}') timed out after {total_ms}ms"),
+                    true,
+                ));
+            }
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let probe_ms = remaining.clamp(100, 2_000);
+
+            if let Ok(Value::String(ready)) = self
+                .eval_in_frame(frame_id, "document.readyState", false, Some(probe_ms))
+                .await
+            {
+                let reached = match state {
+                    "domcontentloaded" => ready == "interactive" || ready == "complete",
+                    "load" => ready == "complete",
+                    "networkidle" => {
+                        if ready == "complete" {
+                            let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                            since.elapsed() >= Duration::from_millis(500)
+                        } else {
+                            idle_since = None;
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                if reached {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 

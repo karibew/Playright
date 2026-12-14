@@ -621,7 +621,7 @@ export interface FrameLocator {
   nth(index: number): FrameLocator;
 }
 
-/** A frame of the page (Playwright's `Frame`, the parts that work through locators). */
+/** A frame of the page (Playwright's `Frame`, covering main, same-origin, and cross-origin frames). */
 export interface Frame {
   page(): Page;
   url(): string;
@@ -631,6 +631,23 @@ export interface Frame {
   parentFrame(): Frame | null;
   childFrames(): Frame[];
   isDetached(): boolean;
+  evaluate<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  goto(
+    url: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      referer?: string;
+    }
+  ): Promise<Response | null>;
+  waitForLoadState(
+    state?: 'load' | 'domcontentloaded' | 'networkidle',
+    options?: TimeoutOption
+  ): Promise<void>;
+  content(): Promise<string>;
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   frameLocator(selector: string): FrameLocator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
@@ -1023,6 +1040,9 @@ export interface Page {
   on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
@@ -1035,6 +1055,9 @@ export interface Page {
   once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
@@ -1047,6 +1070,9 @@ export interface Page {
   off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
@@ -1063,6 +1089,18 @@ export interface Page {
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(
+    event: 'frameattached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framenavigated',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framedetached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   /** Brings page to front (activates tab). Chromium only. */
   bringToFront(): Promise<void>;
@@ -1089,7 +1127,7 @@ export interface Page {
   /** The context's fake clock. */
   readonly clock: Clock;
   mainFrame(): Frame;
-  /** Frames from the last snapshot (refreshed on each call); same-origin frames only. */
+  /** Live frames of the page (main frame, same-origin and cross-origin iframes). */
   frames(): Frame[];
   frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null;
 

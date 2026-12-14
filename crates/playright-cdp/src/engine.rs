@@ -14,7 +14,7 @@ use playright_engine::{
     HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
+    EngineKind, ErrorCode, FileChooserPayloadFile, FrameInfo, GeolocationSpec, HttpCredentialsSpec,
     InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
     LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail,
     PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
@@ -134,6 +134,22 @@ fn cap_post_data(s: &str) -> String {
 /// Most `requestWillBeSentExtraInfo` header sets kept for a request not seen yet.
 const EARLY_HEADERS_MAX: usize = 256;
 
+/// Live metadata for one frame tracked by `PageTelemetryState` (main frame, same-origin
+/// subframe, or out-of-process cross-origin iframe).
+#[derive(Debug, Clone)]
+struct TrackedFrame {
+    frame_id: String,
+    parent_frame_id: Option<String>,
+    name: String,
+    url: String,
+    /// CDP flattened session owning this frame (main page session or OOPIF session).
+    cdp_session_id: String,
+    /// Default main-world execution context ID inside `cdp_session_id`.
+    execution_context_id: Option<i64>,
+    /// Monotonic insertion order for stable `page.frames()` ordering.
+    order: u64,
+}
+
 #[derive(Debug)]
 struct PageTelemetryState {
     in_flight: HashMap<String, TrackedRequest>,
@@ -190,6 +206,14 @@ struct PageTelemetryState {
     worker_ua_override: Option<Value>,
     worker_locale: Option<String>,
     worker_timezone: Option<String>,
+    /// Main frame target ID and main CDP session ID of this page.
+    main_frame_id: String,
+    main_cdp_session_id: String,
+    /// Live frame tree indexed by CDP `frameId` (includes OOPIFs).
+    frame_tree: HashMap<String, TrackedFrame>,
+    frame_order_seq: u64,
+    /// Attached OOPIF flattened sessions (`cdp_session_id -> root frame_id`).
+    oopif_sessions: HashMap<String, String>,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -350,7 +374,132 @@ impl PageTelemetryState {
             worker_ua_override: None,
             worker_locale: None,
             worker_timezone: None,
+            main_frame_id: String::new(),
+            main_cdp_session_id: String::new(),
+            frame_tree: HashMap::new(),
+            frame_order_seq: 1,
+            oopif_sessions: HashMap::new(),
         }
+    }
+
+    fn init_main_frame(&mut self, frame_id: String, cdp_session_id: String) {
+        self.frames.insert(frame_id.clone());
+        self.main_frame_id = frame_id.clone();
+        self.main_cdp_session_id = cdp_session_id.clone();
+        self.frame_tree.insert(
+            frame_id.clone(),
+            TrackedFrame {
+                frame_id,
+                parent_frame_id: None,
+                name: String::new(),
+                url: "about:blank".to_string(),
+                cdp_session_id,
+                execution_context_id: None,
+                order: 0,
+            },
+        );
+    }
+
+    fn next_frame_order(&mut self) -> u64 {
+        let ord = self.frame_order_seq;
+        self.frame_order_seq = self.frame_order_seq.saturating_add(1);
+        ord
+    }
+
+    /// Removes `frame_id` and any descendants from `frame_tree`, returning all removed IDs.
+    fn remove_frame_subtree(&mut self, root_id: &str) -> Vec<String> {
+        let mut to_remove = vec![root_id.to_string()];
+        let mut idx = 0;
+        while idx < to_remove.len() {
+            let parent = to_remove[idx].clone();
+            idx += 1;
+            let children: Vec<String> = self
+                .frame_tree
+                .values()
+                .filter(|f| f.parent_frame_id.as_deref() == Some(parent.as_str()))
+                .map(|f| f.frame_id.clone())
+                .collect();
+            for c in children {
+                if !to_remove.contains(&c) {
+                    to_remove.push(c);
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for id in to_remove {
+            if id == self.main_frame_id {
+                continue;
+            }
+            if self.frame_tree.remove(&id).is_some() {
+                removed.push(id.clone());
+            }
+            if self.frames.len() > 1 {
+                self.frames.remove(&id);
+            }
+        }
+        removed
+    }
+
+    /// Snapshot of all live frames in DFS pre-order (main frame first).
+    fn snapshot_frames(&self) -> Vec<FrameInfo> {
+        let mut out = Vec::with_capacity(self.frame_tree.len());
+        let mut visited = HashSet::with_capacity(self.frame_tree.len());
+
+        fn dfs(
+            id: &str,
+            main_id: &str,
+            tree: &HashMap<String, TrackedFrame>,
+            visited: &mut HashSet<String>,
+            out: &mut Vec<FrameInfo>,
+        ) {
+            if !visited.insert(id.to_string()) {
+                return;
+            }
+            if let Some(f) = tree.get(id) {
+                out.push(FrameInfo {
+                    frame_id: f.frame_id.clone(),
+                    parent_frame_id: f.parent_frame_id.clone(),
+                    name: f.name.clone(),
+                    url: f.url.clone(),
+                    is_main: f.frame_id == main_id,
+                    detached: false,
+                });
+                let mut children: Vec<&TrackedFrame> = tree
+                    .values()
+                    .filter(|c| c.parent_frame_id.as_deref() == Some(id))
+                    .collect();
+                children.sort_by_key(|c| c.order);
+                for c in children {
+                    dfs(&c.frame_id, main_id, tree, visited, out);
+                }
+            }
+        }
+
+        if !self.main_frame_id.is_empty() && self.frame_tree.contains_key(&self.main_frame_id) {
+            dfs(
+                &self.main_frame_id,
+                &self.main_frame_id,
+                &self.frame_tree,
+                &mut visited,
+                &mut out,
+            );
+        }
+        let mut remaining: Vec<&TrackedFrame> = self
+            .frame_tree
+            .values()
+            .filter(|f| !visited.contains(&f.frame_id))
+            .collect();
+        remaining.sort_by_key(|f| f.order);
+        for f in remaining {
+            dfs(
+                &f.frame_id,
+                &self.main_frame_id,
+                &self.frame_tree,
+                &mut visited,
+                &mut out,
+            );
+        }
+        out
     }
 }
 
@@ -794,7 +943,7 @@ async fn create_slot_standalone(
         .to_string();
 
     let mut telemetry_state = PageTelemetryState::new();
-    telemetry_state.frames.insert(target_id.clone());
+    telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
     telemetry_state.browser_context_id = browser_context_id.clone();
     let events_tx = telemetry_state.events_tx.clone();
     let telemetry = Arc::new(Mutex::new(telemetry_state));
@@ -919,7 +1068,7 @@ impl ChromiumContext {
 
         let mut telemetry_state = PageTelemetryState::new();
         telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
-        telemetry_state.frames.insert(target_id.clone());
+        telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
         telemetry_state.http_credentials = self.http_credentials.clone();
         let events_tx = telemetry_state.events_tx.clone();
@@ -1612,10 +1761,21 @@ impl EngineContext for ChromiumContext {
             .lock()
             .await
             .remove(&self.cdp_session_id);
-        self.page_dispatchers
-            .write()
+        let oopif_sids: Vec<String> = self
+            .telemetry
+            .lock()
             .await
-            .remove(&self.cdp_session_id);
+            .oopif_sessions
+            .drain()
+            .map(|(sid, _)| sid)
+            .collect();
+        {
+            let mut disp = self.page_dispatchers.write().await;
+            disp.remove(&self.cdp_session_id);
+            for sid in oopif_sids {
+                disp.remove(&sid);
+            }
+        }
         let _ = self
             .conn
             .call_with_timeout(
@@ -2001,6 +2161,7 @@ async fn prime_target_activity(conn: &Arc<CdpConnection>, cdp_session_id: &str) 
                 "flatten": true,
                 "filter": [
                     { "type": "worker", "exclude": false },
+                    { "type": "iframe", "exclude": false },
                     { "exclude": true }
                 ]
             })),
@@ -5003,6 +5164,345 @@ impl EnginePage for ChromiumPage {
 
         Ok(res["result"]["value"].clone())
     }
+
+    async fn list_frames(&self) -> Result<Vec<FrameInfo>, EngineError> {
+        let short = Duration::from_secs(2);
+        if let Ok(tree_res) = self
+            .conn
+            .call_with_timeout(Some(&self.cdp_session_id), "Page.getFrameTree", None, short)
+            .await
+        {
+            let mut guard = self.telemetry.lock().await;
+            merge_cdp_frame_tree(&mut guard, &tree_res["frameTree"], &self.cdp_session_id);
+        }
+        let oopif_sids: Vec<String> = {
+            self.telemetry
+                .lock()
+                .await
+                .oopif_sessions
+                .keys()
+                .cloned()
+                .collect()
+        };
+        for osid in oopif_sids {
+            if let Ok(tree_res) = self
+                .conn
+                .call_with_timeout(Some(&osid), "Page.getFrameTree", None, short)
+                .await
+            {
+                let mut guard = self.telemetry.lock().await;
+                merge_cdp_frame_tree(&mut guard, &tree_res["frameTree"], &osid);
+            }
+        }
+        let guard = self.telemetry.lock().await;
+        Ok(guard.snapshot_frames())
+    }
+
+    async fn eval_in_frame(
+        &self,
+        frame_id: &str,
+        expression: &str,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let lookup = |guard: &PageTelemetryState| -> Option<(String, Option<i64>, bool)> {
+            guard.frame_tree.get(frame_id).map(|f| {
+                let is_session_root = f.frame_id == guard.main_frame_id
+                    || guard.oopif_sessions.get(&f.cdp_session_id).map(String::as_str)
+                        == Some(frame_id);
+                (f.cdp_session_id.clone(), f.execution_context_id, is_session_root)
+            })
+        };
+
+        let mut target = {
+            let guard = self.telemetry.lock().await;
+            lookup(&guard)
+        };
+        if target.is_none() {
+            let _ = self.list_frames().await;
+            let guard = self.telemetry.lock().await;
+            target = lookup(&guard);
+        }
+        let (mut cdp_sid, mut ctx_id, mut is_session_root) = target.ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{frame_id}' was detached or not found"),
+                false,
+            )
+        })?;
+
+        // For an in-process subframe whose executionContextCreated hasn't arrived yet, wait briefly.
+        if ctx_id.is_none() && !is_session_root {
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while tokio::time::Instant::now() < wait_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let guard = self.telemetry.lock().await;
+                if let Some((sid, cid, root)) = lookup(&guard) {
+                    cdp_sid = sid;
+                    ctx_id = cid;
+                    is_session_root = root;
+                    if ctx_id.is_some() || is_session_root {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Last resort for an in-process subframe without a default contextId: create an isolated world.
+        if ctx_id.is_none() && !is_session_root {
+            if let Ok(world_res) = self
+                .conn
+                .call_with_timeout(
+                    Some(&cdp_sid),
+                    "Page.createIsolatedWorld",
+                    Some(json!({
+                        "frameId": frame_id,
+                        "worldName": "playright_frame_eval",
+                        "grantUniveralAccess": false,
+                    })),
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                ctx_id = world_res["executionContextId"].as_i64();
+            }
+        }
+
+        let mut params = json!({
+            "expression": expression,
+            "awaitPromise": await_promise,
+            "returnByValue": true,
+        });
+        if let Some(cid) = ctx_id {
+            params["contextId"] = json!(cid);
+        }
+
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let res = self
+            .conn
+            .call_with_timeout(Some(&cdp_sid), "Runtime.evaluate", Some(params), timeout)
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        Ok(res["result"]["value"].clone())
+    }
+
+    async fn navigate_frame(
+        &self,
+        frame_id: &str,
+        url: &str,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        let total_ms = timeout_ms.unwrap_or(30_000);
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_millis(total_ms);
+
+        let mut cdp_sid_opt = {
+            self.telemetry
+                .lock()
+                .await
+                .frame_tree
+                .get(frame_id)
+                .map(|f| f.cdp_session_id.clone())
+        };
+        if cdp_sid_opt.is_none() {
+            let _ = self.list_frames().await;
+            cdp_sid_opt = self
+                .telemetry
+                .lock()
+                .await
+                .frame_tree
+                .get(frame_id)
+                .map(|f| f.cdp_session_id.clone());
+        }
+        let cdp_sid = cdp_sid_opt.ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{frame_id}' was detached or not found"),
+                false,
+            )
+        })?;
+
+        let nav_res = self
+            .conn
+            .call_with_timeout(
+                Some(&cdp_sid),
+                "Page.navigate",
+                Some(json!({
+                    "url": url,
+                    "frameId": frame_id,
+                })),
+                Duration::from_millis(total_ms),
+            )
+            .await?;
+
+        if let Some(err_text) = nav_res["errorText"].as_str() {
+            if !err_text.is_empty() {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationFailed,
+                    format!("frame.goto({url}) failed: {err_text}"),
+                    false,
+                ));
+            }
+        }
+
+        let target_state = wait_until.unwrap_or("load");
+        if target_state != "commit" {
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            self.wait_for_frame_load_state(frame_id, target_state, Some(remaining.max(100)))
+                .await?;
+        }
+
+        let final_url = self
+            .telemetry
+            .lock()
+            .await
+            .frame_tree
+            .get(frame_id)
+            .map(|f| f.url.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| url.to_string());
+        Ok(final_url)
+    }
+
+    async fn wait_for_frame_load_state(
+        &self,
+        frame_id: &str,
+        state: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let state = if state.is_empty() { "load" } else { state };
+        if !matches!(state, "load" | "domcontentloaded" | "networkidle" | "commit") {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("unknown load state '{state}': expected 'load', 'domcontentloaded', or 'networkidle'"),
+                false,
+            ));
+        }
+        if state == "commit" {
+            return Ok(());
+        }
+        let total_ms = timeout_ms.unwrap_or(30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
+        let mut idle_since: Option<tokio::time::Instant> = None;
+
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    format!("frame.waitForLoadState('{state}') timed out after {total_ms}ms"),
+                    true,
+                ));
+            }
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let probe_ms = remaining.clamp(100, 2000);
+
+            if let Ok(Value::String(ready)) = self
+                .eval_in_frame(frame_id, "document.readyState", false, Some(probe_ms))
+                .await
+            {
+                let reached = match state {
+                    "domcontentloaded" => ready == "interactive" || ready == "complete",
+                    "load" => ready == "complete",
+                    "networkidle" => {
+                        if ready == "complete" {
+                            let has_inflight = {
+                                let guard = self.telemetry.lock().await;
+                                guard.in_flight.values().any(|r| r.frame_id == frame_id)
+                            };
+                            if has_inflight {
+                                idle_since = None;
+                                false
+                            } else {
+                                let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                                since.elapsed() >= Duration::from_millis(500)
+                            }
+                        } else {
+                            idle_since = None;
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                if reached {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value, cdp_session_id: &str) {
+    if let Some(frame_obj) = node.get("frame") {
+        if let Some(frame_id) = frame_obj["id"].as_str() {
+            let parent_id = frame_obj["parentId"].as_str().map(ToString::to_string);
+            let name = frame_obj["name"].as_str().unwrap_or("").to_string();
+            let base_url = frame_obj["url"].as_str().unwrap_or("");
+            let fragment = frame_obj["urlFragment"].as_str().unwrap_or("");
+            let full_url = if fragment.is_empty() {
+                base_url.to_string()
+            } else {
+                format!("{base_url}{fragment}")
+            };
+            guard.frames.insert(frame_id.to_string());
+            let owned_by_oopif = guard
+                .oopif_sessions
+                .iter()
+                .find(|(_, root_fid)| root_fid.as_str() == frame_id)
+                .map(|(sid, _)| sid.clone());
+            let effective_sid = owned_by_oopif.unwrap_or_else(|| cdp_session_id.to_string());
+            if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
+                if parent_id.is_some() {
+                    existing.parent_frame_id = parent_id;
+                }
+                if !name.is_empty() || existing.name.is_empty() {
+                    existing.name = name;
+                }
+                if !full_url.is_empty() {
+                    existing.url = full_url;
+                }
+                existing.cdp_session_id = effective_sid;
+            } else {
+                let order = guard.next_frame_order();
+                guard.frame_tree.insert(
+                    frame_id.to_string(),
+                    TrackedFrame {
+                        frame_id: frame_id.to_string(),
+                        parent_frame_id: parent_id,
+                        name,
+                        url: full_url,
+                        cdp_session_id: effective_sid,
+                        execution_context_id: None,
+                        order,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(children) = node["childFrames"].as_array() {
+        for child in children {
+            merge_cdp_frame_tree(guard, child, cdp_session_id);
+        }
+    }
 }
 
 pub fn build_hibernation_init_script(snapshots: &[OriginStorageSnapshot]) -> String {
@@ -5184,11 +5684,11 @@ async fn cdp_event_router(
                 if let (Some(frame), Some(loader)) =
                     (ev.params["frame"]["id"].as_str(), ev.params["frame"]["loaderId"].as_str())
                 {
-                    let main_frame = ev.params["frame"]["parentId"].is_null();
-                    state_arc
-                        .lock()
-                        .await
-                        .forget_requests_of_gone_documents(frame, Some(loader), main_frame);
+                    let mut guard = state_arc.lock().await;
+                    let main_frame = ev.params["frame"]["parentId"].is_null()
+                        && (guard.main_cdp_session_id.is_empty()
+                            || sid == guard.main_cdp_session_id);
+                    guard.forget_requests_of_gone_documents(frame, Some(loader), main_frame);
                 }
             }
             "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
@@ -5624,18 +6124,168 @@ async fn cdp_event_router(
                     }
                 }
             }
+            "Target.attachedToTarget"
+                if ev.params["targetInfo"]["type"].as_str() == Some("iframe") =>
+            {
+                if let (Some(iframe_sid), Some(target_id)) = (
+                    ev.params["sessionId"].as_str(),
+                    ev.params["targetInfo"]["targetId"].as_str(),
+                ) {
+                    let url = ev.params["targetInfo"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                    dispatchers
+                        .write()
+                        .await
+                        .insert(iframe_sid.to_string(), Arc::clone(&state_arc));
+                    {
+                        let mut guard = state_arc.lock().await;
+                        guard
+                            .oopif_sessions
+                            .insert(iframe_sid.to_string(), target_id.to_string());
+                        guard.frames.insert(target_id.to_string());
+                        if let Some(existing) = guard.frame_tree.get_mut(target_id) {
+                            existing.cdp_session_id = iframe_sid.to_string();
+                            existing.execution_context_id = None;
+                            if !url.is_empty() {
+                                existing.url = url;
+                            }
+                        } else {
+                            let order = guard.next_frame_order();
+                            let parent_id = if guard.main_frame_id.is_empty() {
+                                None
+                            } else {
+                                Some(guard.main_frame_id.clone())
+                            };
+                            guard.frame_tree.insert(
+                                target_id.to_string(),
+                                TrackedFrame {
+                                    frame_id: target_id.to_string(),
+                                    parent_frame_id: parent_id,
+                                    name: String::new(),
+                                    url,
+                                    cdp_session_id: iframe_sid.to_string(),
+                                    execution_context_id: None,
+                                    order,
+                                },
+                            );
+                        }
+                    }
+                    let conn_f = Arc::clone(&conn);
+                    let fsid = iframe_sid.to_string();
+                    tokio::spawn(async move {
+                        let short = Duration::from_millis(1500);
+                        let (_, _, _) = tokio::join!(
+                            conn_f.call_with_timeout(Some(&fsid), "Page.enable", None, short),
+                            conn_f.call_with_timeout(Some(&fsid), "Runtime.enable", None, short),
+                            conn_f.call_with_timeout(
+                                Some(&fsid),
+                                "Target.setAutoAttach",
+                                Some(json!({
+                                    "autoAttach": true,
+                                    "waitForDebuggerOnStart": true,
+                                    "flatten": true,
+                                    "filter": [
+                                        { "type": "worker", "exclude": false },
+                                        { "type": "iframe", "exclude": false },
+                                        { "exclude": true }
+                                    ]
+                                })),
+                                short,
+                            ),
+                        );
+                        if waiting {
+                            let _ = conn_f
+                                .call_with_timeout(
+                                    Some(&fsid),
+                                    "Runtime.runIfWaitingForDebugger",
+                                    None,
+                                    short,
+                                )
+                                .await;
+                        }
+                    });
+                }
+            }
             "Target.detachedFromTarget" => {
                 if let Some(detached_sid) = ev.params["sessionId"].as_str() {
-                    state_arc
-                        .lock()
-                        .await
-                        .workers
-                        .retain(|w| w.worker_id != detached_sid);
+                    let was_oopif = {
+                        let mut guard = state_arc.lock().await;
+                        guard.workers.retain(|w| w.worker_id != detached_sid);
+                        guard.oopif_sessions.remove(detached_sid).is_some()
+                    };
+                    if was_oopif {
+                        dispatchers.write().await.remove(detached_sid);
+                    }
+                }
+            }
+            "Runtime.executionContextCreated" => {
+                let ctx = &ev.params["context"];
+                let is_default = ctx["auxData"]["isDefault"].as_bool().unwrap_or(false);
+                if is_default {
+                    if let (Some(ctx_id), Some(frame_id)) =
+                        (ctx["id"].as_i64(), ctx["auxData"]["frameId"].as_str())
+                    {
+                        let mut guard = state_arc.lock().await;
+                        if let Some(f) = guard.frame_tree.get_mut(frame_id) {
+                            f.execution_context_id = Some(ctx_id);
+                            f.cdp_session_id = sid.clone();
+                        }
+                    }
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                if let Some(ctx_id) = ev.params["executionContextId"].as_i64() {
+                    let mut guard = state_arc.lock().await;
+                    for f in guard.frame_tree.values_mut() {
+                        if f.cdp_session_id == sid && f.execution_context_id == Some(ctx_id) {
+                            f.execution_context_id = None;
+                        }
+                    }
+                }
+            }
+            "Runtime.executionContextsCleared" => {
+                let mut guard = state_arc.lock().await;
+                for f in guard.frame_tree.values_mut() {
+                    if f.cdp_session_id == sid {
+                        f.execution_context_id = None;
+                    }
                 }
             }
             "Page.frameAttached" => {
                 if let Some(id) = ev.params["frameId"].as_str() {
-                    state_arc.lock().await.frames.insert(id.to_string());
+                    let parent_id = ev.params["parentFrameId"].as_str().map(ToString::to_string);
+                    let mut guard = state_arc.lock().await;
+                    guard.frames.insert(id.to_string());
+                    if let Some(existing) = guard.frame_tree.get_mut(id) {
+                        if parent_id.is_some() {
+                            existing.parent_frame_id = parent_id;
+                        }
+                    } else {
+                        let order = guard.next_frame_order();
+                        guard.frame_tree.insert(
+                            id.to_string(),
+                            TrackedFrame {
+                                frame_id: id.to_string(),
+                                parent_frame_id: parent_id.clone(),
+                                name: String::new(),
+                                url: String::new(),
+                                cdp_session_id: sid.clone(),
+                                execution_context_id: None,
+                                order,
+                            },
+                        );
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::FrameAttached {
+                                frame_id: id.to_string(),
+                                parent_frame_id: parent_id,
+                                name: String::new(),
+                                url: String::new(),
+                            },
+                        ));
+                    }
                 }
                 retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
             }
@@ -5643,40 +6293,120 @@ async fn cdp_event_router(
             "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
                 if let Some(id) = ev.params["frameId"].as_str() {
                     let mut guard = state_arc.lock().await;
-                    if guard.frames.len() > 1 {
-                        guard.frames.remove(id);
+                    let removed = guard.remove_frame_subtree(id);
+                    for fid in removed {
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::FrameDetached { frame_id: fid },
+                        ));
                     }
                 }
             }
-            "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+            "Page.frameNavigated" => {
                 // The requests of the documents this one replaced were forgotten above
                 // (`forget_requests_of_gone_documents`).
-                if let Some(url) = ev.params["frame"]["url"].as_str() {
-                    let origin_opt = extract_url_origin(url);
-                    let (seeds_arc_opt, _sent) = {
-                        let guard = state_arc.lock().await;
-                        let s = guard.origin_seeds.clone();
-                        let _ = guard.events_tx.send(EngineRawEvent::FrameNavigated {
-                            url: url.to_string(),
-                        });
-                        (s, ())
+                let frame_obj = &ev.params["frame"];
+                if let (Some(frame_id), Some(base_url)) =
+                    (frame_obj["id"].as_str(), frame_obj["url"].as_str())
+                {
+                    let fragment = frame_obj["urlFragment"].as_str().unwrap_or("");
+                    let full_url = if fragment.is_empty() {
+                        base_url.to_string()
+                    } else {
+                        format!("{base_url}{fragment}")
                     };
-                    if let (Some(seeds_arc), Some(origin)) = (seeds_arc_opt, origin_opt) {
-                        if let Some(entry) = seeds_arc.lock().await.remove(&origin) {
-                            let conn_clone = conn.clone();
-                            tokio::spawn(async move {
-                                for (target_sid, script_id) in entry.registered {
-                                    let _ = conn_clone
-                                        .call(
-                                            Some(&target_sid),
-                                            "Page.removeScriptToEvaluateOnNewDocument",
-                                            Some(json!({ "identifier": script_id })),
-                                        )
-                                        .await;
-                                }
+                    let parent_id_raw = frame_obj["parentId"].as_str().map(ToString::to_string);
+                    let name = frame_obj["name"].as_str().unwrap_or("").to_string();
+
+                    let (is_main, seeds_arc_opt) = {
+                        let mut guard = state_arc.lock().await;
+                        let is_main = parent_id_raw.is_none()
+                            && (guard.main_cdp_session_id.is_empty()
+                                || sid == guard.main_cdp_session_id);
+                        guard.frames.insert(frame_id.to_string());
+                        let effective_parent = if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
+                            if is_main {
+                                existing.parent_frame_id = None;
+                            } else if parent_id_raw.is_some() {
+                                existing.parent_frame_id = parent_id_raw.clone();
+                            }
+                            existing.name = name.clone();
+                            existing.url = full_url.clone();
+                            existing.cdp_session_id = sid.clone();
+                            existing.parent_frame_id.clone()
+                        } else {
+                            let order = guard.next_frame_order();
+                            guard.frame_tree.insert(
+                                frame_id.to_string(),
+                                TrackedFrame {
+                                    frame_id: frame_id.to_string(),
+                                    parent_frame_id: parent_id_raw.clone(),
+                                    name: name.clone(),
+                                    url: full_url.clone(),
+                                    cdp_session_id: sid.clone(),
+                                    execution_context_id: None,
+                                    order,
+                                },
+                            );
+                            parent_id_raw.clone()
+                        };
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::FrameNavigated {
+                                frame_id: frame_id.to_string(),
+                                parent_frame_id: effective_parent,
+                                name,
+                                url: full_url.clone(),
+                            },
+                        ));
+                        if is_main {
+                            let s = guard.origin_seeds.clone();
+                            let _ = guard.events_tx.send(EngineRawEvent::FrameNavigated {
+                                url: full_url.clone(),
                             });
+                            (true, s)
+                        } else {
+                            (false, None)
+                        }
+                    };
+                    if is_main {
+                        let origin_opt = extract_url_origin(&full_url);
+                        if let (Some(seeds_arc), Some(origin)) = (seeds_arc_opt, origin_opt) {
+                            if let Some(entry) = seeds_arc.lock().await.remove(&origin) {
+                                let conn_clone = conn.clone();
+                                tokio::spawn(async move {
+                                    for (target_sid, script_id) in entry.registered {
+                                        let _ = conn_clone
+                                            .call(
+                                                Some(&target_sid),
+                                                "Page.removeScriptToEvaluateOnNewDocument",
+                                                Some(json!({ "identifier": script_id })),
+                                            )
+                                            .await;
+                                    }
+                                });
+                            }
                         }
                     }
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                if let (Some(frame_id), Some(url)) =
+                    (ev.params["frameId"].as_str(), ev.params["url"].as_str())
+                {
+                    let mut guard = state_arc.lock().await;
+                    let (parent_id, name) = if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
+                        existing.url = url.to_string();
+                        (existing.parent_frame_id.clone(), existing.name.clone())
+                    } else {
+                        (None, String::new())
+                    };
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::FrameNavigated {
+                            frame_id: frame_id.to_string(),
+                            parent_frame_id: parent_id,
+                            name,
+                            url: url.to_string(),
+                        },
+                    ));
                 }
             }
             "Target.targetCrashed" => {

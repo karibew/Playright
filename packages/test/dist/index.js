@@ -3777,47 +3777,47 @@ class CookieJar {
 }
 
 // src/frame.ts
-var FRAME_TREE_JS = `(() => {
-  const frames = [];
-  const walk = (win, parent, path) => {
-    let doc;
-    try { doc = win.document; } catch (_) { return; }
-    if (!doc) return;
-    const owners = Array.from(doc.querySelectorAll('iframe, frame'));
-    owners.forEach((el, i) => {
-      let child = null, url = el.getAttribute('src') || '', title = '';
-      try {
-        if (el.contentWindow && el.contentWindow.document) {
-          child = el.contentWindow;
-          url = child.location.href;
-          title = child.document.title;
-        }
-      } catch (_) { child = null; }
-      const index = frames.length;
-      frames.push({ parent, path: path.concat([i]), name: el.getAttribute('name') || el.id || '', url, title });
-      if (child) walk(child, index, path.concat([i]));
-    });
-  };
-  walk(window, -1, []);
-  return { url: location.href, title: document.title, frames };
-})()`;
 var FRAME_OWNERS = "iframe, frame";
+var FRAME_CONTENT_JS = `(() => {
+  const dt = document.doctype;
+  const prefix = dt ? new XMLSerializer().serializeToString(dt) + '\\n' : '';
+  return prefix + (document.documentElement ? document.documentElement.outerHTML : '');
+})()`;
+function normalizeFnSource(src) {
+  const trimmed = src.trim();
+  if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("async ")) {
+    return `async function ${trimmed.slice(6)}`;
+  }
+  return `function ${trimmed}`;
+}
 
 class FrameImpl {
+  frameId;
   snapshot;
   detached = false;
   childList = [];
-  tree;
   parent;
+  isMain;
+  tree;
   frameLocatorRef;
-  constructor(tree, parent, frameLocatorRef, snapshot) {
+  constructor(tree, frameId, parent, isMain, snapshot) {
     this.tree = tree;
+    this.frameId = frameId;
     this.parent = parent;
-    this.frameLocatorRef = frameLocatorRef;
+    this.isMain = isMain;
     this.snapshot = snapshot;
+    this.frameLocatorRef = null;
   }
   update(snapshot) {
-    this.snapshot = snapshot;
+    if (snapshot.url !== undefined && (snapshot.url !== "" || this.snapshot.url === "")) {
+      this.snapshot.url = snapshot.url;
+    }
+    if (snapshot.name !== undefined && (snapshot.name !== "" || this.snapshot.name === "")) {
+      this.snapshot.name = snapshot.name;
+    }
   }
   page() {
     return this.tree.host.page();
@@ -3837,14 +3837,83 @@ class FrameImpl {
   isDetached() {
     return this.detached;
   }
+  assertAttached(action) {
+    if (this.detached) {
+      throw new Error(`frame.${action}: Frame was detached`);
+    }
+  }
   async title() {
-    if (!this.frameLocatorRef)
+    this.assertAttached("title");
+    if (this.isMain)
       return this.page().title();
-    await this.tree.refresh();
-    return this.snapshot.title;
+    const res = await this.evaluate("document.title");
+    return typeof res === "string" ? res : "";
+  }
+  async content() {
+    this.assertAttached("content");
+    if (this.isMain && !this.frameId)
+      return this.page().content();
+    const res = await this.evaluate(FRAME_CONTENT_JS);
+    return typeof res === "string" ? res : "";
+  }
+  async evaluate(pageFunction, arg) {
+    this.assertAttached("evaluate");
+    if (this.isMain && !this.frameId) {
+      return await this.page().evaluate(pageFunction, arg);
+    }
+    const wrapBox = typeof pageFunction === "function";
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
+    const rawPayload = await this.tree.host.evalInFrame(this.frameId, expression, true, this.tree.host.defaultTimeout());
+    if (wrapBox && rawPayload && typeof rawPayload === "object") {
+      if ("__pr_undef" in rawPayload) {
+        return;
+      }
+      if ("__pr_val" in rawPayload) {
+        return rawPayload.__pr_val;
+      }
+    }
+    return rawPayload;
+  }
+  async goto(url, options) {
+    this.assertAttached("goto");
+    if (this.isMain) {
+      return await this.page().goto(url, options);
+    }
+    const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
+    const res = await this.tree.host.navigateFrame(this.frameId, url, options?.waitUntil, timeout);
+    if (res && typeof res.url === "string" && res.url) {
+      this.snapshot.url = res.url;
+    } else {
+      this.snapshot.url = url;
+    }
+    this.tree.refresh().catch(() => {});
+    return null;
+  }
+  async waitForLoadState(state2 = "load", options) {
+    this.assertAttached("waitForLoadState");
+    if (this.isMain && !this.frameId) {
+      await this.page().waitForLoadState(state2, options);
+      return;
+    }
+    const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
+    await this.tree.host.waitForFrameLoadState(this.frameId, state2, timeout);
   }
   scope() {
-    return this.frameLocatorRef ?? this.page();
+    if (this.isMain || !this.parent) {
+      return this.page();
+    }
+    if (!this.frameLocatorRef) {
+      const parentScope = this.parent.scope();
+      if (this.snapshot.name) {
+        const escaped = this.snapshot.name.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
+        this.frameLocatorRef = parentScope.frameLocator(`iframe[name="${escaped}"], frame[name="${escaped}"], iframe[id="${escaped}"], frame[id="${escaped}"]`).first();
+      } else {
+        const idx = Math.max(0, this.parent.childList.indexOf(this));
+        this.frameLocatorRef = parentScope.frameLocator(FRAME_OWNERS).nth(idx);
+      }
+    }
+    return this.frameLocatorRef;
   }
   locator(selector, options) {
     return this.scope().locator(selector, options);
@@ -3877,17 +3946,21 @@ class FrameImpl {
 
 class FrameTree {
   main;
-  byPath = new Map;
+  byId = new Map;
   pending = null;
   host;
   constructor(host) {
     this.host = host;
-    this.main = new FrameImpl(this, null, null, { url: "", name: "", title: "" });
+    this.main = new FrameImpl(this, "", null, true, { url: "", name: "" });
   }
   frames() {
     this.refresh().catch(() => {});
     const all = [];
+    const seen = new Set;
     const visit = (f) => {
+      if (seen.has(f))
+        return;
+      seen.add(f);
       all.push(f);
       f.childList.forEach(visit);
     };
@@ -3908,44 +3981,123 @@ class FrameTree {
   refresh() {
     this.pending ??= (async () => {
       try {
-        const snap = await this.host.evaluate(FRAME_TREE_JS);
-        this.apply(snap);
+        const snap = await this.host.listFrames();
+        if (Array.isArray(snap) && snap.length > 0) {
+          this.applySnapshot(snap);
+        }
       } finally {
         this.pending = null;
       }
     })();
     return this.pending;
   }
-  apply(snap) {
-    this.main.update({ url: snap.url, name: "", title: snap.title });
-    const seen = new Set;
-    const made = [];
-    for (const f of snap.frames) {
-      const key = f.path.join("/");
-      seen.add(key);
-      const parent = f.parent < 0 ? this.main : made[f.parent];
-      let frame = this.byPath.get(key);
-      if (!frame || frame.parentFrame() !== parent) {
-        const owner = parent.frameLocator(FRAME_OWNERS).nth(f.path[f.path.length - 1]);
-        frame = new FrameImpl(this, parent, owner, f);
-        this.byPath.set(key, frame);
+  applyEvent(ev) {
+    const id = ev.frame_id;
+    if (!id)
+      return null;
+    if (ev.type === "frame_attached") {
+      const existing = this.byId.get(id);
+      if (existing) {
+        existing.update({ name: ev.name, url: ev.url });
+        return null;
+      }
+      const parent = ev.parent_frame_id && this.byId.has(ev.parent_frame_id) ? this.byId.get(ev.parent_frame_id) : this.main;
+      const frame = new FrameImpl(this, id, parent, false, {
+        url: ev.url ?? "",
+        name: ev.name ?? ""
+      });
+      this.byId.set(id, frame);
+      if (!parent.childList.includes(frame)) {
+        parent.childList.push(frame);
+      }
+      return { event: "frameattached", frame };
+    }
+    if (ev.type === "frame_navigated") {
+      const isMain = !ev.parent_frame_id && (this.main.frameId === "" || this.main.frameId === id);
+      if (isMain) {
+        this.main.frameId = id;
+        this.byId.set(id, this.main);
+        this.main.update({ url: ev.url ?? "", name: ev.name ?? "" });
+        return { event: "framenavigated", frame: this.main };
+      }
+      let frame = this.byId.get(id);
+      if (!frame) {
+        const parent = ev.parent_frame_id && this.byId.has(ev.parent_frame_id) ? this.byId.get(ev.parent_frame_id) : this.main;
+        frame = new FrameImpl(this, id, parent, false, {
+          url: ev.url ?? "",
+          name: ev.name ?? ""
+        });
+        this.byId.set(id, frame);
+        if (!parent.childList.includes(frame)) {
+          parent.childList.push(frame);
+        }
       } else {
-        frame.update(f);
+        frame.update({ url: ev.url, name: ev.name });
       }
-      made.push(frame);
+      return { event: "framenavigated", frame };
     }
-    for (const [key, frame] of this.byPath) {
-      if (!seen.has(key)) {
+    if (ev.type === "frame_detached") {
+      const frame = this.byId.get(id);
+      if (!frame || frame === this.main)
+        return null;
+      frame.detached = true;
+      this.byId.delete(id);
+      if (frame.parent) {
+        frame.parent.childList = frame.parent.childList.filter((c) => c !== frame);
+      }
+      return { event: "framedetached", frame };
+    }
+    return null;
+  }
+  applySnapshot(snap) {
+    const seen = new Set;
+    const mainSnap = snap.find((f) => f.is_main) ?? snap[0];
+    if (mainSnap) {
+      if (this.main.frameId && this.main.frameId !== mainSnap.frame_id) {
+        this.byId.delete(this.main.frameId);
+      }
+      this.main.frameId = mainSnap.frame_id;
+      this.main.update({ url: mainSnap.url, name: mainSnap.name });
+      this.byId.set(mainSnap.frame_id, this.main);
+      seen.add(mainSnap.frame_id);
+    }
+    for (const item of snap) {
+      if (item.frame_id === this.main.frameId)
+        continue;
+      seen.add(item.frame_id);
+      let frame = this.byId.get(item.frame_id);
+      if (!frame) {
+        frame = new FrameImpl(this, item.frame_id, this.main, false, {
+          url: item.url,
+          name: item.name
+        });
+        this.byId.set(item.frame_id, frame);
+      } else {
+        frame.detached = false;
+        frame.update({ url: item.url, name: item.name });
+      }
+    }
+    for (const [id, frame] of [...this.byId.entries()]) {
+      if (frame === this.main)
+        continue;
+      if (!seen.has(id)) {
         frame.detached = true;
-        this.byPath.delete(key);
+        this.byId.delete(id);
       }
     }
-    for (const f of [this.main, ...made])
-      f.childList = [];
-    snap.frames.forEach((f, i) => {
-      const parent = f.parent < 0 ? this.main : made[f.parent];
-      parent.childList.push(made[i]);
-    });
+    for (const frame of this.byId.values()) {
+      frame.childList = [];
+    }
+    for (const item of snap) {
+      if (item.frame_id === this.main.frameId)
+        continue;
+      const frame = this.byId.get(item.frame_id);
+      if (!frame)
+        continue;
+      const parent = item.parent_frame_id && this.byId.has(item.parent_frame_id) ? this.byId.get(item.parent_frame_id) : this.main;
+      frame.parent = parent;
+      parent.childList.push(frame);
+    }
   }
 }
 instrumentApi(FrameImpl.prototype, "frame");
@@ -4076,7 +4228,7 @@ function sameUrlMatcher(a, b) {
     return a.source === b.source && a.flags === b.flags;
   return a === b;
 }
-function normalizeFnSource(raw) {
+function normalizeFnSource2(raw) {
   const trimmed = raw.trim();
   if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed) || /^(?:async\s*)?\([^)]*\)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed) || /^\(/.test(trimmed)) {
     return trimmed;
@@ -4093,7 +4245,7 @@ function normalizeFnSource(raw) {
 }
 async function resolveInitScriptSource(script, arg) {
   if (typeof script === "function") {
-    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
+    return `(${normalizeFnSource2(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
   }
   if (arg !== undefined) {
     throw new Error("addInitScript only accepts an argument when script is a function");
@@ -4150,7 +4302,7 @@ class JSHandleImpl {
       throw new Error("JSHandle.evaluate: value is not JSON-serializable");
     }
     const serializedArgs = arg !== undefined ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}` : JSON.stringify(this.value);
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${serializedArgs})` : `(${fn})(${serializedArgs})`;
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource2(fn.toString())})(${serializedArgs})` : `(${fn})(${serializedArgs})`;
     return this.page.evaluate(`() => (${rawExpr})`, 0);
   }
   async getProperty(propertyName) {
@@ -4384,7 +4536,7 @@ class WorkerImpl {
       throw new Error("worker.evaluate: Worker has been closed");
     }
     const wrapBox = typeof pageFunction === "function";
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval_in_worker", {
       worker_id: this.workerId,
@@ -4708,8 +4860,39 @@ class PageImpl {
   frameTreeOf() {
     this.frameTree ??= new FrameTree({
       page: () => this,
-      evaluate: (script) => this.evaluate(script),
-      matchesUrl: matchesUrlPattern
+      listFrames: async () => {
+        const resp = await this.client.send(this.sessionId, "list_frames");
+        const list = resp.data?.payload;
+        return Array.isArray(list) ? list : [];
+      },
+      evalInFrame: async (frameId, expression, awaitPromise, timeoutMs) => {
+        const resp = await this.client.send(this.sessionId, "eval_in_frame", {
+          frame_id: frameId,
+          expression,
+          await_promise: awaitPromise,
+          ...timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}
+        });
+        return resp.data?.payload;
+      },
+      navigateFrame: async (frameId, url, waitUntil, timeoutMs) => {
+        const resp = await this.client.send(this.sessionId, "navigate_frame", {
+          frame_id: frameId,
+          url,
+          ...waitUntil !== undefined ? { wait_until: waitUntil } : {},
+          ...timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}
+        });
+        const payload = resp.data?.payload;
+        return { url: typeof payload?.url === "string" ? payload.url : url };
+      },
+      waitForFrameLoadState: async (frameId, state2, timeoutMs) => {
+        await this.client.send(this.sessionId, "wait_for_frame_load_state", {
+          frame_id: frameId,
+          state: state2,
+          ...timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}
+        });
+      },
+      matchesUrl: matchesUrlPattern,
+      defaultTimeout: () => this.defaultTimeout
     });
     return this.frameTree;
   }
@@ -5078,6 +5261,12 @@ class PageImpl {
   networkPump = Promise.resolve();
   networkTimer = null;
   networkFlushing = false;
+  frameClient = null;
+  frameSeq = 0;
+  frameReady = Promise.resolve();
+  framePump = Promise.resolve();
+  frameTimer = null;
+  frameFlushing = false;
   downloadFeed = null;
   hasDownloadConsumers() {
     return (this.listeners.get("download")?.length ?? 0) + (this.onceListeners.get("download")?.length ?? 0) > 0;
@@ -5104,7 +5293,8 @@ class PageImpl {
     const hasConsole = this.consoleClient !== null;
     const hasNetwork = this.networkClient !== null;
     const hasWorkers = this.workerClient !== null;
-    if (!hasConsole && !hasNetwork && !hasWorkers) {
+    const hasFrames = this.frameClient !== null;
+    if (!hasConsole && !hasNetwork && !hasWorkers && !hasFrames) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
@@ -5114,6 +5304,8 @@ class PageImpl {
           await this.consoleReady;
         if (this.networkClient)
           await this.networkReady;
+        if (this.frameClient)
+          await this.frameReady;
       },
       after: async () => {
         if (this.consoleClient)
@@ -5122,6 +5314,8 @@ class PageImpl {
           await this.flushNetwork();
         if (this.workerClient)
           await this.flushWorkers();
+        if (this.frameClient)
+          await this.flushFrames();
       }
     });
   }
@@ -5298,6 +5492,75 @@ class PageImpl {
     this.syncSessionHook();
     feed?.close();
   }
+  async readFrameEvents(feed, sinceSeq) {
+    const resp = await feed.send(this.sessionId, "get_frame_events", { since_seq: sinceSeq }, { privileged: true });
+    const list = resp.data?.payload ?? [];
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+  ensureFrameFeed(fromStart = false) {
+    if (this.frameClient || this.closed)
+      return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.frameClient = feed;
+    this.frameReady = fromStart ? Promise.resolve() : this.readFrameEvents(feed, this.frameSeq).then((list) => {
+      for (const ev of list)
+        this.frameSeq = Math.max(this.frameSeq, ev.seq);
+    }).catch(() => {
+      return;
+    });
+    this.syncSessionHook();
+    this.frameTimer = setInterval(() => {
+      if (!this.frameFlushing)
+        this.flushFrames();
+    }, 100);
+    this.frameTimer.unref?.();
+    if (fromStart) {
+      this.flushFrames();
+    }
+  }
+  flushFrames() {
+    const run = async () => {
+      const feed = this.frameClient;
+      if (!feed || this.closed)
+        return;
+      this.frameFlushing = true;
+      try {
+        await this.frameReady;
+        await this.deliverFrames(feed);
+      } finally {
+        this.frameFlushing = false;
+      }
+    };
+    this.framePump = this.framePump.then(run, run).catch(() => {
+      return;
+    });
+    return this.framePump;
+  }
+  async deliverFrames(feed) {
+    const list = await this.readFrameEvents(feed, this.frameSeq);
+    const tree = this.frameTreeOf();
+    for (const ev of list) {
+      if (ev.seq <= this.frameSeq)
+        continue;
+      this.frameSeq = ev.seq;
+      const emitted = tree.applyEvent(ev.kind);
+      if (emitted) {
+        this.emit(emitted.event, emitted.frame);
+      }
+    }
+  }
+  hasFrameListeners() {
+    return ["frameattached", "framenavigated", "framedetached"].some((e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0);
+  }
+  stopFrameFeed() {
+    if (this.frameTimer)
+      clearInterval(this.frameTimer);
+    this.frameTimer = null;
+    const feed = this.frameClient;
+    this.frameClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
   emit(event, ...args) {
     const onceFns = [...this.onceListeners.get(event) ?? []];
     if (onceFns.length > 0) {
@@ -5307,6 +5570,9 @@ class PageImpl {
       }
       if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
         this.stopNetworkFeed();
+      }
+      if ((event === "frameattached" || event === "framenavigated" || event === "framedetached") && !this.hasFrameListeners()) {
+        this.stopFrameFeed();
       }
     }
     const persistentFns = [...this.listeners.get(event) ?? []];
@@ -5504,7 +5770,7 @@ class PageImpl {
   async evaluate(fn, arg) {
     await this.waitDialogReady();
     const wrapBox = typeof fn === "function" || arg !== undefined;
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource2(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval", { expression });
     try {
@@ -5538,7 +5804,7 @@ class PageImpl {
     const timeoutLabel = Math.max(0, rawTimeout);
     const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
     const intervalMs = polling === "raf" ? 16 : polling;
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const expression = `(async () => {
   const __v = await (
 ${rawExpr}
@@ -6204,6 +6470,7 @@ ${rawExpr}
     this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
+    this.stopFrameFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -6225,6 +6492,7 @@ ${rawExpr}
     this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
+    this.stopFrameFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit("close");
@@ -6332,6 +6600,8 @@ ${rawExpr}
       this.ensureConsoleFeed();
     } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
       this.ensureNetworkFeed();
+    } else if (event === "frameattached" || event === "framenavigated" || event === "framedetached") {
+      this.ensureFrameFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -6352,6 +6622,8 @@ ${rawExpr}
       this.ensureConsoleFeed();
     } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
       this.ensureNetworkFeed();
+    } else if (event === "frameattached" || event === "framenavigated" || event === "framedetached") {
+      this.ensureFrameFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -6370,6 +6642,9 @@ ${rawExpr}
     }
     if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
       this.stopNetworkFeed();
+    }
+    if ((event === "frameattached" || event === "framenavigated" || event === "framedetached") && !this.hasFrameListeners()) {
+      this.stopFrameFeed();
     }
     if (event === "download" && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
@@ -7596,6 +7871,9 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "readNetwork",
   "flushNetwork",
   "deliverNetwork",
+  "readFrameEvents",
+  "flushFrames",
+  "deliverFrames",
   "syncTelemetryWatermark",
   "runRouteLoop",
   "syncFetchPatterns",
