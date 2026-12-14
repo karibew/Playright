@@ -3267,6 +3267,7 @@ async fn dispatch_command(
                 None => Err(CodedAppError::simple(
                     ErrorCode::SessionNotFound,
                     "session already closed",
+                    false,
                 )),
             };
             (res, None)
@@ -3338,6 +3339,7 @@ async fn dispatch_command(
                 None => Err(CodedAppError::simple(
                     ErrorCode::SessionNotFound,
                     "session is not hot for worker.evaluate()",
+                    false,
                 )),
             };
             (res, None)

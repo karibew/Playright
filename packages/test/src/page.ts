@@ -856,7 +856,7 @@ export class PageImpl implements Page {
   private fileChooserControlClient: DaemonSocketClient | null = null;
   private fileChooserLoopActive = false;
   private fileChooserEnablePromise: Promise<void> | null = null;
-  private fileChooserWaiters: Array<(fileChooser: FileChooser) => void> = [];
+  private fileChooserWaiters: Array<(fileChooser: FileChooser) => Promise<void> | void> = [];
   private workerClient: DaemonSocketClient | null = null;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
   private workerTimer: ReturnType<typeof setInterval> | null = null;
@@ -1177,9 +1177,12 @@ export class PageImpl implements Page {
           payload
         );
         const waiters = [...this.fileChooserWaiters];
-        this.fileChooserWaiters = [];
         for (const waiter of waiters) {
-          waiter(fileChooser);
+          try {
+            await Promise.resolve(waiter(fileChooser));
+          } catch {
+            // Handled inside waitForEvent fail()
+          }
         }
         const onceFns = [...(this.onceListeners.get('filechooser') ?? [])];
         if (onceFns.length > 0) {
@@ -3234,18 +3237,18 @@ ${rawExpr}
               : setTimeout(() => {
                   fail(new Error(`waitForEvent('filechooser') timed out after ${timeout}ms`));
                 }, timeout);
-          const waiter = (fc: FileChooser) => {
+          const waiter = async (fc: FileChooser) => {
             if (settled) return;
             if (!predicate) {
               finish(fc);
               return;
             }
-            Promise.resolve(predicate(fc))
-              .then((matched) => {
-                if (matched) finish(fc);
-                else if (!settled) this.fileChooserWaiters.push(waiter);
-              })
-              .catch((err) => fail(err));
+            try {
+              const matched = await Promise.resolve(predicate(fc));
+              if (matched) finish(fc);
+            } catch (err) {
+              fail(err);
+            }
           };
           this.fileChooserWaiters.push(waiter);
         })

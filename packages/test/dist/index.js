@@ -4707,9 +4707,10 @@ class PageImpl {
           continue;
         const fileChooser = new FileChooserImpl(this.getOrCreateFileChooserControlClient(), this.sessionId, this, payload);
         const waiters = [...this.fileChooserWaiters];
-        this.fileChooserWaiters = [];
         for (const waiter of waiters) {
-          waiter(fileChooser);
+          try {
+            await Promise.resolve(waiter(fileChooser));
+          } catch {}
         }
         const onceFns = [...this.onceListeners.get("filechooser") ?? []];
         if (onceFns.length > 0) {
@@ -6335,19 +6336,20 @@ ${rawExpr}
         const timer = timeout === 0 ? null : setTimeout(() => {
           fail(new Error(`waitForEvent('filechooser') timed out after ${timeout}ms`));
         }, timeout);
-        const waiter = (fc) => {
+        const waiter = async (fc) => {
           if (settled)
             return;
           if (!predicate) {
             finish(fc);
             return;
           }
-          Promise.resolve(predicate(fc)).then((matched) => {
+          try {
+            const matched = await Promise.resolve(predicate(fc));
             if (matched)
               finish(fc);
-            else if (!settled)
-              this.fileChooserWaiters.push(waiter);
-          }).catch((err) => fail(err));
+          } catch (err) {
+            fail(err);
+          }
         };
         this.fileChooserWaiters.push(waiter);
       }));
