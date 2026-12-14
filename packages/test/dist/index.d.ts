@@ -139,6 +139,19 @@ export interface PlayRightUseOptions {
   video?: string | Record<string, unknown>;
 }
 
+export interface Geolocation {
+  latitude: number;
+  longitude: number;
+  accuracy?: number;
+}
+
+export interface HttpCredentials {
+  username: string;
+  password: string;
+  origin?: string;
+  send?: 'unauthorized' | 'always';
+}
+
 export interface PlayRightProject {
   name: string;
   /** Files this project runs (glob or RegExp against the absolute path). */

@@ -128,19 +128,6 @@ export interface LocatorChainPayload {
   steps: LocatorStepPayload[];
 }
 
-export interface Geolocation {
-  latitude: number;
-  longitude: number;
-  accuracy?: number;
-}
-
-export interface HttpCredentials {
-  username: string;
-  password: string;
-  origin?: string;
-  send?: 'unauthorized' | 'always';
-}
-
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
@@ -192,6 +179,19 @@ export interface PlayRightUseOptions {
   trace?: string | Record<string, unknown>;
   /** Accepted for Playwright config compatibility; videos are not recorded. */
   video?: string | Record<string, unknown>;
+}
+
+export interface Geolocation {
+  latitude: number;
+  longitude: number;
+  accuracy?: number;
+}
+
+export interface HttpCredentials {
+  username: string;
+  password: string;
+  origin?: string;
+  send?: 'unauthorized' | 'always';
 }
 
 export interface PlayRightProject {

@@ -5097,12 +5097,13 @@ async fn cdp_event_router(
                         .unwrap_or_default();
                     let response = {
                         let mut guard = state_arc.lock().await;
-                        let creds_match = guard.http_credentials.as_ref().and_then(|creds| {
+                        let st = &mut *guard;
+                        let creds_match = st.http_credentials.as_ref().and_then(|creds| {
                             let origin_ok = match creds.origin.as_deref() {
                                 None => true,
                                 Some(expected) => origins_match(expected, challenge_origin),
                             };
-                            if origin_ok && guard.attempted_auth_requests.insert(request_id.clone()) {
+                            if origin_ok && st.attempted_auth_requests.insert(request_id.clone()) {
                                 Some((creds.username.clone(), creds.password.clone()))
                             } else {
                                 None
