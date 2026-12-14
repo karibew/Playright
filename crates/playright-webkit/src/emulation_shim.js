@@ -1,15 +1,15 @@
 // Locale and timezone emulation for WebKit, injected as a document-start user script in the
-// page world, before every other script (a fake clock added later wraps these globals).
+// page world, before every other script (a fake clock added later wraps these globals), and
+// forwarded into dedicated Web Workers via a `Worker` constructor wrapper.
 // WKWebView has no native locale or timezone override, so the JavaScript surface that exposes
-// them is rebuilt here: navigator.language(s), Intl defaults, Date local-time behaviour.
+// them is rebuilt here: navigator.language(s), Intl defaults, Date local-time behaviour, and
+// worker fetch/XHR Accept-Language headers.
 // The two placeholders below are replaced by JSON values (null = leave the system value alone).
 // Idempotent: a second run only updates the configuration.
-(() => {
+(function __prEmuInit(cfgLocale, cfgTz) {
   'use strict';
   const G = globalThis;
   const REG = Symbol.for('playright.emulation');
-  const cfgLocale = __PR_LOCALE__;
-  const cfgTz = __PR_TZ__;
   const prior = G[REG];
   if (prior) {
     prior.set(cfgLocale, cfgTz);
@@ -257,22 +257,179 @@
     const origLangs = Object.getOwnPropertyDescriptor(NavProto, 'languages');
     let langs = null;
     let langsFor = null;
-    Object.defineProperty(NavProto, 'language', {
-      configurable: true, enumerable: true,
-      get: named('get language', function () { return S.locale !== null ? S.locale : origLang.get.call(this); }),
-    });
-    Object.defineProperty(NavProto, 'languages', {
-      configurable: true, enumerable: true,
-      get: named('get languages', function () {
-        if (S.locale === null) return origLangs.get.call(this);
-        if (langsFor !== S.locale) {
-          langsFor = S.locale;
-          langs = Object.freeze([S.locale]);
-        }
-        return langs;
-      }),
-    });
+    if (origLang && origLang.get) {
+      Object.defineProperty(NavProto, 'language', {
+        configurable: true, enumerable: true,
+        get: named('get language', function () { return S.locale !== null ? S.locale : origLang.get.call(this); }),
+      });
+    }
+    if (origLangs && origLangs.get) {
+      Object.defineProperty(NavProto, 'languages', {
+        configurable: true, enumerable: true,
+        get: named('get languages', function () {
+          if (S.locale === null) return origLangs.get.call(this);
+          if (langsFor !== S.locale) {
+            langsFor = S.locale;
+            langs = Object.freeze([S.locale]);
+          }
+          return langs;
+        }),
+      });
+    }
   } catch (_) { /* navigator is not patchable here */ }
+
+  // ---- Accept-Language helper for workers ----------------------------------------------
+  const formatAcceptLang = (loc) => {
+    if (!loc) return '';
+    const t = String(loc).trim();
+    if (!t || t.includes(',') || t.includes(';')) return t;
+    const norm = t.replace(/_/g, '-');
+    const dash = norm.indexOf('-');
+    if (dash > 0) {
+      const base = norm.slice(0, dash);
+      if (base && base.toLowerCase() !== norm.toLowerCase()) return norm + ',' + base + ';q=0.9';
+    }
+    return norm;
+  };
+
+  // In a WorkerGlobalScope the document page bridge is not present, so patch fetch/XHR here
+  // to send the emulated Accept-Language header unless the caller sets one explicitly.
+  if (typeof G.document === 'undefined') {
+    if (typeof G.fetch === 'function' && typeof G.Headers === 'function') {
+      const nativeWorkerFetch = G.fetch;
+      const HeadersCtor = G.Headers;
+      const RequestCtor = G.Request;
+      def(G, 'fetch', named('fetch', function fetch(input, init) {
+        if (S.locale !== null) {
+          const al = formatAcceptLang(S.locale);
+          if (al) {
+            const baseHeaders = (init && init.headers)
+              || (typeof RequestCtor === 'function' && input instanceof RequestCtor ? input.headers : undefined);
+            const headers = new HeadersCtor(baseHeaders);
+            if (!headers.has('accept-language')) {
+              headers.set('Accept-Language', al);
+              init = Object.assign({}, init, { headers });
+            }
+          }
+        }
+        return nativeWorkerFetch.call(this, input, init);
+      }));
+    }
+    if (typeof G.XMLHttpRequest === 'function') {
+      const XHRP = G.XMLHttpRequest.prototype;
+      const origOpen = XHRP.open;
+      const origSetHdr = XHRP.setRequestHeader;
+      const origSend = XHRP.send;
+      const hasAL = new WeakSet();
+      if (typeof origOpen === 'function' && typeof origSetHdr === 'function' && typeof origSend === 'function') {
+        def(XHRP, 'open', named('open', function open() {
+          hasAL.delete(this);
+          return origOpen.apply(this, arguments);
+        }));
+        def(XHRP, 'setRequestHeader', named('setRequestHeader', function setRequestHeader(k, v) {
+          if (String(k).toLowerCase() === 'accept-language') hasAL.add(this);
+          return origSetHdr.apply(this, arguments);
+        }));
+        def(XHRP, 'send', named('send', function send() {
+          if (S.locale !== null && !hasAL.has(this)) {
+            const al = formatAcceptLang(S.locale);
+            if (al) {
+              try { origSetHdr.call(this, 'Accept-Language', al); } catch (_) {}
+            }
+          }
+          return origSend.apply(this, arguments);
+        }));
+      }
+    }
+  }
+
+  // ---- Web Worker propagation ----------------------------------------------------------
+  // WKUserContentController does not inject user scripts into WorkerGlobalScope, so wrap
+  // `Worker` to prepend this shim inside a same-origin blob bootstrap before loading the
+  // target worker script.
+  const NativeWorker = G.Worker;
+  const NativeBlob = G.Blob;
+  const NativeURL = G.URL;
+  if (typeof NativeWorker === 'function' && typeof NativeBlob === 'function' && NativeURL && typeof NativeURL.createObjectURL === 'function') {
+    const shimFnSource = __prEmuInit.toString();
+    const WorkerProxy = new Proxy(NativeWorker, {
+      construct(t, args, nt) {
+        if ((S.locale === null && S.tz === null) || !args.length) {
+          return Reflect.construct(t, args, nt);
+        }
+        const rawUrl = args[0];
+        const opts = args[1];
+        const baseHref = G.__pr_worker_base_url || (G.location && G.location.href) || '';
+        let parsed;
+        try {
+          parsed = new NativeURL(String(rawUrl), baseHref || undefined);
+        } catch (_) {
+          return Reflect.construct(t, args, nt);
+        }
+        const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        const isSameOriginHttp = isHttp && G.location && parsed.origin === G.location.origin;
+        const isBlob = parsed.protocol === 'blob:';
+        if (!isSameOriginHttp && !isBlob) {
+          return Reflect.construct(t, args, nt);
+        }
+        const absUrl = parsed.href;
+        const isModule = !!(opts && typeof opts === 'object' && opts.type === 'module');
+        const baseForRel = isHttp ? absUrl : baseHref;
+        const parts = [
+          '(' + shimFnSource + ')(' + JSON.stringify(S.locale) + ',' + JSON.stringify(S.tz) + ');\n',
+        ];
+        if (baseForRel && (baseForRel.startsWith('http://') || baseForRel.startsWith('https://'))) {
+          parts.push(
+            '(() => {\n' +
+            '  const base = ' + JSON.stringify(baseForRel) + ';\n' +
+            '  globalThis.__pr_worker_base_url = base;\n' +
+            '  const resolveUrl = (u) => { try { return new URL(String(u), base).href; } catch (_) { return u; } };\n' +
+            '  if (typeof globalThis.importScripts === "function") {\n' +
+            '    const origIS = globalThis.importScripts;\n' +
+            '    globalThis.importScripts = function importScripts(...urls) {\n' +
+            '      return origIS.apply(this, urls.map(resolveUrl));\n' +
+            '    };\n' +
+            '  }\n' +
+            '  if (typeof globalThis.fetch === "function") {\n' +
+            '    const origFetch = globalThis.fetch;\n' +
+            '    globalThis.fetch = function fetch(input, init) {\n' +
+            '      if (typeof input === "string") input = resolveUrl(input);\n' +
+            '      else if (input instanceof URL) input = resolveUrl(input.href);\n' +
+            '      return origFetch.call(this, input, init);\n' +
+            '    };\n' +
+            '  }\n' +
+            '  if (typeof globalThis.XMLHttpRequest === "function") {\n' +
+            '    const origOpen = globalThis.XMLHttpRequest.prototype.open;\n' +
+            '    globalThis.XMLHttpRequest.prototype.open = function open(method, url, ...rest) {\n' +
+            '      return origOpen.apply(this, [method, resolveUrl(url), ...rest]);\n' +
+            '    };\n' +
+            '  }\n' +
+            '})();\n'
+          );
+        }
+        if (isModule) {
+          parts.push(
+            'const __prPendingMsgs = [];\n' +
+            'const __prCaptureMsg = (e) => { __prPendingMsgs.push(e); };\n' +
+            'globalThis.addEventListener("message", __prCaptureMsg);\n' +
+            'await import(' + JSON.stringify(absUrl) + ');\n' +
+            'globalThis.removeEventListener("message", __prCaptureMsg);\n' +
+            'for (const __prE of __prPendingMsgs) {\n' +
+            '  globalThis.dispatchEvent(new MessageEvent("message", { data: __prE.data, origin: __prE.origin, lastEventId: __prE.lastEventId, ports: Array.from(__prE.ports || []) }));\n' +
+            '}\n'
+          );
+        } else {
+          parts.push('importScripts(' + JSON.stringify(absUrl) + ');\n');
+        }
+        const blob = new NativeBlob(parts, { type: 'application/javascript' });
+        const blobUrl = NativeURL.createObjectURL(blob);
+        const nextArgs = Array.prototype.slice.call(args);
+        nextArgs[0] = blobUrl;
+        return Reflect.construct(t, nextArgs, nt);
+      },
+    });
+    def(G, 'Worker', WorkerProxy);
+  }
 
   def(G, REG, {
     set(locale, tz) {
@@ -290,4 +447,4 @@
     },
   });
   G[REG].set(cfgLocale, cfgTz);
-})();
+})(__PR_LOCALE__, __PR_TZ__);
