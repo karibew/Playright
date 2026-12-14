@@ -163,16 +163,13 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<U
     anyhow::bail!(
         "timed out waiting for playrightd to bind {} (check {})",
         paths.socket_path.display(),
-        paths.log_path.display()
+        playright_daemon::retention::log_path(paths).display()
     )
 }
 
 fn spawn_detached_daemon(paths: &RuntimePaths) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
-    let log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log_path)?;
+    let log_file = playright_daemon::retention::open_log(paths)?;
     let log_err = log_file.try_clone()?;
 
     let mut cmd = StdCommand::new(exe);

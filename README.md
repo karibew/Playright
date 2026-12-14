@@ -185,7 +185,57 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 `@crewkit/playright` ([`packages/test`](packages/test)) ships a full drop-in TypeScript testing framework backed by `playrightd` over Unix domain sockets—with **Bun** primary execution and zero-config **Node.js (>=22.18.0)** native TypeScript fallback:
 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
-- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `mouse.move` / `mouse.click` / `mouse.wheel` / `setViewportSize`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 5 reporters (`terminal`, `agent`, `json`, `junit`, `github`).
+- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `selectOption({ label | value | index })`, `selectors.setTestIdAttribute()`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `keyboard.down` / `keyboard.up` / `keyboard.insertText` / `mouse.move` / `mouse.click` / `mouse.dblclick` / `mouse.wheel` / `setViewportSize`, `page.on('request' | 'response' | 'requestfailed' | 'requestfinished')`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 5 reporters (`terminal`, `agent`, `json`, `junit`, `github`).
+
+### Live resource usage
+
+Run `playright top` in a terminal to refresh every two seconds. Press Ctrl+C to leave. The command observes an existing daemon in the current runtime directory. It does not start one. After upgrading, restart an older daemon to enable monitoring.
+
+```sh
+playright top --once          # one human-readable report
+playright top --json          # one snapshot for an agent
+playright top --json --watch  # one JSON object per line
+```
+
+The busiest processes appear first. Look up a runner PID to see the CPU and RSS of its process tree, including workers, setup processes and its detached reaper. Only PIDs registered by the runner appear as `worker`. Setup and other descendants appear as `runner-helper`. The daemon's own reaper contributes to machine totals only. Waiting runs show requested slots and running projects show granted slots. Web servers show their port, lease count and idle time. Browser and web server costs appear separately because runs can share them.
+
+Session rows show the engine, lifecycle state, seconds in that state and idle time. For test sessions, `session_workers` links the session ID to its owning worker's sample where available. A worker can own several sessions. A dash or JSON `null` means no worker could be attributed. Browsers can share renderers between pages, so the report does not assign browser CPU or RSS to individual tabs.
+
+CPU is the OS `ps` estimate (lifetime average on Linux). RSS is summed across distinct PIDs and can include shared memory more than once. Detached WebKit services outside the helper tree are excluded. Snapshots omit page titles, URLs, environment values and command lines.
+
+### Shared worker budget
+
+All test runs using one daemon share a worker limit. The default is the smaller of half the available CPU threads and one worker per 4 GiB of physical memory, rounded down and limited to 1–8. To override it, set `max_workers = 2` under `[daemon]` in `~/.playright/config.toml`, or set `PLAYRIGHT_MAX_WORKERS=2` when starting the daemon. The environment wins. Restart the daemon after changes.
+
+`--workers` still limits each run. A project asks for at most the number of jobs it can run and the daemon limit. If those slots are busy, the runner reports the wait on stderr. Projects queue in arrival order. Exiting or killing a runner frees its slots. Separate runtime directories use separate daemons and budgets. Browser hot tabs and web servers retain their own limits.
+
+### Sharing a local web server
+
+Use port `0` on a loopback URL for a command that listens on `PORT`. The daemon picks a port per worktree. Runs in the same directory can share the process when the command, effective environment and origin match.
+
+```ts
+export default defineConfig({
+  webServer: {
+    command: 'next dev --hostname 127.0.0.1',
+    url: 'http://127.0.0.1:0/health',
+    env: { APP_MODE: 'test' },
+  },
+});
+```
+
+With one dynamic server, hooks and workers get `PORT` and the server origin as the default `baseURL`. A matching `use.baseURL` such as `http://127.0.0.1:0/app/` keeps its path. Other explicit URLs stay unchanged. With multiple servers, global setup can read each resolved `config.webServer[i].url` and export the addresses tests need. For an already built Next.js app, use `next start --hostname 127.0.0.1` when hot reload is unnecessary. PlayRight never runs a build automatically.
+
+The server runs in the directory of the config file, as in Playwright, and with the umask the daemon was started with. It inherits the runner environment except for eleven per-agent or per-terminal variables: `AGENT_INDEX`, `PLAYRIGHT_SESSION`, `AGENT_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_THREAD_ID`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `TMUX_PANE`, `SHLVL`, `OLDPWD` and `_`. They would split sharing between agents in one worktree. Set one explicitly in `webServer.env` if it changes application behavior. Readiness accepts HTTP 200–403 and retries transient failures such as 503. HTTPS probes require `/usr/bin/curl` and a trusted certificate.
+
+A fixed URL keeps its port. By default a user-started server there stays running and outside the daemon budget. Set `reuseExistingServer: false` to reject an external listener. A daemon-managed fixed port is released when the last run finishes. Different worktrees cannot borrow each other's managed ports.
+
+These defaults in `~/.playright/config.toml` allow two managed servers at once and keep dynamically allocated servers warm for 30 seconds after the last run. Set the delay to zero for immediate teardown. A new request evicts the oldest idle server if needed. When all slots are actively leased, the run waits in arrival order, says so on stderr, and starts once a slot frees. A run that needs several servers first waits on a lock that is polled, so it is not in that order. Killing a waiting run, or reaching `--global-timeout`, removes it from the queue. Time spent waiting does not count against the server's `timeout`.
+
+```toml
+[daemon]
+max_web_servers = 2
+web_server_idle_secs = 30
+```
 
 ### Agent Failure Capsules (`--reporter=agent`)
 Under AI agent environments, failures automatically emit everything needed to diagnose and patch the bug in **one turn**:
@@ -268,7 +318,7 @@ On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight co
 - **Lock-Free Telemetry & Deadlock-Free Crash Recovery**: `status`, `sessions list`, `console`, and `network` read through non-blocking `fast_sessions` snapshots. If Chromium or WebKit crashes mid-run (`SIGKILL`), monotonic `chromium_epoch` / `webkit_epoch` tracking demotes stale contexts cleanly and respawns the engine automatically on the next command without deadlocking.
 - **Automatic Test Lease Reaping**: UDS client disconnections (including worker `SIGKILL`) immediately reap leased `test-*` contexts and release engine memory.
 - **Leak-Free SHM Ring & Adaptive macOS Pressure**: WebKit SHM slots lock *before* capture, open with `O_CREAT | O_EXCL`, close FDs immediately after `mmap`, eagerly `shm_unlink` on Darwin, and survive `12+` consecutive ring wraparounds with **zero** leaked `/prwk_*` kernel entries. Under macOS memory pressure (`kern.memorystatus_vm_pressure_level`), `WARN` compresses `max_hot_tabs` and `CRITICAL` shrinks active renderers to `1`.
-- **Fail-Fast Test Runner**: Mid-run worker crashes always return non-zero exit codes even if earlier specs passed, and `ManagedWebServer` teardown kills the entire spawned process group (`-pgid`) to prevent zombie dev servers.
+- **Fail-Fast Test Runner**: Mid-run worker crashes always return non-zero exit codes even if earlier specs passed, and daemon-managed `webServer` teardown kills the entire spawned process group (`-pgid`) to prevent zombie dev servers.
 
 </details>
 
@@ -296,6 +346,8 @@ make install
 # Zero-friction browser runtime setup, self-update, diagnostics & MCP client registration
 playright install chromium   # downloads the chrome-headless-shell build pinned by this release (add --latest for CfT Stable); the first daemon start does it for you
 playright upgrade            # upgrades playright CLI, WebKit helper, SDK & SKILL.md with SHA-256 verification
+playright gc --dry-run       # preview reclaimable data by kind
+playright gc                 # reclaim expired and orphaned data
 playright doctor             # verifies Chromium, WebKit helper, 0700 socket path (<=100B), Auth Vault, SDK & JS runtime
 playright mcp install        # wires Claude (~/.claude.json) & Cursor; supports --target windsurf or --config-path
 ```
@@ -334,17 +386,19 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `console` / `network` | `[--errors] [--clear] [--limit <n>]` | Query buffered console or network logs (`--errors` filters `>= 400` / exceptions) |
 | `sessions` | `list \| close [<id>\|--all] \| pin \| unpin` | Inspect session states (`HOT`/`FROZEN`/`COLD`), RSS footprint, pin or close tabs |
 | `status` | `[--json]` | Inspect `playrightd` PID, uptime, Chromium/WebKit PIDs, RSS & tab counts |
+| `top` | `[--once] [--watch] [--json]` | Live resource monitor for daemon, browsers, web servers, sessions & test workers |
 | `daemon` | `start \| stop \| restart \| logs` | Explicit daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
 | `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@crewkit/playright` workspace link |
 | `codemod` | `[transform] [path] [--dir <path>] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
 | `migrate` | `[--dir <path>] [--dry-run] [--keep-playwright]` | Alias for `playright codemod playwright-to-playright` |
-| `test` | `[paths...] [--workers <n>] [--grep <re>] [--reporter <mode>] [--repeat-each <n>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
+| `test` | `[paths...] [--workers <n>] [--grep <re>] [--grep-invert <re>] [--reporter <mode>] [--repeat-each <n>] [--last-failed] [--only-changed [ref]] [--list] [--fail-on-flaky-tests] [--pass-with-no-tests] [-x \| --max-failures <n>] [--global-timeout <ms>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
 | `install` | `[chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run] [--latest]` | Download & verify the managed `chrome-headless-shell` build pinned by this release into `~/.playright/browsers` (`--latest`: Chrome for Testing's current Stable instead); also checks macOS WebKit |
 | `upgrade` | `[--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for CLI binary, WebKit helper, `@crewkit/playright` SDK & skill |
-| `doctor` | `[--headed] [--json]` | Run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
+| `gc` | `[--dry-run] [--json]` | Apply [disk retention](ARCHITECTURE.md#63-disk-retention) across this runtime’s recorded outputs |
+| `doctor` | `[--headed] [--json]` | Show managed disk usage and run 8 health checks (`runtime_dir` `0700` `<=100B`, daemon, Chromium, WebKit, SDK, JS runtime, Auth Vault, MCP/skill) |
 | `mcp` | `--stdio \| install [--target <all\|claude\|cursor\|windsurf>] [--config-path <path>] [--print]` | Start embedded stdio MCP server or idempotently wire PlayRight into MCP client configs |
 
 ### 3. Automatic Multi-Agent Session Isolation
@@ -393,11 +447,12 @@ The benchmark figures above were measured on Apple Silicon. What differs elsewhe
 | **Locale / timezone** | Emulated on Chromium (`navigator.language`, `Intl`, `Accept-Language`). On WebKit, emulated for page JavaScript in documents (`navigator.language`, `Intl`, `Date`); not in workers, and the `Accept-Language` header keeps the system value. |
 | **`emulateMedia`** | Chromium: `media`, `colorScheme`, `reducedMotion`, `forcedColors`. WebKit: `colorScheme` only. |
 | **`context.newCDPSession(page)`** | Chromium only (WebKit rejects with `UnsupportedByEngine`). Each session is attached to the page's target on its own, so domains it enables and `detach()` leave PlayRight's own session alone. Events produced by a command of the page reach the listeners before that command resolves; events the page produces on its own arrive within ~25 ms. The session ends with the page (at the latest when the test's context is released). |
-| **Response bodies** | For the response returned by `page.goto()` / `reload()`, `text()` and `body()` are the document as the browser shows it (`json()` parses a JSON document). For other responses, `response.text()` / `json()` / `body()` read the full body on Chromium while the page that made the request is still on the same document; WebKit exposes only the first 512 bytes of failed (>= 400) response bodies. |
+| **Response bodies** | For the response returned by `page.goto()` / `reload()`, `text()` and `body()` are the document as the browser shows it (`json()` parses a JSON document). For other responses, `response.text()` / `json()` / `body()` read the full body on Chromium while the page that made the request is still on the same document, and up to 8 MB on WebKit for `fetch` and `XMLHttpRequest` responses from the top document while it stays on that document. WebKit limits, in detail: a `fetch` body is read in the background and cut off when the stream is idle for 1.5 s or the read takes 2 s in all (the body is then unavailable); bodies still being read count against the 32 MB total as they arrive; an XHR with `responseType` `blob` or `document` keeps no body; and the 8 MB cap for a text or JSON XHR counts UTF-16 characters, not bytes. |
 | **Navigation waits** | The test runner waits as Playwright does: `goto()` / `reload()` / `goBack()` / `goForward()` return at the `load` event, and a click or a press returns once the navigation it started has committed, without waiting for one the page starts later (the next auto-waiting assertion does). `use: { settleMode: 'smart' }`, or `goto(url, { waitUntil: 'smart' })` for one navigation, waits for the network and the DOM to go quiet as well. The agent CLI (`open`, `click`, `do`…) always uses the smart settle. |
 | **Screenshots** | A missing baseline is written and the test **fails** on that first run, as in Playwright; `-u` accepts new baselines. |
 | **`context.request` / `request` fixture** | Requests go out from the test process. `context.request` and `page.request` share cookies with the browser context, both ways; the `request` fixture and `playwright.request.newContext()` have their own cookie jar, as in Playwright. Calling `context.request` from inside a `page.route` handler can stall — use `route.fetch()` there. |
 | **`@N` refs after hibernation** | Once a session was hibernated (or the daemon restarted) a ref is found again by role and name only: a ref without a name, or sharing its role and name with another control, is refused with `STALE_REF` — run `snap` again. |
+| **Blocked event loop** | A test whose body blocks the event loop (a synchronous loop) is killed past its timeout and retried in a new worker, as in Playwright, but only that test is rerun: for a test of a `serial` group, the earlier tests of the group are not rerun with it. `beforeAll` / `afterAll` hooks get the test timeout as their own budget. A test interrupted by `--max-failures` / `--global-timeout` is reported as `interrupted`; tests that never began are not listed. |
 | **`test.slow()`** | At file or `describe` level it applies to the tests declared **after** the call in that scope. |
 | **WebKit network layer** | WKWebView has no network interception API, so on WebKit PlayRight adds `extraHTTPHeaders`, applies `page.route` and records network events by wrapping `fetch` and `XMLHttpRequest` in the page, plus native handling of main-frame navigations and link clicks. Consequences: images, scripts, stylesheets, `<form>` posts, `sendBeacon`, `EventSource`, WebSockets and worker / service-worker requests are not routed and do not get `extraHTTPHeaders`; `fetch` / XHR from iframes are routed but get no `extraHTTPHeaders`; a fulfilled cross-origin response must carry CORS headers (from an iframe, `Access-Control-Allow-Origin: *` is not accepted — name the origin); network events reported from a cross-origin iframe are tagged with its origin. |
 | **Secrets in `extraHTTPHeaders` on WebKit** | The header values are kept out of reach of page scripts in the top document, but a service worker registered by the page sees them on the requests it handles (on Chromium too), and every server the page talks to receives them (as with Playwright). Do not put production credentials in `extraHTTPHeaders` when the page under test loads third-party code. |
@@ -407,7 +462,7 @@ The benchmark figures above were measured on Apple Silicon. What differs elsewhe
 | **Skill install** | The skill is installed in `~/.agents/skills/playright` and mirrored to Claude Code's config directory (`$CLAUDE_CONFIG_DIR/skills/playright`, else `~/.claude/skills/playright`) when that directory exists. With a custom `PLAYRIGHT_SKILLS_DIR` the mirror is skipped unless `PLAYRIGHT_CLAUDE_SKILLS_DIR` is set; a symlinked `SKILL.md` there is left alone. |
 | **`github` reporter** | Prints the terminal report plus an `::error` annotation per failed test (on stderr when a `json` / `junit` report holds stdout). No `::warning` / `::notice` for flaky or slow tests. |
 | **Config accepted but ignored** | `use.trace`, `use.video`, and the `html` / `list` reporters (mapped to the terminal reporter). |
-| **Not implemented** | Tracing, video, `page.pdf()`, HAR recording, component testing, Firefox (the `Desktop Firefox` preset runs on Chromium), `use.javaScriptEnabled: false` (the test fails with an explicit message), and `page.on()` events other than `dialog`, `popup`, `download`, `close`, `console` and `pageerror` (`request` / `response` listeners are never called — use `page.waitForResponse()` or `playright network`). `ConsoleMessage.args()` and `.location()` carry no data. A test body stuck in a synchronous loop cannot be interrupted by the test timeout. |
+| **Not implemented** | Tracing, video, `page.pdf()`, HAR recording, component testing, Firefox (the `Desktop Firefox` preset runs on Chromium), `use.javaScriptEnabled: false` (the test fails with an explicit message), and `page.on()` events other than `dialog`, `popup`, `download`, `close`, `console`, `pageerror`, `request`, `response`, `requestfinished` and `requestfailed`. `ConsoleMessage.args()` and `.location()` carry no data. |
 
 ---
 

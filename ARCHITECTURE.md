@@ -25,16 +25,33 @@ This document defines the cross-cutting architectural contracts shared across **
 
 ### Process lifetime (#92)
 
-Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and a daemon started by the CLI (`daemon run --detached`) each start one reaper: a hidden `playright __reaper` process (`crates/playright-cli/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree (init or the nearest subreaper adopts it), and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
+Nothing PlayRight starts outlives its owner, even an owner killed with SIGKILL. `playright test` and `playrightd` each start one reaper: a hidden `playright __reaper` process (`crates/playright-daemon/src/reaper.rs`). It is double-forked into its own session, so it is outside the owner's process tree (init or the nearest subreaper adopts it), and it ignores SIGINT, SIGTERM, SIGHUP and SIGQUIT.
 
 The owner holds the write end of the reaper's stdin. It registers what it starts on that pipe, and unregisters what it cleans up itself. When the pipe closes, which happens however the owner dies, the reaper kills what is still registered and exits:
 - **The runner:**
   - test workers, registered by pid;
-  - `webServer` process groups;
   - the `globalSetup` group. The reaper waits up to 120 s for the setup process to run its teardown, then kills the group.
-- **The daemon:** its own process group, which holds Chromium and the WebKit helper.
+- **The daemon** registers dedicated `webServer` process groups and, when started by the CLI in a separate session, its own group containing Chromium and the WebKit helper.
 
-A normal run unregisters everything, so its own cleanup applies. A reaper killed while its owner is alive is not replaced.
+A normal run unregisters everything it cleans up. A reaper killed while its owner is alive is not replaced.
+
+### Resource monitoring (#95)
+
+The owner-only `top.sock` accepts a big-endian u32. Zero requests one MessagePack snapshot. A positive runner PID registers a connection whose phase updates track setup, waiting, running and teardown until EOF. Registration and updates run in the background with a 100 ms timeout per operation. A watch channel coalesces changes to the phase, slot count and active worker PIDs. Child pages inherit their root session's worker PID. Reading a snapshot leaves the idle timer and tab lifecycle untouched. Fast session metadata includes the time of the last lifecycle transition and the requesting worker PID for leased test contexts.
+
+The CLI samples the OS process table once per refresh and keeps descendants of registered roots. Each reaper launcher reports its detached child's PID over a private pipe. This makes the reaper a separate sampling root with the same owner. The closest root wins. Chromium renderer roles come from the browser-level `SystemInfo.getProcessInfo` command with a bounded timeout and an executable-name fallback. Per-kind totals partition the process rows. Run and session views reference the same samples and must not be added to these totals.
+
+### Worker budget (#94)
+
+The daemon shares a FIFO semaphore across runner projects. Each project opens a same-UID connection to `workers.sock`, requests its desired concurrency as a big-endian u32, and receives a positive grant capped by `daemon.max_workers`. A zero before the grant signals that the request is queued. EOF cancels a pending request or returns the grant. The runner holds the connection across all chunks, repeats and replacement workers for the project. Global hooks and test discovery run outside the worker pool.
+
+### Web server leases (#96)
+
+Each runner holds a private Unix connection to `servers.sock` per server through global teardown. Both peers check the effective UID. A single MessagePack request carries the canonical working directory, command, runner environment with server overrides, readiness URL and policy. The daemon starts the shell with that environment and returns the allocated address after readiness. Browser RPC and MCP expose no server launch command. EOF releases the lease even after runner SIGKILL.
+
+A daemon-wide pool serializes admission and process creation. Concurrent runs with the same directory, command, environment and origin share one process group, including during startup. Each run probes its own path with its own timeout outside the pool lock. Fixed ports are released on the last disconnect. Port-zero servers receive an allocated `PORT` and may remain warm until idle expiry or capacity pressure. The pool evicts the oldest idle server first. When all slots are actively leased, the request waits in a FIFO queue: the daemon sends a `Queued` frame (the runner prints that it is waiting), then the final `Ready` or `Failed` frame. EOF removes a queued request, so a killed runner leaves the queue, and the runner bounds the wait with `--global-timeout`. Time spent queued does not count against the server's `timeout`. A run takes all its server leases before any worker slots and holds them to the end, so a run waiting for workers never waits for a server; runs with several servers lease them under `web-server-gate.lock` so two of them cannot each hold part of the pool. That lock is polled, so those runs wait outside the FIFO order. A run that already holds as many servers as `max_web_servers` gets an error instead of waiting for itself. The server inherits the umask the daemon had before it tightened its own to 0o077 (the user's), and its working directory is the config directory, as in Playwright. A lease belongs to one generation, so late disconnects cannot release a replacement server.
+
+The reaper handles daemon death immediately. As a fallback on Linux and macOS, the daemon also records each group's leader PID and kernel start time in the private runtime directory. The next daemon holds the instance lock and checks both values and group leadership before killing a surviving group. It skips unverifiable identities. No command or environment is written to disk.
 
 ---
 
@@ -324,10 +341,18 @@ When an agent sends a command targeting a `COLD` tab:
 ├── playrightd.sock             # Unix Domain Socket (0600)
 ├── playrightd.pid              # Daemon PID
 ├── playrightd.lock             # `flock` startup mutex
-├── playrightd.log              # Rotating structured daemon logs
+├── daemon-instance.lock        # Held by the running daemon; a second daemon exits
+├── workers.sock                # Worker budget (#94), 0600
+├── servers.sock                # webServer leases (#96), 0600
+├── top.sock                    # Live resource monitor (#95), 0600
+├── web-server-gate.lock        # `flock` taken by runs that lease several webServers
+├── web-servers/                # Private identity records (leader PID, start time) of live servers, for reaping after a daemon crash
+├── playrightd.log              # Append-only while running, truncated at the configured limit
+├── retention-v1/               # Private ownership records for garbage collection
+├── playright-downloads/        # Private per-process downloads, separated by engine and context
 ├── browsers/                   # Managed chrome-headless-shell-<version>/ builds (pinned per release, its archive SHA-256 pinned per platform and recorded in `.verified-sha256`; `--latest` builds are HTTPS-only; `.active` names the one the launcher runs). The first daemon start installs the pinned build here if no headless shell is found; daemons isolated with PLAYRIGHT_RUNTIME_DIR look here after their own browsers/
 ├── profiles/                   # Saved auth profiles (`<name>.json`, 0600)
-├── chrome-profile/             # Chromium user-data dir of the shared browser
+├── chrome-profile/             # Private user-data directories for the shared browser
 ├── hibernated/                 # Serialized COLD tab state (`<session>.msgpack`)
 └── cache/
     └── frames/                 # WebP raw & SoM-annotated screenshots (auto-pruned LRU)
@@ -339,6 +364,9 @@ When an agent sends a command targeting a `COLD` tab:
 [daemon]
 idle_timeout_secs = 1800          # Daemon shuts down after 30 min with zero active/cold sessions
 max_sessions = 64
+max_workers = 4                   # Shared test-worker budget (default: min(cores/2, RAM/4 GiB), 1-8)
+max_web_servers = 2               # Managed webServer processes at once; further runs wait in a queue
+web_server_idle_secs = 30         # Dynamically allocated servers stay warm this long after the last run
 frame_cache_max_mb = 256          # Auto-prune oldest cached screenshots above 256 MB
 
 [memory]
@@ -373,6 +401,27 @@ ignore_url_patterns = [
 
 [vision]
 max_som_badges = 120
+
+[retention]
+results    = { max_age_days = 14, max_mb = 512 }
+frames     = { max_age_days = 7,  max_mb = 256 }
+hibernated = { max_age_days = 30, max_mb = 128 }
+profiles   = { max_age_days = 1,  max_mb = 256 }
+downloads  = { max_age_days = 1,  max_mb = 256 }
+temp       = { max_age_days = 1,  max_mb = 64 }
+logs       = { max_age_days = 7,  max_mb = 16 }
 ```
 
-These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`, `PLAYRIGHT_CHROME_GPU=1`.
+These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_WORKERS`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`, `PLAYRIGHT_CHROME_GPU=1`.
+
+### 6.3 Disk retention
+
+Run `playright gc --dry-run` to preview cleanup. Run `playright gc` to apply it. Both work without a daemon. With `--json`, each kind reports logical bytes before collection, reclaimable bytes and bytes actually reclaimed. `playright doctor --json` includes the same preview under `disk`. Counts cover recorded data for the current runtime across workspaces. They exclude pre-existing files, the ownership index and filesystem overhead.
+
+Each limit in `config.toml` is optional. The collector removes expired items first, then the oldest remaining items until the kind fits its total budget. Age uses file modification time or the private directory's modification time. Sizes are in MiB. Zero days expires eligible items immediately. Zero MiB leaves no budget. When `retention.frames.max_mb` is absent, the older `daemon.frame_cache_max_mb` applies with its original zero-means-unlimited behavior. An unreadable or invalid policy stops garbage collection.
+
+- Test startup collects before taking a shared run lock. While a suite holds the lock, its runtime protects all results, including generated JSON and JUnit reports, body attachments, failure screenshots and comparison images. Exiting or being killed releases the lock.
+- The daemon checks frame and log budgets during activity. During idle time it also collects expired checkpoints, private browser directories and orphaned scratch space. It skips pinned or busy sessions and removes evicted cold sessions from both session maps. An external collector leaves loaded checkpoints to the daemon.
+- Only newly created outputs receive private ownership records. For regular files, the collector verifies the canonical location, device, inode and change time. The daemon log can grow in place, so it uses file identity and creation time and keeps its open descriptor when truncated. A legacy log stays in place and new output goes to `playrightd-current.log`.
+- Each browser profile, download root and staging area is an exclusively created private directory. It is tracked as one unit, including files the browser creates inside it. The collector checks the directory identity, private permissions, owner marker and process liveness. Do not store personal files in these disposable directories. Active owners take priority over limits. Scratch files, temporary profiles and downloads left by dead owners are immediately eligible regardless of age.
+- User exports, attachments supplied by path, saved auth profiles, screenshot baselines, explicit reporter destinations and arbitrary files inside `test-results/` are outside automatic retention. A collision with an unowned artifact gets a new name, except the runner's own fixed-name reports (`test-results/results.json`, `junit.xml`), which are replaced atomically in place. `playright gc` and the idle daemon sweep also reclaim stale `.playright-<pid>-*.tmp` files left by a killed writer and, when no daemon or run is active, the unrecorded top-level contents of `chrome-profile/` that an older daemon used directly. Legacy session checkpoints can be restored once, after which a session-specific subdirectory shadows the old data.

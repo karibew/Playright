@@ -184,6 +184,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var routePatterns: [String] = []
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
+    var openPanelTriggered: Bool = false
     var frozen: Bool = false
     var allowPopups: Bool = false
     var popupQueue: [(String, String)] = []
@@ -205,8 +206,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// into a download: the web view may then show the URL being requested, which `page.url()`
     /// must not report.
     var provisionalNavigationInFlight = false
+    /// Timestamp of a main-frame `beforeunload` signal from the page bridge, closing the brief
+    /// WebContent -> UIProcess IPC gap before `decidePolicyFor` / `didStartProvisionalNavigation`.
+    var navStartingAt: Date? = nil
     /// A popup (a fresh realm cannot be proven for its first document): no header state in it.
     let isPopup: Bool
+    let ignoreHttpsErrors: Bool
     static func newToken() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
@@ -276,7 +281,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         extraHeaders: [String: String],
         server: WebKitServer,
         sharedDataStore: WKWebsiteDataStore? = nil,
-        injectedConfiguration: WKWebViewConfiguration? = nil
+        injectedConfiguration: WKWebViewConfiguration? = nil,
+        ignoreHttpsErrors: Bool = false
     ) {
         self.contextId = contextId
         self.rootContextId = contextId
@@ -286,6 +292,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.deviceScaleFactor = max(1.0, deviceScaleFactor)
         self.extraHeaders = extraHeaders
         self.isPopup = injectedConfiguration != nil
+        self.ignoreHttpsErrors = ignoreHttpsErrors
         self.server = server
 
         if let injected = injectedConfiguration {
@@ -376,6 +383,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         inFlight.removeAll()
         untrustedSince.removeAll()
         untrustedWindows.removeAll()
+        navStartingAt = nil
     }
 
     /// A main-frame navigation started: the document it commits is injected with a new token.
@@ -400,6 +408,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         provisionalNavigationInFlight = true
+        navStartingAt = nil
         rotateToken()
     }
 
@@ -438,7 +447,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     /// Stored in a directory private to the root context, removed with it (never ~/Downloads).
     var downloadDir: URL {
-        FileManager.default.temporaryDirectory
+        if let root = ProcessInfo.processInfo.environment["PLAYRIGHT_DOWNLOAD_ROOT"] {
+            return URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(rootContextId)
+        }
+        return FileManager.default.temporaryDirectory
             .appendingPathComponent("playright-downloads")
             .appendingPathComponent(String(ProcessInfo.processInfo.processIdentifier))
             .appendingPathComponent(rootContextId)
@@ -497,6 +509,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         let canceled = ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
         emitDownload(id: entry.id, url: entry.url, name: entry.name, state: canceled ? "canceled" : "failed",
                      error: canceled ? "canceled" : ns.localizedDescription)
+    }
+
+    func download(_ download: WKDownload, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if ignoreHttpsErrors,
+           challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
     }
 
     func cancelDownload(id: String) -> Bool {
@@ -629,14 +651,63 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             controller.addUserScript(WKUserScript(source: emu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
 
-        // 1. Isolated PlayRight world MutationObserver for Smart Settle
+        // 1. Isolated PlayRight world MutationObserver for Smart Settle + credential-field tracking
         let settleScript = """
         (() => {
           if (window.__pr_bootstrapped) return;
           window.__pr_bootstrapped = true;
           window.__pr_last_mutation = performance.now();
+          const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
+          const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+          const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
+          const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
+          window.addEventListener('__pr_pw_mark', (e) => {
+            try {
+              const n = e.composedPath ? e.composedPath()[0] : e.target;
+              if (n && n.nodeType === 1) seen.add(n);
+            } catch (_) {}
+          }, true);
+          window.addEventListener('__pr_closed_host', (e) => {
+            try {
+              const n = e.composedPath ? e.composedPath()[0] : e.target;
+              if (n && n.nodeType === 1) closedHosts.add(n);
+            } catch (_) {}
+          }, true);
+          const sweepSecretNode = (node) => {
+            try {
+              if (isPwInput(node)) seen.add(node);
+              if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
+              if (node.querySelectorAll) {
+                node.querySelectorAll('*').forEach((n) => {
+                  if (isPwInput(n)) seen.add(n);
+                  if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
+                });
+              }
+            } catch (_) {}
+          };
+          const watchSecretRoot = (root) => {
+            if (!root) return;
+            if (!roots.has(root)) {
+              roots.add(root);
+              try {
+                new MutationObserver((records) => {
+                  for (const r of records) {
+                    if (r.type === 'attributes') {
+                      if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
+                    } else {
+                      r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+                    }
+                  }
+                }).observe(root, {
+                  subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+                });
+              } catch (_) {}
+            }
+            sweepSecretNode(root);
+          };
           const touch = () => { window.__pr_last_mutation = performance.now(); };
           const start = () => {
+            watchSecretRoot(document);
             const target = document.documentElement || document;
             if (!target || window.__pr_observer) return;
             const obs = new MutationObserver(touch);
@@ -648,6 +719,99 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         })();
         """
         controller.addUserScript(WKUserScript(source: settleScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
+
+        // 1b. Page-world synchronous password-toggle tracker (relays DOM references to playrightWorld via composed event, holds no token/state)
+        let secretTrackScript = """
+        (() => {
+          try {
+            const uncurry = (f) => Function.prototype.call.bind(f);
+            const Str = String, WeakSetC = WeakSet, EventC = Event, defProp = Object.defineProperty;
+            const wsAdd = uncurry(WeakSetC.prototype.add), wsHas = uncurry(WeakSetC.prototype.has);
+            const etAdd = uncurry(EventTarget.prototype.addEventListener);
+            const etDispatch = uncurry(EventTarget.prototype.dispatchEvent);
+            const composedPath = uncurry(EventC.prototype.composedPath);
+            const elGetAttr = uncurry(Element.prototype.getAttribute);
+            const origSetAttr = Element.prototype.setAttribute;
+            const origAttach = Element.prototype.attachShadow;
+            const sLower = uncurry(String.prototype.toLowerCase);
+            const nodeConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+            const isConn = nodeConnDesc && nodeConnDesc.get ? uncurry(nodeConnDesc.get) : () => true;
+            const tagDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
+            const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
+            const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
+            const pwSeen = new WeakSetC();
+            const closedSeen = new WeakSetC();
+            const isPw = (el) => {
+              try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
+              catch (_) { return false; }
+            };
+            const notify = (el) => {
+              try {
+                wsAdd(pwSeen, el);
+                if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
+              } catch (_) {}
+            };
+            const notifyClosed = (el) => {
+              try {
+                wsAdd(closedSeen, el);
+                if (isConn(el)) etDispatch(el, new EventC('__pr_closed_host', { bubbles: true, composed: true }));
+              } catch (_) {}
+            };
+            if (typeof origSetAttr === 'function') {
+              Element.prototype.setAttribute = function setAttribute(name, val) {
+                const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type'
+                  && (isPw(this) || sLower(Str(val || '')) === 'password');
+                const r = origSetAttr.apply(this, arguments);
+                if (hit) notify(this);
+                return r;
+              };
+            }
+            const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+            if (typeDesc && typeDesc.set) {
+              defProp(HTMLInputElement.prototype, 'type', {
+                configurable: true,
+                enumerable: typeDesc.enumerable,
+                get: typeDesc.get,
+                set(v) {
+                  const hit = isPw(this) || sLower(Str(v || '')) === 'password';
+                  const r = typeDesc.set.call(this, v);
+                  if (hit) notify(this);
+                  return r;
+                },
+              });
+            }
+            if (typeof origAttach === 'function') {
+              Element.prototype.attachShadow = function attachShadow(init) {
+                const sr = origAttach.apply(this, arguments);
+                if (init && init.mode === 'open') {
+                  try {
+                    const list = qsa(sr, 'input');
+                    for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
+                  } catch (_) {}
+                } else if (init && init.mode === 'closed' && this) {
+                  notifyClosed(this);
+                }
+                return sr;
+              };
+            }
+            const onInteract = (e) => {
+              try {
+                const path = composedPath(e);
+                const t = path && path[0];
+                if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
+                if (path) {
+                  for (let i = 0; i < path.length; i++) {
+                    if (wsHas(closedSeen, path[i])) notifyClosed(path[i]);
+                  }
+                }
+              } catch (_) {}
+            };
+            etAdd(window, 'focusin', onInteract, true);
+            etAdd(window, 'mousedown', onInteract, true);
+          } catch (_) {}
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: secretTrackScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
 
         // 2. Page-world telemetry, console capture, and fetch/XHR network & route interception bridge
         let patternsJson = encodeJsonString(routePatterns) ?? "[]"
@@ -798,7 +962,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           // The token and the header state exist only in the top-level document's variant
           // (injected for the main frame alone). Every subframe, same-origin or not, runs the
           // low-trust variant: no token, no header state, authenticated by its frame instead.
-          \(trusted ? "postTel({ type: 'doc_hello' }); etAdd(window, 'pageshow', (e) => { if (e.isTrusted && e.persisted) postTel({ type: 'doc_hello' }); });" : "postTel({ type: 'lt_hello' });")
+          \(trusted ? "postTel({ type: 'doc_hello' }); etAdd(window, 'pageshow', (e) => { if (e.isTrusted && e.persisted) postTel({ type: 'doc_hello' }); }); etAdd(window, 'beforeunload', () => postTel({ type: 'nav_starting' }), true);" : "postTel({ type: 'lt_hello' });")
 
           // `<a download="name">`: the name is not visible to the native side when a download
           // is reissued with extra headers, so tell it before the navigation happens.
@@ -915,21 +1079,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             try { return mkRes(tdDecode(new TDC('utf-8', fatalOpts), buf), false); }
             catch (_) { return mkRes(toB64(buf), true); }
           };
-          const isTextual = (ct) => sTest(/^(text\\/|application\\/(json|xml|javascript|x-www-form-urlencoded)|[^;]*\\+(json|xml))/i, ct);
+          const isLiveStream = (ct) => sTest(/^(text\\/event-stream|multipart\\/x-mixed-replace|audio\\/|video\\/)/i, ct);
           // Reads a clone chunk by chunk in the background (never awaited by fetch()). Bounded:
           // by size (MAX_BODY), by idleness and by total time; the reader is cancelled at each
-          // bound, which also releases the tee'd stream. Event streams, and bodies of unknown
-          // length that are not text, are not kept at all.
+          // bound, which also releases the tee'd stream. Event and live media streams of unknown
+          // length are not kept at all.
           const keepResponseBody = (resp) => {
             try {
               const hs = respHeaders(resp);
               const ct = Str(headerGet(hs, 'content-type') || '');
-              if (sTest(/text\\/event-stream/i, ct)) return undefined;
+              if (sTest(/^(text\\/event-stream|multipart\\/x-mixed-replace)/i, ct)) return undefined;
               const lenHdr = headerGet(hs, 'content-length');
               const len = lenHdr == null ? NaN : Num(lenHdr);
               if (len > MAX_BODY) return keepBody(mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
               if (!respBody(resp)) return keepBody(mkEntry(promiseResolve(mkRes('', false))));
-              if (len !== len && !isTextual(ct)) return undefined;
+              if (len !== len && isLiveStream(ct)) return undefined;
               const reader = rsGetReader(respBody(respClone(resp)));
               let stop = false, timer = 0, deadline = 0;
               const cancel = () => { stop = true; try { rdCancel(reader); } catch (_) {} };
@@ -959,9 +1123,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     finish(decodeBody(all), total * 2);
                     return;
                   }
-                  total += u8ByteLength(r.value);
+                  const got = u8ByteLength(r.value);
+                  total += got;
                   if (total > MAX_BODY) { cancel(); finish(mkRes(null, false, 'tooLarge'), 0); return; }
                   chunks[n++] = r.value;
+                  // A body still being read counts against the budget as its bytes arrive (the
+                  // entry may be evicted by this very call, which cancels the read).
+                  if (mapGet(bodies, id) === entry) { entry.size += got; bodyBytes += got; evictBodies(); }
+                  if (stop) { finish(mkRes(null, false, 'unavailable'), 0); return; }
                   rearm();
                   pump();
                 }, () => finish(mkRes(null, false, 'unavailable'), 0));
@@ -1031,13 +1200,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           };
           // Not awaited by fetch(): the telemetry of a >= 400 response waits (bounded) for the
           // body preview, the others go out at once.
-          const reportFetchResponse = (method, url, resp, reqHeaders, postData) => {
+          const reportFetchResponse = (method, url, resp, reqHeaders, postData, knownBytes) => {
             try {
-              const bodyId = keepResponseBody(resp);
+              const bodyId = knownBytes !== undefined
+                ? keepLazyBody(u8ByteLength(knownBytes), () => decodeBody(knownBytes))
+                : keepResponseBody(resp);
               const status = respStatus(resp), statusText = respStatusText(resp);
               const send = (preview) => reportHttp(method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), bodyId, preview);
               if (status < 400 || !bodyId) { send(null); return; }
               const e = mapGet(bodies, bodyId);
+              if (e && !e.p && e.thunk) {
+                try { e.p = promiseResolve(e.thunk()); } catch (_) {}
+              }
               let done = false, timer = 0;
               const once = (preview) => { if (done) return; done = true; clearT(timer); send(preview); };
               timer = setT(() => once(null), 1500);
@@ -1213,13 +1387,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               let p;
               try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
               promiseThen(p, (resp) => {
-                postTel({ type: 'fetch_end', id });
                 reportFetchResponse(m, reportUrl, resp, reportHeaders, post);
                 resolve(resp);
+                // Settle after the page's microtasks (`await fetch(...)`) have had one macrotask
+                // to start a follow-up request, DOM mutation, or `location.assign(...)`.
+                setT(() => postTel({ type: 'fetch_end', id }), 25);
               }, (err) => {
-                postTel({ type: 'fetch_end', id });
                 postTel({ type: 'request_failed', method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
                 reject(err);
+                setT(() => postTel({ type: 'fetch_end', id }), 25);
               });
             };
             const plain = () => {
@@ -1234,7 +1410,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               if (rr.resolution === 'fulfill') {
                 const bytes = rr.body_base64 ? b64ToBytes(rr.body_base64) : new U8(0);
                 const resp = new ResponseC(bytes, respInit(Num(rr.status || 200), new HeadersC(rr.headers || newMap())));
-                reportFetchResponse(method, resolvedUrl, resp, hdrs, postData);
+                reportFetchResponse(method, resolvedUrl, resp, hdrs, postData, bytes);
                 resolve(resp);
               } else if (rr.resolution === 'abort') {
                 postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted' });
@@ -1661,6 +1837,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if ignoreHttpsErrors,
+           challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
     // MARK: - WKUIDelegate
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -1696,6 +1882,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
+        openPanelTriggered = true
         let urls = pendingUploadURLs
         pendingUploadURLs = nil
         completionHandler(urls)
@@ -1824,8 +2011,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         let origin = sender.origin
         let cross = sender.crossOrigin
         let ns = origin.map { "\($0)|" } ?? ""
-        if origin != nil, ["download_hint", "body_result"].contains(kindType) { return }
+        if origin != nil, ["download_hint", "body_result", "nav_starting"].contains(kindType) { return }
         switch kindType {
+        case "nav_starting":
+            navStartingAt = Date()
         case "lt_hello":
             guard let o = origin else { break }
             // Bounded per origin (a frame may only displace its own origin's entries) and in total.
@@ -2176,7 +2365,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var mouseX: Double = 0
     var mouseY: Double = 0
     var heldMouseButtons: [String] = []
-    /// Modifier keys held by `set_modifiers`; mouse events carry them.
+    /// Modifier keys held, by `keyboard.down` or `set_modifiers`; key and mouse events carry them.
     var heldModifiers: NSEvent.ModifierFlags = []
 
     /// Press and release modifier keys so that `heldModifiers` becomes exactly `names`. Like
@@ -2448,25 +2637,127 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         webView.insertText(text)
     }
 
+    private func modifierFlagForKey(_ key: String) -> (NSEvent.ModifierFlags, UInt16)? {
+        switch key.lowercased() {
+        case "shift", "shiftleft": return (.shift, UInt16(kVK_Shift))
+        case "shiftright": return (.shift, UInt16(kVK_RightShift))
+        case "control", "ctrl", "controlleft": return (.control, UInt16(kVK_Control))
+        case "controlright": return (.control, UInt16(kVK_RightControl))
+        case "alt", "option", "altleft": return (.option, UInt16(kVK_Option))
+        case "altright": return (.option, UInt16(kVK_RightOption))
+        case "meta", "cmd", "command", "metaleft", "controlormeta": return (.command, UInt16(kVK_Command))
+        case "metaright": return (.command, UInt16(kVK_RightCommand))
+        default: return nil
+        }
+    }
+
+    func keyDown(_ key: String) {
+        window.makeFirstResponder(webView)
+        let ts = ProcessInfo.processInfo.systemUptime
+        let pt = NSPoint(x: Double(viewportWidth) * 0.5, y: Double(viewportHeight) * 0.5)
+        if let (flag, modKeyCode) = modifierFlagForKey(key) {
+            heldModifiers.insert(flag)
+            if let ev = NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: pt,
+                modifierFlags: heldModifiers,
+                timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: modKeyCode
+            ) {
+                webView.flagsChanged(with: ev)
+            }
+            return
+        }
+        var mods = heldModifiers
+        var (keyCode, chars, unmod) = mapMacKey(key)
+        if mods.contains(.shift) && chars.count == 1 && chars == chars.lowercased() {
+            chars = chars.uppercased()
+        } else if chars == key.lowercased() && key.count == 1 && key.first?.isUppercase == true {
+            mods.insert(.shift)
+        }
+        if let down = NSEvent.keyEvent(
+            with: .keyDown,
+            location: pt,
+            modifierFlags: mods,
+            timestamp: ts,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: chars,
+            charactersIgnoringModifiers: unmod,
+            isARepeat: false,
+            keyCode: keyCode
+        ) {
+            webView.keyDown(with: down)
+        }
+    }
+
+    func keyUp(_ key: String) {
+        window.makeFirstResponder(webView)
+        let ts = ProcessInfo.processInfo.systemUptime
+        let pt = NSPoint(x: Double(viewportWidth) * 0.5, y: Double(viewportHeight) * 0.5)
+        if let (flag, modKeyCode) = modifierFlagForKey(key) {
+            heldModifiers.remove(flag)
+            if let ev = NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: pt,
+                modifierFlags: heldModifiers,
+                timestamp: ts,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: modKeyCode
+            ) {
+                webView.flagsChanged(with: ev)
+            }
+            return
+        }
+        var mods = heldModifiers
+        var (keyCode, chars, unmod) = mapMacKey(key)
+        if mods.contains(.shift) && chars.count == 1 && chars == chars.lowercased() {
+            chars = chars.uppercased()
+        } else if chars == key.lowercased() && key.count == 1 && key.first?.isUppercase == true {
+            mods.insert(.shift)
+        }
+        if let up = NSEvent.keyEvent(
+            with: .keyUp,
+            location: pt,
+            modifierFlags: mods,
+            timestamp: ts,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: chars,
+            charactersIgnoringModifiers: unmod,
+            isARepeat: false,
+            keyCode: keyCode
+        ) {
+            webView.keyUp(with: up)
+        }
+    }
+
     func keyPress(_ chord: String) {
         window.makeFirstResponder(webView)
         let parts = chord.split(separator: "+").map(String.init)
-        var mods: NSEvent.ModifierFlags = []
+        var mods: NSEvent.ModifierFlags = heldModifiers
         let base = parts.last ?? chord
         if parts.count > 1 {
             for mod in parts.dropLast() {
-                switch mod.lowercased() {
-                case "meta", "cmd", "command": mods.insert(.command)
-                case "control", "ctrl": mods.insert(.control)
-                case "alt", "option": mods.insert(.option)
-                case "shift": mods.insert(.shift)
-                default: break
+                if let (flag, _) = modifierFlagForKey(mod) {
+                    mods.insert(flag)
                 }
             }
         }
 
-        let (keyCode, chars, unmod) = mapMacKey(base)
-        if chars == base.lowercased() && base.count == 1 && base.first?.isUppercase == true {
+        var (keyCode, chars, unmod) = mapMacKey(base)
+        if mods.contains(.shift) && chars.count == 1 && chars == chars.lowercased() {
+            chars = chars.uppercased()
+        } else if chars == base.lowercased() && base.count == 1 && base.first?.isUppercase == true {
             mods.insert(.shift)
         }
         let ts = ProcessInfo.processInfo.systemUptime
@@ -2500,6 +2791,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         ) {
             webView.keyUp(with: up)
         }
+        // Playwright: press = down + up, so a modifier pressed this way ends released.
+        if let (flag, _) = modifierFlagForKey(base) { heldModifiers.remove(flag) }
     }
 
     /// Runs `done` once WebKit handed every queued mouse and key event to the page: it sends
@@ -2507,9 +2800,22 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// evaluation can otherwise overtake the end of a click. Older WebKit without these
     /// testing hooks: at once.
     func afterPendingInputEvents(_ done: @escaping @MainActor () -> Void) {
+        var finished = false
+        let finish: @MainActor () -> Void = {
+            guard !finished else { return }
+            finished = true
+            done()
+        }
+        let timer = DispatchWorkItem {
+            finish()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: timer)
         runAfterPendingEvents("_doAfterProcessingAllPendingMouseEvents:") { [weak self] in
-            guard let self = self else { done(); return }
-            self.runAfterPendingEvents("_doAfterProcessingAllPendingKeyEvents:", done)
+            guard let self = self else { timer.cancel(); finish(); return }
+            self.runAfterPendingEvents("_doAfterProcessingAllPendingKeyEvents:") {
+                timer.cancel()
+                finish()
+            }
         }
     }
 
@@ -2913,7 +3219,8 @@ final class WebKitServer {
             extraHeaders: parent.extraHeaders,
             server: self,
             sharedDataStore: parent.dataStore,
-            injectedConfiguration: configuration
+            injectedConfiguration: configuration,
+            ignoreHttpsErrors: parent.ignoreHttpsErrors
         )
         if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
             host.userInitScripts = parent.userInitScripts
@@ -2990,6 +3297,7 @@ final class WebKitServer {
             let h = (params["height"] as? NSNumber)?.intValue ?? 800
             let dpr = (params["device_scale_factor"] as? NSNumber)?.doubleValue ?? 1.0
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
+            let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false
             let host = WebKitPageHost(
                 contextId: ctxId,
                 pageId: pageId,
@@ -2997,7 +3305,8 @@ final class WebKitServer {
                 height: h,
                 deviceScaleFactor: dpr,
                 extraHeaders: hdrs,
-                server: self
+                server: self,
+                ignoreHttpsErrors: ignoreHttps
             )
             contexts[ctxId] = host
             pages[pageId] = host
@@ -3144,7 +3453,8 @@ final class WebKitServer {
                 deviceScaleFactor: parent.deviceScaleFactor,
                 extraHeaders: parent.extraHeaders,
                 server: self,
-                sharedDataStore: parent.dataStore
+                sharedDataStore: parent.dataStore,
+                ignoreHttpsErrors: parent.ignoreHttpsErrors
             )
             if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
                 childHost.userInitScripts = parent.userInitScripts
@@ -3337,20 +3647,29 @@ final class WebKitServer {
 
         case "settle_probe":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
-            let now = Date()
-            let pending = page.inFlight.filter { (k, _) in
-                if let f = page.untrustedSince[k] {
-                    guard let w = page.untrustedWindows[f.origin] else { return false }
-                    return now.timeIntervalSince(w.start) < WebKitPageHost.untrustedSettleWindow
+            page.afterPendingInputEvents {
+                let now = Date()
+                var pending = page.inFlight.filter { (k, _) in
+                    if let f = page.untrustedSince[k] {
+                        guard let w = page.untrustedWindows[f.origin] else { return false }
+                        return now.timeIntervalSince(w.start) < WebKitPageHost.untrustedSettleWindow
+                    }
+                    return true
+                }.map { $0.value }
+                let navStarting = page.navStartingAt.map { now.timeIntervalSince($0) < 1.0 } ?? false
+                if page.provisionalNavigationInFlight || page.webView.isLoading || navStarting {
+                    let loadingUrl = page.webView.url?.absoluteString ?? "document"
+                    pending.append("NAV \(WebKitPageHost.clip(loadingUrl, 2048))")
                 }
-                return true
-            }.map { $0.value }
-            page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
-                switch res {
-                case .success(let jsonStr):
-                    self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
-                case .failure:
-                    self.sendOk(id: reqId, result: ["pending": pending, "timing_json": "{\"last\":0,\"now\":1000}"], to: clientFd)
+                page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
+                    switch res {
+                    case .success(let jsonStr):
+                        self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
+                    case .failure:
+                        // The page did not answer: the Rust side reports it not settled (after the
+                        // user's ignore patterns, which must not hide it) and retries.
+                        self.sendOk(id: reqId, result: ["pending": pending, "probe_failed": true, "timing_json": "{\"last\":0,\"now\":0}"], to: clientFd)
+                    }
                 }
             }
 
@@ -3451,6 +3770,18 @@ final class WebKitServer {
             page.keyPress(key)
             page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
 
+        case "key_down":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let key = params["key"] as? String ?? ""
+            page.keyDown(key)
+            page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
+        case "key_up":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            let key = params["key"] as? String ?? ""
+            page.keyUp(key)
+            page.flushIPC { self.sendOk(id: reqId, result: ["ok": true], to: clientFd) }
+
         case "input_epilogue":
             // An input action's barrier (see `NavigationSignals`): every event delivered, then a
             // zero-delay timer of the page's own, armed after the one WebKit uses to start the
@@ -3473,8 +3804,13 @@ final class WebKitServer {
         case "prepare_file_upload":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let files = params["files"] as? [String] ?? []
+            page.openPanelTriggered = false
             page.pendingUploadURLs = files.isEmpty ? nil : files.map { URL(fileURLWithPath: $0) }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
+
+        case "upload_panel_status":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            sendOk(id: reqId, result: ["triggered": page.openPanelTriggered], to: clientFd)
 
         case "capture_rgba":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }

@@ -1,4 +1,5 @@
 // src/worker.ts
+import { createHash, randomUUID } from "node:crypto";
 import fsSync from "node:fs";
 import fs4 from "node:fs/promises";
 import path5 from "node:path";
@@ -230,9 +231,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item = this.pending.get(firstKey);
+          const item2 = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item?.reject(parseErr);
+          item2?.reject(parseErr);
         }
         continue;
       }
@@ -508,55 +509,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i = pos + 1;
+    let i2 = pos + 1;
     for (;; ) {
-      if (i >= text.length)
+      if (i2 >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i];
+      const c = text[i2];
       if (c === '"') {
-        i++;
+        i2++;
         break;
       }
       if (c === "\\") {
-        const n = text[i + 1];
+        const n = text[i2 + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i + 2, i + 2 + len);
+          const hex = text.slice(i2 + 2, i2 + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i += 2 + len;
+          i2 += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i += 2;
+        i2 += 2;
         continue;
       }
       out += c;
-      i++;
+      i2++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
   }
   if (ch === "'") {
     let out = "";
-    let i = pos + 1;
+    let i2 = pos + 1;
     for (;; ) {
-      if (i >= text.length)
+      if (i2 >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i] === "'") {
-        if (text[i + 1] === "'") {
+      if (text[i2] === "'") {
+        if (text[i2 + 1] === "'") {
           out += "'";
-          i += 2;
+          i2 += 2;
           continue;
         }
-        i++;
+        i2++;
         break;
       }
-      out += text[i++];
+      out += text[i2++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -974,6 +975,23 @@ function parseAriaTemplate(text) {
 // src/locator.ts
 import fs from "node:fs/promises";
 import path from "node:path";
+
+// src/selectors.ts
+var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
+function getTestIdAttribute() {
+  const val = globalThis[TEST_ID_ATTR_KEY];
+  return typeof val === "string" && val.length > 0 ? val : "data-testid";
+}
+var selectors = {
+  setTestIdAttribute(attributeName) {
+    if (!attributeName || typeof attributeName !== "string") {
+      throw new Error("selectors.setTestIdAttribute: attributeName must be a non-empty string");
+    }
+    globalThis[TEST_ID_ATTR_KEY] = attributeName;
+  }
+};
+
+// src/locator.ts
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -1137,9 +1155,11 @@ class LocatorImpl {
     });
   }
   getByTestId(testId) {
+    const attr = getTestIdAttribute();
     return this.append({
       kind: "test_id",
-      matcher: toStringMatcher(testId, true)
+      matcher: toStringMatcher(testId, true),
+      ...attr !== "data-testid" ? { attribute: attr } : {}
     });
   }
   relativeChainIfSharedFrame(sub) {
@@ -1509,7 +1529,9 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fs3 from "node:fs/promises";
+import https from "node:https";
 import path3 from "node:path";
+import zlib from "node:zlib";
 
 // src/cdpSession.ts
 var POLL_WAIT_MS = 500;
@@ -2508,9 +2530,9 @@ class DownloadImpl {
         for (const ev of events) {
           if (ev.kind.download_id !== this.id)
             continue;
-          const state = ev.kind.state ?? "";
-          if (state === "completed" || state === "canceled" || state === "failed") {
-            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+          const state2 = ev.kind.state ?? "";
+          if (state2 === "completed" || state2 === "canceled" || state2 === "failed") {
+            this.final = { state: state2, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
             return this.final;
           }
         }
@@ -2647,12 +2669,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path = c.path;
+      let path3 = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path = path ?? "/";
+        path3 = path3 ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -2661,7 +2683,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path ?? "/",
+        path: path3 ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -2963,7 +2985,8 @@ function makeRequest(parts) {
       }
     },
     resourceType: parts.resourceType,
-    response: parts.response ?? (async () => null)
+    response: parts.response ?? (async () => null),
+    failure: parts.failure ?? (() => null)
   };
 }
 var ABORT_REASONS = {
@@ -3262,6 +3285,18 @@ class PageImpl {
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
           this.currentUrl = ack.message;
         }
+      },
+      down: async (key) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_down", { key });
+      },
+      up: async (key) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_up", { key });
+      },
+      insertText: async (text) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_insert_text", { text });
       }
     };
     this.mouse = {
@@ -3293,6 +3328,31 @@ class PageImpl {
           y,
           click_count: opts?.clickCount ?? 1,
           button: opts?.button ?? "left"
+        });
+        const ack = resp.data?.payload;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
+      },
+      dblclick: async (x, y, opts) => {
+        await this.waitDialogReady();
+        const button = opts?.button ?? "left";
+        const delay = opts?.delay ?? 0;
+        if (delay > 0) {
+          await this.mouse.move(x, y);
+          await this.mouse.down({ button, clickCount: 1 });
+          await abortableDelay(delay);
+          await this.mouse.up({ button, clickCount: 1 });
+          await this.mouse.down({ button, clickCount: 2 });
+          await abortableDelay(delay);
+          await this.mouse.up({ button, clickCount: 2 });
+          return;
+        }
+        const resp = await this.client.send(this.sessionId, "mouse_click_at", {
+          x,
+          y,
+          click_count: 2,
+          button
         });
         const ack = resp.data?.payload;
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
@@ -3480,6 +3540,12 @@ class PageImpl {
   consolePump = Promise.resolve();
   consoleTimer = null;
   consoleFlushing = false;
+  networkClient = null;
+  networkSeq = 0;
+  networkReady = Promise.resolve();
+  networkPump = Promise.resolve();
+  networkTimer = null;
+  networkFlushing = false;
   downloadFeed = null;
   hasDownloadConsumers() {
     return (this.listeners.get("download")?.length ?? 0) + (this.onceListeners.get("download")?.length ?? 0) > 0;
@@ -3502,6 +3568,28 @@ class PageImpl {
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
+  syncSessionHook() {
+    const hasConsole = this.consoleClient !== null;
+    const hasNetwork = this.networkClient !== null;
+    if (!hasConsole && !hasNetwork) {
+      this.client.setSessionHook(this.sessionId, null);
+      return;
+    }
+    this.client.setSessionHook(this.sessionId, {
+      before: async () => {
+        if (this.consoleClient)
+          await this.consoleReady;
+        if (this.networkClient)
+          await this.networkReady;
+      },
+      after: async () => {
+        if (this.consoleClient)
+          await this.flushConsole();
+        if (this.networkClient)
+          await this.flushNetwork();
+      }
+    });
+  }
   ensureConsoleFeed() {
     if (this.consoleClient || this.closed)
       return;
@@ -3513,10 +3601,7 @@ class PageImpl {
     }).catch(() => {
       return;
     });
-    this.client.setSessionHook(this.sessionId, {
-      before: () => this.consoleReady,
-      after: () => this.flushConsole()
-    });
+    this.syncSessionHook();
     this.consoleTimer = setInterval(() => {
       if (!this.consoleFlushing)
         this.flushConsole();
@@ -3572,9 +3657,97 @@ class PageImpl {
     if (this.consoleTimer)
       clearInterval(this.consoleTimer);
     this.consoleTimer = null;
-    this.client.setSessionHook(this.sessionId, null);
     const feed = this.consoleClient;
     this.consoleClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
+  async readNetwork(feed) {
+    const resp = await feed.send(this.sessionId, "get_network", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
+    const list = resp.data?.payload ?? [];
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+  ensureNetworkFeed() {
+    if (this.networkClient || this.closed)
+      return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.networkClient = feed;
+    this.networkReady = this.readNetwork(feed).then((list) => {
+      for (const ev of list)
+        this.networkSeq = Math.max(this.networkSeq, ev.seq);
+    }).catch(() => {
+      return;
+    });
+    this.syncSessionHook();
+    this.networkTimer = setInterval(() => {
+      if (!this.networkFlushing)
+        this.flushNetwork();
+    }, 100);
+    this.networkTimer.unref?.();
+  }
+  flushNetwork() {
+    const run = async () => {
+      const feed = this.networkClient;
+      if (!feed || this.closed)
+        return;
+      this.networkFlushing = true;
+      try {
+        await this.networkReady;
+        await this.deliverNetwork(feed);
+      } finally {
+        this.networkFlushing = false;
+      }
+    };
+    this.networkPump = this.networkPump.then(run, run).catch(() => {
+      return;
+    });
+    return this.networkPump;
+  }
+  async deliverNetwork(feed) {
+    const list = await this.readNetwork(feed);
+    for (const ev of list) {
+      if (ev.seq <= this.networkSeq)
+        continue;
+      this.networkSeq = ev.seq;
+      const k = ev.kind;
+      const reqUrl = String(k.url ?? "");
+      if (!reqUrl)
+        continue;
+      if (k.type === "http_request" || k.type === "http_failure") {
+        const status = Number(k.status ?? 0);
+        const resObj = this.makeNetworkResponse(reqUrl, status, k);
+        const reqObj = resObj.request();
+        this.emit("request", reqObj);
+        this.emit("response", resObj);
+        this.emit("requestfinished", reqObj);
+      } else if (k.type === "request_failed") {
+        const method = String(k.method ?? "GET");
+        const reqHeaders = headerRecord(k.request_headers);
+        const errorText = String(k.error_text ?? "failed");
+        const reqObj = makeRequest({
+          url: () => reqUrl,
+          method: () => method,
+          headers: () => reqHeaders,
+          postData: () => typeof k.post_data === "string" ? k.post_data : null,
+          resourceType: () => "fetch",
+          response: async () => null,
+          failure: () => ({ errorText })
+        });
+        this.emit("request", reqObj);
+        this.emit("requestfailed", reqObj);
+      }
+    }
+  }
+  hasNetworkListeners() {
+    return ["request", "response", "requestfinished", "requestfailed"].some((e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0);
+  }
+  stopNetworkFeed() {
+    if (this.networkTimer)
+      clearInterval(this.networkTimer);
+    this.networkTimer = null;
+    const feed = this.networkClient;
+    this.networkClient = null;
+    this.syncSessionHook();
     feed?.close();
   }
   emit(event, ...args) {
@@ -3583,6 +3756,9 @@ class PageImpl {
       this.onceListeners.delete(event);
       if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
         this.stopConsoleFeed();
+      }
+      if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
+        this.stopNetworkFeed();
       }
     }
     const persistentFns = [...this.listeners.get(event) ?? []];
@@ -3754,10 +3930,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp = await this.client.send(this.sessionId, "locator_query", {
+        const resp2 = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp.data?.payload ?? "");
+        const cur = String(resp2.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -3783,10 +3959,10 @@ class PageImpl {
   async waitForTimeout(timeout) {
     await abortableDelay(timeout);
   }
-  async waitForLoadState(state = "load", options) {
+  async waitForLoadState(state2 = "load", options) {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, "wait_for_load_state", {
-      state,
+      state: state2,
       timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
   }
@@ -3948,7 +4124,8 @@ class PageImpl {
           headers: () => reqHeaders,
           postData: () => typeof k.post_data === "string" ? k.post_data : null,
           resourceType: () => "fetch",
-          response: async () => k.type === "http_request" && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null
+          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null,
+          failure: () => k.type === "request_failed" ? { errorText: String(k.error_text ?? "failed") } : null
         });
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {
@@ -4190,6 +4367,7 @@ class PageImpl {
     this.dialogPollClient = null;
     dp?.close();
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -4204,6 +4382,7 @@ class PageImpl {
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit("close");
@@ -4253,6 +4432,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -4267,6 +4448,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -4282,6 +4465,9 @@ class PageImpl {
     }
     if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
+    }
+    if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
+      this.stopNetworkFeed();
     }
     if (event === "download" && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
@@ -4473,6 +4659,7 @@ class BrowserContextImpl {
       viewport
     });
     child.setBrowserContext(this);
+    this.openPages.push(child);
     try {
       const resp = await child.client.send(child.sessionId, "locator_query", {
         query: { query: "page_url" }
@@ -4481,7 +4668,6 @@ class BrowserContextImpl {
         child.setKnownUrl(String(resp.data.payload));
       }
     } catch {}
-    this.openPages.push(child);
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];
@@ -4594,15 +4780,15 @@ class BrowserContextImpl {
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
     const raw = resp.data?.payload ?? {};
-    const state = {
+    const state2 = {
       cookies: this.normalizeCookies(raw.cookies),
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
     }
-    return state;
+    return state2;
   }
   async newCDPSession(page) {
     if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
@@ -4682,6 +4868,7 @@ function contextCookieStore(context) {
 class APIRequestContextImpl {
   baseURL;
   extraHeaders;
+  ignoreHTTPSErrors;
   cookieStore;
   timeout;
   disposed = null;
@@ -4689,6 +4876,7 @@ class APIRequestContextImpl {
     const init = typeof baseURLOrInit === "object" && baseURLOrInit !== null ? baseURLOrInit : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
     this.baseURL = init.baseURL;
     this.extraHeaders = init.extraHTTPHeaders ?? {};
+    this.ignoreHTTPSErrors = !!init.ignoreHTTPSErrors;
     this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar);
     this.timeout = init.timeout ?? 30000;
   }
@@ -4711,12 +4899,12 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
-    const state = await this.cookieStore.storageState();
+    const state2 = await this.cookieStore.storageState();
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
     }
-    return state;
+    return state2;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
@@ -4803,13 +4991,17 @@ class APIRequestContextImpl {
         hopHeaders.cookie = cookieHeader;
       }
       try {
-        res = await globalThis.fetch(target, {
-          redirect: "manual",
-          method: currentMethod,
-          headers: hopHeaders,
-          body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
-          signal
-        });
+        if (this.ignoreHTTPSErrors && target.startsWith("https:")) {
+          res = await insecureHttpsFetch(target, currentMethod, hopHeaders, currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload, signal);
+        } else {
+          res = await globalThis.fetch(target, {
+            redirect: "manual",
+            method: currentMethod,
+            headers: hopHeaders,
+            body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
+            signal
+          });
+        }
       } catch (err) {
         if (signal?.aborted)
           throw new Error(`Request timed out after ${timeout}ms`);
@@ -4892,6 +5084,83 @@ ${text}` : ""}`);
     return response;
   }
 }
+async function insecureHttpsFetch(url, method, headers, body, signal) {
+  const reqHeaders = { ...headers };
+  let bodyBuf;
+  if (body instanceof FormData) {
+    const tmp = new globalThis.Response(body);
+    const ct = tmp.headers.get("content-type");
+    if (ct && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-type")) {
+      reqHeaders["content-type"] = ct;
+    }
+    bodyBuf = Buffer.from(await tmp.arrayBuffer());
+  } else if (typeof body === "string") {
+    bodyBuf = Buffer.from(body, "utf8");
+  } else if (body instanceof Uint8Array) {
+    bodyBuf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, headers: reqHeaders, rejectUnauthorized: false, signal }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const hdrs = new Headers;
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined)
+            continue;
+          if (Array.isArray(v)) {
+            for (const item of v)
+              hdrs.append(k, item);
+          } else {
+            hdrs.append(k, v);
+          }
+        }
+        const status = res.statusCode ?? 200;
+        let raw = Buffer.concat(chunks);
+        if (status === 204 || status === 205 || status === 304) {
+          resolve(new globalThis.Response(null, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: hdrs
+          }));
+          return;
+        }
+        const encHeader = res.headers["content-encoding"];
+        if (encHeader && raw.length > 0) {
+          const encodings = (Array.isArray(encHeader) ? encHeader.join(",") : encHeader).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).reverse();
+          try {
+            for (const enc of encodings) {
+              if (enc === "gzip" || enc === "x-gzip") {
+                raw = zlib.gunzipSync(raw);
+              } else if (enc === "deflate") {
+                try {
+                  raw = zlib.inflateSync(raw);
+                } catch {
+                  raw = zlib.inflateRawSync(raw);
+                }
+              } else if (enc === "br") {
+                raw = zlib.brotliDecompressSync(raw);
+              } else if (enc === "identity") {}
+            }
+          } catch (err) {
+            reject(err);
+            return;
+          }
+        }
+        resolve(new globalThis.Response(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), {
+          status,
+          statusText: res.statusMessage ?? "",
+          headers: hdrs
+        }));
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    if (bodyBuf)
+      req.write(bodyBuf);
+    req.end();
+  });
+}
 instrumentApi(PageImpl.prototype, "page", undefined, [
   "refreshFramesAfterNavigation",
   "runPopupLoop",
@@ -4900,6 +5169,9 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "readConsole",
   "flushConsole",
   "deliverConsole",
+  "readNetwork",
+  "flushNetwork",
+  "deliverNetwork",
   "syncTelemetryWatermark",
   "runRouteLoop",
   "syncFetchPatterns",
@@ -5837,8 +6109,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
+        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -6066,6 +6338,32 @@ var expect = Object.assign((actual, message) => expectImpl(actual, false, messag
   poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
   ...asymmetricFactories
 });
+
+// src/warmup.ts
+async function warmEngine(client, engine, boundMs) {
+  const warm = (async () => {
+    try {
+      const resp = await client.send("default", "lease_test_context", { engine }, { privileged: true });
+      const sid = resp.data?.payload?.session_id;
+      if (!sid)
+        return "failed";
+      await client.send(sid, "release_test_context", {}, { privileged: true });
+      return "ready";
+    } catch {
+      return "failed";
+    }
+  })();
+  let timer;
+  const stalled = new Promise((resolve) => {
+    timer = setTimeout(() => resolve("stalled"), boundMs);
+  });
+  try {
+    return await Promise.race([warm, stalled]);
+  } finally {
+    if (timer)
+      clearTimeout(timer);
+  }
+}
 
 // src/runner.ts
 function fixtureParamNames(fn) {
@@ -6421,20 +6719,21 @@ function detailList(value) {
 var test = buildTestFn({});
 
 // src/worker.ts
+var WARMUP_MIN_BOUND_MS = 60000;
 function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
 }
-async function loadStorageState(state, configDir) {
-  if (state === undefined || state === null)
+async function loadStorageState(state2, configDir) {
+  if (state2 === undefined || state2 === null)
     return;
-  if (typeof state === "string") {
-    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state), "utf8"));
+  if (typeof state2 === "string") {
+    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state2), "utf8"));
   }
-  return state;
+  return state2;
 }
 async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
-  const leaseResp = await client.send("default", "lease_test_context", {
+  const rawLease = client.send("default", "lease_test_context", {
     engine,
     viewport: useOpts.viewport ? {
       width: useOpts.viewport.width,
@@ -6445,8 +6744,27 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     locale: useOpts.locale,
     timezone_id: useOpts.timezoneId,
     extra_headers: useOpts.extraHTTPHeaders ?? {},
-    as_profile: useOpts.as
-  });
+    as_profile: useOpts.as,
+    ignore_https_errors: !!useOpts.ignoreHTTPSErrors
+  }, { privileged: true });
+  let leaseAborted = false;
+  let leaseResp;
+  try {
+    leaseResp = await raceTestAbort(rawLease);
+  } catch (err) {
+    leaseAborted = true;
+    rawLease.then(async (lateResp) => {
+      if (!leaseAborted)
+        return;
+      const lateSid = lateResp.data?.payload?.session_id;
+      if (lateSid) {
+        await client.send(lateSid, "release_test_context", {}, { privileged: true });
+      }
+    }).catch(() => {
+      return;
+    });
+    throw err;
+  }
   const leased = leaseResp.data?.payload;
   const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
@@ -6461,6 +6779,7 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
   context.request = new APIRequestContextImpl({
     baseURL: useOpts.baseURL,
     extraHTTPHeaders: useOpts.extraHTTPHeaders,
+    ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
     cookies: contextCookieStore(context)
   });
   try {
@@ -6521,6 +6840,31 @@ async function closeContexts(contexts) {
 function slugify(parts) {
   return parts.join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 80);
 }
+async function writeAttachment(job, target, body) {
+  if (!job.retentionDir) {
+    await fs4.writeFile(target, body);
+    return target;
+  }
+  const file = await fs4.open(target, "wx", 384).catch((error) => {
+    if (error.code !== "EEXIST")
+      throw error;
+    target += `-${randomUUID()}`;
+    return fs4.open(target, "wx", 384);
+  });
+  try {
+    await file.writeFile(body);
+    const stat = await file.stat({ bigint: true });
+    const absolute = await fs4.realpath(target);
+    const key = createHash("sha256").update(absolute).digest("hex");
+    const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
+    const tmp = path5.join(job.retentionDir, `${key}.${randomUUID()}.new`);
+    await fs4.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs4.rename(tmp, path5.join(job.retentionDir, `${key}.json`));
+    return target;
+  } finally {
+    await file.close();
+  }
+}
 function errorLocationInSpec(err, specFile) {
   if (!(err instanceof Error))
     return;
@@ -6547,6 +6891,7 @@ var CONTEXT_OPTION_KEYS = [
   "baseURL",
   "storageState",
   "extraHTTPHeaders",
+  "ignoreHTTPSErrors",
   "viewport",
   "deviceScaleFactor",
   "locale",
@@ -6653,15 +6998,22 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     }
   };
   const startedAt = Date.now();
-  const armTimer = (ms) => {
+  const armTimer = (ms, resetClock = false) => {
     disarm();
     testInfo.timeout = ms;
+    const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
+    emitEvent({
+      type: "test_timeout",
+      timeoutMs: effective,
+      ...resetClock ? { resetClock: true, retry: testInfo.retry } : {}
+    });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
         const err = testTimeoutError(ms);
         timedOut = true;
+        emitEvent({ type: "test_teardown", timedOut: true });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -6670,9 +7022,9 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     }
   };
   const g = globalThis;
-  g.__playrightSetActiveTestTimeout = armTimer;
+  g.__playrightSetActiveTestTimeout = (ms) => armTimer(ms, false);
   g.__playrightActiveTestInfo = testInfo;
-  armTimer(timeoutMs);
+  armTimer(timeoutMs, true);
   const steps = [];
   const pushLayers = (name) => {
     const layers = [];
@@ -6742,8 +7094,6 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       if (primaryError === null)
         primaryError = err;
     } finally {
-      disarm();
-      setTestDeadline(null);
       if (timedOut) {
         const stopped = await Promise.race([
           body.then(() => true, () => true),
@@ -6786,6 +7136,8 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
   } finally {
     disarm();
     setTestDeadline(null);
+    if (!timedOut)
+      emitEvent({ type: "test_teardown" });
     endTestAbortScope();
     delete g.__playrightSetActiveTestTimeout;
     delete g.__playrightActiveTestInfo;
@@ -6828,18 +7180,34 @@ __PR_GLOBAL_READY__:${JSON.stringify({ env: envDelta })}
     await (await loadDefault(hooks.teardown))(config);
   }
 }
-function selectTests(job, reg, absFile, rawFile) {
-  const grepRe = job.grep ? new RegExp(job.grep) : null;
+function toRegexList(val) {
+  if (!val)
+    return [];
+  if (typeof val === "string")
+    return [new RegExp(val)];
+  return Array.isArray(val) ? val : [val];
+}
+function selectTests(job, config, reg, absFile, rawFile) {
+  const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+  const grepList = job.grep ? [new RegExp(job.grep)] : toRegexList(projectCfg?.grep ?? config.grep);
+  const grepInvertList = job.grepInvert ? [new RegExp(job.grepInvert)] : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
   const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
+  const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
   return reg.tests.filter((t) => {
     if (hasOnly && !t.only)
       return false;
     if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
-    if (grepRe && !grepRe.test(t.titlePath.join(" ")))
+    if (included && !included.some((inc) => path5.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
+      return false;
+    }
+    const fullTitle = t.titlePath.join(" ");
+    if (grepList.length > 0 && !grepList.some((re) => re.test(fullTitle)))
+      return false;
+    if (grepInvertList.length > 0 && grepInvertList.some((re) => re.test(fullTitle)))
       return false;
     if (typeof fileLineFilter === "number" && Math.abs(t.line - fileLineFilter) > 3) {
       return false;
@@ -6847,22 +7215,49 @@ function selectTests(job, reg, absFile, rawFile) {
     return true;
   });
 }
-async function collectTests(job) {
+async function collectTests(job, config) {
   process.on("unhandledRejection", () => {});
   const counts = {};
+  const listed = [];
   for (const file of job.specFiles) {
     const absFile = path5.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
-      counts[file] = selectTests(job, reg, absFile, file).length;
+      const selected = selectTests(job, config, reg, absFile, file);
+      counts[file] = selected.length;
+      if (job.listOnly) {
+        for (const t of selected) {
+          listed.push({
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName: job.projectName ?? ""
+          });
+        }
+      }
     } catch {
       counts[file] = 1;
     }
   }
+  if (job.listOnly) {
+    process.stdout.write(`
+__PR_COLLECT_TESTS__:${JSON.stringify(listed)}
+`);
+  }
   process.stdout.write(`
 __PR_COLLECT__:${JSON.stringify(counts)}
 `);
+}
+function resolveBaseURL(baseURL, origin) {
+  if (baseURL === undefined)
+    return origin;
+  const placeholder = origin.replace(/:\d+$/, ":0");
+  if (!baseURL.startsWith(placeholder))
+    return baseURL;
+  const suffix = baseURL.slice(placeholder.length);
+  return !suffix || /^[/?#]/.test(suffix) ? origin + suffix : baseURL;
 }
 async function main() {
   const rawJob = process.env.PLAYRIGHT_WORKER_JOB;
@@ -6877,12 +7272,32 @@ async function main() {
     const mod = await import(pathToFileURL(job.configPath).href);
     config = mod.default ?? mod;
   }
+  const origins = job.webServerOrigins;
+  const serverOrigin = origins?.length === 1 ? origins[0] : null;
+  if (origins?.some(Boolean) && config.webServer) {
+    const servers = Array.isArray(config.webServer) ? config.webServer : [config.webServer];
+    const resolved = servers.map((server, i) => {
+      const origin = origins[i];
+      return origin ? { ...server, url: resolveBaseURL(server.url, origin) } : server;
+    });
+    config = { ...config, webServer: Array.isArray(config.webServer) ? resolved : resolved[0] };
+  }
+  if (serverOrigin) {
+    config = {
+      ...config,
+      use: { ...config.use, baseURL: resolveBaseURL(config.use?.baseURL, serverOrigin) },
+      projects: config.projects?.map((p) => p.use?.baseURL ? { ...p, use: { ...p.use, baseURL: resolveBaseURL(p.use.baseURL, serverOrigin) } } : p)
+    };
+    if (job.projectUse?.baseURL) {
+      job.projectUse.baseURL = resolveBaseURL(job.projectUse.baseURL, serverOrigin);
+    }
+  }
   if (job.globalHooks) {
     await runGlobalHooks(job.globalHooks, config);
     return;
   }
   if (job.collectOnly) {
-    await collectTests(job);
+    await collectTests(job, config);
     return;
   }
   process.on("unhandledRejection", (reason) => {
@@ -6892,6 +7307,7 @@ async function main() {
     process.exit(1);
   });
   let warnedWebkitLocale = false;
+  const warmedEngines = new Set;
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
   const hookFailures = [];
@@ -6927,7 +7343,7 @@ async function main() {
       emitEvent({ type: "file_loaded", file });
     }
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
-      const selected = selectTests(job, reg, absFile, file);
+      const selected = selectTests(job, config, reg, absFile, file);
       if (selected.length === 0) {
         emitEvent({ type: "file_done", file });
         continue;
@@ -6937,11 +7353,12 @@ async function main() {
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
         const jar = new CookieJar;
-        const state = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
-        jar.add(state?.cookies);
+        const state2 = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
+        jar.add(state2?.cookies);
         const rc = new APIRequestContextImpl({
           baseURL: "baseURL" in o ? o.baseURL : fileUse.baseURL,
           extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+          ignoreHTTPSErrors: "ignoreHTTPSErrors" in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
           cookies: jarCookieStore(jar),
           timeout: o.timeout
         });
@@ -6961,11 +7378,12 @@ async function main() {
       let hookRequest = null;
       const hookFixtures = {
         browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext } },
+        playwright: { request: { newContext: newHookRequestContext }, selectors },
         browserName: job.engineOverride ?? fileUse.engine ?? "chromium",
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
         extraHTTPHeaders: fileUse.extraHTTPHeaders,
+        ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
         viewport: fileUse.viewport,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
@@ -6979,19 +7397,51 @@ async function main() {
       };
       const activeScopes = [];
       const failedScopeErrors = new Map;
-      const runHook = async (h) => {
-        const wanted = fixtureParamNames(h);
-        if (!hookRequest && (wanted === null || wanted.includes("request"))) {
-          hookRequest = await newHookRequestContext();
+      const runHook = async (h, kind, hookTimeoutMs) => {
+        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
+        if (bounded) {
+          emitEvent({ type: "test_timeout", timeoutMs: hookTimeoutMs, resetClock: true });
         }
-        await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+        let timer;
+        try {
+          const running = (async () => {
+            const wanted = fixtureParamNames(h);
+            if (!hookRequest && (wanted === null || wanted.includes("request"))) {
+              hookRequest = await newHookRequestContext();
+            }
+            const prevAttr = getTestIdAttribute();
+            const appliedFileAttr = fileUse.testIdAttribute;
+            if (appliedFileAttr) {
+              selectors.setTestIdAttribute(appliedFileAttr);
+            }
+            try {
+              await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+            } finally {
+              if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
+                selectors.setTestIdAttribute(prevAttr);
+              }
+            }
+          })();
+          if (!bounded)
+            return await running;
+          running.catch(() => {});
+          const expired = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)), hookTimeoutMs);
+          });
+          await Promise.race([running, expired]);
+        } finally {
+          if (timer)
+            clearTimeout(timer);
+          if (bounded)
+            emitEvent({ type: "test_timeout", timeoutMs: 0 });
+        }
       };
-      const closeScopesDownTo = async (targetLen) => {
+      const closeScopesDownTo = async (targetLen, hookTimeoutMs) => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop();
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h);
+              await runHook(h, "afterAll", hookTimeoutMs);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -6999,6 +7449,7 @@ async function main() {
         }
       };
       const failedSerial = new Set;
+      const filePrevTestIdAttr = getTestIdAttribute();
       try {
         for (const t of selected) {
           const useOpts = {
@@ -7006,6 +7457,9 @@ async function main() {
             ...job.projectUse ?? {},
             ...t.useOptions
           };
+          if (serverOrigin && useOpts.baseURL) {
+            useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
+          }
           const engine = job.engineOverride ?? useOpts.engine ?? "chromium";
           const projectName = job.projectName ?? engine;
           if (t.skip || t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId)) {
@@ -7023,6 +7477,33 @@ async function main() {
             });
             continue;
           }
+          const testTimeoutMs = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          const resumed = (job.resumeAttempts ?? []).find((r) => r.file === absFile && r.line === t.line && r.titlePath.length === t.titlePath.length && r.titlePath.every((part, i) => part === t.titlePath[i]));
+          if (resumed && resumed.attempt >= maxAttempts) {
+            emitEvent({
+              type: "test_result",
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: "failed",
+              retry: resumed.attempt - 1,
+              durationMs: resumed.durationMs,
+              errorMessage: resumed.errorMessage,
+              telemetryEvents: []
+            });
+            if (t.serialScopeId !== undefined)
+              failedSerial.add(t.serialScopeId);
+            continue;
+          }
+          let commonLen = 0;
+          while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
+            commonLen++;
+          }
+          await closeScopesDownTo(commonLen, testTimeoutMs);
           emitEvent({
             type: "test_begin",
             file: absFile,
@@ -7030,13 +7511,9 @@ async function main() {
             title: t.title,
             titlePath: t.titlePath,
             projectName,
-            engine
+            engine,
+            timeoutMs: testTimeoutMs
           });
-          let commonLen = 0;
-          while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
-            commonLen++;
-          }
-          await closeScopesDownTo(commonLen);
           let scopeBeforeAllErr = null;
           let beforeAllFailedHere = false;
           for (let i = 0;i < commonLen; i++) {
@@ -7051,7 +7528,7 @@ async function main() {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h);
+                  await runHook(h, "beforeAll", testTimeoutMs);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -7097,9 +7574,24 @@ async function main() {
             });
             continue;
           }
-          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          if (!warmedEngines.has(engine)) {
+            const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
+            emitEvent({ type: "test_timeout", timeoutMs: warmBoundMs, resetClock: true });
+            const warmClient = new DaemonSocketClient(job.socketPath);
+            try {
+              const outcome = await warmEngine(warmClient, engine, warmBoundMs);
+              if (outcome === "ready") {
+                warmedEngines.add(engine);
+              } else if (outcome === "stalled") {
+                console.error(`[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`);
+              }
+            } finally {
+              warmClient.close();
+            }
+            emitEvent({ type: "test_timeout", timeoutMs: 0 });
+          }
           let finalEvent = null;
-          for (let attempt = 0;attempt < maxAttempts; attempt++) {
+          for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
             const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
@@ -7119,7 +7611,7 @@ async function main() {
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
               snapshotPath: (...segments) => path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
-              timeout: t.timeoutMs ?? config.timeout ?? 30000,
+              timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
               tags: [...t.tags],
@@ -7137,12 +7629,16 @@ async function main() {
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs4.mkdir(outputDir, { recursive: true });
-                const file = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs4.writeFile(file, body);
-                testInfo.attachments.push({ name, contentType, path: file, body });
+                const target = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                const file2 = await writeAttachment(job, target, body);
+                testInfo.attachments.push({ name, contentType, path: file2, body });
               }
             };
             beginTestAbortScope();
+            const prevTestIdAttr = getTestIdAttribute();
+            if (useOpts.testIdAttribute) {
+              selectors.setTestIdAttribute(useOpts.testIdAttribute);
+            }
             if (engine === "webkit" && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error("[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, Intl, Date); the Accept-Language request header keeps the system value.");
@@ -7181,14 +7677,16 @@ async function main() {
                 const merged = {
                   baseURL: "baseURL" in o ? o.baseURL : effectiveUse.baseURL,
                   extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
+                  ignoreHTTPSErrors: "ignoreHTTPSErrors" in o ? o.ignoreHTTPSErrors : effectiveUse.ignoreHTTPSErrors,
                   storageState: "storageState" in o ? o.storageState : effectiveUse.storageState
                 };
                 const jar = new CookieJar;
-                const state = await loadStorageState(merged.storageState, configDir);
-                jar.add(state?.cookies);
+                const state2 = await loadStorageState(merged.storageState, configDir);
+                jar.add(state2?.cookies);
                 const rc = new APIRequestContextImpl({
                   baseURL: merged.baseURL,
                   extraHTTPHeaders: merged.extraHTTPHeaders,
+                  ignoreHTTPSErrors: merged.ignoreHTTPSErrors,
                   cookies: jarCookieStore(jar),
                   timeout: o.timeout
                 });
@@ -7209,7 +7707,7 @@ async function main() {
                 for (const rc of requestContexts)
                   await rc.dispose();
               };
-              const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
+              const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
               if (t.slow)
                 testInfo.__slowApplied = true;
               const createBrowserFixtures = async (resolvedOpts) => {
@@ -7231,9 +7729,10 @@ async function main() {
                 baseURL: useOpts.baseURL,
                 browserName: engine,
                 browser,
-                playwright: { request: { newContext: newRequestContext } },
+                playwright: { request: { newContext: newRequestContext }, selectors },
                 storageState: useOpts.storageState,
                 extraHTTPHeaders: useOpts.extraHTTPHeaders,
+                ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
                 viewport: useOpts.viewport,
                 deviceScaleFactor: useOpts.deviceScaleFactor,
                 locale: useOpts.locale,
@@ -7256,6 +7755,7 @@ async function main() {
                 failedErr = err;
               }
             } finally {
+              selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras)
                 await cleanupExtras();
@@ -7282,11 +7782,29 @@ ${softSummary}`);
                 if (failedErr && useOpts.screenshot !== "off") {
                   await fs4.mkdir(outputDir, { recursive: true });
                   failureSomPath = path5.join(outputDir, "failure-som.webp");
+                  const occupied = (p) => {
+                    try {
+                      fsSync.lstatSync(p);
+                      return true;
+                    } catch {
+                      return false;
+                    }
+                  };
+                  if (job.retentionDir && occupied(failureSomPath)) {
+                    let candidate = path5.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let seq = 1;
+                    while (occupied(candidate)) {
+                      candidate = path5.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                    }
+                    failureSomPath = candidate;
+                  }
                 }
                 const relResp = await client.send(sessionId, "release_test_context", { capture_failure_snap: failureSomPath }, { privileged: true });
                 telemetryEvents = relResp.data?.payload ?? [];
               } catch {}
             }
+            if (failureSomPath && !fsSync.existsSync(failureSomPath))
+              failureSomPath = undefined;
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {
@@ -7313,6 +7831,7 @@ ${softSummary}`);
                 projectName,
                 engine,
                 status: "passed",
+                retry: attempt,
                 durationMs,
                 telemetryEvents: []
               };
@@ -7329,6 +7848,7 @@ ${softSummary}`);
               projectName,
               engine,
               status: "failed",
+              retry: attempt,
               durationMs,
               errorMessage: errMsg,
               errorLocation: errorLocationInSpec(failedErr, absFile),
@@ -7351,7 +7871,8 @@ ${softSummary}`);
           }
         }
       } finally {
-        await closeScopesDownTo(0);
+        await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30000);
+        selectors.setTestIdAttribute(filePrevTestIdAttr);
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts)
           await rc.dispose();

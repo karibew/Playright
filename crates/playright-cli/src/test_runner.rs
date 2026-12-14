@@ -5,7 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use playright_daemon::config::RuntimePaths;
+use playright_daemon::config::{PlayRightConfig, RuntimePaths};
+use playright_daemon::retention::{self, Kind};
+use playright_daemon::web_server::{self, Address, Reply, Request};
+use playright_protocol::framing::{read_frame, write_frame, WireFormat::MsgPack};
+use tokio::net::UnixStream;
 use playright_protocol::{Command, EngineKind, ResponsePayload};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,6 +33,18 @@ pub struct TestCmdOpts {
     pub repeat_each: Option<usize>,
     pub forbid_only: bool,
     pub engine_override: Option<EngineKind>,
+    /// `--timeout`: per-test timeout in ms (overrides `timeout` in config).
+    pub timeout_ms: Option<u64>,
+    /// `--output`: folder for output artifacts (overrides `outputDir` in config).
+    pub output_dir: Option<String>,
+    pub max_failures: Option<usize>,
+    pub global_timeout: Option<u64>,
+    pub grep_invert: Option<String>,
+    pub list: bool,
+    pub pass_with_no_tests: bool,
+    pub fail_on_flaky_tests: bool,
+    pub last_failed: bool,
+    pub only_changed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +67,8 @@ struct LoadedConfigMeta {
     global_setup: Option<String>,
     global_teardown: Option<String>,
     output_dir: Option<String>,
+    max_failures: Option<usize>,
+    global_timeout: Option<u64>,
     /// Set by the loader when the config or a project declares `testMatch` / `testIgnore`.
     #[serde(rename = "__hasMatchers", default)]
     has_matchers: bool,
@@ -123,6 +141,8 @@ fn order_projects(
 struct LoadedWebServerMeta {
     command: String,
     url: String,
+    #[serde(default)]
+    env: HashMap<String, String>,
     #[serde(default = "default_true")]
     reuse_existing_server: bool,
     #[serde(default = "default_ws_timeout")]
@@ -141,9 +161,13 @@ fn default_ws_timeout() -> u64 {
 #[serde(rename_all = "camelCase")]
 struct WorkerJobPayload {
     socket_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    web_server_origins: Vec<Option<String>>,
     config_path: Option<String>,
     spec_files: Vec<String>,
     grep: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grep_invert: Option<String>,
     line_filter: Option<u32>,
     line_filters: HashMap<String, u32>,
     project_name: Option<String>,
@@ -153,6 +177,7 @@ struct WorkerJobPayload {
     retries: usize,
     forbid_only: bool,
     results_dir: String,
+    retention_dir: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     global_hooks: Option<GlobalHooksPayload>,
     /// Playwright's `workerInfo.workerIndex`: unique for each worker process of the run.
@@ -164,12 +189,72 @@ struct WorkerJobPayload {
     /// Tests a crashed worker already reported: its replacement does not run them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exclude_tests: Vec<TestKey>,
+    /// When non-empty (`--last-failed`), only run matching tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    include_tests: Vec<IncludeTestKey>,
+    /// Tests whose worker had to be killed (a blocked event loop): the replacement goes on with
+    /// their next attempt, so that `retries` still applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resume_attempts: Vec<ResumeAttempt>,
     /// Load the spec files and report what the filters select, without running anything.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     collect_only: bool,
+    /// When true together with `collect_only`, also emit full test descriptors for `--list`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    list_only: bool,
     /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
     #[serde(default)]
     repeat_each_index: usize,
+    /// CLI `--timeout` override (ms), superseding `config.timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResumeAttempt {
+    file: String,
+    line: u32,
+    title_path: Vec<String>,
+    /// The attempt (`testInfo.retry`) to start with.
+    attempt: usize,
+    /// How the killed attempt failed, reported as is when no retry is left.
+    error_message: String,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct IncludeTestKey {
+    file: String,
+    title_path: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastFailedEntry {
+    file: String,
+    title_path: Vec<String>,
+    #[serde(default)]
+    project_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LastRunState {
+    status: String,
+    failed_tests: Vec<LastFailedEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedTest {
+    file: String,
+    line: u32,
+    title: String,
+    title_path: Vec<String>,
+    #[serde(default)]
+    project_name: String,
 }
 
 /// Identifies a test of a spec file across worker processes.
@@ -196,6 +281,7 @@ struct GlobalHooksPayload {
 /// Everything needed to start a JS process that can import the SDK and the user's files.
 #[derive(Clone)]
 struct JsLauncher {
+    monitor: playright_daemon::top::Reporter,
     runtime_bin: String,
     is_bun: bool,
     node_modules_root: PathBuf,
@@ -271,9 +357,11 @@ fn kill_process_group(pgid: libc::pid_t) {
     }
 }
 
-async fn shutdown_servers(servers: Vec<ManagedWebServer>) {
-    for mut s in servers.into_iter().rev() {
-        s.shutdown().await;
+async fn shutdown_servers(servers: Vec<UnixStream>) {
+    // EOF acknowledges release, so a subsequent run can immediately bind a fixed port.
+    for mut stream in servers.into_iter().rev() {
+        let _ = stream.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_u8()).await;
     }
 }
 
@@ -442,32 +530,102 @@ impl GlobalHooksProcess {
     }
 }
 
-struct ManagedWebServer {
-    #[cfg(unix)]
-    pgid: libc::pid_t,
-    child: tokio::process::Child,
+/// Runs with several webServers take this lock while they lease them all, so two such runs
+/// cannot each hold part of the pool and wait for the rest. Released when the file closes
+/// (including when the runner dies).
+async fn lock_server_gate(
+    paths: &RuntimePaths,
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(paths.runtime_dir.join("web-server-gate.lock"))?;
+    let mut announced = false;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        if !announced {
+            announced = true;
+            eprintln!("[playright] waiting for a webServer slot (another run is starting several servers)");
+        }
+        anyhow::ensure!(
+            deadline.is_none_or(|at| tokio::time::Instant::now() < at),
+            "global timeout reached while waiting for a webServer slot"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
-impl ManagedWebServer {
-    #[cfg(unix)]
-    fn kill_group(&self) {
-        kill_process_group(self.pgid);
-        untrack_group(crate::reaper::Target::Group(self.pgid));
+async fn lease_server(
+    paths: &RuntimePaths,
+    cwd: &Path,
+    ws: LoadedWebServerMeta,
+    held: usize,
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<(UnixStream, Address)> {
+    let mut stream = UnixStream::connect(paths.runtime_dir.join(web_server::SOCKET)).await
+        .map_err(|e| anyhow::anyhow!("cannot connect to the webServer manager ({e}). Restart playrightd with `playright daemon stop` and retry"))?;
+    anyhow::ensure!(stream.peer_cred()?.uid() == unsafe { libc::geteuid() }, "unexpected webServer manager owner");
+    let mut env = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
+    // Runner/agent session and terminal-pane identifiers must neither fragment sharing
+    // across concurrent agents in the same worktree nor leak the first agent's identity
+    // into a shared server. Explicit webServer.env still takes precedence.
+    for transient in [
+        "AGENT_INDEX",
+        "PLAYRIGHT_SESSION",
+        "AGENT_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "TERM_SESSION_ID",
+        "ITERM_SESSION_ID",
+        "TMUX_PANE",
+        "SHLVL",
+        "OLDPWD",
+        "_",
+    ] {
+        env.remove(std::ffi::OsStr::new(transient));
     }
-
-    async fn shutdown(&mut self) {
-        #[cfg(unix)]
-        self.kill_group();
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+    for (key, value) in ws.env {
+        env.insert(key.into(), value.into());
     }
-}
-
-impl Drop for ManagedWebServer {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        self.kill_group();
-        let _ = self.child.start_kill();
+    let request = Request {
+        cwd: cwd.canonicalize()?,
+        command: ws.command,
+        env,
+        url: ws.url,
+        reuse_existing: ws.reuse_existing_server,
+        timeout_ms: ws.timeout,
+        held,
+    };
+    write_frame(&mut stream, MsgPack, &request).await?;
+    // A reply this runner cannot decode comes from an older daemon that is still running.
+    let stale = |e: anyhow::Error| {
+        anyhow::anyhow!("unexpected webServer manager reply ({e}). Restart playrightd with `playright daemon stop` and retry")
+    };
+    let mut reply: Reply = read_frame(&mut stream, MsgPack).await.map_err(|e| stale(e.into()))?
+        .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected during startup"))?;
+    if matches!(reply, Reply::Queued) {
+        eprintln!("[playright] waiting for a webServer slot (daemon.max_web_servers)");
+        // Dropping the stream (deadline, Ctrl+C, kill) leaves the daemon's queue.
+        let queued = read_frame(&mut stream, MsgPack);
+        reply = match deadline {
+            Some(at) => tokio::time::timeout_at(at, queued).await.map_err(|_| {
+                anyhow::anyhow!("global timeout reached while waiting for a webServer slot")
+            })?,
+            None => queued.await,
+        }
+        .map_err(|e| stale(e.into()))?
+        .ok_or_else(|| anyhow::anyhow!("webServer manager disconnected while queued"))?;
+    }
+    match reply {
+        Reply::Ready(address) => Ok((stream, address)),
+        Reply::Failed(err) => Err(anyhow::anyhow!(err)),
+        Reply::Queued => Err(anyhow::anyhow!("unexpected webServer manager reply")),
     }
 }
 
@@ -483,6 +641,8 @@ struct TestResultEvent {
     project_name: String,
     engine: String,
     status: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    retry: usize,
     duration_ms: u64,
     error_message: Option<String>,
     /// `file:line:column` of the statement that failed inside the spec, when known.
@@ -522,6 +682,7 @@ impl TestResultEvent {
             project_name,
             engine: String::new(),
             status: status.to_string(),
+            retry: 0,
             duration_ms: 0,
             error_message: Some(message),
             error_location: None,
@@ -547,11 +708,33 @@ struct TestBegin {
     title_path: Vec<String>,
     project_name: String,
     engine: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 impl TestBegin {
     /// The result of a test whose worker died while running it.
     fn crashed(self, crash: &str) -> TestResultEvent {
+        self.failed(crash.to_string(), 0)
+    }
+
+    /// The result of a test whose worker had to be killed because its event loop stayed blocked
+    /// past the test timeout (e.g. a synchronous infinite loop).
+    fn timed_out(self, timeout_ms: u64, duration_ms: u64) -> TestResultEvent {
+        self.failed(format!("Test timeout of {timeout_ms}ms exceeded."), duration_ms)
+    }
+
+    /// The result of a test the run stopped under (`--max-failures`, `--global-timeout`).
+    fn interrupted(self) -> TestResultEvent {
+        let mut res = self.failed(
+            "Interrupted: the run was stopped (--max-failures or --global-timeout) while this test was running.".to_string(),
+            0,
+        );
+        res.status = "interrupted".to_string();
+        res
+    }
+
+    fn failed(self, error_message: String, duration_ms: u64) -> TestResultEvent {
         TestResultEvent {
             event_type: "test_result".to_string(),
             file: self.file,
@@ -561,8 +744,9 @@ impl TestBegin {
             project_name: self.project_name,
             engine: self.engine,
             status: "failed".to_string(),
-            duration_ms: 0,
-            error_message: Some(crash.to_string()),
+            retry: 0,
+            duration_ms,
+            error_message: Some(error_message),
             error_location: None,
             locator: None,
             expected: None,
@@ -591,11 +775,14 @@ struct DiffPathsMeta {
 }
 
 pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow::Result<i32> {
-    // Web servers, the globalSetup process and the workers die with this command, even if it
-    // is killed with SIGKILL (#92).
+    // The runner owns globalSetup and workers. The daemon owns webServer groups.
     crate::reaper::start();
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
+    if let Err(e) = retention::collect(paths, &PlayRightConfig::load(paths), false) {
+        eprintln!("[playright] disk cleanup skipped: {e}");
+    }
+    let _run = retention::begin_run(paths)?;
 
     let cwd = std::env::current_dir()?;
     let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
@@ -617,53 +804,91 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
 
     // Ensure warm playrightd is already running before spawning worker processes
-    let _ = connect(paths, true).await?;
-
-    // Optional webServer lifecycle with dedicated PGID & RAII cleanup on all exit/error paths
-    let mut managed_servers: Vec<ManagedWebServer> = Vec::new();
-    let web_servers: Vec<LoadedWebServerMeta> = match cfg_meta.web_server {
-        Some(LoadedWebServerField::Single(ws)) => vec![ws],
-        Some(LoadedWebServerField::Multiple(list)) => list,
-        None => Vec::new(),
-    };
-    for ws in web_servers {
-        let already_up = ws.reuse_existing_server && check_http_reachable(&ws.url).await;
-        if !already_up {
-            let mut ws_cmd = TokioCommand::new("sh");
-            ws_cmd
-                .args(["-c", &ws.command])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(unix)]
-            ws_cmd.process_group(0);
-            let child = ws_cmd.spawn()?;
-            #[cfg(unix)]
-            let pgid = child.id().unwrap_or(0) as libc::pid_t;
-            #[cfg(unix)]
-            if pgid > 0 {
-                crate::reaper::track(crate::reaper::Target::Group(pgid));
-            }
-            managed_servers.push(ManagedWebServer {
-                #[cfg(unix)]
-                pgid,
-                child,
-            });
-            wait_for_http_ready(&ws.url, ws.timeout).await?;
-        }
+    // (`--list` only loads spec files and never touches a browser or webServer).
+    if !opts.list {
+        let _ = connect(paths, true).await?;
     }
 
+    use playright_daemon::top::{Phase, Reporter as RunReporter};
+    let monitor = if opts.list {
+        RunReporter::noop()
+    } else {
+        RunReporter::start(paths)
+    };
     let config_dir = config_path
         .as_deref()
         .and_then(|p| p.parent())
         .unwrap_or(&cwd)
         .to_path_buf();
-    let (spec_files, line_filters) = discover_specs(
+    let mut managed_servers = Vec::new();
+    let mut web_server_origins = Vec::new();
+    let mut extra_env = HashMap::new();
+    let web_servers: Vec<LoadedWebServerMeta> = if opts.list {
+        Vec::new()
+    } else {
+        match cfg_meta.web_server {
+            Some(LoadedWebServerField::Single(ws)) => vec![ws],
+            Some(LoadedWebServerField::Multiple(list)) => list,
+            None => Vec::new(),
+        }
+    };
+    let single = web_servers.len() == 1;
+    // Every run takes its server leases first and worker slots later, and keeps the leases
+    // until it ends: a run waiting for workers never waits for a server.
+    // A wait for a slot is bounded by --global-timeout.
+    let lease_deadline = opts
+        .global_timeout
+        .or(cfg_meta.global_timeout)
+        .filter(|&ms| ms > 0)
+        .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let gate = if web_servers.len() > 1 {
+        Some(lock_server_gate(paths, lease_deadline).await?)
+    } else {
+        None
+    };
+    // Only daemon-managed leases occupy a slot (a user-started server on a fixed port does not).
+    let mut held = 0;
+    for ws in web_servers {
+        let (lease, address) = match lease_server(paths, &config_dir, ws, held, lease_deadline).await {
+            Ok(v) => v,
+            Err(err) => {
+                shutdown_servers(managed_servers).await;
+                return Err(err);
+            }
+        };
+        if single && address.dynamic {
+            extra_env.insert("PORT".to_string(), address.port.to_string());
+        }
+        web_server_origins.push(address.dynamic.then_some(address.origin));
+        held += usize::from(address.managed);
+        managed_servers.push(lease);
+    }
+    drop(gate);
+
+    let (mut spec_files, line_filters) = match discover_specs(
         &cwd,
         &config_dir,
         &opts.targets,
         cfg_meta.test_dir.as_deref(),
         cfg_meta.has_matchers,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            shutdown_servers(managed_servers).await;
+            return Err(err);
+        }
+    };
+
+    if let Some(ref git_ref) = opts.only_changed {
+        match filter_specs_only_changed(&cwd, git_ref, &spec_files) {
+            Ok(filtered) => spec_files = filtered,
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        }
+    }
 
     let reporters = if opts.json {
         vec![Reporter { name: "json".to_string(), output_file: None }]
@@ -678,17 +903,21 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     };
     let machine_stdout = reporters.iter().any(Reporter::writes_to_stdout);
     let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
-    let results_dir = match cfg_meta.output_dir.as_deref() {
-        Some(dir) => config_dir.join(dir),
-        None => cwd.join("test-results"),
+    let results_dir = match opts.output_dir.as_deref() {
+        Some(dir) => cwd.join(dir),
+        None => match cfg_meta.output_dir.as_deref() {
+            Some(dir) => config_dir.join(dir),
+            None => cwd.join("test-results"),
+        },
     };
 
     let mut launcher = JsLauncher {
+        monitor: monitor.clone(),
         runtime_bin: runtime_bin.clone(),
         is_bun,
         node_modules_root: node_modules_root.clone(),
         pkg_dir: pkg_dir.clone(),
-        extra_env: HashMap::new(),
+        extra_env,
     };
 
     // Determine project executions: dependencies first, each with its own file set.
@@ -704,25 +933,47 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         None => Vec::new(),
     };
     let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
-        Some(cp) if cfg_meta.has_matchers => {
-            Some(match_project_files(&launcher, cp, &spec_files).await?)
-        }
+        Some(cp) if cfg_meta.has_matchers => match match_project_files(paths, &launcher, cp, &spec_files).await {
+            Ok(v) => Some(v),
+            Err(err) => {
+                shutdown_servers(managed_servers).await;
+                return Err(err);
+            }
+        },
         _ => None,
     };
-    // File targets, `file:line` and `--grep` narrow what the user asked to run. A project
-    // that is only there because another one depends on it (auth setup…) still runs whole.
-    let narrowed = !opts.targets.is_empty() || opts.grep.is_some();
+    // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, and `--only-changed`
+    // narrow what the user asked to run. A project that is only there because another one depends
+    // on it (auth setup…) still runs whole.
+    let narrowed = !opts.targets.is_empty()
+        || opts.grep.is_some()
+        || opts.grep_invert.is_some()
+        || opts.last_failed
+        || opts.only_changed.is_some();
     let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
-    let (all_spec_files, all_project_files) = if narrowed && has_dependencies && !opts.targets.is_empty() {
-        let (all, _) = discover_specs(
+    let (all_spec_files, all_project_files) =
+        if narrowed && has_dependencies && (!opts.targets.is_empty() || opts.only_changed.is_some()) {
+        let (all, _) = match discover_specs(
             &cwd,
             &config_dir,
             &[],
             cfg_meta.test_dir.as_deref(),
             cfg_meta.has_matchers,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                shutdown_servers(managed_servers).await;
+                return Err(err);
+            }
+        };
         let matched = match config_path.as_deref() {
-            Some(cp) if cfg_meta.has_matchers => Some(match_project_files(&launcher, cp, &all).await?),
+            Some(cp) if cfg_meta.has_matchers => match match_project_files(paths, &launcher, cp, &all).await {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    shutdown_servers(managed_servers).await;
+                    return Err(err);
+                }
+            },
             _ => None,
         };
         (all, matched)
@@ -776,11 +1027,69 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             })
             .collect()
     };
+    // `--last-failed`: narrow projects and files to tests that failed on the previous run.
+    let mut last_failed_by_project: HashMap<String, Vec<IncludeTestKey>> = HashMap::new();
+    if opts.last_failed {
+        let last_run = load_last_run(&results_dir);
+        let failed_entries = last_run.map(|lr| lr.failed_tests).unwrap_or_default();
+        if failed_entries.is_empty() {
+            for run in &mut project_runs {
+                run.files.clear();
+            }
+        } else {
+            for entry in failed_entries {
+                let canon_file = canonical_str(&entry.file);
+                last_failed_by_project
+                    .entry(entry.project_name.clone())
+                    .or_default()
+                    .push(IncludeTestKey {
+                        file: canon_file,
+                        title_path: entry.title_path,
+                    });
+            }
+            for run in &mut project_runs {
+                let allowed: HashSet<String> = last_failed_for(&last_failed_by_project, run.name.as_deref())
+                    .iter()
+                    .map(|e| e.file.clone())
+                    .collect();
+                run.files.retain(|f| allowed.contains(&canonical_str(f)));
+            }
+        }
+    }
+
     if project_runs.iter().all(|p| p.files.is_empty()) {
-        if project_files.is_some() {
+        if project_files.is_some() && !opts.last_failed && opts.only_changed.is_none() {
             for name in project_runs.iter().filter_map(|p| p.name.as_deref()) {
                 eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
             }
+        }
+        if opts.list {
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "tests": [], "total": 0 }))?
+                );
+            } else {
+                println!("Total: 0 tests in 0 files");
+            }
+            return Ok(0);
+        }
+        if opts.pass_with_no_tests {
+            if machine_stdout {
+                for reporter_kind in &reporters {
+                    render_report(
+                        paths,
+                        reporter_kind,
+                        &[],
+                        suite_started.elapsed().as_millis() as u64,
+                        None,
+                        &results_dir,
+                        machine_stdout,
+                    )?;
+                }
+            }
+            shutdown_servers(managed_servers).await;
+            return Ok(0);
         }
         eprintln!("No test files found matching *.spec.ts / *.test.ts (or the configured testMatch)");
         shutdown_servers(managed_servers).await;
@@ -791,10 +1100,12 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut worker_crashed = false;
     let worker_script = resolve_worker_entrypoint(&pkg_dir, is_bun);
     let job_template = WorkerJobPayload {
+        web_server_origins,
         socket_path: paths.socket_path.to_string_lossy().to_string(),
         config_path: config_path.as_ref().map(|p| p.to_string_lossy().to_string()),
         spec_files: Vec::new(),
         grep: opts.grep.clone(),
+        grep_invert: opts.grep_invert.clone(),
         line_filter: None,
         line_filters: line_filters.clone(),
         project_name: None,
@@ -804,13 +1115,73 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         retries,
         forbid_only: opts.forbid_only,
         results_dir: results_dir.to_string_lossy().to_string(),
+        retention_dir: paths.runtime_dir.canonicalize()?.join("retention-v1"),
         global_hooks: None,
         worker_index: 0,
         parallel_index: 0,
         exclude_tests: Vec::new(),
+        include_tests: Vec::new(),
+        resume_attempts: Vec::new(),
         collect_only: false,
+        list_only: false,
         repeat_each_index: 0,
+        timeout_ms: opts.timeout_ms,
     };
+
+    if opts.list {
+        let mut listed_all: Vec<ListedTest> = Vec::new();
+        let mut unique_files: HashSet<String> = HashSet::new();
+        for run in &project_runs {
+            if run.files.is_empty() {
+                continue;
+            }
+            let job = WorkerJobPayload {
+                spec_files: run.files.clone(),
+                project_name: run.name.clone(),
+                project_use: run.r#use.clone(),
+                include_tests: last_failed_for(&last_failed_by_project, run.name.as_deref()),
+                collect_only: true,
+                list_only: true,
+                ..job_template.clone()
+            };
+            let items = collect_listed_tests(&launcher, &worker_script, &job).await?;
+            for item in items {
+                unique_files.insert(item.file.clone());
+                listed_all.push(item);
+            }
+        }
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "tests": listed_all,
+                    "total": listed_all.len(),
+                }))?
+            );
+        } else {
+            println!("Listing tests:");
+            for t in &listed_all {
+                let rel = Path::new(&t.file)
+                    .strip_prefix(&cwd)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| t.file.clone());
+                let title_str = t.title_path.join(" › ");
+                if t.project_name.is_empty() {
+                    println!("  {rel}:{} › {title_str}", t.line);
+                } else {
+                    println!("  [{}] › {rel}:{} › {title_str}", t.project_name, t.line);
+                }
+            }
+            let n = listed_all.len();
+            let f = unique_files.len();
+            println!(
+                "Total: {n} {} in {f} {}",
+                if n == 1 { "test" } else { "tests" },
+                if f == 1 { "file" } else { "files" },
+            );
+        }
+        return Ok(0);
+    }
     // Shared with the worker slots: a crashed worker's replacement takes the next index.
     let next_worker_index = Arc::new(AtomicUsize::new(0));
 
@@ -832,7 +1203,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             .await
         {
             Ok((proc_handle, exported)) => {
-                launcher.extra_env = exported;
+                launcher.extra_env.extend(exported);
                 global_hooks = Some(proc_handle);
             }
             Err(err) => {
@@ -850,7 +1221,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         // As in Playwright, a project brings in its dependencies only when the filters leave
         // it a test to run. Files alone tell that for file targets; `--grep` and `file:line`
         // need the files loaded (after globalSetup, whose env they may read at import).
-        let selected_files = if opts.grep.is_some() || !line_filters.is_empty() {
+        let selected_files = if opts.grep.is_some()
+            || opts.grep_invert.is_some()
+            || !line_filters.is_empty()
+        {
             let files: Vec<String> = project_runs
                 .iter()
                 .filter(|p| !p.dependencies.is_empty())
@@ -918,8 +1292,16 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         .unwrap_or_else(|| (spec_files.len() * max_repeat).clamp(1, 4));
 
 
+    let max_failures = opts.max_failures.or(cfg_meta.max_failures).filter(|&n| n > 0);
+    let global_timeout_ms = opts.global_timeout.or(cfg_meta.global_timeout).filter(|&ms| ms > 0);
+    // One deadline for the whole run: the wait for web-server slots counts against it.
+    let stop = Arc::new(RunStopState::new(max_failures, global_timeout_ms, lease_deadline));
+
     let mut failed_projects: HashSet<String> = HashSet::new();
     for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
+        if stop.is_stopped() {
+            break;
+        }
         if run.files.is_empty() {
             let filtered_out = run.name.as_ref().is_some_and(|n| emptied_by_filters.contains(n));
             if let (Some(name), true, false) = (run.name.as_deref(), project_files.is_some(), filtered_out) {
@@ -964,11 +1346,17 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                     line_filter: single_line,
                     project_name: run.name.clone(),
                     project_use: run.r#use.clone(),
+                    include_tests: if run.unfiltered {
+                        Vec::new()
+                    } else {
+                        last_failed_for(&last_failed_by_project, run.name.as_deref())
+                    },
                     repeat_each_index,
                     ..job_template.clone()
                 };
                 if run.unfiltered {
                     job.grep = None;
+                    job.grep_invert = None;
                     job.line_filter = None;
                     job.line_filters = HashMap::new();
                 }
@@ -977,16 +1365,40 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         }
 
         // Never bail out here: globalTeardown still has to run.
+        let requested = worker_count.max(1).min(jobs.len());
+        monitor.update(Phase::Waiting, requested);
+        let reserve = playright_daemon::budget::reserve(paths, requested);
+        let reserved = match stop.global_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, reserve).await {
+                Ok(res) => res,
+                Err(_) => {
+                    stop.trigger_global_timeout();
+                    break;
+                }
+            },
+            None => reserve.await,
+        };
+        let (lease, slots) = match reserved {
+            Ok(grant) => grant,
+            Err(err) => {
+                eprintln!("Could not reserve test workers: {err}");
+                worker_crashed = true;
+                break;
+            }
+        };
+        monitor.update(Phase::Running, slots);
         let (project_results, crash_msgs) = run_jobs_on_worker_slots(
             &launcher,
             &worker_script,
             &cwd,
             jobs,
-            worker_count,
+            slots,
             machine_stdout,
             &next_worker_index,
+            &stop,
         )
         .await;
+        drop(lease);
         let mut project_failed = project_results.iter().any(|r| r.status == "failed");
         all_results.extend(project_results);
         for msg in crash_msgs {
@@ -1002,6 +1414,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
     let failed_or_skipped_projects = failed_projects.len();
 
+    monitor.update(Phase::Teardown, 0);
     let global_teardown_failed = match global_hooks {
         Some(proc_handle) => !proc_handle.finish().await,
         None => false,
@@ -1018,8 +1431,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         Err(_) => None,
     };
 
+    save_last_run(&results_dir, &all_results, stop.is_stopped());
+
     for reporter_kind in &reporters {
         render_report(
+            paths,
             reporter_kind,
             &all_results,
             elapsed_ms,
@@ -1029,9 +1445,33 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         )?;
     }
 
+    let stop_reason = stop.reason();
+    match stop_reason {
+        Some(StopReason::MaxFailures(limit)) => {
+            eprintln!("Testing stopped early after {limit} maximum allowed failures.");
+        }
+        Some(StopReason::GlobalTimeout(ms)) => {
+            eprintln!("Timed out waiting {ms}ms for the entire test run");
+        }
+        None => {}
+    }
+
+    let flaky_count = all_results
+        .iter()
+        .filter(|r| r.status == "passed" && r.retry > 0)
+        .count();
+    if opts.fail_on_flaky_tests && flaky_count > 0 {
+        eprintln!(
+            "Failed due to {flaky_count} flaky {} (--fail-on-flaky-tests).",
+            if flaky_count == 1 { "test" } else { "tests" }
+        );
+    }
+
     let any_failed = worker_crashed
         || global_teardown_failed
         || failed_or_skipped_projects > 0
+        || stop_reason.is_some()
+        || (opts.fail_on_flaky_tests && flaky_count > 0)
         || all_results.iter().any(|r| r.status == "failed");
     Ok(if any_failed { 1 } else { 0 })
 }
@@ -1221,9 +1661,232 @@ async fn collect_selected_files(
 /// How long loading the spec files to see what the filters select may take.
 const COLLECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    MaxFailures(usize),
+    GlobalTimeout(u64),
+}
+
+struct RunStopState {
+    max_failures: Option<usize>,
+    failures: AtomicUsize,
+    global_timeout_ms: Option<u64>,
+    global_deadline: Option<tokio::time::Instant>,
+    reason: Mutex<Option<StopReason>>,
+    notify: tokio::sync::Notify,
+}
+
+impl RunStopState {
+    fn new(
+        max_failures: Option<usize>,
+        global_timeout_ms: Option<u64>,
+        started_deadline: Option<tokio::time::Instant>,
+    ) -> Self {
+        let global_deadline = started_deadline.or_else(|| {
+            global_timeout_ms.map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms))
+        });
+        Self {
+            max_failures,
+            failures: AtomicUsize::new(0),
+            global_timeout_ms,
+            global_deadline,
+            reason: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set_reason(&self, new_reason: StopReason) {
+        let mut guard = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(new_reason);
+            drop(guard);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn record_failure(&self) {
+        let count = self.failures.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(limit) = self.max_failures {
+            if count >= limit {
+                self.set_reason(StopReason::MaxFailures(limit));
+            }
+        }
+    }
+
+    fn trigger_global_timeout(&self) {
+        if let Some(ms) = self.global_timeout_ms {
+            self.set_reason(StopReason::GlobalTimeout(ms));
+        }
+    }
+
+    fn reason(&self) -> Option<StopReason> {
+        if let Some(deadline) = self.global_deadline {
+            if tokio::time::Instant::now() >= deadline {
+                self.trigger_global_timeout();
+            }
+        }
+        *self.reason.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.reason().is_some()
+    }
+}
+
+fn canonical_str(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .unwrap_or_else(|_| PathBuf::from(p))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// The tests that failed last time in a project. Without `projects` in the config the run has
+/// no name, while the worker saved its failures under the engine's name: every entry applies.
+fn last_failed_for(by_project: &HashMap<String, Vec<IncludeTestKey>>, project: Option<&str>) -> Vec<IncludeTestKey> {
+    match project {
+        Some(name) => by_project.get(name).cloned().unwrap_or_default(),
+        None => by_project.values().flatten().cloned().collect(),
+    }
+}
+
+fn load_last_run(results_dir: &Path) -> Option<LastRunState> {
+    let raw = std::fs::read_to_string(results_dir.join(".last-run.json")).ok()?;
+    serde_json::from_str::<LastRunState>(&raw).ok()
+}
+
+fn save_last_run(results_dir: &Path, results: &[TestResultEvent], stopped: bool) {
+    let failed_tests: Vec<LastFailedEntry> = results
+        .iter()
+        .filter(|r| (r.status == "failed" || r.status == "interrupted") && !r.title_path.is_empty())
+        .map(|r| LastFailedEntry {
+            file: r.file.clone(),
+            title_path: r.title_path.clone(),
+            project_name: r.project_name.clone(),
+        })
+        .collect();
+    let state = LastRunState {
+        status: if !failed_tests.is_empty() {
+            "failed".to_string()
+        } else if stopped {
+            // The run stopped (`--max-failures`, `--global-timeout`) before it could say "passed".
+            "interrupted".to_string()
+        } else {
+            "passed".to_string()
+        },
+        failed_tests,
+    };
+    if std::fs::create_dir_all(results_dir).is_ok() {
+        if let Ok(json) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(results_dir.join(".last-run.json"), json);
+        }
+    }
+}
+
+fn filter_specs_only_changed(cwd: &Path, git_ref: &str, specs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let root_out = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| anyhow::anyhow!("--only-changed requires git: {e}"))?;
+    if !root_out.status.success() {
+        anyhow::bail!("--only-changed requires a git repository");
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
+
+    let diff_out = std::process::Command::new("git")
+        .args(["diff", "--name-only", git_ref])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to run git diff for --only-changed: {e}"))?;
+    if !diff_out.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_out.stderr);
+        anyhow::bail!("git diff --name-only {git_ref} failed: {}", stderr.trim());
+    }
+    let untracked_out = std::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/"])
+        .current_dir(cwd)
+        .output()?;
+    if !untracked_out.status.success() {
+        let stderr = String::from_utf8_lossy(&untracked_out.stderr);
+        anyhow::bail!("git ls-files --others failed: {}", stderr.trim());
+    }
+
+    let mut changed_paths: HashSet<PathBuf> = HashSet::new();
+    for buf in [diff_out.stdout, untracked_out.stdout] {
+        for line in String::from_utf8_lossy(&buf).lines() {
+            let rel = line.trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let abs = repo_root.join(rel);
+            changed_paths.insert(std::fs::canonicalize(&abs).unwrap_or(abs));
+        }
+    }
+
+    let changed_stems: Vec<String> = changed_paths
+        .iter()
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()))
+        .collect();
+
+    let mut kept = Vec::new();
+    for spec in specs {
+        let canon = std::fs::canonicalize(spec).unwrap_or_else(|_| spec.clone());
+        if changed_paths.contains(&canon) {
+            kept.push(spec.clone());
+            continue;
+        }
+        // Also keep specs that statically import a changed helper file.
+        if !changed_stems.is_empty() {
+            if let Ok(content) = std::fs::read_to_string(spec) {
+                let imports_changed = changed_stems.iter().any(|stem| {
+                    content.contains(&format!("/{stem}'"))
+                        || content.contains(&format!("/{stem}\""))
+                        || content.contains(&format!("/{stem}."))
+                });
+                if imports_changed {
+                    kept.push(spec.clone());
+                }
+            }
+        }
+    }
+    Ok(kept)
+}
+
+async fn collect_listed_tests(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+) -> anyhow::Result<Vec<ListedTest>> {
+    if job.spec_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = launcher.command();
+    cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
+    cmd.arg(worker_script);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(COLLECT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("listing tests timed out after {}s", COLLECT_TIMEOUT.as_secs()))??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let items = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("__PR_COLLECT_TESTS__:"))
+        .and_then(|json| serde_json::from_str::<Vec<ListedTest>>(json).ok());
+    match items {
+        Some(list) if out.status.success() => Ok(list),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("failed to list tests ({}): {}", out.status, stderr.trim());
+        }
+    }
+}
+
 /// Runs `jobs` on at most `slots` workers at a time: each slot (its `parallelIndex`) takes the
 /// next job when its worker is done. Returns every result, stamped with its job's repetition
 /// and in job order, and the message of each crash.
+#[allow(clippy::too_many_arguments)]
 async fn run_jobs_on_worker_slots(
     launcher: &JsLauncher,
     worker_script: &Path,
@@ -1232,6 +1895,7 @@ async fn run_jobs_on_worker_slots(
     slots: usize,
     machine_stdout: bool,
     next_worker_index: &Arc<AtomicUsize>,
+    stop: &Arc<RunStopState>,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
     type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
@@ -1245,21 +1909,31 @@ async fn run_jobs_on_worker_slots(
     let queue: Arc<JobQueue> = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect()));
     let mut join_handles = Vec::new();
     for parallel_index in 0..slots.max(1) {
+        if stop.is_stopped() {
+            break;
+        }
         // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
         let Some(first) = take(&queue, next_worker_index, parallel_index) else { break };
         let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
-        let (queue, next_worker_index) = (queue.clone(), next_worker_index.clone());
+        let (queue, next_worker_index, stop) = (queue.clone(), next_worker_index.clone(), stop.clone());
         join_handles.push(tokio::spawn(async move {
             let mut outcomes: Vec<JobOutcome> = Vec::new();
             let mut next = Some(first);
             while let Some((seq, job)) = next {
+                if stop.is_stopped() {
+                    break;
+                }
                 let repeat_each_index = job.repeat_each_index;
                 let (mut results, crashes) =
-                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index).await;
+                    run_worker_slot(&launcher, &worker_script, &cwd, job, machine_stdout, &next_worker_index, &stop)
+                        .await;
                 for r in &mut results {
                     r.repeat_each_index = repeat_each_index;
                 }
                 outcomes.push((seq, results, crashes));
+                if stop.is_stopped() {
+                    break;
+                }
                 next = take(&queue, &next_worker_index, parallel_index);
             }
             outcomes
@@ -1296,22 +1970,86 @@ async fn run_worker_slot(
     mut job: WorkerJobPayload,
     machine_stdout: bool,
     next_worker_index: &AtomicUsize,
+    stop: &RunStopState,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     let mut results: Vec<TestResultEvent> = Vec::new();
     let mut crash_msgs: Vec<String> = Vec::new();
     loop {
-        let run = match run_single_worker(launcher, worker_script, &job, machine_stdout).await {
+        if stop.is_stopped() {
+            break;
+        }
+        let mut run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop).await {
             Ok(run) => run,
             Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
         };
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
+        if let Some((timeout_ms, elapsed_ms)) = run.timed_out {
+            let had_test = run.in_flight.is_some();
+            if let Some(begun) = run.in_flight.take() {
+                if stop.is_stopped() {
+                    // Nobody is left to run the next attempt.
+                    let res = begun.timed_out(timeout_ms, elapsed_ms);
+                    job.exclude_tests.push(TestKey::of(&res));
+                    results.push(res);
+                } else {
+                    // As in Playwright, a timed-out test is retried in a new worker: that worker
+                    // goes on with the next attempt, and reports the failure itself when the
+                    // test has no retry left. The failure counts when it is reported.
+                    let res = begun.timed_out(timeout_ms, elapsed_ms);
+                    // The attempt always moves on, whatever the worker reported: a worker killed
+                    // in a hook before its first attempt armed has no retry of its own to give.
+                    let same = |r: &ResumeAttempt| {
+                        r.file == res.file && r.line == res.line && r.title_path == res.title_path
+                    };
+                    let attempt = job
+                        .resume_attempts
+                        .iter()
+                        .filter(|r| same(r))
+                        .map(|r| r.attempt + 1)
+                        .max()
+                        .unwrap_or(0)
+                        .max(run.timed_out_retry + 1);
+                    job.resume_attempts.retain(|r| !same(r));
+                    job.resume_attempts.push(ResumeAttempt {
+                        file: res.file.clone(),
+                        line: res.line,
+                        title_path: res.title_path.clone(),
+                        attempt,
+                        error_message: res.error_message.clone().unwrap_or_default(),
+                        duration_ms: res.duration_ms,
+                    });
+                }
+            }
+            if had_test || stop.is_stopped() {
+                job.spec_files.retain(|f| !run.done_files.contains(f));
+                if job.spec_files.is_empty() || stop.is_stopped() {
+                    break;
+                }
+                job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // Killed with no test in flight: a hook (a file's last afterAll) blocked the event
+            // loop. Respawning would run it again, so it goes the way of a worker crash.
+            run.crash = Some(format!(
+                "A beforeAll / afterAll hook blocked the test worker past its timeout of {timeout_ms}ms: worker killed."
+            ));
+        }
+        if stop.is_stopped() {
+            // The test the worker was running when the run stopped is not lost: it is reported
+            // as interrupted.
+            if let Some(begun) = run.in_flight {
+                results.push(begun.interrupted());
+            }
+            break;
+        }
         let Some(crash) = run.crash else { break };
         if let Some(begun) = run.in_flight {
             let crashed = begun.crashed(&crash);
             job.exclude_tests.push(TestKey::of(&crashed));
             results.push(crashed);
+            stop.record_failure();
         }
         job.spec_files.retain(|f| !run.done_files.contains(f));
         if !made_progress {
@@ -1326,10 +2064,11 @@ async fn run_worker_slot(
                     "failed",
                     crash.clone(),
                 ));
+                stop.record_failure();
             }
         }
         crash_msgs.push(crash);
-        if job.spec_files.is_empty() {
+        if job.spec_files.is_empty() || stop.is_stopped() {
             break;
         }
         job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
@@ -1349,13 +2088,28 @@ struct WorkerRun {
     done_files: Vec<String>,
     /// Why the worker exited abnormally.
     crash: Option<String>,
+    /// Set when the runner killed the worker because a test stayed blocked past its timeout
+    /// (`(timeout_ms, elapsed_ms)`).
+    timed_out: Option<(u64, u64)>,
+    /// The attempt (`testInfo.retry`) that was running when the watchdog struck.
+    timed_out_retry: usize,
 }
+
+/// Grace above a test's JS timeout before the runner kills a wedged worker: gives a normal async
+/// timeout time to fire in JS and emit `test_teardown`, while interrupting a synchronous loop.
+const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
+/// Upper bound for the teardown of a test whose timeout already struck in JS, in case teardown
+/// itself wedges.
+const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
+/// What the watchdog leaves, at least, for the harness's own work once a test body has ended.
+const POST_BODY_ALLOWANCE_MS: u64 = 5_000;
 
 async fn run_single_worker(
     launcher: &JsLauncher,
     worker_script: &Path,
     job: &WorkerJobPayload,
     machine_stdout: bool,
+    stop: &RunStopState,
 ) -> anyhow::Result<WorkerRun> {
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
@@ -1370,7 +2124,7 @@ async fn run_single_worker(
     // first, while the worker is not yet reaped and its pid cannot be reused.
     let mut untrack_worker = worker_pid.map(|pid| {
         crate::reaper::track(crate::reaper::Target::Process(pid));
-        UntrackOnDrop(crate::reaper::Target::Process(pid))
+        (UntrackOnDrop(crate::reaper::Target::Process(pid)), launcher.monitor.worker(pid as u32))
     });
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -1387,14 +2141,118 @@ async fn run_single_worker(
 
     let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut test_started: Option<tokio::time::Instant> = None;
+    let mut active_timeout_ms: u64 = 0;
+    let mut current_retry: usize = 0;
+    let mut watchdog_deadline: Option<tokio::time::Instant> = None;
+    let mut stopped_early = false;
+
+    loop {
+        let notified = stop.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.is_stopped() {
+            stopped_early = true;
+            break;
+        }
+        let next_line = tokio::select! {
+            biased;
+            _ = notified => {
+                stopped_early = true;
+                break;
+            }
+            _ = async {
+                if let Some(deadline) = stop.global_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                stop.trigger_global_timeout();
+                stopped_early = true;
+                break;
+            }
+            _ = async {
+                if let Some(deadline) = watchdog_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                // The worker stayed silent past the test timeout (e.g. a synchronous infinite loop).
+                let elapsed_ms = test_started
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(active_timeout_ms);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                drop(untrack_worker.take());
+                let _ = stderr_task.await;
+                run.timed_out = Some((active_timeout_ms, elapsed_ms));
+                run.timed_out_retry = current_retry;
+                return Ok(run);
+            }
+            res = lines.next_line() => res,
+        };
+        let Ok(Some(line)) = next_line else { break };
         if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
             match value["type"].as_str() {
-                Some("test_begin") => run.in_flight = serde_json::from_value::<TestBegin>(value).ok(),
+                Some("test_begin") => {
+                    run.in_flight = serde_json::from_value::<TestBegin>(value).ok();
+                    test_started = Some(tokio::time::Instant::now());
+                    current_retry = 0;
+                    active_timeout_ms = run
+                        .in_flight
+                        .as_ref()
+                        .and_then(|b| b.timeout_ms)
+                        .unwrap_or(0);
+                    // Not armed yet: the worker arms it (`test_timeout`) when a hook or an
+                    // attempt of this test starts, so the previous group's afterAll, this one's
+                    // beforeAll and the engine warm-up do not count against the test.
+                    watchdog_deadline = None;
+                }
+                // Also without a test in flight: a beforeAll / afterAll hook arms it too (and
+                // `timeoutMs: 0` disarms it).
+                Some("test_timeout") => {
+                    let ms = value["timeoutMs"].as_u64().unwrap_or(0);
+                    active_timeout_ms = ms;
+                    if value["resetClock"].as_bool().unwrap_or(false) {
+                        test_started = Some(tokio::time::Instant::now());
+                        if let Some(retry) = value["retry"].as_u64() {
+                            current_retry = retry as usize;
+                        }
+                    }
+                    let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
+                    watchdog_deadline = if ms > 0 {
+                        Some(origin + std::time::Duration::from_millis(
+                            ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                        ))
+                    } else {
+                        None
+                    };
+                }
+                // The body ending is not a reason to cut the test short: its afterEach hooks and
+                // fixture teardowns still count against the test timeout, and the deadline set
+                // above stays. Only a timeout that struck in JS gets the fixed teardown window.
+                Some("test_teardown") => {
+                    let now = tokio::time::Instant::now();
+                    if value["timedOut"].as_bool().unwrap_or(false) {
+                        if active_timeout_ms > 0 {
+                            watchdog_deadline = Some(
+                                now + std::time::Duration::from_millis(TEARDOWN_WATCHDOG_GRACE_MS),
+                            );
+                        }
+                    } else if let Some(deadline) = watchdog_deadline {
+                        // The harness's own work after the body (failure snapshot, context
+                        // release) gets an allowance, so a test that fails just before its timeout
+                        // keeps its error instead of being replaced by the watchdog's.
+                        let allowance = now + std::time::Duration::from_millis(POST_BODY_ALLOWANCE_MS);
+                        watchdog_deadline = Some(deadline.max(allowance));
+                    }
+                }
                 Some("file_loaded") => {
                     if let Some(file) = value["file"].as_str() {
                         run.loaded_files.push(file.to_string());
@@ -1408,13 +2266,32 @@ async fn run_single_worker(
                 _ => {
                     if let Ok(ev) = serde_json::from_value::<TestResultEvent>(value) {
                         run.in_flight = None;
+                        test_started = None;
+                        active_timeout_ms = 0;
+                        watchdog_deadline = None;
+                        let failed = ev.status == "failed";
                         run.results.push(ev);
+                        if failed {
+                            stop.record_failure();
+                            if stop.is_stopped() {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
         } else {
             forward_line(machine_stdout, &line);
         }
+    }
+
+    if stopped_early {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        drop(untrack_worker.take());
+        let _ = stderr_task.await;
+        return Ok(run);
     }
 
     let status = child.wait().await;
@@ -1861,6 +2738,7 @@ fn is_source_file(name: &str) -> bool {
 /// candidate files, in the JS runtime so RegExp semantics are exactly the user's. The entry
 /// keyed `""` is the file set when no project applies.
 async fn match_project_files(
+    paths: &RuntimePaths,
     launcher: &JsLauncher,
     config_path: &Path,
     candidates: &[PathBuf],
@@ -1987,27 +2865,15 @@ console.log('__PR_MATCH__:' + JSON.stringify(result));
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&input_file)?;
-        file.write_all(
-            serde_json::json!({ "configPath": config_path.to_string_lossy(), "files": files })
-                .to_string()
-                .as_bytes(),
-        )?;
-    }
+    retention::write(
+        paths, Kind::Temp, &input_file,
+        &serde_json::to_vec(&serde_json::json!({ "configPath": config_path.to_string_lossy(), "files": files }))?,
+    )?;
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_MATCH_INPUT_FILE", &input_file);
     cmd.args(["-e", SCRIPT]);
     let out = cmd.output().await;
-    let _ = std::fs::remove_file(&input_file);
+    retention::discard(paths, &input_file, Kind::Temp);
     let out = out?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
@@ -2233,6 +3099,7 @@ fn github_annotation(r: &TestResultEvent, base: &Path) -> Option<String> {
 }
 
 fn render_report(
+    paths: &RuntimePaths,
     reporter: &Reporter,
     results: &[TestResultEvent],
     elapsed_ms: u64,
@@ -2240,9 +3107,18 @@ fn render_report(
     results_dir: &Path,
     machine_stdout: bool,
 ) -> anyhow::Result<()> {
+    let save_report = |name: &str, data: &[u8]| {
+        let path = results_dir.join(name);
+        // The runner owns these fixed names in its results directory: the new report
+        // replaces any earlier one, so CI and agents never read stale results.
+        if let Err(e) = retention::write_report(paths, Kind::Results, &path, data) {
+            eprintln!("[playright] could not save {}: {e}", path.display());
+        }
+    };
     let passed = results.iter().filter(|r| r.status == "passed").count();
     let failed = results.iter().filter(|r| r.status == "failed").count();
     let skipped = results.iter().filter(|r| r.status == "skipped").count();
+    let interrupted = results.iter().filter(|r| r.status == "interrupted").count();
 
     match reporter.name.as_str() {
         // Playwright's `null` reporter prints nothing.
@@ -2268,6 +3144,7 @@ fn render_report(
                     "passed": passed,
                     "failed": failed,
                     "skipped": skipped,
+                    "interrupted": interrupted,
                     "durationMs": elapsed_ms,
                     "daemonTotalRssMb": total_rss_mb,
                 },
@@ -2275,7 +3152,7 @@ fn render_report(
             });
             let _ = std::fs::create_dir_all(results_dir);
             let body = serde_json::to_string_pretty(&payload)?;
-            let _ = std::fs::write(results_dir.join("results.json"), &body);
+            save_report("results.json", body.as_bytes());
             emit_machine_report(reporter, &body)?;
         }
         "junit" => {
@@ -2283,7 +3160,7 @@ fn render_report(
                 "<testsuite tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.3}\">\n",
                 results.len(),
                 failed,
-                skipped,
+                skipped + interrupted,
                 elapsed_ms as f64 / 1000.0
             );
             for r in results {
@@ -2298,13 +3175,15 @@ fn render_report(
                     xml.push_str(&format!(">\n    <failure message=\"{msg}\" />\n  </testcase>\n"));
                 } else if r.status == "skipped" {
                     xml.push_str(">\n    <skipped />\n  </testcase>\n");
+                } else if r.status == "interrupted" {
+                    xml.push_str(">\n    <skipped message=\"interrupted\" />\n  </testcase>\n");
                 } else {
                     xml.push_str(" />\n");
                 }
             }
             xml.push_str("</testsuite>\n");
             let _ = std::fs::create_dir_all(results_dir);
-            let _ = std::fs::write(results_dir.join("junit.xml"), &xml);
+            save_report("junit.xml", xml.as_bytes());
             emit_machine_report(reporter, &xml)?;
         }
         "agent" => {
@@ -2321,6 +3200,8 @@ fn render_report(
                     );
                 } else if r.status == "skipped" {
                     println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
+                } else if r.status == "interrupted" {
+                    println!("INTR  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else {
                     println!(
                         "FAIL  {}:{} > {}{} [{}] ({}ms)",
@@ -2400,7 +3281,8 @@ fn render_report(
                 .map(|m| format!(" | playrightd RAM: {m:.1} MB"))
                 .unwrap_or_default();
             println!(
-                "{passed} passed, {failed} failed, {skipped} skipped in {elapsed_ms}ms{ram_note}"
+                "{passed} passed, {failed} failed, {skipped} skipped{} in {elapsed_ms}ms{ram_note}",
+                if interrupted > 0 { format!(", {interrupted} interrupted") } else { String::new() }
             );
         }
         _ => {
@@ -2408,6 +3290,7 @@ fn render_report(
                 let tag = match r.status.as_str() {
                     "passed" => "PASS",
                     "skipped" => "SKIP",
+                    "interrupted" => "INTR",
                     _ => "FAIL",
                 };
                 println!(
@@ -2459,7 +3342,8 @@ fn render_report(
                 .map(|m| format!(" | playrightd RAM: {m:.1} MB"))
                 .unwrap_or_default();
             println!(
-                "\n{passed} passed, {failed} failed, {skipped} skipped in {elapsed_ms}ms{ram_note}"
+                "\n{passed} passed, {failed} failed, {skipped} skipped{} in {elapsed_ms}ms{ram_note}",
+                if interrupted > 0 { format!(", {interrupted} interrupted") } else { String::new() }
             );
         }
     }
@@ -2513,77 +3397,6 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-async fn check_http_reachable(url: &str) -> bool {
-    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        (false, url)
-    };
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let host_port_raw = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    if host_port_raw.is_empty() {
-        return false;
-    }
-
-    let default_port = if is_https { 443 } else { 80 };
-    let has_port = if host_port_raw.starts_with('[') {
-        host_port_raw.contains("]:")
-    } else {
-        host_port_raw.contains(':')
-    };
-    let addr = if has_port {
-        host_port_raw.to_string()
-    } else {
-        format!("{host_port_raw}:{default_port}")
-    };
-
-    let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await else {
-        return false;
-    };
-    if is_https {
-        return true;
-    }
-    let req = format!(
-        "GET {path} HTTP/1.0\r\nHost: {host_port_raw}\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(req.as_bytes()).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        stream.read(&mut buf),
-    )
-    .await
-    {
-        Ok(Ok(n)) if n > 0 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            head.starts_with("HTTP/")
-        }
-        _ => false,
-    }
-}
-
-async fn wait_for_http_ready(url: &str, timeout_ms: u64) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    while tokio::time::Instant::now() < deadline {
-        if check_http_reachable(url).await {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    anyhow::bail!("webServer did not become reachable at {url} within {timeout_ms}ms")
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -2674,6 +3487,7 @@ mod tests {
             project_name: "chromium".to_string(),
             engine: "chromium".to_string(),
             status: "failed".to_string(),
+            retry: 0,
             duration_ms: 5,
             error_message: Some(msg.to_string()),
             error_location: at.map(str::to_string),

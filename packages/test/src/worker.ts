@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -11,11 +12,13 @@ import {
   endTestAbortScope,
   liftTestAbort,
   PlayRightRpcError,
+  raceTestAbort,
   setTestDeadline,
   TestAbortedError,
   isTestAbortedError,
 } from './ipc.ts';
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
+import { warmEngine } from './warmup.ts';
 import {
   APIRequestContextImpl,
   BrowserContextImpl,
@@ -32,6 +35,7 @@ import {
   type TestScopeHooks,
   type RegisteredFixture,
 } from './runner.ts';
+import { getTestIdAttribute, selectors } from './selectors.ts';
 import type {
   AddCookieInput,
   APIRequestNewContextOptions,
@@ -44,10 +48,12 @@ import type {
 } from './types.ts';
 
 interface WorkerJob {
+  webServerOrigins?: Array<string | null>;
   socketPath: string;
   configPath?: string | null;
   specFiles: string[];
   grep?: string | null;
+  grepInvert?: string | null;
   lineFilter?: number | null;
   lineFilters?: Record<string, number> | null;
   projectName?: string | null;
@@ -57,19 +63,38 @@ interface WorkerJob {
   retries: number;
   forbidOnly?: boolean;
   resultsDir: string;
+  retentionDir?: string;
   /** When set, this process only runs the config's global setup / teardown modules. */
   globalHooks?: { setup?: string | null; teardown?: string | null } | null;
   workerIndex?: number;
   parallelIndex?: number;
   /** Tests a crashed worker already reported: its replacement must not run them again. */
   excludeTests?: Array<{ file: string; line: number; titlePath: string[] }>;
+  /** When non-empty (`--last-failed`), only run tests whose file + titlePath match an entry. */
+  includeTests?: Array<{ file: string; titlePath: string[] }>;
+  /**
+   * Tests whose previous worker the coordinator had to kill (a blocked event loop): the attempt to
+   * start with, and how the killed attempt failed, in case no retry is left.
+   */
+  resumeAttempts?: Array<{
+    file: string;
+    line: number;
+    titlePath: string[];
+    attempt: number;
+    errorMessage: string;
+    durationMs: number;
+  }>;
   /**
    * Only load the spec files and report how many tests of each the filters select, without
    * running any: the coordinator needs it to tell which projects bring in their dependencies.
    */
   collectOnly?: boolean;
+  /** When true together with `collectOnly`, also emit full test descriptors for `--list`. */
+  listOnly?: boolean;
   /** Which repetition of its tests this worker runs (`--repeat-each`). */
   repeatEachIndex?: number;
+  /** CLI `--timeout` override (ms), superseding `config.timeout`. */
+  timeoutMs?: number | null;
 }
 
 interface TestResultEvent {
@@ -81,6 +106,7 @@ interface TestResultEvent {
   projectName: string;
   engine: string;
   status: 'passed' | 'failed' | 'skipped';
+  retry?: number;
   durationMs: number;
   errorMessage?: string;
   /** `file:line:column` of the failing statement inside the spec. */
@@ -107,9 +133,15 @@ type WorkerProgressEvent =
       titlePath: string[];
       projectName: string;
       engine: string;
+      timeoutMs?: number;
     }
+  | { type: 'test_timeout'; timeoutMs: number; resetClock?: boolean; retry?: number }
+  | { type: 'test_teardown'; timedOut?: boolean }
   | { type: 'file_loaded'; file: string }
   | { type: 'file_done'; file: string };
+
+/** Lower bound of the engine warm-up: a cold Chromium or WebKit can take a while to start. */
+const WARMUP_MIN_BOUND_MS = 60_000;
 
 function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
@@ -135,21 +167,44 @@ async function leaseBrowserContext(
   useOpts: PlayRightUseOptions,
   configDir: string
 ): Promise<{ sessionId: string; page: PageImpl; context: BrowserContextImpl }> {
-  const leaseResp = await client.send('default', 'lease_test_context', {
-    engine,
-    viewport: useOpts.viewport
-      ? {
-          width: useOpts.viewport.width,
-          height: useOpts.viewport.height,
-          device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+  const rawLease = client.send(
+    'default',
+    'lease_test_context',
+    {
+      engine,
+      viewport: useOpts.viewport
+        ? {
+            width: useOpts.viewport.width,
+            height: useOpts.viewport.height,
+            device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
+          }
+        : undefined,
+      color_scheme: useOpts.colorScheme,
+      locale: useOpts.locale,
+      timezone_id: useOpts.timezoneId,
+      extra_headers: useOpts.extraHTTPHeaders ?? {},
+      as_profile: useOpts.as,
+      ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
+    },
+    { privileged: true }
+  );
+  let leaseAborted = false;
+  let leaseResp;
+  try {
+    leaseResp = await raceTestAbort(rawLease);
+  } catch (err) {
+    leaseAborted = true;
+    void rawLease
+      .then(async (lateResp) => {
+        if (!leaseAborted) return;
+        const lateSid = (lateResp.data?.payload as { session_id?: string } | undefined)?.session_id;
+        if (lateSid) {
+          await client.send(lateSid, 'release_test_context', {}, { privileged: true });
         }
-      : undefined,
-    color_scheme: useOpts.colorScheme,
-    locale: useOpts.locale,
-    timezone_id: useOpts.timezoneId,
-    extra_headers: useOpts.extraHTTPHeaders ?? {},
-    as_profile: useOpts.as,
-  });
+      })
+      .catch(() => undefined);
+    throw err;
+  }
   const leased = leaseResp.data?.payload as { session_id: string; viewport?: unknown };
   const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
@@ -166,6 +221,7 @@ async function leaseBrowserContext(
   context.request = new APIRequestContextImpl({
     baseURL: useOpts.baseURL,
     extraHTTPHeaders: useOpts.extraHTTPHeaders,
+    ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
     cookies: contextCookieStore(context),
   });
   try {
@@ -256,6 +312,35 @@ function slugify(parts: string[]): string {
     .slice(0, 80);
 }
 
+// Body attachments are generated here. An attachment supplied by path belongs
+// to the caller and never comes through this function. Match retention::Record
+// exactly, including 64-bit inode numbers that may exceed Number.MAX_SAFE_INTEGER.
+async function writeAttachment(job: WorkerJob, target: string, body: Buffer): Promise<string> {
+  if (!job.retentionDir) {
+    await fs.writeFile(target, body);
+    return target;
+  }
+  const file = await fs.open(target, 'wx', 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+    target += `-${randomUUID()}`;
+    return fs.open(target, 'wx', 0o600);
+  });
+  try {
+    await file.writeFile(body);
+    const stat = await file.stat({ bigint: true });
+    const absolute = await fs.realpath(target);
+    const key = createHash('sha256').update(absolute).digest('hex');
+    const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` +
+      `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
+    const tmp = path.join(job.retentionDir, `${key}.${randomUUID()}.new`);
+    await fs.writeFile(tmp, record, { flag: 'wx', mode: 0o600 });
+    await fs.rename(tmp, path.join(job.retentionDir, `${key}.json`));
+    return target;
+  } finally {
+    await file.close();
+  }
+}
+
 /** Position of the spec-file frame closest to where `err` was thrown. */
 function errorLocationInSpec(err: unknown, specFile: string): string | undefined {
   if (!(err instanceof Error)) return undefined;
@@ -292,6 +377,7 @@ const CONTEXT_OPTION_KEYS = [
   'baseURL',
   'storageState',
   'extraHTTPHeaders',
+  'ignoreHTTPSErrors',
   'viewport',
   'deviceScaleFactor',
   'locale',
@@ -412,9 +498,15 @@ async function runWithFixtures(
   // The timeout always counts from the start of the test, also when `test.setTimeout()` or
   // `test.slow()` changes it halfway through.
   const startedAt = Date.now();
-  const armTimer = (ms: number) => {
+  const armTimer = (ms: number, resetClock = false) => {
     disarm();
     testInfo.timeout = ms;
+    const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
+    emitEvent({
+      type: 'test_timeout',
+      timeoutMs: effective,
+      ...(resetClock ? { resetClock: true, retry: testInfo.retry } : {}),
+    });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
@@ -424,6 +516,7 @@ async function runWithFixtures(
         // Stop the body for real: its page refuses further calls and whatever it is waiting
         // on (daemon call, waitForTimeout, poll) rejects now.
         timedOut = true;
+        emitEvent({ type: 'test_teardown', timedOut: true });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -433,9 +526,9 @@ async function runWithFixtures(
   };
 
   const g = globalThis as Record<string, unknown>;
-  g.__playrightSetActiveTestTimeout = armTimer;
+  g.__playrightSetActiveTestTimeout = (ms: number) => armTimer(ms, false);
   g.__playrightActiveTestInfo = testInfo;
-  armTimer(timeoutMs);
+  armTimer(timeoutMs, true);
 
   // One step per layer of each fixture, oldest override first: each layer receives what the
   // previous one handed to `use()` (or the built-in value for the first).
@@ -514,8 +607,6 @@ async function runWithFixtures(
     } catch (err) {
       if (primaryError === null) primaryError = err;
     } finally {
-      disarm();
-      setTestDeadline(null);
       if (timedOut) {
         // Teardown may use the page again once the body has really stopped. A body that
         // swallows the abort and keeps going leaves its sessions refused instead.
@@ -576,6 +667,7 @@ async function runWithFixtures(
   } finally {
     disarm();
     setTestDeadline(null);
+    if (!timedOut) emitEvent({ type: 'test_teardown' });
     endTestAbortScope();
     delete g.__playrightSetActiveTestTimeout;
     delete g.__playrightActiveTestInfo;
@@ -629,12 +721,33 @@ async function runGlobalHooks(
   }
 }
 
-/** The tests of a loaded spec file that this job runs: `.only`, `--grep`, `file:line`. */
-function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFile: string): RegisteredTest[] {
-  const grepRe = job.grep ? new RegExp(job.grep) : null;
+function toRegexList(val: RegExp | RegExp[] | string | null | undefined): RegExp[] {
+  if (!val) return [];
+  if (typeof val === 'string') return [new RegExp(val)];
+  return Array.isArray(val) ? val : [val];
+}
+
+/** The tests of a loaded spec file that this job runs: `.only`, `--grep`, `--grep-invert`, `file:line`, `--last-failed`. */
+function selectTests(
+  job: WorkerJob,
+  config: PlayRightConfig,
+  reg: SuiteRegistry,
+  absFile: string,
+  rawFile: string
+): RegisteredTest[] {
+  const projectCfg = job.projectName
+    ? config.projects?.find((p) => p.name === job.projectName)
+    : undefined;
+  const grepList = job.grep
+    ? [new RegExp(job.grep)]
+    : toRegexList(projectCfg?.grep ?? config.grep);
+  const grepInvertList = job.grepInvert
+    ? [new RegExp(job.grepInvert)]
+    : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
   const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
+  const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
   return reg.tests.filter((t) => {
     if (hasOnly && !t.only) return false;
     if (
@@ -647,7 +760,20 @@ function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFil
     ) {
       return false;
     }
-    if (grepRe && !grepRe.test(t.titlePath.join(' '))) return false;
+    if (
+      included &&
+      !included.some(
+        (inc) =>
+          path.resolve(inc.file) === absFile &&
+          inc.titlePath.length === t.titlePath.length &&
+          inc.titlePath.every((part, i) => part === t.titlePath[i])
+      )
+    ) {
+      return false;
+    }
+    const fullTitle = t.titlePath.join(' ');
+    if (grepList.length > 0 && !grepList.some((re) => re.test(fullTitle))) return false;
+    if (grepInvertList.length > 0 && grepInvertList.some((re) => re.test(fullTitle))) return false;
     if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
       return false;
     }
@@ -659,21 +785,47 @@ function selectTests(job: WorkerJob, reg: SuiteRegistry, absFile: string, rawFil
  * Prints, for each spec file of the job, how many of its tests the filters select. A file
  * that cannot load counts as selected: running it is what reports the error.
  */
-async function collectTests(job: WorkerJob): Promise<void> {
+async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<void> {
   // A spec that rejects at import fails when it runs; it must not discard the other files.
   process.on('unhandledRejection', () => {});
   const counts: Record<string, number> = {};
+  const listed: Array<{ file: string; line: number; title: string; titlePath: string[]; projectName: string }> = [];
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
-      counts[file] = selectTests(job, reg, absFile, file).length;
+      const selected = selectTests(job, config, reg, absFile, file);
+      counts[file] = selected.length;
+      if (job.listOnly) {
+        for (const t of selected) {
+          listed.push({
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName: job.projectName ?? '',
+          });
+        }
+      }
     } catch {
       counts[file] = 1;
     }
   }
+  if (job.listOnly) {
+    process.stdout.write(`\n__PR_COLLECT_TESTS__:${JSON.stringify(listed)}\n`);
+  }
   process.stdout.write(`\n__PR_COLLECT__:${JSON.stringify(counts)}\n`);
+}
+
+// For a single managed server, supply its origin or resolve a matching port-0
+// placeholder. Keep explicit remote URLs and paths at every precedence level.
+function resolveBaseURL(baseURL: string | undefined, origin: string): string {
+  if (baseURL === undefined) return origin;
+  const placeholder = origin.replace(/:\d+$/, ':0');
+  if (!baseURL.startsWith(placeholder)) return baseURL;
+  const suffix = baseURL.slice(placeholder.length);
+  return !suffix || /^[/?#]/.test(suffix) ? origin + suffix : baseURL;
 }
 
 async function main(): Promise<void> {
@@ -692,13 +844,36 @@ async function main(): Promise<void> {
     config = (mod.default ?? mod) as PlayRightConfig;
   }
 
+  const origins = job.webServerOrigins;
+  const serverOrigin = origins?.length === 1 ? origins[0] : null;
+  if (origins?.some(Boolean) && config.webServer) {
+    const servers = Array.isArray(config.webServer) ? config.webServer : [config.webServer];
+    const resolved = servers.map((server, i) => {
+      const origin = origins[i];
+      return origin ? { ...server, url: resolveBaseURL(server.url, origin) } : server;
+    });
+    config = { ...config, webServer: Array.isArray(config.webServer) ? resolved : resolved[0] };
+  }
+  if (serverOrigin) {
+    config = {
+      ...config,
+      use: { ...config.use, baseURL: resolveBaseURL(config.use?.baseURL, serverOrigin) },
+      projects: config.projects?.map(p => p.use?.baseURL
+        ? { ...p, use: { ...p.use, baseURL: resolveBaseURL(p.use.baseURL, serverOrigin) } }
+        : p),
+    };
+    if (job.projectUse?.baseURL) {
+      job.projectUse.baseURL = resolveBaseURL(job.projectUse.baseURL, serverOrigin);
+    }
+  }
+
   if (job.globalHooks) {
     await runGlobalHooks(job.globalHooks, config);
     return;
   }
 
   if (job.collectOnly) {
-    await collectTests(job);
+    await collectTests(job, config);
     return;
   }
 
@@ -712,6 +887,7 @@ async function main(): Promise<void> {
   });
 
   let warnedWebkitLocale = false;
+  const warmedEngines = new Set<string>();
 
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
@@ -758,7 +934,7 @@ async function main(): Promise<void> {
     }
 
     for (const { absFile, rawFile: file, reg } of loadedSuites) {
-      const selected = selectTests(job, reg, absFile, file);
+      const selected = selectTests(job, config, reg, absFile, file);
 
       if (selected.length === 0) {
         emitEvent({ type: 'file_done', file });
@@ -780,6 +956,7 @@ async function main(): Promise<void> {
         const rc = new APIRequestContextImpl({
           baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
           extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+          ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
           cookies: jarCookieStore(jar),
           timeout: o.timeout,
         });
@@ -802,11 +979,12 @@ async function main(): Promise<void> {
       let hookRequest: APIRequestContextImpl | null = null;
       const hookFixtures: Record<string, unknown> = {
         browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext } },
+        playwright: { request: { newContext: newHookRequestContext }, selectors },
         browserName: job.engineOverride ?? fileUse.engine ?? 'chromium',
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
         extraHTTPHeaders: fileUse.extraHTTPHeaders,
+        ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
         viewport: fileUse.viewport,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
@@ -821,22 +999,62 @@ async function main(): Promise<void> {
       const activeScopes: TestScopeHooks[] = [];
       const failedScopeErrors = new Map<number, unknown>();
 
+      // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. A hook
+      // that outlasts it fails with a clear error; one that blocks the event loop is killed by the
+      // coordinator's watchdog, which is armed for the hook whether a test is in flight or not.
       const runHook = async (
-        h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void
+        h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void,
+        kind: 'beforeAll' | 'afterAll',
+        hookTimeoutMs: number
       ): Promise<void> => {
-        const wanted = fixtureParamNames(h);
-        if (!hookRequest && (wanted === null || wanted.includes('request'))) {
-          hookRequest = await newHookRequestContext();
+        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
+        if (bounded) {
+          emitEvent({ type: 'test_timeout', timeoutMs: hookTimeoutMs, resetClock: true });
         }
-        await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const running = (async () => {
+            const wanted = fixtureParamNames(h);
+            if (!hookRequest && (wanted === null || wanted.includes('request'))) {
+              hookRequest = await newHookRequestContext();
+            }
+            const prevAttr = getTestIdAttribute();
+            const appliedFileAttr = fileUse.testIdAttribute;
+            if (appliedFileAttr) {
+              selectors.setTestIdAttribute(appliedFileAttr);
+            }
+            try {
+              await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+            } finally {
+              if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
+                selectors.setTestIdAttribute(prevAttr);
+              }
+            }
+          })();
+          if (!bounded) return await running;
+          running.catch(() => {});
+          const expired = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)
+                ),
+              hookTimeoutMs
+            );
+          });
+          await Promise.race([running, expired]);
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (bounded) emitEvent({ type: 'test_timeout', timeoutMs: 0 });
+        }
       };
 
-      const closeScopesDownTo = async (targetLen: number): Promise<void> => {
+      const closeScopesDownTo = async (targetLen: number, hookTimeoutMs: number): Promise<void> => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop()!;
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h);
+              await runHook(h, 'afterAll', hookTimeoutMs);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -846,6 +1064,7 @@ async function main(): Promise<void> {
 
       // Serial groups whose test failed: the rest of the group is skipped, as in Playwright.
       const failedSerial = new Set<number>();
+      const filePrevTestIdAttr = getTestIdAttribute();
       try {
         for (const t of selected) {
           const useOpts: PlayRightUseOptions = {
@@ -853,6 +1072,9 @@ async function main(): Promise<void> {
             ...(job.projectUse ?? {}),
             ...t.useOptions,
           };
+          if (serverOrigin && useOpts.baseURL) {
+            useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
+          }
           const engine = job.engineOverride ?? useOpts.engine ?? 'chromium';
           const projectName = job.projectName ?? engine;
 
@@ -872,16 +1094,38 @@ async function main(): Promise<void> {
             continue;
           }
 
-          emitEvent({
-            type: 'test_begin',
-            file: absFile,
-            line: t.line,
-            title: t.title,
-            titlePath: t.titlePath,
-            projectName,
-            engine,
-          });
+          const testTimeoutMs = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          // The coordinator killed the worker that was running this test (blocked event loop): go
+          // on with the next attempt, or report the failure when no retry is left.
+          const resumed = (job.resumeAttempts ?? []).find(
+            (r) =>
+              r.file === absFile &&
+              r.line === t.line &&
+              r.titlePath.length === t.titlePath.length &&
+              r.titlePath.every((part, i) => part === t.titlePath[i])
+          );
+          if (resumed && resumed.attempt >= maxAttempts) {
+            emitEvent({
+              type: 'test_result',
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: 'failed',
+              retry: resumed.attempt - 1,
+              durationMs: resumed.durationMs,
+              errorMessage: resumed.errorMessage,
+              telemetryEvents: [],
+            });
+            if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
+            continue;
+          }
 
+          // The previous group's afterAll runs before this test begins, so that a hook that hangs
+          // is not blamed on this test, nor takes one of its attempts.
           let commonLen = 0;
           while (
             commonLen < activeScopes.length &&
@@ -890,7 +1134,20 @@ async function main(): Promise<void> {
           ) {
             commonLen++;
           }
-          await closeScopesDownTo(commonLen);
+          await closeScopesDownTo(commonLen, testTimeoutMs);
+
+          // No watchdog yet: it is armed by the `test_timeout` events of each hook and attempt, so
+          // this group's beforeAll and the engine warm-up do not count against the test.
+          emitEvent({
+            type: 'test_begin',
+            file: absFile,
+            line: t.line,
+            title: t.title,
+            titlePath: t.titlePath,
+            projectName,
+            engine,
+            timeoutMs: testTimeoutMs,
+          });
 
           let scopeBeforeAllErr: unknown = null;
           // As in Playwright, a failed `beforeAll` fails the test that ran it; the other tests
@@ -909,7 +1166,7 @@ async function main(): Promise<void> {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h);
+                  await runHook(h, 'beforeAll', testTimeoutMs);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -959,10 +1216,32 @@ async function main(): Promise<void> {
             continue;
           }
 
-          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          if (!warmedEngines.has(engine)) {
+            // A cold engine can take long to start, so the warm-up has its own generous bound,
+            // not the test's. A daemon that stalls does not hang the worker: the test goes on,
+            // its own lease fails through the test timeout and its retries, and the next test
+            // tries the warm-up again.
+            const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
+            emitEvent({ type: 'test_timeout', timeoutMs: warmBoundMs, resetClock: true });
+            const warmClient = new DaemonSocketClient(job.socketPath);
+            try {
+              const outcome = await warmEngine(warmClient, engine, warmBoundMs);
+              if (outcome === 'ready') {
+                warmedEngines.add(engine);
+              } else if (outcome === 'stalled') {
+                console.error(
+                  `[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`
+                );
+              }
+            } finally {
+              warmClient.close();
+            }
+            emitEvent({ type: 'test_timeout', timeoutMs: 0 });
+          }
+
           let finalEvent: TestResultEvent | null = null;
 
-          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          for (let attempt = resumed?.attempt ?? 0; attempt < maxAttempts; attempt++) {
             const started = Date.now();
             const slugParts = [path.basename(absFile, '.ts'), ...t.titlePath, projectName];
             if (attempt > 0) slugParts.push(`retry${attempt}`);
@@ -988,7 +1267,7 @@ async function main(): Promise<void> {
                   path.basename(absFile),
                   ...segments
                 ),
-              timeout: t.timeoutMs ?? config.timeout ?? 30_000,
+              timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000,
               expectedStatus: 'passed',
               annotations: [...t.annotations],
               tags: [...t.tags],
@@ -1009,12 +1288,16 @@ async function main(): Promise<void> {
                   ? options.body
                   : Buffer.from(String(options.body ?? ''), 'utf8');
                 await fs.mkdir(outputDir, { recursive: true });
-                const file = path.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                await fs.writeFile(file, body);
+                const target = path.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                const file = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file, body });
               },
             };
             beginTestAbortScope();
+            const prevTestIdAttr = getTestIdAttribute();
+            if (useOpts.testIdAttribute) {
+              selectors.setTestIdAttribute(useOpts.testIdAttribute);
+            }
             if (engine === 'webkit' && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error(
@@ -1062,6 +1345,7 @@ async function main(): Promise<void> {
                 const merged = {
                   baseURL: 'baseURL' in o ? o.baseURL : effectiveUse.baseURL,
                   extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
+                  ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : effectiveUse.ignoreHTTPSErrors,
                   storageState: 'storageState' in o ? o.storageState : effectiveUse.storageState,
                 };
                 const jar = new CookieJar();
@@ -1070,6 +1354,7 @@ async function main(): Promise<void> {
                 const rc = new APIRequestContextImpl({
                   baseURL: merged.baseURL,
                   extraHTTPHeaders: merged.extraHTTPHeaders,
+                  ignoreHTTPSErrors: merged.ignoreHTTPSErrors,
                   cookies: jarCookieStore(jar),
                   timeout: o.timeout,
                 });
@@ -1090,7 +1375,7 @@ async function main(): Promise<void> {
                 for (const rc of requestContexts) await rc.dispose();
               };
 
-              const effectiveTimeout = (t.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
+              const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
               // A `test.slow()` inside the body must not triple it a second time.
               if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
               const createBrowserFixtures = async (resolvedOpts: Record<string, unknown>) => {
@@ -1114,9 +1399,10 @@ async function main(): Promise<void> {
                   baseURL: useOpts.baseURL,
                   browserName: engine,
                   browser,
-                  playwright: { request: { newContext: newRequestContext } },
+                  playwright: { request: { newContext: newRequestContext }, selectors },
                   storageState: useOpts.storageState,
                   extraHTTPHeaders: useOpts.extraHTTPHeaders,
+                  ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
                   viewport: useOpts.viewport,
                   deviceScaleFactor: useOpts.deviceScaleFactor,
                   locale: useOpts.locale,
@@ -1142,6 +1428,7 @@ async function main(): Promise<void> {
                 failedErr = err;
               }
             } finally {
+              selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras) await cleanupExtras();
               // Set from the fixture step (a closure), which narrowing cannot see.
@@ -1176,6 +1463,22 @@ async function main(): Promise<void> {
                 if (failedErr && useOpts.screenshot !== 'off') {
                   await fs.mkdir(outputDir, { recursive: true });
                   failureSomPath = path.join(outputDir, 'failure-som.webp');
+                  const occupied = (p: string): boolean => {
+                    try {
+                      fsSync.lstatSync(p);
+                      return true;
+                    } catch {
+                      return false;
+                    }
+                  };
+                  if (job.retentionDir && occupied(failureSomPath)) {
+                    let candidate = path.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let seq = 1;
+                    while (occupied(candidate)) {
+                      candidate = path.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                    }
+                    failureSomPath = candidate;
+                  }
                 }
                 const relResp = await client.send(
                   sessionId,
@@ -1190,6 +1493,7 @@ async function main(): Promise<void> {
               }
             }
 
+            if (failureSomPath && !fsSync.existsSync(failureSomPath)) failureSomPath = undefined;
             const durationMs = Date.now() - started;
 
             if (skippedDynamic) {
@@ -1218,6 +1522,7 @@ async function main(): Promise<void> {
                 projectName,
                 engine,
                 status: 'passed',
+                retry: attempt,
                 durationMs,
                 telemetryEvents: [],
               };
@@ -1243,6 +1548,7 @@ async function main(): Promise<void> {
               projectName,
               engine,
               status: 'failed',
+              retry: attempt,
               durationMs,
               errorMessage: errMsg,
               errorLocation: errorLocationInSpec(failedErr, absFile),
@@ -1267,7 +1573,8 @@ async function main(): Promise<void> {
           }
         }
       } finally {
-        await closeScopesDownTo(0);
+        await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30_000);
+        selectors.setTestIdAttribute(filePrevTestIdAttr);
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts) await rc.dispose();
       }

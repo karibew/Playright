@@ -127,6 +127,7 @@ ${testTypeBlock}
 export declare const expect: ExpectFn;
 export declare const test: TestType<BuiltinFixtures>;
 export declare const devices: Record<string, PlayRightUseOptions>;
+export declare const selectors: Selectors;
 export declare function defineConfig(config: PlayRightConfig): PlayRightConfig;
 `;
 

@@ -70,6 +70,9 @@ fn set_dir_mode_0700(path: &Path) {
 #[serde(default)]
 pub struct PlayRightConfig {
     pub daemon: DaemonConfig,
+    #[serde(skip)]
+    pub invalid_retention: bool,
+    pub retention: std::collections::BTreeMap<crate::retention::Kind, crate::retention::Limits>,
     pub memory: MemoryConfig,
     pub engines: EnginesConfig,
     pub settle: SettleConfig,
@@ -81,6 +84,9 @@ pub struct PlayRightConfig {
 pub struct DaemonConfig {
     pub idle_timeout_secs: u64,
     pub max_sessions: usize,
+    pub max_workers: usize,
+    pub max_web_servers: usize,
+    pub web_server_idle_secs: u64,
     pub frame_cache_max_mb: usize,
 }
 
@@ -89,6 +95,9 @@ impl Default for DaemonConfig {
         Self {
             idle_timeout_secs: 1800,
             max_sessions: 64,
+            max_workers: crate::budget::default_workers(),
+            max_web_servers: 2,
+            web_server_idle_secs: 30,
             frame_cache_max_mb: 256,
         }
     }
@@ -193,15 +202,19 @@ impl Default for VisionConfig {
 
 impl PlayRightConfig {
     pub fn load(paths: &RuntimePaths) -> Self {
-        let mut cfg = if paths.config_path.exists() {
-            std::fs::read_to_string(&paths.config_path)
-                .ok()
-                .and_then(|txt| toml::from_str::<PlayRightConfig>(&txt).ok())
-                .unwrap_or_default()
-        } else {
-            Self::default()
+        let invalid = || Self { invalid_retention: true, ..Self::default() };
+        let mut cfg = match std::fs::read_to_string(&paths.config_path) {
+            Ok(txt) => toml::from_str::<Self>(&txt).unwrap_or_else(|_| invalid()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => invalid(),
         };
 
+        cfg.daemon.max_workers = std::env::var("PLAYRIGHT_MAX_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(cfg.daemon.max_workers)
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+        cfg.daemon.max_web_servers = cfg.daemon.max_web_servers.max(1);
         if let Ok(v) = std::env::var("PLAYRIGHT_MAX_HOT_TABS") {
             if let Ok(n) = v.parse::<usize>() {
                 cfg.memory.max_hot_tabs = n.max(1);
@@ -251,5 +264,23 @@ mod tests {
         let cfg = MemoryConfig::default();
         assert_eq!(cfg.freeze_after_secs, 30);
         assert_eq!(cfg.hibernate_after_secs, 600);
+    }
+
+    #[test]
+    fn max_web_servers_is_clamped_to_at_least_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "pr-cfg-mws-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths::from_root(dir.clone());
+        std::fs::write(&paths.config_path, "[daemon]\nmax_web_servers = 0\n").unwrap();
+        let cfg = PlayRightConfig::load(&paths);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cfg.daemon.max_web_servers, 1);
     }
 }

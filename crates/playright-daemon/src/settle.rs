@@ -76,8 +76,15 @@ pub async fn wait_for_smart_settle(
     // Ensure at least 2 animation frames commit after action/navigation.
     let _ = tokio::time::timeout(Duration::from_millis(timeout_ms.min(500)), page.wait_for_raf(2)).await;
 
+    let mut last_in_flight_at: Option<tokio::time::Instant> = None;
+
     loop {
         let probe = page.settle_probe(ignore_patterns).await?;
+        if probe.tracked_in_flight > 0 {
+            last_in_flight_at = Some(tokio::time::Instant::now());
+        }
+        let network_quiet = last_in_flight_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(quiet_window_ms));
         let dom_quiet_ms = (probe.now_ms - probe.last_dom_mutation_ms).max(0.0);
         // Compositor-only entrance animations (opacity/transform) never touch the DOM, so they
         // are tracked separately; infinite animations are not counted by the probe at all.
@@ -85,6 +92,7 @@ pub async fn wait_for_smart_settle(
             probe.finite_animations_running > 0 && started.elapsed() < animation_budget;
 
         if probe.tracked_in_flight == 0
+            && network_quiet
             && dom_quiet_ms >= quiet_window_ms as f64
             && !awaiting_animation
         {
@@ -96,7 +104,9 @@ pub async fn wait_for_smart_settle(
 
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let reason = if !probe.pending_descriptions.is_empty() {
+            let reason = if probe.pending_descriptions.iter().any(|d| d.starts_with("PROBE ")) {
+                format!("Settle timeout ({timeout_ms}ms): the page did not answer the settle probe")
+            } else if !probe.pending_descriptions.is_empty() {
                 format!(
                     "Settle timeout ({timeout_ms}ms): {} pending request(s): {}",
                     probe.pending_descriptions.len(),

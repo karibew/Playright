@@ -67,6 +67,9 @@ impl WebKitTransport {
         let shm_prefix = format!("/prwk_{daemon_pid}");
 
         let mut cmd = Command::new(binary);
+        if let Some(root) = playright_engine::DOWNLOAD_ROOT.get() {
+            cmd.env("PLAYRIGHT_DOWNLOAD_ROOT", root.join("webkit"));
+        }
         cmd.args([
             "--socket",
             &socket_path.to_string_lossy(),
@@ -203,9 +206,7 @@ impl WebKitTransport {
 
             read_alive.store(false, Ordering::SeqCst);
             let mut pend = read_pending.lock().await;
-            for (_, tx) in pend.drain() {
-                let _ = tx.send(Err("playright-webkit helper disconnected".to_string()));
-            }
+            pend.clear();
         });
 
         let transport = Arc::new(Self {
@@ -229,7 +230,30 @@ impl WebKitTransport {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        if !self.alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(child) = guard.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    let _ = guard.take();
+                    self.alive.store(false, Ordering::SeqCst);
+                    return false;
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.pid as i32;
+            if pid > 1 {
+                let rc = unsafe { libc::kill(pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub async fn register_page(&self, page_id: &str, dispatch: PageEventDispatch) {

@@ -20,8 +20,80 @@ pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   });
   window.__pr_last_mutation = nativeNow();
 
+  // Track every password input from document start (including open shadow roots and synchronous
+  // `type = 'text'` toggles before any MutationObserver microtask runs).
+  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
+  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
+  const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
+  const watchSecretRoot = (root) => {
+    if (!root) return;
+    if (!roots.has(root)) {
+      roots.add(root);
+      try {
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === 'attributes') {
+              if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
+            } else {
+              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+            }
+          }
+        }).observe(root, {
+          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+        });
+      } catch (_) {}
+    }
+    sweepSecretNode(root);
+  };
+  const sweepSecretNode = (node) => {
+    try {
+      if (isPwInput(node)) seen.add(node);
+      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
+      if (node.querySelectorAll) {
+        node.querySelectorAll('*').forEach((n) => {
+          if (isPwInput(n)) seen.add(n);
+          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
+        });
+      }
+    } catch (_) {}
+  };
+  try {
+    const origAttach = Element.prototype.attachShadow;
+    if (typeof origAttach === 'function') {
+      Element.prototype.attachShadow = function attachShadow(init) {
+        const sr = origAttach.apply(this, arguments);
+        if (init && init.mode === 'open') watchSecretRoot(sr);
+        else if (init && init.mode === 'closed' && this) closedHosts.add(this);
+        return sr;
+      };
+    }
+    const origSetAttr = Element.prototype.setAttribute;
+    if (typeof origSetAttr === 'function') {
+      Element.prototype.setAttribute = function setAttribute(name, val) {
+        if (this && this.tagName === 'INPUT' && String(name || '').toLowerCase() === 'type') {
+          if (isPwInput(this) || String(val || '').toLowerCase() === 'password') seen.add(this);
+        }
+        return origSetAttr.apply(this, arguments);
+      };
+    }
+    const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+    if (typeDesc && typeDesc.set) {
+      Object.defineProperty(HTMLInputElement.prototype, 'type', {
+        configurable: true,
+        enumerable: typeDesc.enumerable,
+        get: typeDesc.get,
+        set(v) {
+          if (isPwInput(this) || String(v || '').toLowerCase() === 'password') seen.add(this);
+          return typeDesc.set.call(this, v);
+        },
+      });
+    }
+  } catch (_) {}
+
   const touch = () => { window.__pr_last_mutation = nativeNow(); };
   const startObserver = () => {
+    watchSecretRoot(document);
     const target = document.documentElement || document;
     if (!target || window.__pr_observer) return;
     const obs = new MutationObserver(touch);
@@ -146,15 +218,20 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   function inferRole(el) {{ return semanticRole(el) || 'button'; }}
 
   function accessibleName(el, doc) {{
+    const rootNode = (el.getRootNode && el.getRootNode()) || doc;
+    const byId = (id) =>
+      (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) ||
+      doc.getElementById(id);
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {{
-      const parts = labelledBy.split(/\s+/).map(id => doc.getElementById(id)?.innerText?.trim()).filter(Boolean);
+      const parts = labelledBy.split(/\s+/).map(id => byId(id)?.innerText?.trim()).filter(Boolean);
       if (parts.length) return parts.join(' ').slice(0, 80);
     }}
     const ariaLabel = el.getAttribute('aria-label');
     if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim().slice(0, 80);
     if (el.id) {{
-      const lbl = doc.querySelector(`label[for="${{CSS.escape(el.id)}}"]`);
+      const sel = `label[for="${{CSS.escape(el.id)}}"]`;
+      const lbl = (rootNode && rootNode.querySelector ? rootNode.querySelector(sel) : null) || doc.querySelector(sel);
       const lblText = lbl ? withPseudoText(lbl, lbl.innerText).replace(/\s+/g, ' ').trim() : '';
       if (lblText) return lblText.slice(0, 80);
     }}
@@ -177,14 +254,21 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
   }}
 
   function buildUniqueCss(el, doc) {{
+    const rootNode = (el.getRootNode && el.getRootNode()) || doc;
+    const inShadow = rootNode !== doc && !!rootNode.host;
+    const uniqueInScope = (sel) => {{
+      const inRoot = rootNode && rootNode.querySelectorAll ? rootNode.querySelectorAll(sel).length : 0;
+      const inDoc = inShadow ? doc.querySelectorAll(sel).length : 0;
+      return inRoot === 1 && inDoc === 0;
+    }};
     const testId = el.getAttribute('data-testid');
     if (testId) {{
       const sel = `[data-testid="${{CSS.escape(testId)}}"]`;
-      if (doc.querySelectorAll(sel).length === 1) return sel;
+      if (uniqueInScope(sel)) return sel;
     }}
     if (el.id) {{
       const sel = `#${{CSS.escape(el.id)}}`;
-      if (doc.querySelectorAll(sel).length === 1) return sel;
+      if (uniqueInScope(sel)) return sel;
     }}
     const parts = [];
     let cur = el;
@@ -196,8 +280,9 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
         break;
       }}
       const parent = cur.parentElement;
-      if (parent) {{
-        const sameTag = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+      const siblingsHost = parent || (cur.parentNode && cur.parentNode.nodeType === 11 ? cur.parentNode : null);
+      if (siblingsHost && siblingsHost.children) {{
+        const sameTag = Array.from(siblingsHost.children).filter(c => c.tagName === cur.tagName);
         if (sameTag.length > 1) {{
           const idx = sameTag.indexOf(cur) + 1;
           part += `:nth-of-type(${{idx}})`;
@@ -206,7 +291,12 @@ pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> Strin
       parts.unshift(part);
       cur = parent;
     }}
-    return parts.join(' > ');
+    const localSel = parts.join(' > ');
+    if (inShadow && rootNode.host) {{
+      const hostSel = buildUniqueCss(rootNode.host, doc);
+      return hostSel ? `${{hostSel}} ${{localSel}}` : localSel;
+    }}
+    return localSel;
   }}
 
   const FIELD_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
@@ -422,42 +512,186 @@ pub fn build_resolve_selector_js(
     const w = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let n = w.currentNode;
     while (n) {{
-      out.push(n);
-      if (n.shadowRoot) out.push(...allElements(n.shadowRoot));
-      if (n.tagName === 'IFRAME') {{
-        try {{
-          if (n.contentDocument && n.contentDocument.body) {{
-            out.push(...allElements(n.contentDocument.body));
-          }}
-        }} catch (_) {{}}
+      if (n.nodeType === 1) {{
+        out.push(n);
+        if (n.shadowRoot) out.push(...allElements(n.shadowRoot));
+        if (n.tagName === 'IFRAME') {{
+          try {{
+            if (n.contentDocument && n.contentDocument.body) {{
+              out.push(...allElements(n.contentDocument.body));
+            }}
+          }} catch (_) {{}}
+        }}
       }}
       n = w.nextNode();
     }}
     return out;
   }}
 
+  function splitCommaCss(sel) {{
+    if (!sel || !sel.trim()) return [];
+    const parts = [];
+    let br = 0, pr = 0, q = '', start = 0;
+    for (let i = 0; i < sel.length; i++) {{
+      const c = sel[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (c === '(') {{ pr++; continue; }}
+      if (c === ')') {{ if (pr > 0) pr--; continue; }}
+      if (br === 0 && pr === 0 && c === ',') {{
+        const p = sel.slice(start, i).trim();
+        if (!p) return [];
+        parts.push(p);
+        start = i + 1;
+      }}
+    }}
+    const tail = sel.slice(start).trim();
+    if (!tail) return [];
+    parts.push(tail);
+    return parts;
+  }}
+
+  function splitDescendantCss(sel) {{
+    const splits = [];
+    let br = 0, pr = 0, q = '';
+    for (let i = 0; i < sel.length; i++) {{
+      const c = sel[i];
+      if (q) {{ if (c === '\\') i++; else if (c === q) q = ''; continue; }}
+      if (c === '"' || c === "'") {{ q = c; continue; }}
+      if (c === '[') {{ br++; continue; }}
+      if (c === ']') {{ if (br > 0) br--; continue; }}
+      if (c === '(') {{ pr++; continue; }}
+      if (c === ')') {{ if (pr > 0) pr--; continue; }}
+      if (br === 0 && pr === 0 && /\s/.test(c)) {{
+        let j = i;
+        while (j < sel.length && /\s/.test(sel[j])) j++;
+        const prev = sel.slice(0, i).trimEnd();
+        const next = sel.slice(j).trimStart();
+        const prevLast = prev[prev.length - 1];
+        const nextFirst = next[0];
+        if (prev && next
+            && prevLast !== '>' && prevLast !== '+' && prevLast !== '~' && prevLast !== ','
+            && nextFirst !== '>' && nextFirst !== '+' && nextFirst !== '~' && nextFirst !== ',') {{
+          splits.push([prev, next]);
+        }}
+        i = j - 1;
+      }}
+    }}
+    return splits;
+  }}
+
+  const deepQueryMemo = new WeakMap();
+  const deepQueryAllMemo = new WeakMap();
+  const deepTreeMeta = new WeakMap();
+  function getTreeMeta(base) {{
+    let m = deepTreeMeta.get(base);
+    if (!m) {{
+      const shadows = [];
+      const frames = [];
+      const w = (base.ownerDocument || document).createTreeWalker(base, NodeFilter.SHOW_ELEMENT);
+      let n = w.currentNode;
+      while (n) {{
+        if (n.nodeType === 1) {{
+          if (n.shadowRoot) shadows.push(n.shadowRoot);
+          if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') frames.push(n);
+        }}
+        n = w.nextNode();
+      }}
+      m = {{ shadows, frames }};
+      deepTreeMeta.set(base, m);
+    }}
+    return m;
+  }}
+
+  function deepQueryAllBranch(branchSel, root) {{
+    let byRoot = deepQueryAllMemo.get(root);
+    if (!byRoot) {{ byRoot = new Map(); deepQueryAllMemo.set(root, byRoot); }}
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    const out = [];
+    const seen = new Set();
+    const push = (el) => {{ if (el && !seen.has(el)) {{ seen.add(el); out.push(el); }} }};
+    byRoot.set(branchSel, out);
+    try {{
+      const direct = root.querySelectorAll(branchSel);
+      for (let i = 0; i < direct.length; i++) push(direct[i]);
+    }} catch (_) {{}}
+    const base = root === document ? document.documentElement : root;
+    if (!base) return out;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {{
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {{
+        for (const hostHit of deepQueryAllBranch(hostPart, root)) {{
+          if (hostHit && hostHit.shadowRoot) {{
+            for (const innerHit of deepQueryAllBranch(innerPart, hostHit.shadowRoot)) {{
+              push(innerHit);
+            }}
+          }}
+        }}
+      }}
+      for (const sr of meta.shadows) {{
+        for (const found of deepQueryAllBranch(branchSel, sr)) push(found);
+      }}
+    }}
+    for (const fr of meta.frames) {{
+      try {{
+        if (fr.contentDocument) {{
+          for (const found of deepQueryAllBranch(branchSel, fr.contentDocument)) push(found);
+        }}
+      }} catch (_) {{}}
+    }}
+    return out;
+  }}
+
+  function deepQueryBranch(branchSel, root) {{
+    let byRoot = deepQueryMemo.get(root);
+    if (!byRoot) {{ byRoot = new Map(); deepQueryMemo.set(root, byRoot); }}
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    byRoot.set(branchSel, null);
+    try {{
+      const direct = root.querySelector(branchSel);
+      if (direct) {{ byRoot.set(branchSel, direct); return direct; }}
+    }} catch (_) {{}}
+    const base = root === document ? document.documentElement : root;
+    if (!base) return null;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {{
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {{
+        for (const hostHit of deepQueryAllBranch(hostPart, root)) {{
+          if (hostHit && hostHit.shadowRoot) {{
+            const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
+            if (innerHit) {{ byRoot.set(branchSel, innerHit); return innerHit; }}
+          }}
+        }}
+      }}
+      for (const sr of meta.shadows) {{
+        const found = deepQueryBranch(branchSel, sr);
+        if (found) {{ byRoot.set(branchSel, found); return found; }}
+      }}
+    }}
+    for (const fr of meta.frames) {{
+      try {{
+        if (fr.contentDocument) {{
+          const found = deepQueryBranch(branchSel, fr.contentDocument);
+          if (found) {{ byRoot.set(branchSel, found); return found; }}
+        }}
+      }} catch (_) {{}}
+    }}
+    return null;
+  }}
+
   function deepQuerySelector(selector, root = document) {{
+    if (!selector) return null;
     try {{
       const direct = root.querySelector(selector);
       if (direct) return direct;
     }} catch (_) {{
       return null;
     }}
-    const base = root === document ? document.documentElement : root;
-    if (!base) return null;
-    for (const el of allElements(base)) {{
-      if (el.shadowRoot) {{
-        const found = deepQuerySelector(selector, el.shadowRoot);
-        if (found) return found;
-      }}
-      if (el.tagName === 'IFRAME') {{
-        try {{
-          if (el.contentDocument) {{
-            const found = deepQuerySelector(selector, el.contentDocument);
-            if (found) return found;
-          }}
-        }} catch (_) {{}}
-      }}
+    for (const branch of splitCommaCss(selector)) {{
+      const hit = deepQueryBranch(branch, root);
+      if (hit) return hit;
     }}
     return null;
   }}
@@ -958,33 +1192,64 @@ pub const ROLE_INFERENCE_JS: &str = r#"  const INTERACTIVE_ROLES = new Set([
 macro_rules! secret_field_fn_js {
     () => {
         r#"((el) => {
-  // Remember every password input of the page, and any that later stops being one ("show
-  // password" toggles), from the first time this predicate runs in the document.
-  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
-  if (!window.__prSecretWatch) {
-    window.__prSecretWatch = true;
-    const sweep = (root) => {
+  // Remember every password input of the page (light DOM and open shadow roots), and any
+  // that later stops being one ("show password" toggles), from the first time this predicate
+  // runs in the document.
+  // The sets of the window that OWNS the element: a same-origin frame tracks its own inputs
+  // (its bootstrap hooks run in the frame), so the top window's sets know nothing about them.
+  let win = window;
+  try {
+    const own = el && el.ownerDocument && el.ownerDocument.defaultView;
+    if (own) win = own;
+  } catch (_) {}
+  const seen = (win.__prSecretSeen = win.__prSecretSeen || new WeakSet());
+  const roots = (win.__prSecretRoots = win.__prSecretRoots || new WeakSet());
+  const watchRoot = (root) => {
+    if (!root) return;
+    const isNew = !roots.has(root);
+    if (isNew) {
+      roots.add(root);
       try {
-        if (root.matches && root.matches('input[type=password]')) seen.add(root);
-        if (root.querySelectorAll) root.querySelectorAll('input[type=password]').forEach((n) => seen.add(n));
-      } catch (_) {}
-    };
-    sweep(document);
-    try {
-      new MutationObserver((records) => {
-        for (const r of records) {
-          if (r.type === 'attributes') {
-            if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
-          } else {
-            r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweep(n); });
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === 'attributes') {
+              if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
+            } else {
+              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepNode(n); });
+            }
           }
-        }
-      }).observe(document, {
-        subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
-      });
+        }).observe(root, {
+          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+        });
+      } catch (_) {}
+      sweepNode(root);
+    }
+  };
+  const sweepNode = (node) => {
+    try {
+      if (node.tagName === 'INPUT' && (node.getAttribute('type') || '').toLowerCase() === 'password') seen.add(node);
+      if (node.shadowRoot) watchRoot(node.shadowRoot);
+      if (node.querySelectorAll) {
+        node.querySelectorAll('*').forEach((n) => {
+          if (n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password') {
+            seen.add(n);
+          }
+          if (n.shadowRoot) watchRoot(n.shadowRoot);
+        });
+      }
     } catch (_) {}
+  };
+  watchRoot((el && el.ownerDocument) || document);
+  if (el && el.getRootNode) {
+    for (let r = el.getRootNode(); r && r.nodeType === 11; r = r.host && r.host.getRootNode ? r.host.getRootNode() : null) {
+      watchRoot(r);
+    }
   }
   if (!el || el.nodeType !== 1 || !el.getAttribute) return false;
+  // Walk up to the contenteditable editing host so children of a secret editable are classified the same.
+  if (el.isContentEditable) {
+    while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+  }
   // Only controls that take typed or chosen input can hold a secret.
   const tag = el.tagName;
   const attr = (n) => (el.getAttribute(n) || '').toLowerCase();
@@ -1002,10 +1267,83 @@ macro_rules! secret_field_fn_js {
     const masked = getComputedStyle(el).webkitTextSecurity;
     if (masked && masked !== 'none') return mark();
   } catch (_) {}
-  // name / id, with camelCase split so `newPassword` and `cardCvv` are recognised.
-  const words = (n) => (el.getAttribute(n) || '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
-  const named = /(^|[^a-z])(password|passwd|passcode|passphrase|pwd|otp|totp|cvv|cvc|csc|pin(?![-_]?code)|secret)([^a-z]|$)|(^|[^a-z])(card|cc)[-_ ]?(number|num|no)([^a-z]|$)|(security|verification|mfa|auth|sms)[-_ ]?code/;
-  if (named.test(words('name')) || named.test(words('id'))) return mark();
+  // name / id / aria-label / placeholder / associated label text, with camelCase split.
+  const splitCamel = (s) => (s || '').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+  const namedRe = /(^|[^a-z])(password|passwd|passcode|passphrase|pwd|otp|totp|cvv|cvc|csc|pin|secret|token|apikey|ssn|credential|jwt|hmac)([^a-z]|$)|(^|[^a-z])(api[-_ ]?key|social[-_ ]?security|pin[-_ ]?code|(card|cc)[-_ ]?(number|num|no))([^a-z]|$)/;
+  const bareCodeRe = /(^|[^a-z])code([^a-z]|$)/;
+  const nonSecretCodeRe = /(^|[^a-z])(promo|coupon|discount|referral|postal|zip|country|area|currency|lang|language|locale)[-_ ]?code([^a-z]|$)/;
+  const meta = [
+    el.getAttribute('name'),
+    el.getAttribute('id'),
+    el.getAttribute('aria-label'),
+    el.getAttribute('placeholder'),
+  ];
+  try {
+    if (el.labels && el.labels.length) {
+      for (const lbl of el.labels) {
+        meta.push(lbl.textContent);
+      }
+    }
+    const lb = el.getAttribute('aria-labelledby');
+    if (lb) {
+      const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+      const doc = el.ownerDocument || document;
+      for (const id of lb.trim().split(/\s+/)) {
+        const ref = (root.getElementById && root.getElementById(id)) || (doc.getElementById && doc.getElementById(id));
+        if (ref) meta.push(ref.textContent);
+      }
+    }
+  } catch (_) {}
+  let hasBareCode = false;
+  let hasNonSecretCode = false;
+  for (const raw of meta) {
+    if (!raw) continue;
+    const s = splitCamel(raw);
+    if (namedRe.test(s)) return mark();
+    if (bareCodeRe.test(s)) hasBareCode = true;
+    if (nonSecretCodeRe.test(s)) hasNonSecretCode = true;
+  }
+  if (hasBareCode && !hasNonSecretCode) return mark();
+  // Value-shape check: redact fields holding secret-prefixed keys or opaque tokens.
+  const rawVal = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')
+    ? (typeof el.value === 'string' ? el.value : '')
+    : (el.isContentEditable ? (el.textContent || '') : '');
+  if (rawVal) {
+    const prefixRe = /^(?:sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|whsec_|cs_live_|cs_test_|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|npm_|shpat_|shpca_|shppa_|shpss_|glpat-|xox[bpoars]-|pypi-)[A-Za-z0-9_-]{6,}$/;
+    const awsRe = /^(?:AKIA|ASIA)[A-Z0-9]{16}$/;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const cuidRe = /^c[a-z0-9]{24}$/;
+    const ulidRe = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
+    const pubPrefixRe = /^(?:acct|acc|app|ast|ba|bld|card|cat|ch|chn|cmt|col|cus|cust|dep|doc|dpl|ent|env|evt|file|fld|img|in|inv|invoice|iss|item|itm|job|mem|member|msg|ntf|ord|order|org|pay|pi|plan|pm|price|prj|prod|proj|py|rec|rel|req|row|run|seti|src|sub|task|team|thr|tsk|tx|txn|user|usr|ver|ws)_[A-Za-z0-9]{8,36}$/;
+    for (const piece of rawVal.trim().split(/\s+/)) {
+      const tok = piece.replace(/^[.,:;'"()\[\]{}<>]+|[.,:;'"()\[\]{}<>]+$/g, '');
+      if (!tok) continue;
+      if (prefixRe.test(tok) || awsRe.test(tok)) return true;
+      if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s?#]+@[^/\s?#]+/i.test(tok)) return true;
+      const unpad = tok.replace(/(?:=|%3[dD])+$/, '');
+      if (unpad.length < 16) continue;
+      if (!/^[A-Za-z0-9._~%+/-]+$/.test(unpad) || !/[A-Za-z]/.test(unpad)) continue;
+      if (uuidRe.test(unpad)) continue;
+      if (cuidRe.test(unpad) && /[0-9]/.test(unpad) && /[g-z]/.test(unpad)) continue;
+      if (ulidRe.test(unpad) && /[0-9]/.test(unpad) && /[A-Za-z]/.test(unpad)) continue;
+      if (pubPrefixRe.test(unpad) && /[0-9]/.test(unpad)) continue;
+      if (/[0-9]/.test(unpad)) {
+        // Avoid redacting simple word-slugs like `2024-01-15-release-notes`.
+        const parts = unpad.split(/[-_]/);
+        const looksSlug = parts.length >= 2 && parts.every((p) => p.length > 0 && p.length <= 20 && (/^[A-Za-z]{2,}$/.test(p) || /^\d{1,4}$/.test(p) || /^v\d+(?:\.\d+)*$/i.test(p)));
+        if (!looksSlug) return true;
+      } else {
+        const hasUpper = /[A-Z]/.test(unpad);
+        const hasLower = /[a-z]/.test(unpad);
+        if (unpad.length < tok.length && hasUpper && hasLower) return true;
+        if (unpad.length >= 20 && hasUpper && hasLower && !/[-_]/.test(unpad)) {
+          const l2u = (unpad.match(/[a-z][A-Z]/g) || []).length;
+          const upperRuns = (unpad.match(/[A-Z]{2,}/g) || []).length;
+          if (l2u >= 4 || upperRuns >= 2 || /[+/]/.test(unpad)) return true;
+        }
+      }
+    }
+  }
   return false;
 })"#
     };
@@ -1013,13 +1351,17 @@ macro_rules! secret_field_fn_js {
 pub const SECRET_FIELD_FN_JS: &str = secret_field_fn_js!();
 
 /// `SECRET_FIELD_FN_JS` applied to the focused element, through open shadow roots and
-/// same-origin frames. A frame whose document cannot be inspected counts as secret.
+/// same-origin frames. Used on engines without CDP `DOM.describeNode` pierce (WebKit):
+/// any focused element that is not a native non-host control (`input`, `textarea`, `select`,
+/// `button`, `dialog`, `a[href]`, `area[href]`, `summary`) — including `div[tabindex]`,
+/// `contenteditable` hosts, custom elements, and `<body>` — fails closed.
 pub fn focused_field_is_secret_js() -> String {
     format!(
         r#"(() => {{
   const isSecret = {SECRET_FIELD_FN_JS};
   let el = document.activeElement;
-  for (let i = 0; i < 12 && el; i++) {{
+  let steps = 0;
+  for (; steps < 12 && el; steps++) {{
     if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
     if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
       let doc = null;
@@ -1029,7 +1371,105 @@ pub fn focused_field_is_secret_js() -> String {
     }}
     break;
   }}
+  if (steps >= 12) return true;
+  try {{ window.__prLastFocusedEl = el || null; }} catch (_) {{}}
+  if (!el) return true;
+  const doc = el.ownerDocument || document;
+  let owner = window;
+  try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+  if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+  if (!el.shadowRoot) {{
+    const nativeNonHost = el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary');
+    if (!nativeNonHost) return true;
+  }}
   return isSecret(el);
+}})()"#
+    )
+}
+
+/// Post-`key_press` companion to `focused_field_is_secret_js`: checks both the element that had
+/// focus before the key (in case `keydown` mutated it into a secret field and moved focus away)
+/// and the element that has focus after the key (in case the key moved focus into a secret field
+/// or closed shadow host).
+pub fn focused_field_is_secret_after_press_js() -> String {
+    format!(
+        r#"(() => {{
+  const isSecret = {SECRET_FIELD_FN_JS};
+  let prev = null;
+  try {{ prev = window.__prLastFocusedEl || null; window.__prLastFocusedEl = null; }} catch (_) {{}}
+  let el = document.activeElement;
+  let steps = 0;
+  for (; steps < 12 && el; steps++) {{
+    if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
+      let doc = null;
+      try {{ doc = el.contentDocument; }} catch (_) {{}}
+      if (!doc) return true;
+      if (doc.activeElement) {{ el = doc.activeElement; continue; }}
+    }}
+    break;
+  }}
+  if (steps >= 12) return true;
+  if (prev && prev !== el) {{
+    try {{ if (isSecret(prev)) return true; }} catch (_) {{ return true; }}
+  }}
+  if (!el) return true;
+  const doc = el.ownerDocument || document;
+  let owner = window;
+  try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+  if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+  if (!el.shadowRoot) {{
+    const nativeNonHost = el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary');
+    if (!nativeNonHost) return true;
+  }}
+  return isSecret(el);
+}})()"#
+    )
+}
+
+/// Chromium CDP companion: evaluates in the page and returns either a boolean verdict (`true` =
+/// secret / cross-origin frame / closed host, `false` = definitely non-secret native control or
+/// open-shadow element) OR the focused DOM element itself when it is a potential shadow host
+/// (`div[tabindex]`, `contenteditable`, `<body>`, custom element, etc.) so CDP
+/// `DOM.describeNode({ objectId, depth: 0, pierce: true })` can inspect whether it actually
+/// hosts a closed shadow root (S-82-2 Option 1).
+pub fn focused_field_probe_for_cdp_js(after_press: bool) -> String {
+    let prev_check = if after_press {
+        r#"  let prev = null;
+  try { prev = window.__prLastFocusedEl || null; window.__prLastFocusedEl = null; } catch (_) {}
+  if (prev && prev !== el) {
+    try { if (isSecret(prev)) return true; } catch (_) { return true; }
+  }"#
+    } else {
+        r#"  try { window.__prLastFocusedEl = el || null; } catch (_) {}"#
+    };
+    format!(
+        r#"(() => {{
+  const isSecret = {SECRET_FIELD_FN_JS};
+  let el = document.activeElement;
+  let steps = 0;
+  for (; steps < 12 && el; steps++) {{
+    if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
+      let doc = null;
+      try {{ doc = el.contentDocument; }} catch (_) {{}}
+      if (!doc) return true;
+      if (doc.activeElement) {{ el = doc.activeElement; continue; }}
+    }}
+    break;
+  }}
+  if (steps >= 12) return true;
+{prev_check}
+  if (!el) return false;
+  const doc = el.ownerDocument || document;
+  let owner = window;
+  try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+  if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+  if (isSecret(el)) return true;
+  if (el.shadowRoot || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary'))) {{
+    return false;
+  }}
+  return el;
 }})()"#
     )
 }
@@ -1130,4 +1570,138 @@ pub fn build_restore_drafts_js(scroll_x: f64, scroll_y: f64, drafts: &[FormField
   }}
 }})();"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_resolve_selector_js;
+    use std::process::Command;
+
+    #[test]
+    fn deep_query_branch_probes_all_matching_shadow_hosts() {
+        let resolve_js = build_resolve_selector_js(Some("x-card button.save"), None, None);
+        // Minimal DOM shim with two <x-card> shadow hosts where only the 2nd contains button.save.
+        let harness = format!(
+            r#"
+const NodeFilter = {{ SHOW_ELEMENT: 1 }};
+function makeNode(tag, classes, id) {{
+  const node = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    classes: new Set(classes || []),
+    id: id || '',
+    children: [],
+    shadowRoot: null,
+    ownerDocument: null,
+    matches(sel) {{
+      const s = sel.trim();
+      if (s === 'x-card') return this.tagName === 'X-CARD';
+      if (s === 'button.save') return this.tagName === 'BUTTON' && this.classes.has('save');
+      return false;
+    }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of n.children) {{
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+    querySelector(sel) {{
+      return this.querySelectorAll(sel)[0] || null;
+    }},
+  }};
+  return node;
+}}
+function makeShadowRoot(doc) {{
+  return {{
+    nodeType: 11,
+    children: [],
+    ownerDocument: doc,
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of n.children) {{
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+    querySelector(sel) {{
+      return this.querySelectorAll(sel)[0] || null;
+    }},
+  }};
+}}
+const html = makeNode('html');
+const body = makeNode('body');
+html.children.push(body);
+const card1 = makeNode('x-card', [], 'card1');
+const card2 = makeNode('x-card', [], 'card2');
+body.children.push(card1, card2);
+
+const document = {{
+  documentElement: html,
+  body,
+  querySelectorAll: (sel) => html.querySelectorAll(sel),
+  querySelector: (sel) => html.querySelector(sel),
+  createTreeWalker(root) {{
+    const list = [];
+    const visit = (n) => {{
+      list.push(n);
+      for (const c of n.children || []) visit(c);
+    }};
+    visit(root);
+    let idx = 0;
+    return {{
+      get currentNode() {{ return list[idx] || null; }},
+      nextNode() {{ idx += 1; return list[idx] || null; }},
+    }};
+  }},
+}};
+html.ownerDocument = document;
+body.ownerDocument = document;
+card1.ownerDocument = document;
+card2.ownerDocument = document;
+
+card1.shadowRoot = makeShadowRoot(document);
+const cancelBtn = makeNode('button', ['cancel'], 'cancel-btn');
+cancelBtn.ownerDocument = document;
+card1.shadowRoot.children.push(cancelBtn);
+
+card2.shadowRoot = makeShadowRoot(document);
+const saveBtn = makeNode('button', ['save'], 'save-btn');
+saveBtn.ownerDocument = document;
+card2.shadowRoot.children.push(saveBtn);
+
+globalThis.NodeFilter = NodeFilter;
+globalThis.document = document;
+globalThis.window = globalThis;
+
+const resolved = {resolve_js};
+if (!resolved || resolved.id !== 'save-btn') {{
+  console.error('Expected save-btn, got:', resolved && resolved.id);
+  process.exit(1);
+}}
+console.log(resolved.id);
+"#
+        );
+
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to run dom_js regression test");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "save-btn");
+    }
 }

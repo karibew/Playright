@@ -1243,19 +1243,140 @@ function __prEvalStep(roots, step, scopeRoots) {
     case 'css': {
       const visibleCss = __prCompileVisibleCss(step.selector);
       const selector = visibleCss ? visibleCss.selector : step.selector;
+      const splitCommaCss = (sel) => {
+        if (!sel || !sel.trim()) return [];
+        const parts = [];
+        let br = 0, pr = 0, q = '', start = 0;
+        for (let i = 0; i < sel.length; i++) {
+          const c = sel[i];
+          if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+          if (c === '"' || c === "'") { q = c; continue; }
+          if (c === '[') { br++; continue; }
+          if (c === ']') { if (br > 0) br--; continue; }
+          if (c === '(') { pr++; continue; }
+          if (c === ')') { if (pr > 0) pr--; continue; }
+          if (br === 0 && pr === 0 && c === ',') {
+            const p = sel.slice(start, i).trim();
+            if (!p) return [];
+            parts.push(p);
+            start = i + 1;
+          }
+        }
+        const tail = sel.slice(start).trim();
+        if (!tail) return [];
+        parts.push(tail);
+        return parts;
+      };
+      const splitDescendantCss = (sel) => {
+        const splits = [];
+        let br = 0, pr = 0, q = '';
+        for (let i = 0; i < sel.length; i++) {
+          const c = sel[i];
+          if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+          if (c === '"' || c === "'") { q = c; continue; }
+          if (c === '[') { br++; continue; }
+          if (c === ']') { if (br > 0) br--; continue; }
+          if (c === '(') { pr++; continue; }
+          if (c === ')') { if (pr > 0) pr--; continue; }
+          if (br === 0 && pr === 0 && /\s/.test(c)) {
+            let j = i;
+            while (j < sel.length && /\s/.test(sel[j])) j++;
+            const prev = sel.slice(0, i).trimEnd();
+            const next = sel.slice(j).trimStart();
+            const prevLast = prev[prev.length - 1];
+            const nextFirst = next[0];
+            if (prev && next
+                && prevLast !== '>' && prevLast !== '+' && prevLast !== '~' && prevLast !== ','
+                && nextFirst !== '>' && nextFirst !== '+' && nextFirst !== '~' && nextFirst !== ',') {
+              splits.push([prev, next]);
+            }
+            i = j - 1;
+          }
+        }
+        return splits;
+      };
+      const shadowHostsMemo = new WeakMap();
+      const getShadowHosts = (scopeRoot) => {
+        let h = shadowHostsMemo.get(scopeRoot);
+        if (!h) {
+          h = __prAllElements(scopeRoot, true).filter(n => !!n.shadowRoot);
+          shadowHostsMemo.set(scopeRoot, h);
+        }
+        return h;
+      };
+      const queryMemo = new WeakMap();
+      const queryBranch = (branchSel, scopeRoot) => {
+        let byRoot = queryMemo.get(scopeRoot);
+        if (!byRoot) { byRoot = new Map(); queryMemo.set(scopeRoot, byRoot); }
+        const cached = byRoot.get(branchSel);
+        if (cached) return cached;
+        const res = [];
+        byRoot.set(branchSel, res);
+        const doc = scopeRoot.ownerDocument || document;
+        const host = scopeRoot === doc.documentElement ? doc : scopeRoot;
+        try {
+          host.querySelectorAll(branchSel).forEach(el => res.push(el));
+        } catch (_) {}
+        const shadowHosts = getShadowHosts(scopeRoot);
+        if (shadowHosts.length === 0) return res;
+        for (const sh of shadowHosts) {
+          try {
+            sh.shadowRoot.querySelectorAll(branchSel).forEach(el => res.push(el));
+          } catch (_) {}
+        }
+        for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {
+          for (const h of queryBranch(hostPart, scopeRoot)) {
+            if (h && h.shadowRoot) {
+              for (const innerEl of queryBranch(innerPart, h.shadowRoot)) res.push(innerEl);
+            }
+          }
+        }
+        const uniq = dedup(res);
+        byRoot.set(branchSel, uniq);
+        return uniq;
+      };
+      const rootChain = (n) => {
+        const chain = [];
+        let cur = n;
+        while (cur) {
+          chain.unshift(cur);
+          const rn = cur.getRootNode ? cur.getRootNode() : null;
+          cur = (rn && rn.nodeType === 11 && rn.host) ? rn.host : null;
+        }
+        return chain;
+      };
+      const compareComposed = (a, b) => {
+        if (a === b) return 0;
+        if (a.getRootNode && b.getRootNode && a.getRootNode() === b.getRootNode()) {
+          return (a.compareDocumentPosition(b) & 4) ? -1 : 1;
+        }
+        const ca = rootChain(a), cb = rootChain(b);
+        const len = Math.min(ca.length, cb.length);
+        for (let i = 0; i < len; i++) {
+          if (ca[i] !== cb[i]) {
+            return (ca[i].compareDocumentPosition(cb[i]) & 4) ? -1 : 1;
+          }
+        }
+        return ca.length - cb.length;
+      };
+      const branches = splitCommaCss(selector);
+      if (branches.length === 0) return [];
+      try {
+        document.createDocumentFragment().querySelector(selector);
+      } catch (_) {
+        return [];
+      }
       const out = [];
       for (const r of roots) {
-        const doc = r.ownerDocument || document;
-        const host = r === doc.documentElement ? doc : r;
-        try {
-          host.querySelectorAll(selector).forEach(el => out.push(el));
-        } catch (_) {}
-        for (const node of __prAllElements(r, true)) {
-          if (node.shadowRoot) {
-            try {
-              node.shadowRoot.querySelectorAll(selector).forEach(el => out.push(el));
-            } catch (_) {}
+        if (branches.length === 1) {
+          for (const hit of queryBranch(branches[0], r)) out.push(hit);
+        } else {
+          const rHits = [];
+          for (const b of branches) {
+            for (const hit of queryBranch(b, r)) rHits.push(hit);
           }
+          const sorted = dedup(rHits).sort(compareComposed);
+          for (const hit of sorted) out.push(hit);
         }
       }
       if (!visibleCss) return dedup(out);
@@ -1352,8 +1473,9 @@ function __prEvalStep(roots, step, scopeRoots) {
       });
     }
     case 'test_id': {
+      const attr = step.attribute || 'data-testid';
       return candidatesFromRoots(roots).filter(el => {
-        const tid = el.getAttribute('data-testid');
+        const tid = el.getAttribute(attr);
         return tid !== null && __prMatches(tid, step.matcher, true, false);
       });
     }
@@ -2438,7 +2560,8 @@ pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
 pub fn extract_resilient_selector_fn_js() -> &'static str {
     static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "function(fallbackCss) {{\n{LOCATOR_RUNTIME_CORE}\n{EXTRACT_RESILIENT_SELECTOR_BODY}\n}}"
+            "function(fallbackCss) {{\n{LOCATOR_RUNTIME_CORE}\nconst __prSecretFieldFn = {};\n{EXTRACT_RESILIENT_SELECTOR_BODY}\n}}",
+            crate::secret_field_fn_js!()
         )
     });
     JS.as_str()
@@ -2469,8 +2592,14 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
     return `page.getByTestId(${esc(testId)})`;
   }
 
+  // What a secret field holds is never allowed into its locator: an editable region is named
+  // by its own content, so for a secret one the name and the text are skipped.
+  let secretField = false;
+  try { secretField = !!__prSecretFieldFn(el); } catch (_) { secretField = true; }
+  const contentNamed = secretField && !!el.isContentEditable;
+
   const role = __prGetRole(el);
-  const name = role ? norm(__prAccName(el)) : '';
+  const name = role && !contentNamed ? norm(__prAccName(el)) : '';
   if (role && name && name.length <= 120) {
     const code = pick((exact) => ({
       steps: [{ kind: 'role', role, name: { match_kind: 'substring', value: name }, exact }],
@@ -2500,7 +2629,7 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
   }
 
   const txt = norm(el.innerText || '');
-  if (txt && txt.length <= 60
+  if (txt && !secretField && txt.length <= 60
       && resolvesToEl([{ kind: 'text', matcher: { match_kind: 'substring', value: txt }, exact: true }])) {
     return `page.getByText(${esc(txt)}, { exact: true })`;
   }

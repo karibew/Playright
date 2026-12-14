@@ -332,6 +332,35 @@ fn start_server() -> String {
                         let _ = socket.write_all(&body);
                     }
                     "/api/data" => respond(&mut socket, "200 OK", "text/plain", "REAL"),
+                    "/err-large-json" => {
+                        let detail = "validation-failure-detail-".repeat(240);
+                        let payload = serde_json::json!({
+                            "error": "unprocessable",
+                            "detail": detail,
+                            "tail": "END_MARKER_80"
+                        })
+                        .to_string();
+                        respond(&mut socket, "422 Unprocessable Entity", "application/json", &payload);
+                    }
+                    "/err-chunked-500" => {
+                        let chunk_a = "A".repeat(1200);
+                        let chunk_b = "B".repeat(1400);
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk_a}\r\n{:x}\r\n{chunk_b}\r\n0\r\n\r\n",
+                            chunk_a.len(),
+                            chunk_b.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes());
+                    }
+                    "/err-bin-502" => {
+                        let body: Vec<u8> = (0..1500u32).map(|i| ((i * 7 + 13) % 256) as u8).collect();
+                        let head = format!(
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes());
+                        let _ = socket.write_all(&body);
+                    }
                     "/report" => {
                         let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
                         *LAST_REPORT.lock().unwrap() = body;
@@ -371,6 +400,20 @@ fn start_server() -> String {
                         );
                         let _ = socket.write_all(head.as_bytes());
                         let _ = socket.write_all(&body);
+                    }
+                    "/big-chunked" => {
+                        // 9 MB streamed in chunks with no declared length: the bridge has to
+                        // notice the size while reading.
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(head.as_bytes());
+                        let chunk = vec![b'a'; 1024 * 1024];
+                        for _ in 0..9 {
+                            let framed = [format!("{:x}\r\n", chunk.len()).as_bytes(), &chunk, b"\r\n"].concat();
+                            if socket.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = socket.write_all(b"0\r\n\r\n");
                     }
                     "/slow" => {
                         // An attachment that keeps trickling bytes: a download that can be canceled.
@@ -1022,6 +1065,69 @@ test('n5 a route.continue URL rewrite is the URL of the response and its request
   ]);
   expect(refused.url()).toBe('http://127.0.0.1:9/refused');
 });
+
+test('n6 failed (>= 400) responses expose full bodies past 512 bytes across fetch, XHR, chunked, routed and request.response()', async ({ page }) => {
+  await page.goto(B + '/blank');
+
+  // 1. Large (> 6 KB) 422 JSON via fetch + waitForRequest().response()
+  const [resFetch, reqFetch] = await Promise.all([
+    page.waitForResponse('**/err-large-json'),
+    page.waitForRequest('**/err-large-json'),
+    page.evaluate(() => fetch('/err-large-json').then((r) => r.status)),
+  ]);
+  expect(resFetch.status()).toBe(422);
+  expect(resFetch.ok()).toBe(false);
+  const parsedFetch = await resFetch.json();
+  expect(parsedFetch.tail).toBe('END_MARKER_80');
+  expect(parsedFetch.detail.length).toBeGreaterThan(5000);
+  const fromReq = await reqFetch.response();
+  expect(fromReq).not.toBeNull();
+  expect(fromReq!.status()).toBe(422);
+  expect((await fromReq!.json()).tail).toBe('END_MARKER_80');
+
+  // 2. Large (> 6 KB) 422 JSON via XMLHttpRequest
+  const [resXhr] = await Promise.all([
+    page.waitForResponse('**/err-large-json?xhr=1'),
+    page.evaluate(() => new Promise<number>((resolve) => {
+      const x = new XMLHttpRequest();
+      x.open('GET', '/err-large-json?xhr=1');
+      x.onload = () => resolve(x.status);
+      x.send();
+    })),
+  ]);
+  expect(resXhr.status()).toBe(422);
+  expect((await resXhr.json()).tail).toBe('END_MARKER_80');
+
+  // 3. Chunked 500 without Content-Length or Content-Type (2600 bytes > 512)
+  const [resChunked] = await Promise.all([
+    page.waitForResponse('**/err-chunked-500'),
+    page.evaluate(() => fetch('/err-chunked-500').then((r) => r.status)),
+  ]);
+  expect(resChunked.status()).toBe(500);
+  const chunkedTxt = await resChunked.text();
+  expect(chunkedTxt.length).toBe(2600);
+  expect(chunkedTxt.startsWith('AAAA')).toBe(true);
+  expect(chunkedTxt.endsWith('BBBB')).toBe(true);
+
+  // 4. Binary 502 (1500 bytes > 512, non-UTF8)
+  const expectedBin = Array.from({ length: 1500 }, (_, i) => (i * 7 + 13) % 256);
+  const [resBin] = await Promise.all([
+    page.waitForResponse('**/err-bin-502'),
+    page.evaluate(() => fetch('/err-bin-502').then((r) => r.status)),
+  ]);
+  expect(resBin.status()).toBe(502);
+  expect(Array.from(await resBin.body())).toEqual(expectedBin);
+
+  // 5. route.fulfill({ status: 409, body }) without contentType (> 2000 bytes)
+  const routedPayload = 'conflict-payload-'.repeat(140) + 'TAIL_409';
+  await page.route('**/err-routed-409', (route) => route.fulfill({ status: 409, body: routedPayload }));
+  const [resRouted] = await Promise.all([
+    page.waitForResponse('**/err-routed-409'),
+    page.evaluate(() => fetch('/err-routed-409').then((r) => r.status)),
+  ]);
+  expect(resRouted.status()).toBe(409);
+  expect(await resRouted.text()).toBe(routedPayload);
+});
 "#;
 
 #[test]
@@ -1038,6 +1144,7 @@ fn test_v035_network_request_and_response_details() {
             "n3 XHR: request body and response headers and body",
             "n4 a route.continue on XHR is observed too",
             "n5 a route.continue URL rewrite is the URL of the response and its request",
+            "n6 failed (>= 400) responses expose full bodies past 512 bytes across fetch, XHR, chunked, routed and request.response()",
         ],
     );
 }
@@ -1299,6 +1406,35 @@ test('b1c a body over 8 MB is not kept: fetch and XHR both work, body() says so 
   }
 });
 
+test('b1d a streamed body over 8 MB with no declared length is not kept on WebKit', async ({ page, browserName }) => {
+  await page.goto(B + '/blank');
+  const [r] = await Promise.all([
+    page.waitForResponse('**/big-chunked'),
+    page.evaluate(() => fetch('/big-chunked').then((r) => r.text()).then((t) => t.length)),
+  ]);
+  const got = await r.body().then((b) => b.length, (e: Error) => String(e.message));
+  // Either way the body is not kept: "too large" when the size bound is hit first, "no longer
+  // available" if a loaded machine hits the 2 s read cutoff before 8 MB have arrived.
+  if (browserName === 'webkit') expect(got).toMatch(/too large to keep|no longer available/);
+  else expect(got).toBe(9 * 1024 * 1024);
+});
+
+test.describe('smart settle', () => {
+  test.use({ settleMode: 'smart' });
+  test('a click that closes its own popup returns at once, with no settle warning', async ({ page, context }) => {
+    await page.goto(B + '/blank');
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('beforeend', '<a id="pop" href="/blank" target="_blank">pop</a>');
+    });
+    const [popup] = await Promise.all([context.waitForEvent('page'), page.locator('#pop').click()]);
+    await popup.waitForLoadState('load');
+    await popup.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<button id="x" onclick="window.close()">x</button>'); });
+    const t = Date.now();
+    await popup.locator('#x').click({ timeout: 8000 });
+    expect(Date.now() - t).toBeLessThan(3000);
+  });
+});
+
 test('b2 a body id from a previous document never yields another response', async ({ page }) => {
   await page.goto(B + '/blank');
   const [first] = await Promise.all([
@@ -1415,6 +1551,8 @@ fn test_v035_page_bridge_review_fixes() {
             "b1 fetch() resolves at once on the headers of a 500 whose body never ends, and a cancelled reader frees it",
             "b1b an event stream is not captured: cancelling the page reader releases it at once",
             "b1c a body over 8 MB is not kept: fetch and XHR both work, body() says so on WebKit",
+            "b1d a streamed body over 8 MB with no declared length is not kept on WebKit",
+            "a click that closes its own popup returns at once, with no settle warning",
             "b2 a body id from a previous document never yields another response",
             "b3 a fragment link keeps the document: one hashchange, scrolled, no reload",
             "b4 cookies in one batch apply in order, an expired one deletes only its own",

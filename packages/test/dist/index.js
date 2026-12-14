@@ -191,9 +191,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item = this.pending.get(firstKey);
+          const item2 = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item?.reject(parseErr);
+          item2?.reject(parseErr);
         }
         continue;
       }
@@ -453,55 +453,55 @@ function readScalar(text, pos, lineNo, asKey) {
   const ch = text[pos];
   if (ch === '"') {
     let out = "";
-    let i = pos + 1;
+    let i2 = pos + 1;
     for (;; ) {
-      if (i >= text.length)
+      if (i2 >= text.length)
         throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i];
+      const c = text[i2];
       if (c === '"') {
-        i++;
+        i2++;
         break;
       }
       if (c === "\\") {
-        const n = text[i + 1];
+        const n = text[i2 + 1];
         if (n === "x" || n === "u" || n === "U") {
           const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i + 2, i + 2 + len);
+          const hex = text.slice(i2 + 2, i2 + 2 + len);
           if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
             throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
           out += String.fromCodePoint(parseInt(hex, 16));
-          i += 2 + len;
+          i2 += 2 + len;
           continue;
         }
         if (n === undefined || !(n in DQ_ESCAPES))
           throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
         out += DQ_ESCAPES[n];
-        i += 2;
+        i2 += 2;
         continue;
       }
       out += c;
-      i++;
+      i2++;
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
   }
   if (ch === "'") {
     let out = "";
-    let i = pos + 1;
+    let i2 = pos + 1;
     for (;; ) {
-      if (i >= text.length)
+      if (i2 >= text.length)
         throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i] === "'") {
-        if (text[i + 1] === "'") {
+      if (text[i2] === "'") {
+        if (text[i2 + 1] === "'") {
           out += "'";
-          i += 2;
+          i2 += 2;
           continue;
         }
-        i++;
+        i2++;
         break;
       }
-      out += text[i++];
+      out += text[i2++];
     }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i };
+    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
   }
   if (ch === "[" || ch === "{")
     throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
@@ -919,6 +919,23 @@ function parseAriaTemplate(text) {
 // src/locator.ts
 import fs from "node:fs/promises";
 import path from "node:path";
+
+// src/selectors.ts
+var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
+function getTestIdAttribute() {
+  const val = globalThis[TEST_ID_ATTR_KEY];
+  return typeof val === "string" && val.length > 0 ? val : "data-testid";
+}
+var selectors = {
+  setTestIdAttribute(attributeName) {
+    if (!attributeName || typeof attributeName !== "string") {
+      throw new Error("selectors.setTestIdAttribute: attributeName must be a non-empty string");
+    }
+    globalThis[TEST_ID_ATTR_KEY] = attributeName;
+  }
+};
+
+// src/locator.ts
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -1082,9 +1099,11 @@ class LocatorImpl {
     });
   }
   getByTestId(testId) {
+    const attr = getTestIdAttribute();
     return this.append({
       kind: "test_id",
-      matcher: toStringMatcher(testId, true)
+      matcher: toStringMatcher(testId, true),
+      ...attr !== "data-testid" ? { attribute: attr } : {}
     });
   }
   relativeChainIfSharedFrame(sub) {
@@ -1454,7 +1473,9 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fs3 from "node:fs/promises";
+import https from "node:https";
 import path3 from "node:path";
+import zlib from "node:zlib";
 
 // src/cdpSession.ts
 var POLL_WAIT_MS = 500;
@@ -2453,9 +2474,9 @@ class DownloadImpl {
         for (const ev of events) {
           if (ev.kind.download_id !== this.id)
             continue;
-          const state = ev.kind.state ?? "";
-          if (state === "completed" || state === "canceled" || state === "failed") {
-            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+          const state2 = ev.kind.state ?? "";
+          if (state2 === "completed" || state2 === "canceled" || state2 === "failed") {
+            this.final = { state: state2, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
             return this.final;
           }
         }
@@ -2592,12 +2613,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path = c.path;
+      let path3 = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path = path ?? "/";
+        path3 = path3 ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -2606,7 +2627,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path ?? "/",
+        path: path3 ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -2908,7 +2929,8 @@ function makeRequest(parts) {
       }
     },
     resourceType: parts.resourceType,
-    response: parts.response ?? (async () => null)
+    response: parts.response ?? (async () => null),
+    failure: parts.failure ?? (() => null)
   };
 }
 var ABORT_REASONS = {
@@ -3207,6 +3229,18 @@ class PageImpl {
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
           this.currentUrl = ack.message;
         }
+      },
+      down: async (key) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_down", { key });
+      },
+      up: async (key) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_up", { key });
+      },
+      insertText: async (text) => {
+        await this.waitDialogReady();
+        await this.client.send(this.sessionId, "keyboard_insert_text", { text });
       }
     };
     this.mouse = {
@@ -3238,6 +3272,31 @@ class PageImpl {
           y,
           click_count: opts?.clickCount ?? 1,
           button: opts?.button ?? "left"
+        });
+        const ack = resp.data?.payload;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
+      },
+      dblclick: async (x, y, opts) => {
+        await this.waitDialogReady();
+        const button = opts?.button ?? "left";
+        const delay = opts?.delay ?? 0;
+        if (delay > 0) {
+          await this.mouse.move(x, y);
+          await this.mouse.down({ button, clickCount: 1 });
+          await abortableDelay(delay);
+          await this.mouse.up({ button, clickCount: 1 });
+          await this.mouse.down({ button, clickCount: 2 });
+          await abortableDelay(delay);
+          await this.mouse.up({ button, clickCount: 2 });
+          return;
+        }
+        const resp = await this.client.send(this.sessionId, "mouse_click_at", {
+          x,
+          y,
+          click_count: 2,
+          button
         });
         const ack = resp.data?.payload;
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
@@ -3425,6 +3484,12 @@ class PageImpl {
   consolePump = Promise.resolve();
   consoleTimer = null;
   consoleFlushing = false;
+  networkClient = null;
+  networkSeq = 0;
+  networkReady = Promise.resolve();
+  networkPump = Promise.resolve();
+  networkTimer = null;
+  networkFlushing = false;
   downloadFeed = null;
   hasDownloadConsumers() {
     return (this.listeners.get("download")?.length ?? 0) + (this.onceListeners.get("download")?.length ?? 0) > 0;
@@ -3447,6 +3512,28 @@ class PageImpl {
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
+  syncSessionHook() {
+    const hasConsole = this.consoleClient !== null;
+    const hasNetwork = this.networkClient !== null;
+    if (!hasConsole && !hasNetwork) {
+      this.client.setSessionHook(this.sessionId, null);
+      return;
+    }
+    this.client.setSessionHook(this.sessionId, {
+      before: async () => {
+        if (this.consoleClient)
+          await this.consoleReady;
+        if (this.networkClient)
+          await this.networkReady;
+      },
+      after: async () => {
+        if (this.consoleClient)
+          await this.flushConsole();
+        if (this.networkClient)
+          await this.flushNetwork();
+      }
+    });
+  }
   ensureConsoleFeed() {
     if (this.consoleClient || this.closed)
       return;
@@ -3458,10 +3545,7 @@ class PageImpl {
     }).catch(() => {
       return;
     });
-    this.client.setSessionHook(this.sessionId, {
-      before: () => this.consoleReady,
-      after: () => this.flushConsole()
-    });
+    this.syncSessionHook();
     this.consoleTimer = setInterval(() => {
       if (!this.consoleFlushing)
         this.flushConsole();
@@ -3517,9 +3601,97 @@ class PageImpl {
     if (this.consoleTimer)
       clearInterval(this.consoleTimer);
     this.consoleTimer = null;
-    this.client.setSessionHook(this.sessionId, null);
     const feed = this.consoleClient;
     this.consoleClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
+  async readNetwork(feed) {
+    const resp = await feed.send(this.sessionId, "get_network", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
+    const list = resp.data?.payload ?? [];
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+  ensureNetworkFeed() {
+    if (this.networkClient || this.closed)
+      return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.networkClient = feed;
+    this.networkReady = this.readNetwork(feed).then((list) => {
+      for (const ev of list)
+        this.networkSeq = Math.max(this.networkSeq, ev.seq);
+    }).catch(() => {
+      return;
+    });
+    this.syncSessionHook();
+    this.networkTimer = setInterval(() => {
+      if (!this.networkFlushing)
+        this.flushNetwork();
+    }, 100);
+    this.networkTimer.unref?.();
+  }
+  flushNetwork() {
+    const run = async () => {
+      const feed = this.networkClient;
+      if (!feed || this.closed)
+        return;
+      this.networkFlushing = true;
+      try {
+        await this.networkReady;
+        await this.deliverNetwork(feed);
+      } finally {
+        this.networkFlushing = false;
+      }
+    };
+    this.networkPump = this.networkPump.then(run, run).catch(() => {
+      return;
+    });
+    return this.networkPump;
+  }
+  async deliverNetwork(feed) {
+    const list = await this.readNetwork(feed);
+    for (const ev of list) {
+      if (ev.seq <= this.networkSeq)
+        continue;
+      this.networkSeq = ev.seq;
+      const k = ev.kind;
+      const reqUrl = String(k.url ?? "");
+      if (!reqUrl)
+        continue;
+      if (k.type === "http_request" || k.type === "http_failure") {
+        const status = Number(k.status ?? 0);
+        const resObj = this.makeNetworkResponse(reqUrl, status, k);
+        const reqObj = resObj.request();
+        this.emit("request", reqObj);
+        this.emit("response", resObj);
+        this.emit("requestfinished", reqObj);
+      } else if (k.type === "request_failed") {
+        const method = String(k.method ?? "GET");
+        const reqHeaders = headerRecord(k.request_headers);
+        const errorText = String(k.error_text ?? "failed");
+        const reqObj = makeRequest({
+          url: () => reqUrl,
+          method: () => method,
+          headers: () => reqHeaders,
+          postData: () => typeof k.post_data === "string" ? k.post_data : null,
+          resourceType: () => "fetch",
+          response: async () => null,
+          failure: () => ({ errorText })
+        });
+        this.emit("request", reqObj);
+        this.emit("requestfailed", reqObj);
+      }
+    }
+  }
+  hasNetworkListeners() {
+    return ["request", "response", "requestfinished", "requestfailed"].some((e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0);
+  }
+  stopNetworkFeed() {
+    if (this.networkTimer)
+      clearInterval(this.networkTimer);
+    this.networkTimer = null;
+    const feed = this.networkClient;
+    this.networkClient = null;
+    this.syncSessionHook();
     feed?.close();
   }
   emit(event, ...args) {
@@ -3528,6 +3700,9 @@ class PageImpl {
       this.onceListeners.delete(event);
       if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
         this.stopConsoleFeed();
+      }
+      if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
+        this.stopNetworkFeed();
       }
     }
     const persistentFns = [...this.listeners.get(event) ?? []];
@@ -3699,10 +3874,10 @@ class PageImpl {
     if (typeof url === "function") {
       const start = Date.now();
       while (Date.now() - start < timeout) {
-        const resp = await this.client.send(this.sessionId, "locator_query", {
+        const resp2 = await this.client.send(this.sessionId, "locator_query", {
           query: { query: "page_url" }
         });
-        const cur = String(resp.data?.payload ?? "");
+        const cur = String(resp2.data?.payload ?? "");
         this.currentUrl = cur;
         if (url(new URL(cur)))
           return;
@@ -3728,10 +3903,10 @@ class PageImpl {
   async waitForTimeout(timeout) {
     await abortableDelay(timeout);
   }
-  async waitForLoadState(state = "load", options) {
+  async waitForLoadState(state2 = "load", options) {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, "wait_for_load_state", {
-      state,
+      state: state2,
       timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
   }
@@ -3893,7 +4068,8 @@ class PageImpl {
           headers: () => reqHeaders,
           postData: () => typeof k.post_data === "string" ? k.post_data : null,
           resourceType: () => "fetch",
-          response: async () => k.type === "http_request" && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null
+          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null,
+          failure: () => k.type === "request_failed" ? { errorText: String(k.error_text ?? "failed") } : null
         });
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {
@@ -4135,6 +4311,7 @@ class PageImpl {
     this.dialogPollClient = null;
     dp?.close();
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -4149,6 +4326,7 @@ class PageImpl {
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopConsoleFeed();
+    this.stopNetworkFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit("close");
@@ -4198,6 +4376,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -4212,6 +4392,8 @@ class PageImpl {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
       this.ensureConsoleFeed();
+    } else if (event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") {
+      this.ensureNetworkFeed();
     } else if (event === "download") {
       this.ensureDownloadFeed();
     }
@@ -4227,6 +4409,9 @@ class PageImpl {
     }
     if ((event === "console" || event === "pageerror") && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
+    }
+    if ((event === "request" || event === "response" || event === "requestfinished" || event === "requestfailed") && !this.hasNetworkListeners()) {
+      this.stopNetworkFeed();
     }
     if (event === "download" && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
@@ -4418,6 +4603,7 @@ class BrowserContextImpl {
       viewport
     });
     child.setBrowserContext(this);
+    this.openPages.push(child);
     try {
       const resp = await child.client.send(child.sessionId, "locator_query", {
         query: { query: "page_url" }
@@ -4426,7 +4612,6 @@ class BrowserContextImpl {
         child.setKnownUrl(String(resp.data.payload));
       }
     } catch {}
-    this.openPages.push(child);
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
     const waiters = [...this.pageWaiters];
@@ -4539,15 +4724,15 @@ class BrowserContextImpl {
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
     const raw = resp.data?.payload ?? {};
-    const state = {
+    const state2 = {
       cookies: this.normalizeCookies(raw.cookies),
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
     }
-    return state;
+    return state2;
   }
   async newCDPSession(page) {
     if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
@@ -4627,6 +4812,7 @@ function contextCookieStore(context) {
 class APIRequestContextImpl {
   baseURL;
   extraHeaders;
+  ignoreHTTPSErrors;
   cookieStore;
   timeout;
   disposed = null;
@@ -4634,6 +4820,7 @@ class APIRequestContextImpl {
     const init = typeof baseURLOrInit === "object" && baseURLOrInit !== null ? baseURLOrInit : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
     this.baseURL = init.baseURL;
     this.extraHeaders = init.extraHTTPHeaders ?? {};
+    this.ignoreHTTPSErrors = !!init.ignoreHTTPSErrors;
     this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar);
     this.timeout = init.timeout ?? 30000;
   }
@@ -4656,12 +4843,12 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
-    const state = await this.cookieStore.storageState();
+    const state2 = await this.cookieStore.storageState();
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
     }
-    return state;
+    return state2;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
@@ -4748,13 +4935,17 @@ class APIRequestContextImpl {
         hopHeaders.cookie = cookieHeader;
       }
       try {
-        res = await globalThis.fetch(target, {
-          redirect: "manual",
-          method: currentMethod,
-          headers: hopHeaders,
-          body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
-          signal
-        });
+        if (this.ignoreHTTPSErrors && target.startsWith("https:")) {
+          res = await insecureHttpsFetch(target, currentMethod, hopHeaders, currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload, signal);
+        } else {
+          res = await globalThis.fetch(target, {
+            redirect: "manual",
+            method: currentMethod,
+            headers: hopHeaders,
+            body: currentMethod === "GET" || currentMethod === "HEAD" ? undefined : payload,
+            signal
+          });
+        }
       } catch (err) {
         if (signal?.aborted)
           throw new Error(`Request timed out after ${timeout}ms`);
@@ -4837,6 +5028,83 @@ ${text}` : ""}`);
     return response;
   }
 }
+async function insecureHttpsFetch(url, method, headers, body, signal) {
+  const reqHeaders = { ...headers };
+  let bodyBuf;
+  if (body instanceof FormData) {
+    const tmp = new globalThis.Response(body);
+    const ct = tmp.headers.get("content-type");
+    if (ct && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-type")) {
+      reqHeaders["content-type"] = ct;
+    }
+    bodyBuf = Buffer.from(await tmp.arrayBuffer());
+  } else if (typeof body === "string") {
+    bodyBuf = Buffer.from(body, "utf8");
+  } else if (body instanceof Uint8Array) {
+    bodyBuf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method, headers: reqHeaders, rejectUnauthorized: false, signal }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const hdrs = new Headers;
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined)
+            continue;
+          if (Array.isArray(v)) {
+            for (const item of v)
+              hdrs.append(k, item);
+          } else {
+            hdrs.append(k, v);
+          }
+        }
+        const status = res.statusCode ?? 200;
+        let raw = Buffer.concat(chunks);
+        if (status === 204 || status === 205 || status === 304) {
+          resolve(new globalThis.Response(null, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: hdrs
+          }));
+          return;
+        }
+        const encHeader = res.headers["content-encoding"];
+        if (encHeader && raw.length > 0) {
+          const encodings = (Array.isArray(encHeader) ? encHeader.join(",") : encHeader).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).reverse();
+          try {
+            for (const enc of encodings) {
+              if (enc === "gzip" || enc === "x-gzip") {
+                raw = zlib.gunzipSync(raw);
+              } else if (enc === "deflate") {
+                try {
+                  raw = zlib.inflateSync(raw);
+                } catch {
+                  raw = zlib.inflateRawSync(raw);
+                }
+              } else if (enc === "br") {
+                raw = zlib.brotliDecompressSync(raw);
+              } else if (enc === "identity") {}
+            }
+          } catch (err) {
+            reject(err);
+            return;
+          }
+        }
+        resolve(new globalThis.Response(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), {
+          status,
+          statusText: res.statusMessage ?? "",
+          headers: hdrs
+        }));
+      });
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    if (bodyBuf)
+      req.write(bodyBuf);
+    req.end();
+  });
+}
 instrumentApi(PageImpl.prototype, "page", undefined, [
   "refreshFramesAfterNavigation",
   "runPopupLoop",
@@ -4845,6 +5113,9 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "readConsole",
   "flushConsole",
   "deliverConsole",
+  "readNetwork",
+  "flushNetwork",
+  "deliverNetwork",
   "syncTelemetryWatermark",
   "runRouteLoop",
   "syncFetchPatterns",
@@ -5779,8 +6050,8 @@ Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
+        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -6393,8 +6664,9 @@ function defineConfig(config) {
   return config;
 }
 export {
-  defineConfig,
-  devices,
+  test,
+  selectors,
   expect,
-  test
+  devices,
+  defineConfig
 };

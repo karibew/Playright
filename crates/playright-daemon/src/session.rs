@@ -30,6 +30,7 @@ use crate::auth::{load_profile, now_unix_ms, save_profile, AuthProfile};
 use crate::config::{PlayRightConfig, RuntimePaths};
 use crate::recorder::{ActionLogEntry, RecordedActionKind};
 use crate::settle::wait_for_smart_settle;
+use crate::retention::{self, Kind};
 
 const TELEMETRY_RING_CAPACITY: usize = 512;
 
@@ -163,6 +164,8 @@ pub struct LiveSessionHandles {
 
 #[derive(Debug, Clone)]
 pub struct SessionMetaSnapshot {
+    pub state_since: Instant,
+    pub worker_pid: Option<u32>,
     pub session_id: String,
     pub engine: EngineKind,
     pub state: TabLifecycleState,
@@ -189,6 +192,7 @@ pub struct SessionEntry {
     pub test_emulation: Option<(Option<String>, Option<String>, Option<String>)>,
     pub child_sessions: Vec<String>,
     pub allow_popups: bool,
+    pub ignore_https_errors: bool,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -202,6 +206,12 @@ pub struct SessionEntry {
     pub last_ref_generation: u64,
     /// The ref table the caller last saw, kept when a rebuild replaces it.
     pub prev_ref_map: HashMap<u32, RefTarget>,
+    /// URL of the document `prev_ref_map` was captured from; cleared when an explicit `open`
+    /// step or an unrequested mid-batch page change moves to another document so a unique
+    /// `(role, name)` match from an earlier page cannot authorise `@N` on a new landing page.
+    pub prev_ref_url: Option<String>,
+    /// URL at which the currently disclosed `ref_map` (`refs_unseen == false`) was handed out.
+    pub seen_ref_url: Option<String>,
     /// Why refs were last rebuilt (`open <url>`, `batch step #2 failure snap`, ...).
     pub last_ref_reason: Option<String>,
     /// Reason to record for the next rebuild performed by `build_capsule`.
@@ -252,6 +262,7 @@ impl SessionEntry {
     pub fn begin_ref_rebuild(&mut self, reason: &str) {
         if !self.ref_map.is_empty() && !self.refs_unseen {
             self.prev_ref_map = std::mem::take(&mut self.ref_map);
+            self.prev_ref_url = self.seen_ref_url.clone();
         }
         self.refs_unseen = true;
         self.refs_rebound = false;
@@ -283,6 +294,8 @@ impl SessionEntry {
 
     pub fn new(session_id: String, paths: &RuntimePaths, viewport: ViewportConfig) -> Self {
         let meta = Arc::new(StdRwLock::new(SessionMetaSnapshot {
+            state_since: Instant::now(),
+            worker_pid: None,
             session_id: session_id.clone(),
             engine: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
@@ -295,12 +308,13 @@ impl SessionEntry {
             last_frame_path: None,
         }));
         Self {
-            hibernated_file: paths.hibernated_dir.join(format!("{session_id}.msgpack")),
+            hibernated_file: retention::checkpoint(paths, &session_id),
             session_id,
             parent_session_id: None,
             test_emulation: None,
             child_sessions: Vec::new(),
             allow_popups: false,
+            ignore_https_errors: false,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -312,6 +326,8 @@ impl SessionEntry {
             ref_map: HashMap::new(),
             last_ref_generation: 0,
             prev_ref_map: HashMap::new(),
+            prev_ref_url: None,
+            seen_ref_url: None,
             last_ref_reason: None,
             next_ref_reason: None,
             refs_unseen: false,
@@ -343,6 +359,9 @@ impl SessionEntry {
     pub fn sync_meta(&self) {
         if let Ok(mut m) = self.meta.write() {
             m.engine = self.engine_kind;
+            if m.state != self.state {
+                m.state_since = Instant::now();
+            }
             m.state = self.state;
             m.pinned = self.pinned;
             m.url = self.url.clone();
@@ -365,10 +384,20 @@ impl SessionEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum CaptureOutput<'a> {
+    Export(&'a str),
+    Failure(&'a str),
+}
+
 pub struct DaemonState {
+    pub(crate) runs: Mutex<HashMap<u32, crate::top::Run>>,
+    pub(crate) worker_budget: Arc<tokio::sync::Semaphore>,
+    pub(crate) web_servers: Mutex<crate::web_server::Pool>,
     pub paths: RuntimePaths,
     pub config: PlayRightConfig,
     pub chromium_engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
+    pub chromium_profile_dir: Mutex<Option<PathBuf>>,
     pub webkit_engine: Arc<RwLock<Option<Arc<WebKitEngine>>>>,
     pub chromium_epoch: AtomicU64,
     pub webkit_epoch: AtomicU64,
@@ -479,10 +508,14 @@ impl DaemonState {
         if let Ok(entries) = std::fs::read_dir(&paths.hibernated_dir) {
             for item in entries.flatten() {
                 let p = item.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("msgpack") {
+                let name = if item.file_type().is_ok_and(|t| t.is_dir()) {
+                    p.file_name()
+                } else if p.extension().is_some_and(|s| s == "msgpack") {
+                    p.file_stem()
+                } else {
                     continue;
-                }
-                let Some(sid) = p.file_stem().and_then(|s| s.to_str()) else {
+                };
+                let Some(sid) = name.and_then(|s| s.to_str()) else {
                     continue;
                 };
                 if playright_protocol::validate_session_id(sid).is_err() {
@@ -493,7 +526,7 @@ impl DaemonState {
                     &paths,
                     config.engines.chromium.default_viewport.clone(),
                 );
-                if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(bytes) = std::fs::read(&entry.hibernated_file) {
                     if let Ok(st) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
                         entry.url = st.url;
                         entry.title = st.title;
@@ -512,9 +545,13 @@ impl DaemonState {
             }
         }
         Self {
+            runs: Mutex::new(HashMap::new()),
+            worker_budget: Arc::new(tokio::sync::Semaphore::new(config.daemon.max_workers)),
+            web_servers: Mutex::new(crate::web_server::Pool::new(&config.daemon, paths.runtime_dir.join("web-servers"))),
             paths,
             config,
             chromium_engine: Arc::new(RwLock::new(None)),
+            chromium_profile_dir: Mutex::new(None),
             webkit_engine: Arc::new(RwLock::new(None)),
             chromium_epoch: AtomicU64::new(1),
             webkit_epoch: AtomicU64::new(1),
@@ -535,6 +572,41 @@ impl DaemonState {
         match kind {
             EngineKind::Chromium => self.chromium_epoch.load(Ordering::Acquire),
             EngineKind::WebKit => self.webkit_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether the engine process is still there. Runs for every command on a hot
+    /// session, so it must stay a cheap in-process check (`browser_pid` / `helper_pid` read
+    /// the child's state; `health_check` would also measure its memory through `ps`).
+    async fn engine_is_alive(&self, kind: EngineKind) -> bool {
+        match kind {
+            EngineKind::Chromium => match self.chromium_engine.read().await.as_ref() {
+                Some(eng) => eng.browser_pid().is_some(),
+                None => false,
+            },
+            EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
+                Some(eng) => eng.helper_pid().is_some(),
+                None => false,
+            },
+        }
+    }
+
+    /// The engine together with the epoch it belongs to, read under the same engine lock:
+    /// the epoch only changes while that lock is held for writing, so another worker's
+    /// restart can no longer slip between the two reads.
+    pub async fn ensure_engine_with_epoch(
+        &self,
+        kind: EngineKind,
+    ) -> Result<(Arc<dyn BrowserEngine>, u64), CodedAppError> {
+        match kind {
+            EngineKind::Chromium => {
+                let (eng, epoch) = self.ensure_chromium_engine_with_epoch().await?;
+                Ok((eng as Arc<dyn BrowserEngine>, epoch))
+            }
+            EngineKind::WebKit => {
+                let (eng, epoch) = self.ensure_webkit_engine_with_epoch().await?;
+                Ok((eng as Arc<dyn BrowserEngine>, epoch))
+            }
         }
     }
 
@@ -563,12 +635,18 @@ impl DaemonState {
     }
 
     pub async fn ensure_chromium_engine(&self) -> Result<Arc<ChromiumEngine>, CodedAppError> {
+        Ok(self.ensure_chromium_engine_with_epoch().await?.0)
+    }
+
+    async fn ensure_chromium_engine_with_epoch(
+        &self,
+    ) -> Result<(Arc<ChromiumEngine>, u64), CodedAppError> {
         {
             let guard = self.chromium_engine.read().await;
             if let Some(eng) = guard.as_ref() {
                 if let Ok(h) = eng.health_check().await {
                     if h.alive {
-                        return Ok(Arc::clone(eng));
+                        return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::Chromium)));
                     }
                 }
             }
@@ -578,7 +656,7 @@ impl DaemonState {
         if let Some(eng) = guard.as_ref() {
             if let Ok(h) = eng.health_check().await {
                 if h.alive {
-                    return Ok(Arc::clone(eng));
+                    return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::Chromium)));
                 }
             }
             warn!("Chromium engine is no longer alive; restarting and demoting active Chromium sessions to COLD");
@@ -586,6 +664,7 @@ impl DaemonState {
             self.demote_live_for_engine(EngineKind::Chromium).await;
             let _ = eng.shutdown().await;
             *guard = None;
+            self.discard_chromium_profile().await;
         }
 
         let bin = discover_chrome_binary_for_mode(
@@ -595,9 +674,11 @@ impl DaemonState {
         )
         .map_err(CodedAppError::from_engine)?;
 
+        let profile_dir = retention::browser_dir(&self.paths, Kind::Profiles)
+            .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
         let launch_cfg = ChromiumLaunchConfig {
             binary_path: bin,
-            user_data_dir: self.paths.chrome_profile_dir.clone(),
+            user_data_dir: profile_dir.clone(),
             headless: self.config.engines.chromium.headless,
             renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
             js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
@@ -606,24 +687,42 @@ impl DaemonState {
             gpu: self.config.engines.chromium.gpu || !self.config.engines.chromium.headless,
         };
 
-        let eng = ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts)
-            .await
-            .map_err(CodedAppError::from_engine)?;
+        let eng = match ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts).await {
+            Ok(e) => e,
+            Err(err) => {
+                retention::discard(&self.paths, &profile_dir, Kind::Profiles);
+                return Err(CodedAppError::from_engine(err));
+            }
+        };
+        *self.chromium_profile_dir.lock().await = Some(profile_dir);
         info!(
             "Chromium engine started (pid={})",
             eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
         );
         *guard = Some(Arc::clone(&eng));
-        Ok(eng)
+        Ok((eng, self.engine_epoch_for(EngineKind::Chromium)))
+    }
+
+    /// The profile folder of the Chromium that just went away: never keep one per restart.
+    async fn discard_chromium_profile(&self) {
+        if let Some(old_profile) = self.chromium_profile_dir.lock().await.take() {
+            retention::discard(&self.paths, &old_profile, Kind::Profiles);
+        }
     }
 
     pub async fn ensure_webkit_engine(&self) -> Result<Arc<WebKitEngine>, CodedAppError> {
+        Ok(self.ensure_webkit_engine_with_epoch().await?.0)
+    }
+
+    async fn ensure_webkit_engine_with_epoch(
+        &self,
+    ) -> Result<(Arc<WebKitEngine>, u64), CodedAppError> {
         {
             let guard = self.webkit_engine.read().await;
             if let Some(eng) = guard.as_ref() {
                 if let Ok(h) = eng.health_check().await {
                     if h.alive {
-                        return Ok(Arc::clone(eng));
+                        return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::WebKit)));
                     }
                 }
             }
@@ -633,7 +732,7 @@ impl DaemonState {
         if let Some(eng) = guard.as_ref() {
             if let Ok(h) = eng.health_check().await {
                 if h.alive {
-                    return Ok(Arc::clone(eng));
+                    return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::WebKit)));
                 }
             }
             warn!("WebKit engine is no longer alive; restarting and demoting active WebKit sessions to COLD");
@@ -651,7 +750,37 @@ impl DaemonState {
             eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
         );
         *guard = Some(Arc::clone(&eng));
-        Ok(eng)
+        Ok((eng, self.engine_epoch_for(EngineKind::WebKit)))
+    }
+
+    pub async fn force_restart_engine(&self, kind: EngineKind, failed_epoch: u64) {
+        match kind {
+            EngineKind::Chromium => {
+                let mut guard = self.chromium_engine.write().await;
+                if self.chromium_epoch.load(Ordering::Acquire) != failed_epoch {
+                    return;
+                }
+                if let Some(eng) = guard.take() {
+                    warn!("Forcing Chromium engine restart after EngineDisconnected (epoch={failed_epoch})");
+                    self.chromium_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.demote_live_for_engine(EngineKind::Chromium).await;
+                    let _ = eng.shutdown().await;
+                    self.discard_chromium_profile().await;
+                }
+            }
+            EngineKind::WebKit => {
+                let mut guard = self.webkit_engine.write().await;
+                if self.webkit_epoch.load(Ordering::Acquire) != failed_epoch {
+                    return;
+                }
+                if let Some(eng) = guard.take() {
+                    warn!("Forcing WebKit engine restart after EngineDisconnected (epoch={failed_epoch})");
+                    self.webkit_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.demote_live_for_engine(EngineKind::WebKit).await;
+                    let _ = eng.shutdown().await;
+                }
+            }
+        }
     }
 
     async fn demote_live_for_engine(&self, kind: EngineKind) {
@@ -838,6 +967,10 @@ impl DaemonState {
             };
             debug!("LRU evicting session '{victim_id}' to COLD");
             self.dehydrate_entry(&mut victim_entry).await;
+            if victim_entry.live.is_some() {
+                return Err(CodedAppError::simple(ErrorCode::EngineUnavailable,
+                    "could not save the session before eviction", true));
+            }
         }
     }
 
@@ -910,12 +1043,12 @@ impl DaemonState {
                 },
             };
 
-            if let Ok(bytes) = rmp_serde::to_vec_named(&state) {
-                let tmp = entry.hibernated_file.with_extension("tmp");
-                let wrote = write_private_file(&tmp, &bytes).is_ok();
-                if wrote {
-                    let _ = std::fs::rename(&tmp, &entry.hibernated_file);
-                }
+            let saved = rmp_serde::to_vec_named(&state).map_err(std::io::Error::other)
+                .and_then(|bytes| retention::write(&self.paths, Kind::Hibernated, &entry.hibernated_file, &bytes));
+            if let Err(e) = saved {
+                warn!("could not persist hibernated session: {e}");
+                entry.live = Some(live);
+                return;
             }
 
             live._event_task.abort();
@@ -996,11 +1129,25 @@ impl DaemonState {
             }
         }
 
-        let inherited_emulation = {
+        // The popup context was created by the parent's engine: it belongs to the epoch the
+        // parent's context was claimed in, whatever the engine has been restarted into since.
+        let parent_epoch = {
+            let parent = { self.sessions.lock().await.get(parent_sid).cloned() };
+            match parent {
+                Some(arc) => arc.lock().await.live.as_ref().map(|l| l.engine_epoch),
+                None => None,
+            }
+        };
+
+        let (inherited_emulation, worker_pid) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
-                Some(arc) => arc.lock().await.test_emulation.clone(),
-                None => None,
+                Some(arc) => {
+                    let root = arc.lock().await;
+                    let pid = root.meta.read().ok().and_then(|m| m.worker_pid);
+                    (root.test_emulation.clone(), pid)
+                }
+                None => (None, None),
             }
         };
 
@@ -1024,9 +1171,12 @@ impl DaemonState {
             return Err(e);
         }
 
-        let engine_epoch = self.engine_epoch_for(engine);
+        let engine_epoch = parent_epoch.unwrap_or_else(|| self.engine_epoch_for(engine));
         let mut entry = arc.lock().await;
         entry.parent_session_id = Some(root_parent_sid.clone());
+        if let Ok(mut meta) = entry.meta.write() {
+            meta.worker_pid = worker_pid;
+        }
         entry.allow_popups = true;
         entry.engine_kind = engine;
         entry.pinned = true;
@@ -1119,7 +1269,9 @@ impl DaemonState {
         }
 
         if let Some(ref live) = entry.live {
-            if live.engine_epoch != self.engine_epoch_for(entry.engine_kind) {
+            let current_epoch = self.engine_epoch_for(entry.engine_kind);
+            let engine_alive = self.engine_is_alive(entry.engine_kind).await;
+            if live.engine_epoch != current_epoch || !engine_alive {
                 if let Some(stale) = entry.live.take() {
                     stale._event_task.abort();
                 }
@@ -1147,24 +1299,38 @@ impl DaemonState {
             return Ok(false);
         }
 
-        // Session is COLD (either newly created or hibernated). Claim capacity & engine.
-        let cap_guard = self.capacity_lock.lock().await;
-        self.ensure_hot_capacity(&entry.session_id).await?;
-        let engine = self.ensure_engine_for(entry.engine_kind).await?;
-        let engine_epoch = self.engine_epoch_for(entry.engine_kind);
-        // The context is made outside the lock: making one keeps the browser busy for tens of
-        // milliseconds, and parallel test workers would wait for each other's. The session
-        // counts as hot meanwhile.
-        let _reservation = HotReservation::new(&self.hot_reservations);
-        drop(cap_guard);
+        // Session is COLD (either newly created or hibernated). Claim capacity & engine,
+        // retrying once if the browser died right as we claimed its context.
+        let mut engine_epoch;
+        let mut _reservation;
+        let ctx = {
+            let mut attempt = 0u8;
+            loop {
+                let cap_guard = self.capacity_lock.lock().await;
+                self.ensure_hot_capacity(&entry.session_id).await?;
+                let (engine, epoch) = self.ensure_engine_with_epoch(entry.engine_kind).await?;
+                engine_epoch = epoch;
+                _reservation = HotReservation::new(&self.hot_reservations);
+                drop(cap_guard);
 
-        let ctx = engine
-            .claim_context(ContextOptions {
-                viewport: entry.viewport.clone(),
-                extra_headers: BTreeMap::new(),
-            })
-            .await
-            .map_err(CodedAppError::from_engine)?;
+                match engine
+                    .claim_context(ContextOptions {
+                        viewport: entry.viewport.clone(),
+                        extra_headers: BTreeMap::new(),
+                        ignore_https_errors: entry.ignore_https_errors,
+                    })
+                    .await
+                {
+                    Ok(ctx) => break ctx,
+                    Err(err) if err.code() == ErrorCode::EngineDisconnected && attempt == 0 => {
+                        attempt += 1;
+                        drop(_reservation);
+                        self.force_restart_engine(entry.engine_kind, engine_epoch).await;
+                    }
+                    Err(err) => return Err(CodedAppError::from_engine(err)),
+                }
+            }
+        };
 
         let saved_state: Option<HibernatedTabState> = if entry.hibernated_file.exists() {
             std::fs::read(&entry.hibernated_file)
@@ -1218,7 +1384,7 @@ impl DaemonState {
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
         entry.sync_meta();
-        let _ = std::fs::remove_file(&entry.hibernated_file);
+        retention::consume_checkpoint(&self.paths, entry);
         drop(_reservation);
 
         if !skip_saved_url_navigation {
@@ -1332,7 +1498,7 @@ impl DaemonState {
         capture_frame: bool,
         full_page: bool,
         raw_only: bool,
-        out_path: Option<&str>,
+        out_path: Option<CaptureOutput<'_>>,
         rehydrated: bool,
         settled: bool,
         settle_warning: Option<String>,
@@ -1416,7 +1582,7 @@ impl DaemonState {
             };
 
             entry.frame_counter += 1;
-            let dest = if let Some(custom) = out_path {
+            let dest = if let Some(CaptureOutput::Export(custom) | CaptureOutput::Failure(custom)) = out_path {
                 PathBuf::from(custom)
             } else {
                 let dir = self.paths.frames_dir.join(&entry.session_id);
@@ -1426,7 +1592,12 @@ impl DaemonState {
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&dest, &annotated.webp_bytes).map_err(|e| {
+            let dest = match out_path {
+                None => retention::artifact(&self.paths, Kind::Frames, &dest, &annotated.webp_bytes),
+                Some(CaptureOutput::Failure(_)) => retention::write(&self.paths, Kind::Results, &dest, &annotated.webp_bytes)
+                    .map(|_| dest.clone()),
+                Some(CaptureOutput::Export(_)) => std::fs::write(&dest, &annotated.webp_bytes).map(|_| dest.clone()),
+            }.map_err(|e| {
                 CodedAppError::simple(
                     ErrorCode::InvalidRequest,
                     format!("failed to write screenshot {}: {e}", dest.display()),
@@ -1437,8 +1608,8 @@ impl DaemonState {
             entry.last_raw_frame_path = None;
             if let Some(raw) = companion {
                 let raw_dest = dest.with_extension("raw.webp");
-                if std::fs::write(&raw_dest, &raw.webp_bytes).is_ok() {
-                    entry.last_raw_frame_path = Some(raw_dest.to_string_lossy().to_string());
+                if let Ok(actual_raw) = retention::artifact(&self.paths, Kind::Frames, &raw_dest, &raw.webp_bytes) {
+                    entry.last_raw_frame_path = Some(actual_raw.to_string_lossy().to_string());
                 }
             }
             entry.last_frame_path = Some(dest.to_string_lossy().to_string());
@@ -1450,6 +1621,7 @@ impl DaemonState {
         entry.sync_meta();
         // The refs below go back to the caller, so its view of the table is current again.
         entry.refs_unseen = false;
+        entry.seen_ref_url = Some(entry.url.clone());
         Ok(ContextCapsule {
             session_id: entry.session_id.clone(),
             engine: entry.engine_kind,
@@ -1490,7 +1662,7 @@ impl DaemonState {
         std::fs::create_dir_all(&dir).ok()?;
         entry.frame_counter += 1;
         let dest = dir.join(format!("{:04}.webp", entry.frame_counter));
-        std::fs::write(&dest, &encoded.webp_bytes).ok()?;
+        let dest = retention::artifact(&self.paths, Kind::Frames, &dest, &encoded.webp_bytes).ok()?;
         let path = dest.to_string_lossy().to_string();
         entry.last_frame_path = Some(path.clone());
         entry.last_raw_frame_path = None;
@@ -1761,13 +1933,35 @@ impl DaemonState {
                     entry.auth_profile = Some(prof_name.clone());
                 }
                 let timeout = opts.timeout_ms.unwrap_or(default_timeout);
+                let outcome = {
+                    let (failed_epoch, first) = {
+                        let live = entry.live.as_ref().unwrap();
+                        (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
+                    };
+                    match first {
+                        Ok(o) => o,
+                        Err(err) if err.code() == ErrorCode::EngineDisconnected => {
+                            self.force_restart_engine(entry.engine_kind, failed_epoch).await;
+                            let _ = self
+                                .ensure_session_hot(
+                                    entry,
+                                    opts.engine,
+                                    opts.as_profile.as_deref(),
+                                    opts.viewport.as_ref(),
+                                    true,
+                                )
+                                .await?;
+                            let live = entry.live.as_ref().unwrap();
+                            live.page
+                                .navigate(&opts.url, timeout)
+                                .await
+                                .map_err(CodedAppError::from_engine)?
+                        }
+                        Err(err) => return Err(CodedAppError::from_engine(err)),
+                    }
+                };
                 let (outcome, settle) = {
                     let live = entry.live.as_ref().unwrap();
-                    let outcome = live
-                        .page
-                        .navigate(&opts.url, timeout)
-                        .await
-                        .map_err(CodedAppError::from_engine)?;
                     let settle = wait_for_smart_settle(
                         live.page.as_ref(),
                         &self.config.settle.ignore_url_patterns,
@@ -1779,18 +1973,30 @@ impl DaemonState {
                     .map_err(CodedAppError::from_engine)?;
                     (outcome, settle)
                 };
-                entry.url = outcome.final_url.clone();
+                let settled_url = match entry.live {
+                    Some(ref live) => live
+                        .page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| outcome.final_url.clone()),
+                    None => outcome.final_url.clone(),
+                };
+                entry.url = settled_url.clone();
                 entry.title = outcome.title;
                 entry.record_action(
                     RecordedActionKind::Goto {
                         url: opts.url.clone(),
                     },
                     url_before,
-                    outcome.final_url,
+                    settled_url,
                 );
                 let reason = format!("open {}", entry.url);
                 self.refresh_refs_for_entry_with_reason(entry, false, &reason)
                     .await?;
+                // Any pre-batch table belonged to the page we just left: if a later unrequested
+                // redirect clears `batch_explicit_nav`, that old page must never validate `@N`
+                // on the redirect's landing page (#83).
+                entry.prev_ref_url = None;
                 // The caller navigated on purpose: the rest of this batch addresses the new
                 // page's refs knowingly.
                 entry.batch_explicit_nav = true;
@@ -1856,7 +2062,9 @@ impl DaemonState {
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.value);
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
@@ -1886,11 +2094,15 @@ impl DaemonState {
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret_focused_before = typed_field_is_secret(live.page.as_ref(), None).await;
                 live.page
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || secret_focused_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.text);
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
@@ -1904,12 +2116,14 @@ impl DaemonState {
             }
             BatchStep::Press(opts) => {
                 let mut loc_ts = None;
+                let mut target_secret = false;
                 if let Some(ref t) = opts.target {
                     let (x, y, bnid, css) = self
                         .resolve_action_target(entry, t, false, default_timeout)
                         .await?;
                     loc_ts = Some(self.compute_ts_locator(entry, bnid, css.as_deref(), t).await);
                     let live = entry.live.as_ref().unwrap();
+                    target_secret = typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                     live.page
                         .mouse_click(x, y, MouseButton::Left, 1)
                         .await
@@ -1917,12 +2131,16 @@ impl DaemonState {
                 }
                 let (settle, url_after, secret_key) = {
                     let live = entry.live.as_ref().unwrap();
-                    let secret_key = is_character_key(&opts.key)
-                        && typed_field_is_secret(live.page.as_ref(), None).await;
+                    let char_key = is_character_key(&opts.key);
+                    let mut secret_key = char_key
+                        && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                     live.page
                         .key_press(&opts.key)
                         .await
                         .map_err(CodedAppError::from_engine)?;
+                    if char_key && !secret_key {
+                        secret_key = focused_field_is_secret_after_press(live.page.as_ref()).await;
+                    }
                     let settle = wait_for_smart_settle(
                         live.page.as_ref(),
                         &self.config.settle.ignore_url_patterns,
@@ -2247,8 +2465,8 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                 }
-                let _ = std::fs::remove_file(&entry.hibernated_file);
-                let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(target_id));
+                retention::consume_checkpoint(&self.paths, &mut entry);
+                retention::close_frames(&self.paths, target_id);
                 drop(entry);
                 if let Some(parent_sid) = parent_opt {
                     let p_opt = { self.sessions.lock().await.get(&parent_sid).cloned() };
@@ -2279,8 +2497,8 @@ impl DaemonState {
                 live._event_task.abort();
                 let _ = live.context.dispose().await;
             }
-            let _ = std::fs::remove_file(&entry.hibernated_file);
-            let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(&entry.session_id));
+            retention::consume_checkpoint(&self.paths, &mut entry);
+            retention::close_frames(&self.paths, &entry.session_id);
         }
         count
     }
@@ -2437,8 +2655,16 @@ impl DaemonState {
         let (chrom_webp, chrom_elems, chromium_errors) = chrom_res;
         let (wk_webp, wk_elems, webkit_errors) = wk_res;
 
+        let write_diff = |path: &Path, data: &[u8]| {
+            if opts.out_dir.is_some() {
+                std::fs::write(path, data).map(|_| path.to_path_buf())
+            } else {
+                retention::artifact(&self.paths, Kind::Frames, path, data)
+            }
+        };
         let out_dir = opts
             .out_dir
+            .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.paths.frames_dir.join(session_id).join("engine-diff"));
         let _ = std::fs::create_dir_all(&out_dir);
@@ -2447,14 +2673,14 @@ impl DaemonState {
         let webkit_frame_path = out_dir.join("webkit.webp");
         let diff_frame_path = out_dir.join("engine-diff.webp");
 
-        std::fs::write(&chromium_frame_path, &chrom_webp).map_err(|e| {
+        let chromium_frame_path = write_diff(&chromium_frame_path, &chrom_webp).map_err(|e| {
             CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("failed to write {}: {e}", chromium_frame_path.display()),
                 false,
             )
         })?;
-        std::fs::write(&webkit_frame_path, &wk_webp).map_err(|e| {
+        let webkit_frame_path = write_diff(&webkit_frame_path, &wk_webp).map_err(|e| {
             CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("failed to write {}: {e}", webkit_frame_path.display()),
@@ -2465,7 +2691,7 @@ impl DaemonState {
         let yiq_threshold = opts.threshold.clamp(0.01, 1.0);
         let diff = playright_vision::diff_webp_images_normalized(&chrom_webp, &wk_webp, yiq_threshold)
             .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
-        std::fs::write(&diff_frame_path, &diff.diff_webp_bytes).map_err(|e| {
+        let diff_frame_path = write_diff(&diff_frame_path, &diff.diff_webp_bytes).map_err(|e| {
             CodedAppError::simple(
                 ErrorCode::InvalidRequest,
                 format!("failed to write {}: {e}", diff_frame_path.display()),
@@ -2497,6 +2723,11 @@ impl DaemonState {
     }
 
     pub async fn shutdown(&self) {
+        self.worker_budget.close();
+        let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::top::SOCKET));
+        let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::budget::SOCKET));
+        self.web_servers.lock().await.shutdown().await;
+        let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::web_server::SOCKET));
         self.route_pages.write().await.clear();
         self.route_contexts.write().await.clear();
         self.fast_sessions.write().await.clear();
@@ -2511,8 +2742,8 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                 }
-                let _ = std::fs::remove_file(&entry.hibernated_file);
-                let _ = std::fs::remove_dir_all(self.paths.frames_dir.join(&entry.session_id));
+                retention::consume_checkpoint(&self.paths, &mut entry);
+                retention::close_frames(&self.paths, &entry.session_id);
             } else if entry.live.is_some() {
                 // Persist non-test live tabs to 0600 msgpack checkpoints before shutting down engines.
                 self.dehydrate_entry(&mut entry).await;
@@ -2522,8 +2753,14 @@ impl DaemonState {
         if let Some(eng) = self.chromium_engine.write().await.take() {
             let _ = eng.shutdown().await;
         }
+        if let Some(profile) = self.chromium_profile_dir.lock().await.take() {
+            retention::discard(&self.paths, &profile, Kind::Profiles);
+        }
         if let Some(eng) = self.webkit_engine.write().await.take() {
             let _ = eng.shutdown().await;
+        }
+        if let Some(dl) = playright_engine::DOWNLOAD_ROOT.get() {
+            retention::discard(&self.paths, dl, Kind::Downloads);
         }
         let _ = std::fs::remove_file(&self.paths.socket_path);
         let _ = std::fs::remove_file(&self.paths.pid_path);
@@ -2533,6 +2770,7 @@ impl DaemonState {
 
 pub async fn sweeper_loop(state: Arc<DaemonState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut last_gc = None::<Instant>;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -2544,14 +2782,14 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
         let arcs: Vec<Arc<Mutex<SessionEntry>>> =
             { state.sessions.lock().await.values().cloned().collect() };
 
-        if arcs.is_empty() && state.config.daemon.idle_timeout_secs > 0 {
-            let idle = state.last_activity.lock().await.elapsed().as_secs();
-            if idle >= state.config.daemon.idle_timeout_secs {
-                info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");
-                state.shutdown().await;
-                break;
-            }
-        }
+        let active_servers = state.web_servers.lock().await.sweep().await;
+        let workers_idle = state.worker_budget.available_permits() == state.config.daemon.max_workers;
+        let idle = state.last_activity.lock().await.elapsed().as_secs();
+        let shutting_down = workers_idle
+            && !active_servers
+            && arcs.is_empty()
+            && state.config.daemon.idle_timeout_secs > 0
+            && idle >= state.config.daemon.idle_timeout_secs;
 
         let freeze_after = state.config.memory.freeze_after_secs;
         let hibernate_after = state.config.memory.hibernate_after_secs;
@@ -2589,73 +2827,30 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
             }
         }
 
-        prune_frame_cache(&state.paths.frames_dir, state.config.daemon.frame_cache_max_mb);
-    }
-}
-
-fn collect_files_recursive(dir: &Path, files: &mut Vec<(std::time::SystemTime, u64, PathBuf)>, total: &mut u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            collect_files_recursive(&path, files, total);
-        } else if meta.is_file() {
-            let len = meta.len();
-            *total += len;
-            let modified = meta
-                .modified()
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            files.push((modified, len, path));
+        // Keep the frame and log budgets effective even under continuous traffic.
+        // The full pass (including browser directories) waits for a quiet period.
+        let full = shutting_down || (idle >= 2 && last_gc.is_none_or(|t| t.elapsed().as_secs() >= 30));
+        if full || idle < 2 {
+            if full {
+                last_gc = Some(Instant::now());
+            }
+            let st = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = retention::maintain(&st, full) {
+                    warn!("disk cleanup skipped: {e}");
+                }
+            }).await;
         }
-    }
-}
-
-fn prune_frame_cache(frames_dir: &Path, max_mb: usize) {
-    if max_mb == 0 {
-        return;
-    }
-    let max_bytes = (max_mb as u64) * 1024 * 1024;
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    let mut total_bytes = 0u64;
-
-    collect_files_recursive(frames_dir, &mut files, &mut total_bytes);
-
-    if total_bytes <= max_bytes {
-        return;
-    }
-    files.sort_by_key(|(m, _, _)| *m);
-    for (_, len, path) in files {
-        if total_bytes <= max_bytes {
+        if shutting_down
+            && state.worker_budget.available_permits() == state.config.daemon.max_workers
+            && !state.web_servers.lock().await.sweep().await
+            && state.sessions.lock().await.is_empty()
+            && state.last_activity.lock().await.elapsed().as_secs() >= state.config.daemon.idle_timeout_secs
+        {
+            info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");
+            state.shutdown().await;
             break;
         }
-        if std::fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-        }
-    }
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
     }
 }
 
@@ -2898,7 +3093,12 @@ fn parse_target_descriptor(entry: &mut SessionEntry, target: &str) -> Result<Par
                     && old.name == rt.name
                     && match (old.backend_node_id, rt.backend_node_id) {
                         (Some(a), Some(b)) if a == b => true,
-                        _ => !rt.name.is_empty() && unique(&entry.prev_ref_map) && unique(&entry.ref_map),
+                        _ => {
+                            entry.prev_ref_url.as_deref() == Some(entry.url.as_str())
+                                && !rt.name.is_empty()
+                                && unique(&entry.prev_ref_map)
+                                && unique(&entry.ref_map)
+                        }
                     }
             });
             if !same {
@@ -3023,38 +3223,107 @@ pub async fn typed_field_is_secret(
 ) -> bool {
     match target {
         Some((bnid, css)) => page.target_is_secret(bnid, css).await.unwrap_or(true),
-        None => page
-            .eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
-            .await
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+        None => page.focused_field_is_secret(false).await.unwrap_or(true),
     }
 }
 
 /// Second look after the action, for fields that only became credential fields while being
 /// filled. Additive only: it can mark a value secret, never clear the earlier verdict.
 pub async fn focused_field_is_secret(page: &dyn playright_engine::EnginePage) -> bool {
-    page.eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
-        .await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    page.focused_field_is_secret(false).await.unwrap_or(false)
 }
 
-/// A key press that types one character (as opposed to Enter, Tab, shortcuts…).
+/// Post-`key_press` companion to `typed_field_is_secret(..., None)` (S-82-5): checks both the
+/// previously focused element and the newly focused element so keys that mutate a field into a
+/// secret or move focus into a secret field are never exported in clear.
+pub async fn focused_field_is_secret_after_press(page: &dyn playright_engine::EnginePage) -> bool {
+    page.focused_field_is_secret(true).await.unwrap_or(false)
+}
+
+fn is_non_typing_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "enter"
+            | "numpadenter"
+            | "tab"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "arrowup"
+            | "arrowdown"
+            | "arrowleft"
+            | "arrowright"
+            | "shift"
+            | "shiftleft"
+            | "shiftright"
+            | "control"
+            | "controlleft"
+            | "controlright"
+            | "ctrl"
+            | "alt"
+            | "altleft"
+            | "altright"
+            | "option"
+            | "altgraph"
+            | "altgr"
+            | "meta"
+            | "metaleft"
+            | "metaright"
+            | "cmd"
+            | "command"
+            | "controlormeta"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "contextmenu"
+            | "pause"
+            | "printscreen"
+    ) || (lower.len() >= 2
+        && lower.starts_with('f')
+        && lower[1..].chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A key press that may type a character, asked only about a secret field: there everything
+/// that is not plainly navigation or an allowlisted editing shortcut counts as typing (fail
+/// closed). Uses the same chord parser as the engine (`parse_key_chord`).
+///
+/// - Any unknown modifier (`Foo+3`) counts as typing.
+/// - `Control+Alt+<key>` (AltGr) counts as typing unless `<key>` is non-typing.
+/// - Standard editing shortcuts (`Control`/`Meta` + `a`/`c`/`v`/`x`/`z`/`y`, `Arrow*`,
+///   `Backspace`, `Delete`, `Home`, `End`) are kept; other `Control`/`Meta+<char>` fail closed.
+/// - `Enter`, `enter`, `NumpadEnter`, `Tab`, `Escape`, arrows, F-keys are non-typing.
 pub fn is_character_key(key: &str) -> bool {
     if key.chars().count() == 1 {
         return true;
     }
-    // `Shift+A` still types "A"; `Control+A` / `Meta+V` do not type anything.
-    let mut parts: Vec<&str> = key.split('+').collect();
-    let last = parts.pop().unwrap_or_default();
-    let typing_modifiers_only = parts.iter().all(|m| m.eq_ignore_ascii_case("shift"));
-    // Physical key codes type a character too: `KeyA`, `Digit1`.
-    let code_key = (last.len() == 4 && last.starts_with("Key") && last.as_bytes()[3].is_ascii_uppercase())
-        || (last.len() == 6 && last.starts_with("Digit") && last.as_bytes()[5].is_ascii_digit());
-    typing_modifiers_only && (last.chars().count() == 1 || last.eq_ignore_ascii_case("space") || code_key)
+    let chord = playright_engine::parse_key_chord(key);
+    if chord.has_unknown_modifier {
+        return true;
+    }
+    let non_typing = is_non_typing_key(chord.key);
+    if chord.has_control() && chord.has_alt() {
+        return !non_typing;
+    }
+    if chord.has_control() || chord.has_meta() {
+        if non_typing {
+            return false;
+        }
+        let is_editing_shortcut = !chord.has_alt()
+            && chord.key.len() == 1
+            && matches!(
+                chord.key.as_bytes()[0].to_ascii_lowercase(),
+                b'a' | b'c' | b'v' | b'x' | b'z' | b'y'
+            );
+        return !is_editing_shortcut;
+    }
+    !non_typing
 }
 
 /// Up to three elements that plausibly are what `query` meant. Elements sharing nothing with
@@ -3154,6 +3423,7 @@ async fn capture_engine_for_diff(
         .claim_context(ContextOptions {
             viewport: viewport.clone(),
             extra_headers: BTreeMap::new(),
+            ignore_https_errors: false,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -3453,5 +3723,259 @@ mod target_parsing_tests {
         assert_eq!(err.code, ErrorCode::StaleRef);
         assert!(err.message.contains("previously [button] \"Accept\" — now @2"), "{}", err.message);
         assert_eq!(entry.last_ref_generation, 2);
+    }
+
+    #[test]
+    fn post_open_redirect_refuses_unique_namesake_from_pre_batch_page() {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join("pr-unit-no-io"));
+        let mut entry = SessionEntry::new("t".into(), &paths, ViewportConfig::default());
+        let target = |id: u32, bnid: Option<i64>, name: &str| RefTarget {
+            ref_id: id,
+            backend_node_id: bnid,
+            role: "button".into(),
+            name: name.into(),
+            fallback_css: format!("#{name}"),
+            last_center: (0.0, 0.0),
+        };
+
+        // Pre-batch page `/origin`: caller saw `@1` = unique [button] "Confirm".
+        entry.url = "http://localhost/origin".into();
+        entry.ref_map.insert(1, target(1, Some(10), "Confirm"));
+        entry.refs_unseen = false;
+        entry.seen_ref_url = Some(entry.url.clone());
+
+        // Step 0 (`open /gate`): rebuilds refs and invalidates pre-batch `prev_ref_url`.
+        entry.url = "http://localhost/gate".into();
+        entry.begin_ref_rebuild("open http://localhost/gate");
+        entry.prev_ref_url = None;
+        entry.ref_map.insert(1, target(1, Some(20), "Proceed"));
+        entry.batch_explicit_nav = true;
+
+        // Unrequested client-side redirect to `/landing` (or back to `/origin`) before step 1:
+        for landing_url in ["http://localhost/landing", "http://localhost/origin"] {
+            entry.url = landing_url.into();
+            entry.begin_ref_rebuild(&format!("batch step #1: page changed to {landing_url}"));
+            entry.prev_ref_url = None;
+            entry.batch_explicit_nav = false;
+            entry.ref_map.insert(1, target(1, Some(99), "Confirm"));
+            entry.last_elements = vec![el("button", "Confirm")];
+
+            let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
+            assert_eq!(err.code, ErrorCode::StaleRef, "landing_url={landing_url}");
+        }
+    }
+
+    #[test]
+    fn is_character_key_classifies_chords_and_fails_closed() {
+        for key in [
+            "a",
+            "1",
+            "+",
+            "Shift+A",
+            "ShiftLeft+a",
+            "ShiftRight+z",
+            "Shift++",
+            "Alt+3",
+            "AltLeft+3",
+            "AltRight+e",
+            "Option+3",
+            "AltGr+e",
+            "AltGraph+2",
+            "Foo+3",
+            "Control+Alt+2",
+            "Control+Alt+q",
+            "Control+q",
+            "Meta+1",
+            "ControlOrMeta+k",
+            "Numpad4",
+            "IntlBackslash",
+            "SomeUnknownKey",
+        ] {
+            assert!(is_character_key(key), "expected {key:?} to count as typing");
+        }
+        for key in [
+            "Enter",
+            "enter",
+            "NumpadEnter",
+            "numpadenter",
+            "Tab",
+            "Escape",
+            "Esc",
+            "Backspace",
+            "Delete",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "ArrowUp",
+            "ArrowDown",
+            "F1",
+            "F12",
+            "f5",
+            "Control+a",
+            "Control+A",
+            "Meta+v",
+            "ControlOrMeta+c",
+            "Control+Shift+z",
+            "Meta+x",
+            "Control+y",
+            "Control+ArrowLeft",
+            "Control+Backspace",
+            "Control+Alt+Delete",
+        ] {
+            assert!(!is_character_key(key), "expected {key:?} to be non-typing");
+        }
+    }
+}
+
+#[cfg(test)]
+mod engine_recovery_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn state(tag: &str) -> DaemonState {
+        let root = std::env::temp_dir().join(format!(
+            "pr-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = RuntimePaths::from_root(root);
+        paths.ensure_dirs().unwrap();
+        DaemonState::new(paths, PlayRightConfig::default())
+    }
+
+    fn launch_dirs(state: &DaemonState) -> usize {
+        std::fs::read_dir(&state.paths.chrome_profile_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pr-"))
+            .count()
+    }
+
+    async fn cleanup(state: &DaemonState) {
+        if let Some(eng) = state.chromium_engine.write().await.take() {
+            let _ = eng.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&state.paths.runtime_dir);
+    }
+
+    // R-PR-12b: (Detects the regression on macOS only, where health_check measures memory
+    // through `ps`; on Linux it reads /proc, which this fake `ps` does not see.)
+    // The per-command liveness check must not run `ps` (health_check measures
+    // the process tree's memory through it, while holding the engine lock).
+    #[tokio::test]
+    async fn hot_path_liveness_check_spawns_no_process() {
+        let st = state("alive");
+        st.ensure_chromium_engine().await.unwrap();
+        assert!(st.engine_is_alive(EngineKind::Chromium).await);
+
+        let bin = st.paths.runtime_dir.join("fake-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let counter = st.paths.runtime_dir.join("ps-calls");
+        let fake = bin.join("ps");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho x >> '{}'\nexec /bin/ps \"$@\"\n", counter.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":");
+        path.push(&old_path);
+        // SAFETY: tests of this crate run with --test-threads=1.
+        unsafe { std::env::set_var("PATH", &path) };
+        for _ in 0..5 {
+            assert!(st.engine_is_alive(EngineKind::Chromium).await);
+        }
+        let calls = std::fs::read_to_string(&counter).map(|c| c.lines().count()).unwrap_or(0);
+        unsafe { std::env::set_var("PATH", old_path) };
+        cleanup(&st).await;
+        assert_eq!(calls, 0, "the hot-path liveness check spawned `ps`");
+    }
+
+    #[tokio::test]
+    async fn liveness_check_notices_a_killed_engine() {
+        let st = state("killed");
+        let eng = st.ensure_chromium_engine().await.unwrap();
+        let pid = eng.browser_pid().unwrap();
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let mut dead = false;
+        for _ in 0..100 {
+            if !st.engine_is_alive(EngineKind::Chromium).await {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(eng);
+        cleanup(&st).await;
+        assert!(dead, "a SIGKILLed engine must read as not alive");
+    }
+
+    // R-PR-6: a forced restart must discard the old browser profile like a normal one.
+    #[tokio::test]
+    async fn forced_restart_discards_the_old_profile() {
+        let st = state("force");
+        st.ensure_chromium_engine().await.unwrap();
+        let old = st.chromium_profile_dir.lock().await.clone().unwrap();
+        assert!(old.exists());
+        let epoch = st.engine_epoch_for(EngineKind::Chromium);
+        st.force_restart_engine(EngineKind::Chromium, epoch).await;
+        assert!(!old.exists(), "old profile leaked after a forced restart");
+        assert!(st.chromium_profile_dir.lock().await.is_none());
+        st.ensure_chromium_engine().await.unwrap();
+        assert_eq!(launch_dirs(&st), 1);
+        cleanup(&st).await;
+    }
+
+    // R-PR-7: the epoch is read in the same lock acquisition as the engine, so it always
+    // names the engine returned (a restart in between used to pair the new epoch with the old
+    // engine, or the reverse).
+    // R-daemon-1: a popup belongs to the epoch of the context that opened it, even if the
+    // engine epoch moved on before the child was installed.
+    #[tokio::test]
+    async fn popup_keeps_the_epoch_of_its_parent_context() {
+        let st = state("popup");
+        let arc = st.get_or_create_session("p").await;
+        let parent_epoch = {
+            let mut entry = arc.lock().await;
+            st.ensure_session_hot(&mut entry, None, None, None, false).await.unwrap();
+            entry.live.as_ref().unwrap().engine_epoch
+        };
+        st.chromium_epoch.fetch_add(1, Ordering::AcqRel);
+        let (eng, _) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        let ctx = eng
+            .claim_context(ContextOptions {
+                viewport: ViewportConfig::default(),
+                extra_headers: BTreeMap::new(),
+                ignore_https_errors: false,
+            })
+            .await
+            .unwrap();
+        let child = st
+            .install_child_context("p", EngineKind::Chromium, ViewportConfig::default(), None, ctx)
+            .await
+            .unwrap();
+        let child_arc = st.get_or_create_session(&child).await;
+        let child_epoch = child_arc.lock().await.live.as_ref().unwrap().engine_epoch;
+        cleanup(&st).await;
+        assert_eq!(child_epoch, parent_epoch);
+    }
+
+    #[tokio::test]
+    async fn engine_comes_with_its_own_epoch() {
+        let st = state("epoch");
+        let (_, first) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        assert_eq!(first, st.engine_epoch_for(EngineKind::Chromium));
+        st.force_restart_engine(EngineKind::Chromium, first).await;
+        let (_, second) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        assert_eq!(second, first + 1);
+        cleanup(&st).await;
     }
 }

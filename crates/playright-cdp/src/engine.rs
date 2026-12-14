@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -171,6 +171,9 @@ fn download_dir(browser_context_id: &str) -> PathBuf {
 }
 
 fn download_root() -> PathBuf {
+    if let Some(root) = playright_engine::DOWNLOAD_ROOT.get() {
+        return root.join("chromium");
+    }
     std::env::temp_dir()
         .join("playright-downloads")
         .join(std::process::id().to_string())
@@ -307,6 +310,20 @@ pub struct ChromiumEngine {
 }
 
 impl ChromiumEngine {
+    pub fn browser_pid(&self) -> Option<u32> {
+        self.conn.is_alive().then(|| self.conn.pid())
+    }
+
+    /// Headless shell can use the same executable name for every process role.
+    pub async fn renderer_pids(&self) -> Result<Vec<u32>, EngineError> {
+        let result = self.conn.call_with_timeout(
+            None, "SystemInfo.getProcessInfo", None, Duration::from_millis(500),
+        ).await?;
+        Ok(result["processInfo"].as_array().into_iter().flatten()
+            .filter(|p| p["type"] == "renderer")
+            .filter_map(|p| u32::try_from(p["id"].as_u64()?).ok()).collect())
+    }
+
     pub async fn launch(
         launch_cfg: ChromiumLaunchConfig,
         prewarmed_target: usize,
@@ -322,7 +339,10 @@ impl ChromiumEngine {
             }
             match Self::launch_once(launch_cfg.clone(), prewarmed_target).await {
                 Ok(eng) => return Ok(eng),
-                Err(err @ EngineError::Disconnected(_)) => {
+                Err(err)
+                    if matches!(err, EngineError::Disconnected(_))
+                        || is_cdp_call_timeout(&err) =>
+                {
                     last_err = Some(err);
                 }
                 Err(err) => return Err(err),
@@ -338,7 +358,10 @@ impl ChromiumEngine {
         prewarmed_target: usize,
     ) -> Result<Arc<Self>, EngineError> {
         let conn = CdpConnection::spawn(&launch_cfg)?;
-        if let Err(err) = conn.call(None, "Browser.getVersion", None).await {
+        if let Err(err) = conn
+            .call_with_timeout(None, "Browser.getVersion", None, Duration::from_secs(10))
+            .await
+        {
             conn.shutdown().await;
             return Err(err);
         }
@@ -356,11 +379,24 @@ impl ChromiumEngine {
         });
 
         tokio::spawn(cdp_event_router(conn.clone(), page_dispatchers, shutting_down));
-        if let Err(err) = engine.replenish_prewarmed_sync().await {
-            let _ = engine.shutdown().await;
-            return Err(err);
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            engine.replenish_prewarmed_sync(),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(engine),
+            Ok(Err(err)) => {
+                let _ = engine.shutdown().await;
+                Err(err)
+            }
+            Err(_) => {
+                let _ = engine.shutdown().await;
+                Err(EngineError::Internal(
+                    "CDP call timed out: prewarmed context initialization".to_string(),
+                ))
+            }
         }
-        Ok(engine)
     }
 
     pub fn launch_config(&self) -> &ChromiumLaunchConfig {
@@ -490,12 +526,23 @@ impl BrowserEngine for ChromiumEngine {
             origin_seeds,
             target_create_lock: Arc::new(Mutex::new(())),
             headless: self.launch_cfg.headless,
+            binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            ignore_https_errors: opts.ignore_https_errors,
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
         if !opts.extra_headers.is_empty() {
             ctx.set_extra_headers(opts.extra_headers).await?;
+        }
+        if opts.ignore_https_errors {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Security.setIgnoreCertificateErrors",
+                    Some(json!({ "ignore": true })),
+                )
+                .await?;
         }
 
         Ok(Box::new(ctx))
@@ -503,7 +550,10 @@ impl BrowserEngine for ChromiumEngine {
 
     async fn shutdown(&self) -> Result<(), EngineError> {
         self.shutting_down.store(true, Ordering::Relaxed);
-        let _ = self.conn.call(None, "Browser.close", None).await;
+        let _ = self
+            .conn
+            .call_with_timeout(None, "Browser.close", None, Duration::from_secs(2))
+            .await;
         self.conn.shutdown().await;
         let _ = std::fs::remove_dir_all(download_root());
         Ok(())
@@ -628,9 +678,11 @@ pub struct ChromiumContext {
     origin_seeds: OriginSeedMap,
     target_create_lock: Arc<Mutex<()>>,
     headless: bool,
+    binary_path: Arc<Path>,
     /// Permissions granted so far, by origin (`"*"` = every origin): a grant replaces what the
     /// browser holds for that origin, so each call re-sends the accumulated list, as Playwright does.
     permissions: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+    ignore_https_errors: bool,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -776,6 +828,16 @@ impl ChromiumContext {
                 )
                 .await;
         }
+        if self.ignore_https_errors {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Security.setIgnoreCertificateErrors",
+                    Some(json!({ "ignore": true })),
+                )
+                .await;
+        }
 
         let vp = self.viewport.lock().await.clone();
         let child = ChromiumContext {
@@ -795,7 +857,9 @@ impl ChromiumContext {
             origin_seeds: Arc::clone(&self.origin_seeds),
             target_create_lock: Arc::clone(&self.target_create_lock),
             headless: self.headless,
+            binary_path: Arc::clone(&self.binary_path),
             permissions: Arc::clone(&self.permissions),
+            ignore_https_errors: self.ignore_https_errors,
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))
@@ -817,6 +881,7 @@ impl EngineContext for ChromiumContext {
             events_tx: self.events_tx.clone(),
             viewport: self.viewport.clone(),
             headless: self.headless,
+            binary_path: Arc::clone(&self.binary_path),
             mouse: std::sync::Mutex::new(MouseState::default()),
             browser_context_id: self.browser_context_id.clone(),
             raw_sessions: Mutex::new(HashMap::new()),
@@ -1108,7 +1173,10 @@ impl EngineContext for ChromiumContext {
         loop {
             let found_tid = {
                 let _create_guard = self.target_create_lock.lock().await;
-                let res = self.conn.call(None, "Target.getTargets", None).await?;
+                let res = self
+                    .conn
+                    .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+                    .await?;
                 if let Some(list) = res["targetInfos"].as_array() {
                     let mut known = self.known_targets.lock().await;
                     let mut opener_match: Option<String> = None;
@@ -1138,27 +1206,46 @@ impl EngineContext for ChromiumContext {
             };
 
             if let Some(tid) = found_tid {
-                if let Ok(child) = self.attach_existing_target(tid).await {
-                    if let Ok(page) = child.primary_page().await {
-                        let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-                        loop {
-                            let u = page.current_url().await.unwrap_or_default();
-                            let rs = page
-                                .eval_json("document.readyState", false)
+                match self.attach_existing_target(tid.clone()).await {
+                    Ok(child) => {
+                        if let Ok(page) = child.primary_page().await {
+                            let nav_deadline =
+                                tokio::time::Instant::now() + Duration::from_millis(1200);
+                            loop {
+                                let remaining = nav_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                let probe_budget = remaining.min(Duration::from_millis(400));
+                                let u = tokio::time::timeout(probe_budget, page.current_url())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or_default();
+                                let rs = tokio::time::timeout(
+                                    probe_budget,
+                                    page.eval_json("document.readyState", false),
+                                )
                                 .await
                                 .ok()
+                                .and_then(Result::ok)
                                 .and_then(|v| v.as_str().map(ToString::to_string))
                                 .unwrap_or_default();
-                            if !u.is_empty() && u != "about:blank" && rs == "complete" {
-                                break;
+                                if !u.is_empty() && u != "about:blank" && rs == "complete" {
+                                    break;
+                                }
+                                if tokio::time::Instant::now() >= nav_deadline {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(25)).await;
                             }
-                            if tokio::time::Instant::now() >= nav_deadline {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
+                        return Ok(Some(child));
                     }
-                    return Ok(Some(child));
+                    Err(_) => {
+                        self.known_targets.lock().await.remove(&tid);
+                    }
                 }
             }
 
@@ -1170,6 +1257,7 @@ impl EngineContext for ChromiumContext {
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
+        let dispose_timeout = Duration::from_secs(5);
         let had_active_dialog = {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = false;
@@ -1179,10 +1267,11 @@ impl EngineContext for ChromiumContext {
         if had_active_dialog {
             let _ = self
                 .conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "Page.handleJavaScriptDialog",
                     Some(json!({ "accept": false })),
+                    dispose_timeout,
                 )
                 .await;
         }
@@ -1196,10 +1285,11 @@ impl EngineContext for ChromiumContext {
             .remove(&self.cdp_session_id);
         let _ = self
             .conn
-            .call(
+            .call_with_timeout(
                 None,
                 "Target.closeTarget",
                 Some(json!({ "targetId": self.target_id })),
+                dispose_timeout,
             )
             .await;
         if self.owns_browser_context {
@@ -1207,10 +1297,11 @@ impl EngineContext for ChromiumContext {
             let _ = std::fs::remove_dir(download_root());
             let _ = self
                 .conn
-                .call(
+                .call_with_timeout(
                     None,
                     "Target.disposeBrowserContext",
                     Some(json!({ "browserContextId": self.browser_context_id })),
+                    dispose_timeout,
                 )
                 .await;
         }
@@ -1372,6 +1463,7 @@ pub struct ChromiumPage {
     events_tx: broadcast::Sender<EngineRawEvent>,
     viewport: Arc<Mutex<ViewportConfig>>,
     headless: bool,
+    binary_path: Arc<Path>,
     /// Pointer position and held buttons, shared by `mouse.move/down/up` and every action that
     /// moves the pointer (as Playwright's `Mouse` does).
     mouse: std::sync::Mutex<MouseState>,
@@ -1462,7 +1554,8 @@ struct MouseState {
     x: f64,
     y: f64,
     buttons: u8,
-    /// Modifier keys held by `set_modifiers` (CDP bits).
+    /// Modifier keys held, by `keyboard.down()` or `set_modifiers` (CDP bits): the one source
+    /// for keyboard and mouse events.
     modifiers: u32,
 }
 
@@ -2300,7 +2393,11 @@ impl EnginePage for ChromiumPage {
                 )
                 .await?;
             // Recorded only once the browser took the event.
-            self.mouse.lock().unwrap().modifiers = after;
+            // Only this key's bit: a `keyboard.down()` that ran during the await stays held.
+            {
+                let mut m = self.mouse.lock().unwrap();
+                m.modifiers = (m.modifiers & !bit) | (after & bit);
+            }
         }
         Ok(())
     }
@@ -2569,20 +2666,16 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
-        let parts: Vec<&str> = key_chord.split('+').collect();
-        let mut modifiers = 0u32;
-        let key_token = *parts.last().unwrap_or(&"");
-        for &m in &parts[..parts.len().saturating_sub(1)] {
-            match m.to_lowercase().as_str() {
-                "alt" | "option" => modifiers |= 1,
-                "control" | "ctrl" => modifiers |= 2,
-                "meta" | "cmd" | "command" => modifiers |= 4,
-                "shift" => modifiers |= 8,
-                _ => {}
-            }
-        }
+        let parsed = playright_engine::parse_key_chord(key_chord);
+        let modifiers = self.mouse.lock().unwrap().modifiers | parsed.modifiers;
+        let key_token = parsed.key;
 
         let (key, code, vk, text) = map_key_descriptor(key_token);
+        let text = if modifiers & 8 != 0 {
+            text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
+        } else {
+            text
+        };
         let mut down_params = json!({
             "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
             "modifiers": modifiers,
@@ -2616,6 +2709,74 @@ impl EnginePage for ChromiumPage {
                     "windowsVirtualKeyCode": vk,
                     "nativeVirtualKeyCode": vk,
                 })),
+            )
+            .await?;
+        // Playwright: press = down + up, so a modifier pressed this way ends released.
+        self.mouse.lock().unwrap().modifiers &= !modifier_bit_for_token(key_token);
+        Ok(())
+    }
+
+    async fn key_down(&self, key_token: &str) -> Result<(), EngineError> {
+        let mod_bit = modifier_bit_for_token(key_token);
+        let modifiers = self.mouse.lock().unwrap().modifiers | mod_bit;
+        let (key, code, vk, text) = map_key_descriptor(key_token);
+        let text = if modifiers & 8 != 0 {
+            text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
+        } else {
+            text
+        };
+        let mut down_params = json!({
+            "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "modifiers": modifiers,
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        });
+        if let Some(t) = text {
+            down_params["text"] = json!(t);
+            down_params["unmodifiedText"] = json!(t);
+        }
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchKeyEvent",
+                Some(down_params),
+            )
+            .await?;
+        // Recorded only once the browser took the event.
+        self.mouse.lock().unwrap().modifiers |= mod_bit;
+        Ok(())
+    }
+
+    async fn key_up(&self, key_token: &str) -> Result<(), EngineError> {
+        let mod_bit = modifier_bit_for_token(key_token);
+        let modifiers = self.mouse.lock().unwrap().modifiers & !mod_bit;
+        let (key, code, vk, _text) = map_key_descriptor(key_token);
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchKeyEvent",
+                Some(json!({
+                    "type": "keyUp",
+                    "modifiers": modifiers,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                })),
+            )
+            .await?;
+        self.mouse.lock().unwrap().modifiers &= !mod_bit;
+        Ok(())
+    }
+
+    async fn insert_text(&self, text: &str) -> Result<(), EngineError> {
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.insertText",
+                Some(json!({ "text": text })),
             )
             .await?;
         Ok(())
@@ -2692,7 +2853,7 @@ impl EnginePage for ChromiumPage {
             return Err(EngineError::coded(
                 ErrorCode::ElementNotFound,
                 "checkbox/switch element not found",
-                false,
+                true,
             ));
         };
 
@@ -2970,7 +3131,12 @@ impl EnginePage for ChromiumPage {
                     user_agent.as_deref(),
                     self.conn.call(None, "Browser.getVersion", None).await,
                 ) {
-                    ua_metadata = derive_ua_metadata(ua, version["product"].as_str().unwrap_or_default());
+                    ua_metadata = derive_ua_metadata(
+                        ua,
+                        version["product"].as_str().unwrap_or_default(),
+                        Some(self.binary_path.as_ref()),
+                        host_os_version(),
+                    );
                 }
             }
             let Some(user_agent) = user_agent else {
@@ -3507,6 +3673,66 @@ impl EnginePage for ChromiumPage {
                 false,
             )
         })
+    }
+
+    async fn focused_field_is_secret(&self, after_press: bool) -> Result<bool, EngineError> {
+        let expr = playright_engine::dom_js::focused_field_probe_for_cdp_js(after_press);
+        let ev = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "returnByValue": false,
+                })),
+            )
+            .await?;
+        if ev.get("exceptionDetails").is_some() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field probe threw an exception".to_string(),
+                false,
+            ));
+        }
+        if ev["result"]["type"].as_str() == Some("boolean") {
+            return ev["result"]["value"].as_bool().ok_or_else(|| {
+                EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    "focused secret-field probe returned invalid boolean".to_string(),
+                    false,
+                )
+            });
+        }
+        let Some(obj_id) = ev["result"]["objectId"].as_str() else {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field probe returned neither boolean nor node".to_string(),
+                false,
+            ));
+        };
+        let desc = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.describeNode",
+                Some(json!({
+                    "objectId": obj_id,
+                    "depth": 0,
+                    "pierce": true,
+                })),
+            )
+            .await;
+        self.release_object(obj_id).await;
+        let desc = desc?;
+        let has_closed_shadow = desc["node"]["shadowRoots"]
+            .as_array()
+            .is_some_and(|roots| {
+                roots
+                    .iter()
+                    .any(|r| r["shadowRootType"].as_str() == Some("closed"))
+            });
+        Ok(has_closed_shadow)
     }
 
     async fn extract_resilient_ts_locator(
@@ -4420,8 +4646,27 @@ async fn cdp_event_router(
     }
 }
 
+fn modifier_bit_for_token(token: &str) -> u32 {
+    playright_engine::modifier_bit_for_token(token)
+}
+
 fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
     match token {
+        "Shift" | "ShiftLeft" => ("Shift".into(), "ShiftLeft".into(), 16, None),
+        "ShiftRight" => ("Shift".into(), "ShiftRight".into(), 16, None),
+        "Control" | "ControlLeft" => ("Control".into(), "ControlLeft".into(), 17, None),
+        "ControlRight" => ("Control".into(), "ControlRight".into(), 17, None),
+        "Alt" | "AltLeft" => ("Alt".into(), "AltLeft".into(), 18, None),
+        "AltRight" => ("Alt".into(), "AltRight".into(), 18, None),
+        "Meta" | "MetaLeft" => ("Meta".into(), "MetaLeft".into(), 91, None),
+        "MetaRight" => ("Meta".into(), "MetaRight".into(), 93, None),
+        "ControlOrMeta" => {
+            if cfg!(target_os = "macos") {
+                ("Meta".into(), "MetaLeft".into(), 91, None)
+            } else {
+                ("Control".into(), "ControlLeft".into(), 17, None)
+            }
+        }
         "Enter" => ("Enter".into(), "Enter".into(), 13, Some("\r".into())),
         "Tab" => ("Tab".into(), "Tab".into(), 9, None),
         "Escape" | "Esc" => ("Escape".into(), "Escape".into(), 27, None),
@@ -4489,36 +4734,237 @@ const UA_METADATA_JS: &str = r#"(async () => {
   };
 })()"#;
 
-/// Client hints rebuilt from the user agent string and the browser product
-/// (`Chrome/158.0.7000.1`), for when the page cannot be asked. The engine brand is exact; the
-/// vendor brand ("Google Chrome") cannot be told from the product string and is left out.
-fn derive_ua_metadata(user_agent: &str, product: &str) -> Option<Value> {
-    let full = product.split('/').nth(1).filter(|v| !v.is_empty())?;
+fn parse_three_part_version(raw: &str) -> Option<String> {
+    let mut nums = [0u32; 3];
+    let mut count = 0usize;
+    for part in raw.trim().split(['.', '_', '-']) {
+        if count == 3 {
+            break;
+        }
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            break;
+        }
+        nums[count] = digits.parse().ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(format!("{}.{}.{}", nums[0], nums[1], nums[2]))
+}
+
+fn host_os_version() -> Option<&'static str> {
+    static HOST_VER: OnceLock<Option<String>> = OnceLock::new();
+    HOST_VER
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                let mut buf = [0u8; 64];
+                let mut len = buf.len();
+                let rc = unsafe {
+                    libc::sysctlbyname(
+                        c"kern.osproductversion".as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if rc == 0 && len > 0 {
+                    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+                    if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                        if let Some(v) = parse_three_part_version(s) {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+                if unsafe { libc::uname(&mut uts) } == 0 {
+                    let cstr = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+                    if let Ok(s) = cstr.to_str() {
+                        if let Some(v) = parse_three_part_version(s) {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                None
+            }
+        })
+        .as_deref()
+}
+
+fn derive_vendor_brand(
+    user_agent: &str,
+    product_name: &str,
+    binary_path: Option<&Path>,
+) -> Option<&'static str> {
+    let bin_lc = binary_path
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_headless_shell =
+        bin_lc.contains("headless-shell") || bin_lc.contains("headless_shell");
+    if !is_headless_shell
+        && (bin_lc.contains("chrome for testing") || bin_lc.contains("chrome-for-testing"))
+    {
+        Some("Google Chrome for Testing")
+    } else if !is_headless_shell
+        && (bin_lc.contains("google chrome")
+            || bin_lc.contains("google-chrome")
+            || bin_lc.contains("google/chrome")
+            || bin_lc.contains("google\\chrome"))
+    {
+        Some("Google Chrome")
+    } else if user_agent.contains("Edg/")
+        || bin_lc.contains("msedge")
+        || bin_lc.contains("microsoft edge")
+    {
+        Some("Microsoft Edge")
+    } else if bin_lc.contains("brave") {
+        Some("Brave")
+    } else if is_headless_shell
+        || (bin_lc.is_empty()
+            && (product_name.eq_ignore_ascii_case("HeadlessChrome")
+                || user_agent.contains("HeadlessChrome/")))
+    {
+        Some("HeadlessChrome")
+    } else {
+        None
+    }
+}
+
+fn derive_platform_version(user_agent: &str, platform: &str, host_ver: Option<&str>) -> String {
+    match platform {
+        "macOS" => {
+            let ua_ver = user_agent
+                .split_once("Mac OS X ")
+                .and_then(|(_, tail)| {
+                    let tok: String = tail
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '_' || *c == '.')
+                        .collect();
+                    parse_three_part_version(&tok)
+                });
+            // Chromium's reduced UA string freezes macOS at 10_15_7 while `userAgentData`
+            // exposes the real macOS release from the host system.
+            match (ua_ver.as_deref(), host_ver) {
+                (None | Some("10.15.7"), Some(hv)) if cfg!(target_os = "macos") => hv.to_string(),
+                (Some(uv), _) => uv.to_string(),
+                (None, _) => String::new(),
+            }
+        }
+        "Windows" => {
+            if let Some((_, tail)) = user_agent.split_once("Windows NT ") {
+                let tok: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                match tok.as_str() {
+                    "6.3" => return "0.3.0".to_string(),
+                    "6.2" => return "0.2.0".to_string(),
+                    "6.1" => return "0.1.0".to_string(),
+                    _ => {
+                        if let Some(v) = parse_three_part_version(&tok) {
+                            return v;
+                        }
+                    }
+                }
+            }
+            if cfg!(target_os = "windows") {
+                host_ver.unwrap_or("").to_string()
+            } else {
+                String::new()
+            }
+        }
+        "Android" => user_agent
+            .split_once("Android ")
+            .and_then(|(_, tail)| parse_three_part_version(tail))
+            .unwrap_or_default(),
+        "Chrome OS" => user_agent
+            .split_once("CrOS ")
+            .and_then(|(_, tail)| tail.split_whitespace().nth(1))
+            .and_then(parse_three_part_version)
+            .unwrap_or_default(),
+        "Linux" => {
+            if cfg!(target_os = "linux") {
+                host_ver.unwrap_or("").to_string()
+            } else {
+                // A host version only describes the host's own OS.
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Client hints rebuilt from the user agent string, browser product (`Chrome/158.0.7000.1` or
+/// `HeadlessChrome/158.0.7000.1`), launched binary path, and host OS version, for when the page
+/// is still on `about:blank` (not a secure context).
+fn derive_ua_metadata(
+    user_agent: &str,
+    product: &str,
+    binary_path: Option<&Path>,
+    host_ver: Option<&str>,
+) -> Option<Value> {
+    let (prod_name, full) = product.split_once('/').filter(|(_, v)| !v.is_empty())?;
     let major = full.split('.').next().unwrap_or(full);
-    let platform = if user_agent.contains("Mac OS X") {
+    let platform = if user_agent.contains("Android") {
+        "Android"
+    } else if user_agent.contains("Mac OS X") || user_agent.contains("Macintosh") {
         "macOS"
     } else if user_agent.contains("Windows") {
         "Windows"
+    } else if user_agent.contains("CrOS") {
+        "Chrome OS"
     } else {
         "Linux"
     };
-    let architecture = if cfg!(target_arch = "aarch64") { "arm" } else { "x86" };
+    let mobile = user_agent.contains("Mobile") || (platform == "Android" && user_agent.contains("wv"));
+    let architecture = if mobile && platform == "Android" {
+        ""
+    } else if user_agent.contains("aarch64") || user_agent.contains("arm64") {
+        "arm"
+    } else if user_agent.contains("x86_64") || user_agent.contains("Win64") || user_agent.contains("WOW64") {
+        if platform == "macOS" && cfg!(target_arch = "aarch64") {
+            "arm"
+        } else {
+            "x86"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "x86"
+    };
+    let platform_version = derive_platform_version(user_agent, platform, host_ver);
+    let vendor_brand = derive_vendor_brand(user_agent, prod_name, binary_path);
+
+    let mut brands = vec![json!({ "brand": "Chromium", "version": major })];
+    let mut full_version_list = vec![json!({ "brand": "Chromium", "version": full })];
+    if let Some(vendor) = vendor_brand {
+        brands.push(json!({ "brand": vendor, "version": major }));
+        full_version_list.push(json!({ "brand": vendor, "version": full }));
+    }
+    brands.push(json!({ "brand": "Not.A/Brand", "version": "24" }));
+    full_version_list.push(json!({ "brand": "Not.A/Brand", "version": "24.0.0.0" }));
+
     Some(json!({
-        "brands": [
-            { "brand": "Chromium", "version": major },
-            { "brand": "Not.A/Brand", "version": "24" },
-        ],
-        "fullVersionList": [
-            { "brand": "Chromium", "version": full },
-            { "brand": "Not.A/Brand", "version": "24.0.0.0" },
-        ],
+        "brands": brands,
+        "fullVersionList": full_version_list,
         "platform": platform,
-        "platformVersion": "",
+        "platformVersion": platform_version,
         "architecture": architecture,
         "model": "",
-        "mobile": false,
-        "bitness": "64",
-        "wow64": false,
+        "mobile": mobile,
+        "bitness": if mobile && platform == "Android" { "" } else { "64" },
+        "wow64": user_agent.contains("WOW64"),
     }))
 }
 
@@ -4689,5 +5135,146 @@ mod router_tests {
             states.push((state, path.is_some()));
         }
         assert_eq!(states, vec![("started".to_string(), false), ("completed".to_string(), true)]);
+    }
+
+    #[test]
+    fn mac_user_agent_without_a_version_never_gets_a_non_mac_host_version() {
+        let got = derive_platform_version("Mozilla/5.0 (Macintosh)", "macOS", Some("6.8.0"));
+        assert_eq!(got, if cfg!(target_os = "macos") { "6.8.0" } else { "" });
+    }
+
+    #[test]
+    fn linux_user_agent_never_gets_a_non_linux_host_version() {
+        let linux_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+        let got = derive_platform_version(linux_ua, "Linux", Some("26.2.0"));
+        assert_eq!(got, if cfg!(target_os = "linux") { "26.2.0" } else { "" });
+    }
+
+    #[test]
+    fn derive_ua_metadata_populates_vendor_brand_and_platform_version() {
+        let mac_chrome = derive_ua_metadata(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.7499.41 Safari/537.36",
+            "Chrome/143.0.7499.41",
+            Some(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            Some("15.4.1"),
+        )
+        .expect("derived metadata");
+        let brands: Vec<&str> = mac_chrome["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["brand"].as_str())
+            .collect();
+        assert!(brands.contains(&"Chromium"), "brands={brands:?}");
+        assert!(brands.contains(&"Google Chrome"), "brands={brands:?}");
+        assert_eq!(
+            mac_chrome["fullVersionList"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["brand"] == "Google Chrome")
+                .and_then(|b| b["version"].as_str()),
+            Some("143.0.7499.41")
+        );
+        assert_eq!(mac_chrome["platform"], "macOS");
+        let expected_mac_ver = if cfg!(target_os = "macos") {
+            "15.4.1"
+        } else {
+            "10.15.7"
+        };
+        assert_eq!(mac_chrome["platformVersion"], expected_mac_ver);
+
+        // Google Chrome in `--headless=new` reports `HeadlessChrome/...` in Browser.getVersion
+        // and navigator.userAgent, yet keeps `"Google Chrome"` in `userAgentData.brands`.
+        let mac_headless_chrome = derive_ua_metadata(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.7499.41 Safari/537.36",
+            "HeadlessChrome/143.0.7499.41",
+            Some(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            Some("15.4.1"),
+        )
+        .expect("mac headless chrome metadata");
+        assert!(mac_headless_chrome["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome"));
+
+        let headless_linux = derive_ua_metadata(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.7680.153 Safari/537.36",
+            "HeadlessChrome/146.0.7680.153",
+            Some(Path::new("/opt/playright/browsers/chromium-146/chrome-headless-shell")),
+            Some("6.8.0"),
+        )
+        .expect("headless metadata");
+        let hl_brands: Vec<&str> = headless_linux["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["brand"].as_str())
+            .collect();
+        assert!(hl_brands.contains(&"Chromium"));
+        assert!(hl_brands.contains(&"HeadlessChrome"), "brands={hl_brands:?}");
+        assert_eq!(headless_linux["platform"], "Linux");
+        // Only a Linux host knows a Linux version; any other host's version is never borrowed.
+        assert_eq!(
+            headless_linux["platformVersion"],
+            if cfg!(target_os = "linux") { "6.8.0" } else { "" }
+        );
+
+        let unbranded = derive_ua_metadata(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+            "Chrome/140.0.0.0",
+            Some(Path::new("/usr/bin/chromium")),
+            Some("6.5.12"),
+        )
+        .expect("unbranded metadata");
+        let ub_brands: Vec<&str> = unbranded["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["brand"].as_str())
+            .collect();
+        assert_eq!(ub_brands, vec!["Chromium", "Not.A/Brand"]);
+
+        let win = derive_ua_metadata(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.1.2 Safari/537.36 Edg/142.0.1.2",
+            "Chrome/142.0.1.2",
+            None,
+            None,
+        )
+        .expect("windows edge metadata");
+        assert_eq!(win["platform"], "Windows");
+        assert_eq!(win["platformVersion"], "10.0.0");
+        assert!(win["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Microsoft Edge" && b["version"] == "142"));
+
+        let opt_chrome = derive_ua_metadata(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.0.0 Safari/537.36",
+            "HeadlessChrome/146.0.0.0",
+            Some(Path::new("/opt/google/chrome/chrome")),
+            Some("6.8.0"),
+        )
+        .expect("opt google chrome metadata");
+        assert!(opt_chrome["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome"));
+
+        let cft = derive_ua_metadata(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+            "Chrome/146.0.0.0",
+            Some(Path::new("/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")),
+            Some("15.4.1"),
+        )
+        .expect("chrome for testing metadata");
+        assert!(cft["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == "Google Chrome for Testing"));
     }
 }

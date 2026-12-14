@@ -1070,3 +1070,691 @@ fn test_v035_github_reporter_annotations() {
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
     assert_eq!(report["stats"]["failed"], 1);
 }
+
+#[test]
+fn test_testid_attribute_config_and_selectors() {
+    let base = start_server();
+    let env = RunnerEnv::new("testid-attr", &base);
+    let projects: String = PROJECTS
+        .iter()
+        .map(|e| format!("    {{ name: '{e}', use: {{ engine: '{e}' }} }},\n"))
+        .collect();
+    env.write(
+        "playright.config.ts",
+        &format!(
+            "import {{ defineConfig }} from '@crewkit/playright';\n\
+             export default defineConfig({{\n  testDir: './tests',\n  use: {{ testIdAttribute: 'data-qa' }},\n  projects: [\n{projects}  ],\n}});\n"
+        ),
+    );
+    env.write(
+        "tests/testid.spec.ts",
+        &format!(
+            r#"import {{ test, expect, selectors }} from '@crewkit/playright';
+const B = '{base}';
+
+const HTML = `
+  <button data-qa="qa-btn">QA Button</button>
+  <button data-testid="default-btn">Default Button</button>
+  <button data-cy="cy-btn">Cypress Button</button>
+  <button data-custom="custom-btn">Custom Button</button>
+  <iframe id="fr" srcdoc="<span data-qa='in-frame'>Frame QA</span>"></iframe>
+`;
+const load = async (page: any) => {{
+  await page.goto(B + '/blank');
+  await page.evaluate((h: string) => {{ document.body.innerHTML = h; }}, HTML);
+}};
+
+test('config use.testIdAttribute is honoured by getByTestId including iframes', async ({{ page }}) => {{
+  await load(page);
+  await expect(page.getByTestId('qa-btn')).toHaveText('QA Button');
+  await expect(page.getByTestId('default-btn')).toHaveCount(0);
+  await expect(page.frameLocator('#fr').getByTestId('in-frame')).toHaveText('Frame QA');
+}});
+
+test.describe('scoped test.use override', () => {{
+  test.use({{ testIdAttribute: 'data-cy' }});
+  test('test.use overrides config testIdAttribute', async ({{ page }}) => {{
+    await load(page);
+    await expect(page.getByTestId('cy-btn')).toHaveText('Cypress Button');
+    await expect(page.getByTestId('qa-btn')).toHaveCount(0);
+  }});
+}});
+
+test('selectors.setTestIdAttribute and playwright.selectors update dynamically and restore', async ({{ page, playwright }}) => {{
+  await load(page);
+  selectors.setTestIdAttribute('data-custom');
+  await expect(page.getByTestId('custom-btn')).toHaveText('Custom Button');
+  playwright.selectors.setTestIdAttribute('data-testid');
+  await expect(page.getByTestId('default-btn')).toHaveText('Default Button');
+}});
+
+test('previous test dynamic setTestIdAttribute does not leak', async ({{ page }}) => {{
+  await load(page);
+  await expect(page.getByTestId('qa-btn')).toHaveText('QA Button');
+}});
+"#
+        ),
+    );
+    let report = env.test_json(&["tests/testid.spec.ts", "--workers", "1"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "config use.testIdAttribute is honoured by getByTestId including iframes",
+            "test.use overrides config testIdAttribute",
+            "selectors.setTestIdAttribute and playwright.selectors update dynamically and restore",
+            "previous test dynamic setTestIdAttribute does not leak",
+        ]),
+    );
+}
+
+/// Issue #39: `use.ignoreHTTPSErrors: true` allows navigating and sending `request` calls to a
+/// self-signed HTTPS server on both Chromium and WebKit, while the default (`false`) refuses it.
+#[test]
+fn test_ignore_https_errors_self_signed() {
+    let base = start_server();
+    let env = RunnerEnv::new("https-err", &base);
+    let cert = env.project_dir.join("cert.pem");
+    let key = env.project_dir.join("key.pem");
+    let gen = StdCommand::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ])
+        .output()
+        .expect("invoke openssl for self-signed test cert");
+    assert!(gen.status.success(), "openssl failed: {}", String::from_utf8_lossy(&gen.stderr));
+
+    env.write(
+        "tests/https.spec.ts",
+        r#"import fs from 'node:fs';
+import https from 'node:https';
+import path from 'node:path';
+import { test, expect } from '@crewkit/playright';
+
+let server: https.Server;
+let httpsUrl = '';
+
+test.beforeAll(async () => {
+  const dir = path.resolve(process.cwd());
+  server = https.createServer(
+    {
+      key: fs.readFileSync(path.join(dir, 'key.pem')),
+      cert: fs.readFileSync(path.join(dir, 'cert.pem')),
+    },
+    (req, res) => {
+      if (req.url === '/api') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('secure-ok');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><h1>Self-Signed OK</h1>');
+    }
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  httpsUrl = `https://127.0.0.1:${addr.port}`;
+});
+
+test.afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+test('default rejects self-signed HTTPS certificate', async ({ page, request }) => {
+  let navFailed = false;
+  try {
+    await page.goto(httpsUrl);
+  } catch {
+    navFailed = true;
+  }
+  expect(navFailed).toBe(true);
+
+  let reqFailed = false;
+  try {
+    await request.get(httpsUrl + '/api');
+  } catch {
+    reqFailed = true;
+  }
+  expect(reqFailed).toBe(true);
+});
+
+test.describe('with ignoreHTTPSErrors', () => {
+  test.use({ ignoreHTTPSErrors: true });
+
+  test('ignoreHTTPSErrors accepts self-signed HTTPS in page and request', async ({ page, request }) => {
+    await page.goto(httpsUrl);
+    await expect(page.locator('h1')).toHaveText('Self-Signed OK');
+    const fetched = await page.evaluate(() => fetch('/api').then((r) => r.text()));
+    expect(fetched).toBe('secure-ok');
+    const resp = await request.get(httpsUrl + '/api');
+    expect(resp.status()).toBe(200);
+    expect(await resp.text()).toBe('secure-ok');
+  });
+});
+"#,
+    );
+
+    let report = env.test_json(&["tests/https.spec.ts", "--workers", "1"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "default rejects self-signed HTTPS certificate",
+            "ignoreHTTPSErrors accepts self-signed HTTPS in page and request",
+        ]),
+    );
+}
+
+const CLI_FLAGS_SPEC: &str = r#"import fs from 'node:fs';
+import path from 'node:path';
+import { test, expect } from '@crewkit/playright';
+
+test('checks timeout and output dir', async ({}, testInfo) => {
+  expect(testInfo.timeout).toBe(500);
+  const outPath = testInfo.outputPath('marker.txt');
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, 'written');
+});
+
+test('slow test hits cli timeout', async () => {
+  await new Promise((r) => setTimeout(r, 3000));
+});
+"#;
+
+/// Issue #64: `playright test` supports `--timeout`, `--output`, and `--headed`.
+#[test]
+fn test_v035_cli_timeout_output_and_headed_flags() {
+    let env = RunnerEnv::new("cliflags", "http://127.0.0.1:9");
+    let help = env.run(&["test", "--help"]);
+    assert!(help.status.success(), "{}", RunnerEnv::text(&help));
+    let help_text = RunnerEnv::text(&help);
+    for flag in ["--timeout", "--headed", "--output"] {
+        assert!(help_text.contains(flag), "expected {flag} in `playright test --help`:\n{help_text}");
+    }
+
+    env.write("tests/flags.spec.ts", CLI_FLAGS_SPEC);
+    let report = env.test_json(&[
+        "--project",
+        "chromium",
+        "--timeout",
+        "500",
+        "--output",
+        "custom-artifacts",
+        "tests/flags.spec.ts",
+    ]);
+    assert_eq!(report["stats"]["passed"], 1, "{report:#}");
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
+
+    let slow = report["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "slow test hits cli timeout")
+        .expect("slow test entry");
+    let err = slow["errorMessage"].as_str().unwrap_or("");
+    assert!(err.contains("500ms"), "expected 500ms timeout error, got: {err} ({slow:#})");
+
+    let custom_dir = env.project_dir.join("custom-artifacts");
+    assert!(custom_dir.is_dir(), "expected custom-artifacts dir to be created");
+    let has_marker = std::fs::read_dir(&custom_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("marker.txt").is_file());
+    assert!(has_marker, "expected marker.txt inside custom-artifacts");
+}
+
+const MAX_FAILURES_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('fail 1', async () => {
+  expect(1).toBe(2);
+});
+
+test('fail 2', async () => {
+  await new Promise((r) => setTimeout(r, 400));
+  expect(1).toBe(3);
+});
+
+test('fail 3', async () => {
+  await new Promise((r) => setTimeout(r, 400));
+  expect(1).toBe(4);
+});
+"#;
+
+const GLOBAL_TIMEOUT_SPEC: &str = r#"import { test } from '@crewkit/playright';
+
+test('very slow test', async () => {
+  await new Promise((r) => setTimeout(r, 6000));
+});
+"#;
+
+/// Issue #62: `--max-failures` / `-x`, `--global-timeout`, and their config counterparts.
+#[test]
+fn test_v035_max_failures_and_global_timeout() {
+    let env = RunnerEnv::new("maxfail", "http://127.0.0.1:9");
+    env.write("tests/fail.spec.ts", MAX_FAILURES_SPEC);
+    env.write("tests/slow.spec.ts", GLOBAL_TIMEOUT_SPEC);
+
+    // 1. `-x` stops after 1 failure.
+    let out = env.run(&["test", "--project", "chromium", "-x", "--json", "tests/fail.spec.ts"]);
+    assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Testing stopped early after 1 maximum allowed failures."),
+        "expected early-stop notice on stderr:\n{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let report: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
+
+    // 2. Config `maxFailures: 2` stops at 2, and `--max-failures 0` disables it so all 3 run.
+    env.write(
+        "maxfail.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\n\
+         export default defineConfig({ testDir: './tests', workers: 1, maxFailures: 2, use: { engine: 'chromium' } });\n",
+    );
+    let out_cfg = env.run(&[
+        "test",
+        "--config",
+        "maxfail.config.ts",
+        "--json",
+        "tests/fail.spec.ts",
+    ]);
+    assert_eq!(out_cfg.status.code(), Some(1), "{}", RunnerEnv::text(&out_cfg));
+    let s_cfg = String::from_utf8_lossy(&out_cfg.stdout);
+    let rep_cfg: Value = serde_json::from_str(&s_cfg[s_cfg.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_cfg["stats"]["failed"], 2, "{rep_cfg:#}");
+
+    let out_zero = env.run(&[
+        "test",
+        "--config",
+        "maxfail.config.ts",
+        "--max-failures",
+        "0",
+        "--json",
+        "tests/fail.spec.ts",
+    ]);
+    assert_eq!(out_zero.status.code(), Some(1), "{}", RunnerEnv::text(&out_zero));
+    let s_zero = String::from_utf8_lossy(&out_zero.stdout);
+    let rep_zero: Value = serde_json::from_str(&s_zero[s_zero.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_zero["stats"]["failed"], 3, "{rep_zero:#}");
+
+    // 3. `--global-timeout 800` aborts a 6s test quickly.
+    let t0 = std::time::Instant::now();
+    let out_gt = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--global-timeout",
+        "800",
+        "tests/slow.spec.ts",
+    ]);
+    let elapsed = t0.elapsed();
+    assert_eq!(out_gt.status.code(), Some(1), "{}", RunnerEnv::text(&out_gt));
+    assert!(elapsed < std::time::Duration::from_secs(4), "global timeout took too long: {elapsed:?}");
+    let gt_stderr = String::from_utf8_lossy(&out_gt.stderr);
+    assert!(
+        gt_stderr.contains("Timed out waiting 800ms for the entire test run"),
+        "expected global timeout notice on stderr:\n{gt_stderr}"
+    );
+}
+
+const SELECTION_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('alpha @fast', async () => {
+  expect(1).toBe(1);
+});
+
+test('beta @slow', async () => {
+  expect(1).toBe(1);
+});
+"#;
+
+const FLAKY_AND_LAST_FAILED_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('stable pass', async () => {
+  expect(1).toBe(1);
+});
+
+test('flaky once', async ({}, testInfo) => {
+  if (testInfo.retry === 0) {
+    expect(1).toBe(2);
+  }
+});
+"#;
+
+/// Issue #63: `--grep-invert`, `grepInvert`, `--list`, `--pass-with-no-tests`,
+/// `--fail-on-flaky-tests`, `--last-failed`, and `--only-changed`.
+#[test]
+fn test_v035_selection_and_lifecycle_flags() {
+    let env = RunnerEnv::new("select", "http://127.0.0.1:9");
+    env.write("tests/sel.spec.ts", SELECTION_SPEC);
+
+    // 1. `--grep-invert` excludes matching tests.
+    let rep = env.test_json(&["--project", "chromium", "--grep-invert", "@slow", "tests/sel.spec.ts"]);
+    assert_eq!(rep["stats"]["passed"], 1, "{rep:#}");
+    assert_eq!(rep["tests"][0]["title"], "alpha @fast");
+
+    // 2. Config `grepInvert` excludes matching tests.
+    env.write(
+        "invert.config.ts",
+        "import { defineConfig } from '@crewkit/playright';\n\
+         export default defineConfig({ testDir: './tests', grepInvert: /@fast/, use: { engine: 'chromium' } });\n",
+    );
+    let out_inv = env.run(&["test", "--config", "invert.config.ts", "--json", "tests/sel.spec.ts"]);
+    assert!(out_inv.status.success(), "{}", RunnerEnv::text(&out_inv));
+    let s_inv = String::from_utf8_lossy(&out_inv.stdout);
+    let rep_inv: Value = serde_json::from_str(&s_inv[s_inv.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_inv["stats"]["passed"], 1, "{rep_inv:#}");
+    assert_eq!(rep_inv["tests"][0]["title"], "beta @slow");
+
+    // 3. `--list` lists tests without running them (text and --json).
+    let out_list = env.run(&["test", "--project", "chromium", "--list", "tests/sel.spec.ts"]);
+    assert!(out_list.status.success(), "{}", RunnerEnv::text(&out_list));
+    let list_text = String::from_utf8_lossy(&out_list.stdout);
+    assert!(list_text.contains("alpha @fast") && list_text.contains("beta @slow"), "{list_text}");
+    assert!(list_text.contains("Total: 2 tests in 1 file"), "{list_text}");
+
+    let out_list_json = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--list",
+        "--grep-invert",
+        "@slow",
+        "--json",
+        "tests/sel.spec.ts",
+    ]);
+    assert!(out_list_json.status.success(), "{}", RunnerEnv::text(&out_list_json));
+    let listed: Value = serde_json::from_slice(&out_list_json.stdout).unwrap();
+    assert_eq!(listed["total"], 1, "{listed:#}");
+    assert_eq!(listed["tests"][0]["title"], "alpha @fast");
+
+    // 4. `--pass-with-no-tests` on an empty directory.
+    std::fs::create_dir_all(env.project_dir.join("empty-specs")).unwrap();
+    let out_empty_fail = env.run(&["test", "--project", "chromium", "empty-specs"]);
+    assert_eq!(out_empty_fail.status.code(), Some(1), "{}", RunnerEnv::text(&out_empty_fail));
+    let out_empty_ok = env.run(&["test", "--project", "chromium", "--pass-with-no-tests", "empty-specs"]);
+    assert!(out_empty_ok.status.success(), "{}", RunnerEnv::text(&out_empty_ok));
+
+    // 5. `--fail-on-flaky-tests` and `--last-failed`.
+    env.write("tests/flaky.spec.ts", FLAKY_AND_LAST_FAILED_SPEC);
+    let out_fail = env.run(&["test", "--project", "chromium", "--json", "tests/flaky.spec.ts"]);
+    assert_eq!(out_fail.status.code(), Some(1), "{}", RunnerEnv::text(&out_fail));
+
+    // `--last-failed` re-runs only `flaky once`, not `stable pass`.
+    let out_lf = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--last-failed",
+        "--retries",
+        "1",
+        "--json",
+    ]);
+    assert!(out_lf.status.success(), "{}", RunnerEnv::text(&out_lf));
+    let s_lf = String::from_utf8_lossy(&out_lf.stdout);
+    let rep_lf: Value = serde_json::from_str(&s_lf[s_lf.find('{').unwrap()..]).unwrap();
+    assert_eq!(rep_lf["stats"]["passed"], 1, "{rep_lf:#}");
+    assert_eq!(rep_lf["tests"][0]["title"], "flaky once");
+
+    // `--fail-on-flaky-tests` exits 1 when `flaky once` passes on retry 1.
+    let out_flaky = env.run(&[
+        "test",
+        "--project",
+        "chromium",
+        "--retries",
+        "1",
+        "--fail-on-flaky-tests",
+        "tests/flaky.spec.ts",
+    ]);
+    assert_eq!(out_flaky.status.code(), Some(1), "{}", RunnerEnv::text(&out_flaky));
+    assert!(
+        String::from_utf8_lossy(&out_flaky.stderr).contains("flaky"),
+        "{}",
+        RunnerEnv::text(&out_flaky)
+    );
+
+    // 6. `--only-changed`: initialize git repo, commit both specs, touch only `tests/sel.spec.ts`.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&env.project_dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "tests/sel.spec.ts", "tests/flaky.spec.ts"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    // Modify only `tests/sel.spec.ts`.
+    env.write("tests/sel.spec.ts", &format!("{SELECTION_SPEC}\n// touched\n"));
+    let out_oc = env.run(&["test", "--project", "chromium", "--only-changed", "--list", "--json"]);
+    assert!(out_oc.status.success(), "{}", RunnerEnv::text(&out_oc));
+    let oc: Value = serde_json::from_slice(&out_oc.stdout).unwrap();
+    assert_eq!(oc["total"], 2, "expected only sel.spec.ts (2 tests): {oc:#}");
+    for t in oc["tests"].as_array().unwrap() {
+        assert!(t["file"].as_str().unwrap().ends_with("sel.spec.ts"), "{t:#}");
+    }
+}
+
+const KEYBOARD_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('keyboard down, up, and insertText', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input id="in" type="text" />';
+    const el = document.getElementById('in') as HTMLInputElement;
+    (window as any).__events = [];
+    el.addEventListener('keydown', (e) => (window as any).__events.push(`down:${e.key}:${e.shiftKey}`));
+    el.addEventListener('keyup', (e) => (window as any).__events.push(`up:${e.key}:${e.shiftKey}`));
+    el.focus();
+  });
+
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('a');
+  await page.keyboard.up('Shift');
+  await page.keyboard.down('b');
+  await page.keyboard.up('b');
+
+  await expect(page.locator('#in')).toHaveValue('Ab');
+  const events: string[] = await page.evaluate(() => (window as any).__events);
+  expect(events.some((e) => e === 'down:A:true' || e === 'down:a:true')).toBe(true);
+  expect(events).toContain('down:b:false');
+  expect(events).toContain('up:b:false');
+
+  await page.evaluate(() => { (window as any).__events = []; });
+  await page.keyboard.insertText(' café 🚀');
+  await expect(page.locator('#in')).toHaveValue('Ab café 🚀');
+  const afterInsert: string[] = await page.evaluate(() => (window as any).__events);
+  expect(afterInsert).toEqual([]);
+});
+"#;
+
+/// Issue #41: `keyboard.down()`, `keyboard.up()`, and `keyboard.insertText()` on Chromium & WebKit.
+#[test]
+fn test_v035_keyboard_down_up_insert_text() {
+    let base = start_server();
+    let env = RunnerEnv::new("kbd41", &base);
+    env.write("tests/kbd.spec.ts", KEYBOARD_SPEC);
+    let report = env.test_json(&["tests/kbd.spec.ts"]);
+    assert_statuses(&report, &passed(&["keyboard down, up, and insertText"]));
+}
+
+const KEYBOARD_MOUSE_MODIFIERS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('keyboard.press of a held modifier releases it', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="t" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">b</button>';
+    const w = window as any;
+    w.__clicks = [];
+    document.getElementById('t')!.addEventListener('click', (e) => w.__clicks.push(e.shiftKey));
+  });
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('Shift');
+  await page.mouse.click(100, 70);
+  expect(await page.evaluate(() => (window as any).__clicks)).toEqual([false]);
+});
+
+const setup = async (page: any) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="t" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">b</button>';
+    const w = window as any;
+    w.__clicks = [];
+    w.__shiftUps = 0;
+    document.getElementById('t')!.addEventListener('click', (e) => w.__clicks.push(e.shiftKey));
+    document.addEventListener('keyup', (e) => { if (e.key === 'Shift') w.__shiftUps++; }, true);
+  });
+};
+const clicks = (page: any): Promise<boolean[]> => page.evaluate(() => (window as any).__clicks);
+const shiftUps = (page: any): Promise<number> => page.evaluate(() => (window as any).__shiftUps);
+
+test('keyboard-held Shift reaches mouse.click', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Shift');
+  await page.mouse.click(100, 70);
+  await page.keyboard.up('Shift');
+  await page.mouse.click(100, 70);
+  expect(await clicks(page)).toEqual([true, false]);
+});
+
+test('keyboard-held Shift reaches locator.click', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Shift');
+  await page.locator('#t').click();
+  await page.keyboard.up('Shift');
+  await page.locator('#t').click();
+  expect(await clicks(page)).toEqual([true, false]);
+});
+
+test('click({modifiers}) does not release a Shift the keyboard holds', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Shift');
+  await page.locator('#t').click({ modifiers: ['Shift'] });
+  expect(await shiftUps(page)).toBe(0);
+  await page.locator('#t').click();
+  expect(await shiftUps(page)).toBe(0);
+  await page.keyboard.up('Shift');
+  expect(await shiftUps(page)).toBe(1);
+  expect(await clicks(page)).toEqual([true, true]);
+});
+"#;
+
+/// Review R-41-1: `keyboard.down()` and the mouse share one set of held modifiers.
+#[test]
+fn test_v035_keyboard_modifiers_reach_mouse() {
+    let base = start_server();
+    let env = RunnerEnv::new("kbdmod41", &base);
+    env.write("tests/kbdmod.spec.ts", KEYBOARD_MOUSE_MODIFIERS_SPEC);
+    let report = env.test_json(&["tests/kbdmod.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "keyboard.press of a held modifier releases it",
+            "keyboard-held Shift reaches mouse.click",
+            "keyboard-held Shift reaches locator.click",
+            "click({modifiers}) does not release a Shift the keyboard holds",
+        ]),
+    );
+}
+
+const MOUSE_DBLCLICK_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('mouse.dblclick fires dblclick with and without delay', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="target" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">dbl</button>';
+    const el = document.getElementById('target')!;
+    (window as any).__dbl = 0;
+    (window as any).__clicks = 0;
+    el.addEventListener('click', () => { (window as any).__clicks++; });
+    el.addEventListener('dblclick', () => { (window as any).__dbl++; });
+  });
+
+  await page.mouse.dblclick(100, 70);
+  await expect.poll(() => page.evaluate(() => (window as any).__dbl)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__clicks)).toBe(2);
+
+  await page.mouse.dblclick(100, 70, { delay: 20 });
+  await expect.poll(() => page.evaluate(() => (window as any).__dbl)).toBe(2);
+});
+"#;
+
+/// Issue #42: `mouse.dblclick(x, y, options?)` on Chromium & WebKit.
+#[test]
+fn test_v035_mouse_dblclick() {
+    let base = start_server();
+    let env = RunnerEnv::new("dblclk", &base);
+    env.write("tests/dblclick.spec.ts", MOUSE_DBLCLICK_SPEC);
+    let report = env.test_json(&["tests/dblclick.spec.ts"]);
+    assert_statuses(&report, &passed(&["mouse.dblclick fires dblclick with and without delay"]));
+}
+
+const NETWORK_EVENTS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('page.on request, response, requestfinished, requestfailed', async ({ page }) => {
+  await page.goto('/items-page');
+
+  const requests: string[] = [];
+  const responses: Array<{ url: string; status: number }> = [];
+  const finished: string[] = [];
+  const failed: Array<{ url: string; err: string | undefined }> = [];
+
+  const onReq = (r: { url(): string; method(): string }) => requests.push(`${r.method()} ${r.url()}`);
+  page.on('request', onReq);
+  page.on('response', (res) => responses.push({ url: res.url(), status: res.status() }));
+  page.on('requestfinished', (r) => finished.push(r.url()));
+  page.on('requestfailed', (r) => failed.push({ url: r.url(), err: r.failure()?.errorText }));
+
+  await page.evaluate(() => fetch('/api/items').then((r) => r.text()));
+  await expect.poll(() => responses.some((r) => r.url.endsWith('/api/items') && r.status === 200)).toBe(true);
+  expect(requests.some((r) => r.includes('GET') && r.endsWith('/api/items'))).toBe(true);
+  expect(finished.some((u) => u.endsWith('/api/items'))).toBe(true);
+
+  await page.route('**/api/abort-me', (route) => route.abort('internetdisconnected'));
+  await page.evaluate(() => fetch('/api/abort-me').catch(() => {}));
+  await expect.poll(() => failed.some((f) => f.url.endsWith('/api/abort-me'))).toBe(true);
+  const failedEntry = failed.find((f) => f.url.endsWith('/api/abort-me'))!;
+  expect(failedEntry.err).toBeTruthy();
+
+  // `off` stops delivering to the removed listener.
+  page.off('request', onReq);
+  const countBefore = requests.length;
+  const resPromise = page.waitForEvent('response');
+  await page.evaluate(() => fetch('/api/items').then((r) => r.text()));
+  const waited = await resPromise;
+  expect(waited.status()).toBe(200);
+  expect(requests.length).toBe(countBefore);
+});
+"#;
+
+/// Issue #43: `page.on('request' | 'response' | 'requestfinished' | 'requestfailed')` on Chromium & WebKit.
+#[test]
+fn test_v035_page_network_events() {
+    let base = start_server();
+    let env = RunnerEnv::new("netev43", &base);
+    env.write("tests/net-events.spec.ts", NETWORK_EVENTS_SPEC);
+    let report = env.test_json(&["tests/net-events.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&["page.on request, response, requestfinished, requestfailed"]),
+    );
+}

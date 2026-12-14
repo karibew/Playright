@@ -40,6 +40,10 @@ pub struct WebKitEngine {
 }
 
 impl WebKitEngine {
+    pub fn helper_pid(&self) -> Option<u32> {
+        self.transport.is_alive().then(|| self.transport.pid())
+    }
+
     pub async fn launch(runtime_dir: &std::path::Path) -> Result<Arc<Self>, EngineError> {
         let binary = resolve_webkit_helper_binary()?;
         let baseline_xpc_pids = snapshot_webkit_xpc_pids();
@@ -96,6 +100,7 @@ impl BrowserEngine for WebKitEngine {
                     "height": opts.viewport.height,
                     "device_scale_factor": opts.viewport.device_scale_factor,
                     "extra_headers": opts.extra_headers,
+                    "ignore_https_errors": opts.ignore_https_errors,
                 }),
             )
             .await?;
@@ -542,6 +547,149 @@ const EMULATION_SHIM_JS: &str = include_str!("emulation_shim.js");
 
 /// `page.mouse.wheel()` as a page script: the wheel event at the pointer, then the scroll.
 const WHEEL_SHIM_JS: &str = include_str!("wheel_shim.js");
+
+/// JS snippet resolving `(window.__pr_loc_target, css)` across light DOM, open shadow roots,
+/// and same-origin iframes in WebKit's `"playright"` isolated world.
+const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
+    if (!sel || !sel.trim()) return [];
+    const parts = [];
+    let br = 0, pr = 0, q = '', start = 0;
+    for (let i = 0; i < sel.length; i++) {
+      const c = sel[i];
+      if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === '[') { br++; continue; }
+      if (c === ']') { if (br > 0) br--; continue; }
+      if (c === '(') { pr++; continue; }
+      if (c === ')') { if (pr > 0) pr--; continue; }
+      if (br === 0 && pr === 0 && c === ',') {
+        const p = sel.slice(start, i).trim();
+        if (!p) return [];
+        parts.push(p);
+        start = i + 1;
+      }
+    }
+    const tail = sel.slice(start).trim();
+    if (!tail) return [];
+    parts.push(tail);
+    return parts;
+  };
+  const splitDescendantCss = (sel) => {
+    const splits = [];
+    let br = 0, pr = 0, q = '';
+    for (let i = 0; i < sel.length; i++) {
+      const c = sel[i];
+      if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === '[') { br++; continue; }
+      if (c === ']') { if (br > 0) br--; continue; }
+      if (c === '(') { pr++; continue; }
+      if (c === ')') { if (pr > 0) pr--; continue; }
+      if (br === 0 && pr === 0 && /\s/.test(c)) {
+        let j = i;
+        while (j < sel.length && /\s/.test(sel[j])) j++;
+        const prev = sel.slice(0, i).trimEnd();
+        const next = sel.slice(j).trimStart();
+        const prevLast = prev[prev.length - 1];
+        const nextFirst = next[0];
+        if (prev && next
+            && prevLast !== '>' && prevLast !== '+' && prevLast !== '~' && prevLast !== ','
+            && nextFirst !== '>' && nextFirst !== '+' && nextFirst !== '~' && nextFirst !== ',') {
+          splits.push([prev, next]);
+        }
+        i = j - 1;
+      }
+    }
+    return splits;
+  };
+  const deepMemo = new WeakMap();
+  const treeMeta = new WeakMap();
+  const getTreeMeta = (base) => {
+    let m = treeMeta.get(base);
+    if (!m) {
+      const shadows = [];
+      const frames = [];
+      if (base.querySelectorAll) {
+        for (const n of base.querySelectorAll('*')) {
+          if (n.shadowRoot) shadows.push(n.shadowRoot);
+          if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') frames.push(n);
+        }
+      }
+      m = { shadows, frames };
+      treeMeta.set(base, m);
+    }
+    return m;
+  };
+  const deepQueryBranch = (branchSel, root) => {
+    let byRoot = deepMemo.get(root);
+    if (!byRoot) { byRoot = new Map(); deepMemo.set(root, byRoot); }
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    byRoot.set(branchSel, null);
+    try {
+      const direct = root.querySelector(branchSel);
+      if (direct) { byRoot.set(branchSel, direct); return direct; }
+    } catch (_) {}
+    const base = root === document ? document.documentElement : root;
+    if (!base) return null;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {
+        const hostHit = deepQueryBranch(hostPart, root);
+        if (hostHit && hostHit.shadowRoot) {
+          const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
+          if (innerHit) { byRoot.set(branchSel, innerHit); return innerHit; }
+        }
+      }
+      for (const sr of meta.shadows) {
+        const hit = deepQueryBranch(branchSel, sr);
+        if (hit) { byRoot.set(branchSel, hit); return hit; }
+      }
+    }
+    for (const fr of meta.frames) {
+      try {
+        if (fr.contentDocument) {
+          const hit = deepQueryBranch(branchSel, fr.contentDocument);
+          if (hit) { byRoot.set(branchSel, hit); return hit; }
+        }
+      } catch (_) {}
+    }
+    return null;
+  };
+  const deepQuery = (sel, root = document) => {
+    if (!sel) return null;
+    try {
+      const direct = root.querySelector(sel);
+      if (direct) return direct;
+    } catch (_) {
+      return null;
+    }
+    for (const branch of splitCommaCss(sel)) {
+      const hit = deepQueryBranch(branch, root);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const deepActive = () => {
+    let a = document.activeElement;
+    for (let i = 0; i < 12 && a; i++) {
+      if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+      if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') {
+        try {
+          if (a.contentDocument && a.contentDocument.activeElement) {
+            a = a.contentDocument.activeElement;
+            continue;
+          }
+        } catch (_) {}
+      }
+      break;
+    }
+    return a;
+  };
+  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
+  const locNonTop = locEl && ((locEl.getRootNode && locEl.getRootNode() !== document) || locEl.ownerDocument !== document);
+  const el = (locEl && (!css || locNonTop || locEl.matches?.(css)))
+    ? locEl
+    : (deepQuery(css) || locEl);"#;
 
 impl WebKitPage {
     async fn mouse_button_op(
@@ -1058,19 +1206,17 @@ impl EnginePage for WebKitPage {
             let prep_js = format!(
                 r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl || document.activeElement);
-  if (!el) return false;
-  window.__pr_loc_target = el;
-  el.focus();
-  if (typeof el.select === 'function') el.select();
-  else if (el.isContentEditable) {{
-    const doc = el.ownerDocument || document;
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
+  const target = el || deepActive();
+  if (!target) return false;
+  window.__pr_loc_target = target;
+  target.focus();
+  if (typeof target.select === 'function') target.select();
+  else if (target.isContentEditable) {{
+    const doc = target.ownerDocument || document;
     const win = doc.defaultView || window;
     const r = doc.createRange();
-    r.selectNodeContents(el);
+    r.selectNodeContents(target);
     const s = win.getSelection();
     if (s) {{
       s.removeAllRanges();
@@ -1100,25 +1246,23 @@ impl EnginePage for WebKitPage {
             r#"(() => {{
   const css = {css_json};
   const expected = {val_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl || document.activeElement);
-  if (!el) return;
-  if ('value' in el && el.value !== expected && !el.isContentEditable) {{
-    const win = el.ownerDocument?.defaultView || window;
-    const proto = el.tagName === 'TEXTAREA'
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
+  const target = el || deepActive();
+  if (!target) return;
+  if ('value' in target && target.value !== expected && !target.isContentEditable) {{
+    const win = target.ownerDocument?.defaultView || window;
+    const proto = target.tagName === 'TEXTAREA'
       ? win.HTMLTextAreaElement.prototype
       : win.HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(el, expected);
-    else el.value = expected;
-    el.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
+    if (desc && desc.set) desc.set.call(target, expected);
+    else target.value = expected;
+    target.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
+    target.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
     return;
   }}
-  const win = el.ownerDocument?.defaultView || window;
-  el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
+  const win = target.ownerDocument?.defaultView || window;
+  target.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
 }})()"#
         );
         let _ = self.eval_in_world("playright", &settle_val_js, false).await;
@@ -1152,6 +1296,27 @@ impl EnginePage for WebKitPage {
         Ok(())
     }
 
+    async fn key_down(&self, key: &str) -> Result<(), EngineError> {
+        self.transport
+            .call("key_down", json!({ "page_id": self.page_id, "key": key }))
+            .await?;
+        Ok(())
+    }
+
+    async fn key_up(&self, key: &str) -> Result<(), EngineError> {
+        self.transport
+            .call("key_up", json!({ "page_id": self.page_id, "key": key }))
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_text(&self, text: &str) -> Result<(), EngineError> {
+        self.transport
+            .call("insert_text", json!({ "page_id": self.page_id, "text": text }))
+            .await?;
+        Ok(())
+    }
+
     async fn select_options(
         &self,
         _backend_node_id: Option<i64>,
@@ -1165,10 +1330,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return {{ err: 'select element not found' }};
   try {{
     const selected = ({SELECT_OPTIONS_FN_JS}).call(el, {specs_json}, {fallback_json});
@@ -1202,10 +1364,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   window.__pr_check_target = el || null;
   if (!el) return null;
   if (typeof el.checked === 'boolean') return el.checked;
@@ -1223,7 +1382,7 @@ impl EnginePage for WebKitPage {
             return Err(EngineError::coded(
                 ErrorCode::ElementNotFound,
                 "checkbox/switch element not found",
-                false,
+                true,
             ));
         }
         if cur.as_bool().unwrap_or(false) == checked {
@@ -1275,10 +1434,7 @@ impl EnginePage for WebKitPage {
         let rect_js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
   const chain = [];
   let cur = el;
@@ -1312,7 +1468,10 @@ impl EnginePage for WebKitPage {
     doc = frEl.ownerDocument;
   }}
   window.__pr_wk_upload_el = el;
-  return {{ x: left + width * 0.5, y: top + height * 0.5, w: width, h: height }};
+  const gen = (window.__pr_wk_upload_gen = (window.__pr_wk_upload_gen || 0) + 1);
+  window.__pr_wk_upload_done = 0;
+  el.addEventListener('change', () => {{ window.__pr_wk_upload_done = gen; }}, {{ once: true }});
+  return {{ left: left, x: left + width * 0.5, y: top + height * 0.5, w: width, h: height, gen: gen }};
 }})()"#
         );
         let box_val = self.eval_in_world("playright", &rect_js, false).await?;
@@ -1325,6 +1484,23 @@ impl EnginePage for WebKitPage {
         }
 
         let expected_len = paths.len();
+        if expected_len == 0 {
+            let clear_js = r#"(() => {
+  const el = window.__pr_wk_upload_el;
+  if (!el) return;
+  const hadFiles = (el.files && el.files.length > 0) || !!el.value;
+  el.value = '';
+  if (hadFiles) {
+    const win = el.ownerDocument?.defaultView || window;
+    el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new win.Event('change', { bubbles: true }));
+  }
+})()"#;
+            let _ = self.eval_in_world("playright", clear_js, false).await;
+            return Ok(());
+        }
+
+        let gen = box_val["gen"].as_u64().unwrap_or(1);
         self.transport
             .call(
                 "prepare_file_upload",
@@ -1335,7 +1511,12 @@ impl EnginePage for WebKitPage {
         let w = box_val["w"].as_f64().unwrap_or(0.0);
         let h = box_val["h"].as_f64().unwrap_or(0.0);
         if w >= 1.0 && h >= 1.0 {
-            let cx = box_val["x"].as_f64().unwrap_or(0.0);
+            // Native `<input type="file">` only opens its file panel when clicked on the
+            // "Choose File" button (~left side), not in the filename label area at 0.5 * width.
+            let cx = box_val["left"]
+                .as_f64()
+                .map(|left| left + (w * 0.15).clamp(4.0, 24.0))
+                .unwrap_or_else(|| box_val["x"].as_f64().unwrap_or(0.0));
             let cy = box_val["y"].as_f64().unwrap_or(0.0);
             self.mouse_click(cx, cy, MouseButton::Left, 1).await?;
         } else {
@@ -1344,26 +1525,63 @@ impl EnginePage for WebKitPage {
                 .await;
         }
 
-        // Wait for WebKit's open panel handler + change event to apply the FileList. Polled
-        // against a deadline, not a count: on a loaded machine (CI, parallel workers) the open
-        // panel can take well over the half second a fixed count of polls allowed.
-        let upload_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let applied_len = loop {
-            let len_val = self
-                .eval_in_world(
-                    "playright",
-                    "window.__pr_wk_upload_el?.files?.length ?? 0",
-                    false,
-                )
+        // Wait for WebKit's open panel handler + change event for THIS upload generation to apply
+        // the new FileList (so replacing an existing selection never exits early on the old
+        // `files.length`). If a coordinate click missed the native button, trigger `el.click()`
+        // once as a deterministic fallback.
+        let started_at = tokio::time::Instant::now();
+        let upload_deadline = started_at + Duration::from_secs(5);
+        let fallback_at = started_at + Duration::from_millis(250);
+        let mut fallback_clicked = !(w >= 1.0 && h >= 1.0);
+        let mut panel_triggered = false;
+        let mut triggered_at: Option<tokio::time::Instant> = None;
+        let probe_js = format!(
+            "({{ len: window.__pr_wk_upload_el?.files?.length ?? 0, done: window.__pr_wk_upload_done === {gen} }})"
+        );
+        let applied_ok = loop {
+            // Ask whether the panel fired BEFORE sampling the files, so the same-path shortcut
+            // below only ever uses a file state read after the panel had run.
+            if !panel_triggered {
+                panel_triggered = self
+                    .transport
+                    .call("upload_panel_status", json!({ "page_id": self.page_id }))
+                    .await
+                    .ok()
+                    .and_then(|v| v["triggered"].as_bool())
+                    .unwrap_or(false);
+                if panel_triggered {
+                    triggered_at = Some(tokio::time::Instant::now());
+                }
+            }
+            let st = self
+                .eval_in_world("playright", &probe_js, false)
                 .await
-                .unwrap_or(Value::from(0));
-            let applied = len_val.as_u64().unwrap_or(0);
-            if applied >= expected_len as u64 || tokio::time::Instant::now() >= upload_deadline {
-                break applied;
+                .unwrap_or(Value::Null);
+            let sampled_at = tokio::time::Instant::now();
+            let applied = st["len"].as_u64().unwrap_or(0);
+            let change_done = st["done"].as_bool().unwrap_or(false);
+            if change_done && applied == expected_len as u64 {
+                break true;
+            }
+            // Re-selecting the exact same path on WebKit triggers `runOpenPanelWith` without a
+            // second `change` event once the FileList is already populated.
+            if reselect_done(triggered_at, sampled_at, applied, expected_len as u64) {
+                break true;
+            }
+            if tokio::time::Instant::now() >= upload_deadline {
+                break false;
+            }
+            if !fallback_clicked && tokio::time::Instant::now() >= fallback_at {
+                fallback_clicked = true;
+                if !panel_triggered {
+                    let _ = self
+                        .eval_in_world("playright", "window.__pr_wk_upload_el?.click?.()", false)
+                        .await;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        if expected_len > 0 && applied_len == 0 {
+        if !applied_ok {
             let _ = self
                 .transport
                 .call(
@@ -1484,34 +1702,22 @@ impl EnginePage for WebKitPage {
         }
         let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
 
-        let res = self
-            .transport
-            .call("settle_probe", json!({ "page_id": self.page_id }))
-            .await
-            .unwrap_or_else(|_| json!({ "pending": [], "timing_json": "{\"last\":0,\"now\":1000}" }));
+        // The helper's answer is bounded and retried within `PROBE_BUDGET`: a loaded machine can
+        // miss one deadline. Only a timeout counts as "did not answer"; a closed page is done.
+        let outcome = probe_with_retry(PROBE_BUDGET, |limit| {
+            self.transport.call_with_timeout(
+                "settle_probe",
+                json!({ "page_id": self.page_id }),
+                limit,
+            )
+        })
+        .await?;
+        let (pending_descriptions, last_dom_mutation_ms, now_ms) = probe_state(&outcome, &globset);
 
-        let pending_descriptions: Vec<String> = res["pending"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|desc| {
-                        let url_part = desc.split_once(' ').map(|x| x.1).unwrap_or(desc);
-                        !globset.is_match(url_part)
-                    })
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let timing: Value = res["timing_json"]
-            .as_str()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
-
-        // The host's `settle_probe` RPC predates animation tracking; ask the page directly.
-        let finite_animations_running = self
-            .eval_in_world_with_timeout(
+        // The host's `settle_probe` RPC predates animation tracking; ask the page directly,
+        // unless the page is already gone or unresponsive.
+        let finite_animations_running = if matches!(outcome, ProbeOutcome::Answer(_)) {
+            self.eval_in_world_with_timeout(
                 "playright",
                 playright_engine::dom_js::FINITE_ANIMATIONS_JS,
                 false,
@@ -1520,12 +1726,15 @@ impl EnginePage for WebKitPage {
             .await
             .ok()
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
+            .unwrap_or(0) as usize
+        } else {
+            0
+        };
 
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
-            last_dom_mutation_ms: timing["last"].as_f64().unwrap_or(0.0),
-            now_ms: timing["now"].as_f64().unwrap_or(1000.0),
+            last_dom_mutation_ms,
+            now_ms,
             pending_descriptions,
             finite_animations_running,
         })
@@ -1919,10 +2128,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
   return {pred}(el);
 }})()"#,
@@ -1948,10 +2154,7 @@ impl EnginePage for WebKitPage {
         let js = format!(
             r#"(() => {{
   const css = {css_json};
-  const locEl = (window.__pr_loc_target && window.__pr_loc_target.isConnected) ? window.__pr_loc_target : null;
-  const el = (locEl && (!css || locEl.ownerDocument !== document || locEl.matches?.(css)))
-    ? locEl
-    : ((css ? document.querySelector(css) : null) || locEl);
+  {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
   return ({extract_js}).call(el, css);
 }})()"#
@@ -2137,6 +2340,108 @@ impl EnginePage for WebKitPage {
     }
 }
 
+/// Reported as pending when the settle probe never answered. The daemon words it as the probe.
+pub(crate) const PROBE_UNAVAILABLE: &str = "PROBE settle probe did not answer";
+/// Total time the settle probe may spend on its attempts (one call may take up to 500 ms).
+const PROBE_BUDGET: Duration = Duration::from_millis(1000);
+
+#[derive(Debug)]
+enum ProbeOutcome {
+    Answer(Value),
+    /// Every attempt timed out.
+    Unanswered,
+    /// The page (or the helper) is gone: nothing is pending any more.
+    PageGone,
+}
+
+fn is_page_gone(e: &EngineError) -> bool {
+    match e {
+        EngineError::Disconnected(_) => true,
+        EngineError::Coded { code: ErrorCode::ScriptEvaluationError, message, .. } => {
+            message.contains("page not found")
+        }
+        _ => false,
+    }
+}
+
+fn is_timeout(e: &EngineError) -> bool {
+    matches!(e, EngineError::Coded { code: ErrorCode::NavigationTimeout, .. })
+}
+
+/// Run the settle probe, retrying timeouts within `budget`. A closed page is `PageGone`; any
+/// other error propagates.
+async fn probe_with_retry<F, Fut>(budget: Duration, mut call: F) -> Result<ProbeOutcome, EngineError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, EngineError>>,
+{
+    let started = tokio::time::Instant::now();
+    loop {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(ProbeOutcome::Unanswered);
+        }
+        match call(left.min(Duration::from_millis(500))).await {
+            Ok(v) => {
+                // The helper's own fallback when the page script failed.
+                return Ok(if v["probe_failed"].as_bool().unwrap_or(false) {
+                    ProbeOutcome::Unanswered
+                } else {
+                    ProbeOutcome::Answer(v)
+                });
+            }
+            Err(e) if is_page_gone(&e) => return Ok(ProbeOutcome::PageGone),
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// (pending descriptions, last DOM mutation, now): a probe that did not answer is pending and
+/// never quiet, whatever the ignore patterns say; a closed page has nothing pending.
+fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, f64) {
+    match outcome {
+        ProbeOutcome::PageGone => (Vec::new(), 0.0, 1000.0),
+        ProbeOutcome::Unanswered => (vec![PROBE_UNAVAILABLE.to_string()], 0.0, 0.0),
+        ProbeOutcome::Answer(res) => {
+            let pending = res["pending"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|desc| {
+                            let url_part = desc.split_once(' ').map(|x| x.1).unwrap_or(desc);
+                            !globset.is_match(url_part)
+                        })
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timing: Value = res["timing_json"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
+            (
+                pending,
+                timing["last"].as_f64().unwrap_or(0.0),
+                timing["now"].as_f64().unwrap_or(1000.0),
+            )
+        }
+    }
+}
+
+/// A same-path re-selection fires the panel without a `change` event. It is done only when the
+/// file state was sampled at least 80 ms after the panel was seen to fire, never before.
+fn reselect_done(
+    triggered_at: Option<tokio::time::Instant>,
+    sampled_at: tokio::time::Instant,
+    applied: u64,
+    expected: u64,
+) -> bool {
+    applied == expected
+        && triggered_at.is_some_and(|t| sampled_at >= t + Duration::from_millis(80))
+}
+
 #[cfg(test)]
 mod shim_tests {
     use super::fill_emulation_shim;
@@ -2147,5 +2452,102 @@ mod shim_tests {
         assert_eq!(out, "a=\"x__PR_TZ__y\";b=\"Europe/Paris\";");
         let none = fill_emulation_shim("a=__PR_LOCALE__;b=__PR_TZ__;", None, None);
         assert_eq!(none, "a=null;b=null;");
+    }
+}
+
+#[cfg(test)]
+mod settle_probe_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn timeout() -> EngineError {
+        EngineError::coded(ErrorCode::NavigationTimeout, "playright-webkit RPC 'settle_probe' timed out", true)
+    }
+    fn gone() -> EngineError {
+        EngineError::coded(ErrorCode::ScriptEvaluationError, "page not found", false)
+    }
+
+    #[tokio::test]
+    async fn timeouts_are_retried_then_unanswered() {
+        let calls = AtomicUsize::new(0);
+        let out = probe_with_retry(Duration::from_millis(60), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err(timeout())
+            }
+        })
+        .await
+        .unwrap();
+        assert!(calls.load(Ordering::SeqCst) > 1, "retried");
+        assert!(matches!(out, ProbeOutcome::Unanswered));
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_capped_by_the_budget() {
+        let started = tokio::time::Instant::now();
+        let out = probe_with_retry(Duration::from_millis(100), |limit| async move {
+            tokio::time::sleep(limit).await;
+            Err(timeout())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, ProbeOutcome::Unanswered));
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn a_closed_page_is_done_at_once_not_pending() {
+        for err in [gone as fn() -> EngineError, || EngineError::Disconnected("helper gone".into())] {
+            let calls = AtomicUsize::new(0);
+            let out = probe_with_retry(PROBE_BUDGET, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move { Err(err()) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry on a closed page");
+            let (pending, last, now) = probe_state(&out, &GlobSet::empty());
+            assert!(pending.is_empty());
+            assert!(now - last >= 1000.0, "quiet");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_errors_propagate() {
+        let r = probe_with_retry(PROBE_BUDGET, |_| async {
+            Err(EngineError::coded(ErrorCode::ScriptEvaluationError, "boom", false))
+        })
+        .await;
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn an_unanswered_probe_is_pending_and_never_quiet_even_with_ignore_globs() {
+        let all = GlobSetBuilder::new().add(Glob::new("**").unwrap()).build().unwrap();
+        let (pending, last, now) = probe_state(&ProbeOutcome::Unanswered, &all);
+        assert_eq!(pending, vec![PROBE_UNAVAILABLE.to_string()]);
+        assert!(now - last < 1.0);
+    }
+
+    #[tokio::test]
+    async fn the_page_script_failure_flag_means_unanswered() {
+        let out = probe_with_retry(PROBE_BUDGET, |_| async { Ok(json!({ "pending": [], "probe_failed": true })) })
+            .await
+            .unwrap();
+        assert!(matches!(out, ProbeOutcome::Unanswered));
+    }
+
+    #[test]
+    fn a_reselect_needs_a_file_sample_taken_after_the_panel_fired() {
+        let t0 = tokio::time::Instant::now();
+        let ms = Duration::from_millis;
+        // Panel not seen yet: never done, whatever the count says.
+        assert!(!reselect_done(None, t0 + ms(500), 1, 1));
+        // Sampled right as the panel was seen: the list may not be applied yet.
+        assert!(!reselect_done(Some(t0), t0 + ms(10), 1, 1));
+        assert!(!reselect_done(Some(t0 + ms(100)), t0, 1, 1));
+        assert!(!reselect_done(Some(t0), t0 + ms(100), 2, 1));
+        assert!(reselect_done(Some(t0), t0 + ms(100), 1, 1));
     }
 }

@@ -22,10 +22,12 @@ use tracing::{debug, warn};
 use crate::auth::{list_profiles, load_profile, remove_profile};
 use crate::recorder::{compile_exported_test, RecordedActionKind};
 use crate::session::{
-    focused_field_is_secret, is_character_key, locator_near_matches, typed_field_is_secret, CodedAppError, CodedAppErrorDetails, DaemonState,
-    SessionEntry,
+    focused_field_is_secret, focused_field_is_secret_after_press, is_character_key,
+    locator_near_matches, typed_field_is_secret, CodedAppError, CodedAppErrorDetails, DaemonState,
+    CaptureOutput, SessionEntry,
 };
 use crate::settle::wait_for_smart_settle;
+use crate::retention::{self, Kind};
 
 #[derive(serde::Deserialize)]
 struct RpcRequestHeader {
@@ -336,7 +338,27 @@ where
             None => HitTarget::Reached,
         };
         let HitTarget::Missed(other) = hit else {
-            return outcome.map_err(CodedAppError::from_engine);
+            return match outcome {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if err.code() == ErrorCode::ElementNotFound
+                        && err.retryable()
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    let pause =
+                        std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
+                    retries += 1;
+                    tokio::time::sleep(pause).await;
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let ap = page
+                        .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    at = action_point(ap, locator)?;
+                    continue;
+                }
+                Err(err) => Err(CodedAppError::from_engine(err)),
+            };
         };
         let split = other.starts_with("split ");
         let pause = std::time::Duration::from_millis(BACKOFF_MS[retries.min(BACKOFF_MS.len() - 1)]);
@@ -691,7 +713,7 @@ async fn dispatch_command(
             let mut entry = arc.lock().await;
             let res = async {
                 entry.telemetry.lock().await.reset_dropped();
-                let rehydrated = state
+                let mut rehydrated = state
                     .ensure_session_hot(
                         &mut entry,
                         opts.engine,
@@ -704,13 +726,35 @@ async fn dispatch_command(
                     .timeout_ms
                     .unwrap_or(state.config.settle.default_timeout_ms);
                 let url_before = entry.url.clone();
+                let outcome = {
+                    let (failed_epoch, first) = {
+                        let live = entry.live.as_ref().unwrap();
+                        (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
+                    };
+                    match first {
+                        Ok(o) => o,
+                        Err(err) if err.code() == ErrorCode::EngineDisconnected => {
+                            state.force_restart_engine(entry.engine_kind, failed_epoch).await;
+                            rehydrated |= state
+                                .ensure_session_hot(
+                                    &mut entry,
+                                    opts.engine,
+                                    opts.as_profile.as_deref(),
+                                    opts.viewport.as_ref(),
+                                    true,
+                                )
+                                .await?;
+                            let live = entry.live.as_ref().unwrap();
+                            live.page
+                                .navigate(&opts.url, timeout)
+                                .await
+                                .map_err(CodedAppError::from_engine)?
+                        }
+                        Err(err) => return Err(CodedAppError::from_engine(err)),
+                    }
+                };
                 let (outcome, settle) = {
                     let live = entry.live.as_ref().unwrap();
-                    let outcome = live
-                        .page
-                        .navigate(&opts.url, timeout)
-                        .await
-                        .map_err(CodedAppError::from_engine)?;
                     let load_only = matches!(
                         opts.wait_until.as_deref(),
                         Some("load" | "domcontentloaded" | "commit")
@@ -744,14 +788,21 @@ async fn dispatch_command(
                     };
                     (outcome, settle)
                 };
-                entry.url = outcome.final_url.clone();
+                let settled_url = {
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| outcome.final_url.clone())
+                };
+                entry.url = settled_url.clone();
                 entry.title = outcome.title;
                 entry.record_action(
                     RecordedActionKind::Goto {
                         url: opts.url.clone(),
                     },
                     url_before,
-                    outcome.final_url,
+                    settled_url,
                 );
 
                 entry.next_ref_reason = Some(format!("open {}", entry.url));
@@ -917,6 +968,7 @@ async fn dispatch_command(
             if opts.cached {
                 // The cached capsule hands the current ref table to the caller.
                 entry.refs_unseen = false;
+                entry.seen_ref_url = Some(entry.url.clone());
                 let cached_res = Ok(build_cached_capsule(&entry, started.elapsed().as_millis() as u64));
                 return (cached_res.map(ResponsePayload::Capsule), None);
             }
@@ -930,7 +982,7 @@ async fn dispatch_command(
                         true,
                         opts.full_page,
                         opts.raw_only,
-                        opts.out_path.as_deref(),
+                        opts.out_path.as_deref().map(CaptureOutput::Export),
                         rehydrated,
                         true,
                         None,
@@ -1039,7 +1091,9 @@ async fn dispatch_command(
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.value);
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
@@ -1098,11 +1152,15 @@ async fn dispatch_command(
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret_focused_before = typed_field_is_secret(live.page.as_ref(), None).await;
                 live.page
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || secret_focused_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.text);
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
@@ -1146,6 +1204,7 @@ async fn dispatch_command(
                     .unwrap_or(state.config.settle.default_timeout_ms);
                 let url_before = entry.url.clone();
                 let mut loc_ts = None;
+                let mut target_secret = false;
                 if let Some(ref target) = opts.target {
                     if target.starts_with('@') && entry.ref_map.is_empty() {
                         state.refresh_refs_for_entry(&mut entry, false).await?;
@@ -1159,18 +1218,23 @@ async fn dispatch_command(
                             .await,
                     );
                     let live = entry.live.as_ref().unwrap();
+                    target_secret = typed_field_is_secret(live.page.as_ref(), Some((bnid, css.as_deref()))).await;
                     live.page
                         .mouse_click(x, y, MouseButton::Left, 1)
                         .await
                         .map_err(CodedAppError::from_engine)?;
                 }
                 let live = entry.live.as_ref().unwrap();
-                let secret_key = is_character_key(&opts.key)
-                    && typed_field_is_secret(live.page.as_ref(), None).await;
+                let char_key = is_character_key(&opts.key);
+                let mut secret_key = char_key
+                    && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                 live.page
                     .key_press(&opts.key)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                if char_key && !secret_key {
+                    secret_key = focused_field_is_secret_after_press(live.page.as_ref()).await;
+                }
                 // `page.keyboard.press()` in Playwright waits for nothing after the key.
                 let navigation_mode = crate::settle::is_navigation_mode(opts.settle_mode.as_deref());
                 let settle = match navigation_mode {
@@ -1660,12 +1724,16 @@ async fn dispatch_command(
                         .await;
                         if let Ok(Ok(cur)) = probe {
                             if cur != last_url {
+                                entry.url = cur.clone();
                                 let reason = format!("batch step #{idx}: page changed to {cur}");
                                 let _ = state
                                     .refresh_refs_for_entry_with_reason(&mut entry, false, &reason)
                                     .await;
                                 // This page change was not asked for by an `open` step: refs
-                                // of the page the caller navigated to are guarded again.
+                                // of the page the caller navigated to are guarded again, and
+                                // any earlier seen page's uniqueness cannot validate `@N` on
+                                // the new document (#83).
+                                entry.prev_ref_url = None;
                                 entry.batch_explicit_nav = false;
                                 last_url = cur;
                             }
@@ -1689,6 +1757,8 @@ async fn dispatch_command(
                             }
                         }
                         Err(mut err) => {
+                            let saved_prev_ref_url = entry.prev_ref_url.clone();
+                            let saved_seen_ref_url = entry.seen_ref_url.clone();
                             // Capture failure screenshot if live
                             entry.next_ref_reason = Some(format!("batch step #{idx} failure snap"));
                             // Bounded: on a page whose main thread is busy (an endless loop) the
@@ -1729,6 +1799,8 @@ async fn dispatch_command(
                             // This error carries no ref table, so the rebuild above stays
                             // invisible to the caller until its next successful command. When
                             // nothing was rebuilt the caller's table is still the current one.
+                            entry.prev_ref_url = saved_prev_ref_url;
+                            entry.seen_ref_url = saved_seen_ref_url;
                             if entry.last_ref_generation != generation_before {
                                 entry.refs_unseen = true;
                             }
@@ -1808,8 +1880,12 @@ async fn dispatch_command(
                 Err(e) => return (Err(e), None),
             };
             let mut entry = arc.lock().await;
+            if let Ok(mut meta) = entry.meta.write() {
+                meta.worker_pid = req.client_pid;
+            }
             entry.pinned = true;
             entry.allow_popups = true;
+            entry.ignore_https_errors = opts.ignore_https_errors;
             entry.sync_meta();
             let res = async {
                 let _ = state
@@ -1860,7 +1936,7 @@ async fn dispatch_command(
                             true,
                             false,
                             false,
-                            Some(snap_path),
+                            Some(CaptureOutput::Failure(snap_path)),
                             false,
                             true,
                             None,
@@ -2703,9 +2779,10 @@ async fn dispatch_command(
                 };
 
                 let art_dir = Path::new(&artifact_dir);
-                let expected_out = art_dir.join("expected.webp");
-                let actual_out = art_dir.join("actual.webp");
-                let diff_out = art_dir.join("diff.webp");
+                let save = |name: &str, bytes: &[u8]| {
+                    retention::artifact(&state.paths, Kind::Results, &art_dir.join(name), bytes)
+                        .ok().map(|p| p.to_string_lossy().into_owned())
+                };
 
                 match diff_webp_images(&expected_bytes, &actual.webp_bytes, threshold) {
                     Ok(report) => {
@@ -2734,9 +2811,9 @@ async fn dispatch_command(
                             }
                         } else if raw_failed {
                             let _ = std::fs::create_dir_all(art_dir);
-                            let _ = std::fs::write(&expected_out, &expected_bytes);
-                            let _ = std::fs::write(&actual_out, &actual.webp_bytes);
-                            let _ = std::fs::write(&diff_out, &report.diff_webp_bytes);
+                            let expected_out = save("expected.webp", &expected_bytes);
+                            let actual_out = save("actual.webp", &actual.webp_bytes);
+                            let diff_out = save("diff.webp", &report.diff_webp_bytes);
                             Err(CodedAppError::with_details(
                                 ErrorCode::VisualDiffFailed,
                                 format!(
@@ -2746,9 +2823,9 @@ async fn dispatch_command(
                                 ),
                                 false,
                                 CodedAppErrorDetails {
-                                    snapshot_path: Some(diff_out.to_string_lossy().to_string()),
-                                    expected: Some(expected_out.to_string_lossy().to_string()),
-                                    actual: Some(actual_out.to_string_lossy().to_string()),
+                                    snapshot_path: diff_out,
+                                    expected: expected_out,
+                                    actual: actual_out,
                                     ..Default::default()
                                 },
                             ))
@@ -2760,15 +2837,15 @@ async fn dispatch_command(
                     }
                     Err(e) => {
                         let _ = std::fs::create_dir_all(art_dir);
-                        let _ = std::fs::write(&expected_out, &expected_bytes);
-                        let _ = std::fs::write(&actual_out, &actual.webp_bytes);
+                        let expected_out = save("expected.webp", &expected_bytes);
+                        let actual_out = save("actual.webp", &actual.webp_bytes);
                         Err(CodedAppError::with_details(
                             ErrorCode::VisualDiffFailed,
                             e.to_string(),
                             false,
                             CodedAppErrorDetails {
-                                expected: Some(expected_out.to_string_lossy().to_string()),
-                                actual: Some(actual_out.to_string_lossy().to_string()),
+                                expected: expected_out,
+                                actual: actual_out,
                                 ..Default::default()
                             },
                         ))
@@ -3559,6 +3636,72 @@ async fn dispatch_command(
                 }
                 Ok(ResponsePayload::Ack {
                     message: entry.url.clone(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::KeyboardDown { key } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .key_down(&key)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::KeyboardUp { key } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .key_up(&key)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::KeyboardInsertText { text } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .insert_text(&text)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "ok".to_string(),
                 })
             }
             .await;

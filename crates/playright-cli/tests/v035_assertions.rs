@@ -427,6 +427,27 @@ test('setInputFiles with in-memory files', async ({ page }) => {
 });
 "#;
 
+const REPLACE_FILE_SPEC: &str = r#"
+import path from 'node:path';
+
+test('setInputFiles replacing a selected file reads the new file at once', async ({ page }) => {
+  await page.goto(B + '/page');
+  const input = page.locator('#file1');
+  const a = path.resolve('fixtures/a.txt');
+  const b = path.resolve('fixtures/b.txt');
+  for (let i = 0; i < 8; i++) {
+    await input.setInputFiles(a);
+    expect(await input.evaluate((el: HTMLInputElement) => el.files![0].name)).toBe('a.txt');
+    await input.setInputFiles(b);
+    expect(await input.evaluate((el: HTMLInputElement) => el.files![0].name)).toBe('b.txt');
+    expect(await input.evaluate(async (el: HTMLInputElement) => el.files![0].text())).toBe('bbb');
+    // The same path selected again keeps the file and returns.
+    await input.setInputFiles(b);
+    expect(await input.evaluate((el: HTMLInputElement) => el.files![0].name)).toBe('b.txt');
+  }
+});
+"#;
+
 const GENERIC_SPEC: &str = r#"
 test('toContainEqual', async () => {
   expect([{ a: 1 }, { b: 2 }]).toContainEqual({ b: 2 });
@@ -604,6 +625,17 @@ fn test_v035_locator_actions() {
             "setInputFiles with in-memory files",
         ],
     );
+}
+
+#[test]
+fn test_v035_set_input_files_replacing_a_file() {
+    let base = start_server();
+    let env = RunnerEnv::new("replace-file");
+    env.write("fixtures/a.txt", "aaa");
+    env.write("fixtures/b.txt", "bbb");
+    env.write("tests/replace.spec.ts", &spec(REPLACE_FILE_SPEC, &base));
+    let report = env.test_json(&["tests/replace.spec.ts"]);
+    assert_all_passed(&report, &["setInputFiles replacing a selected file reads the new file at once"]);
 }
 
 #[test]

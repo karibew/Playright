@@ -111,7 +111,7 @@ export type LocatorStepPayload =
   | { kind: 'placeholder'; matcher: StringMatcherPayload; exact?: boolean }
   | { kind: 'alt_text'; matcher: StringMatcherPayload; exact?: boolean }
   | { kind: 'title'; matcher: StringMatcherPayload; exact?: boolean }
-  | { kind: 'test_id'; matcher: StringMatcherPayload }
+  | { kind: 'test_id'; matcher: StringMatcherPayload; attribute?: string }
   | {
       kind: 'filter';
       has_text?: StringMatcherPayload;
@@ -143,6 +143,10 @@ export interface PlayRightUseOptions {
    */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
+  /** Custom attribute name used by `getByTestId()` (defaults to `'data-testid'`). */
+  testIdAttribute?: string;
+  /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
+  ignoreHTTPSErrors?: boolean;
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
@@ -175,6 +179,10 @@ export interface PlayRightProject {
   dependencies?: string[];
   /** Runs each test this many times (overrides the config's `repeatEach`). */
   repeatEach?: number;
+  /** Filter tests to run by title (overrides the config's `grep`). */
+  grep?: RegExp | RegExp[];
+  /** Filter out tests matching this pattern (overrides the config's `grepInvert`). */
+  grepInvert?: RegExp | RegExp[];
   use?: PlayRightUseOptions;
 }
 
@@ -197,7 +205,11 @@ export type ReporterDescription =
 
 export interface PlayRightWebServer {
   command: string;
+  /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
   url: string;
+  /** Overrides inherited environment variables for this server only. */
+  env?: Record<string, string>;
+  /** Accept a user-started listener at a fixed URL (default true). */
   reuseExistingServer?: boolean;
   timeout?: number;
 }
@@ -206,6 +218,10 @@ export interface PlayRightConfig {
   testDir?: string;
   testMatch?: string | RegExp | Array<string | RegExp>;
   testIgnore?: string | RegExp | Array<string | RegExp>;
+  /** Filter tests to run by title; `--grep` overrides it. */
+  grep?: RegExp | RegExp[];
+  /** Filter out tests matching this pattern; `--grep-invert` overrides it. */
+  grepInvert?: RegExp | RegExp[];
   /** Module whose default export runs once before all tests (may return a teardown function). */
   globalSetup?: string;
   /** Module whose default export runs once after all tests. */
@@ -213,6 +229,10 @@ export interface PlayRightConfig {
   /** Directory for failure artifacts (default: `test-results`). */
   outputDir?: string;
   timeout?: number;
+  /** Maximum time in milliseconds for the whole test suite (`0` disables). */
+  globalTimeout?: number;
+  /** Stop after this many test failures (`0` disables). */
+  maxFailures?: number;
   expect?: {
     timeout?: number;
     /** Defaults for `expect(fn).toPass()`. */
@@ -533,6 +553,7 @@ export interface Request {
   postDataJSON(): any;
   resourceType(): string;
   response(): Promise<Response | null>;
+  failure(): { errorText: string } | null;
 }
 
 export interface Response {
@@ -564,6 +585,9 @@ export type LoadState = 'load' | 'domcontentloaded' | 'networkidle';
 export interface Keyboard {
   press(key: string): Promise<void>;
   type(text: string, options?: { delay?: number }): Promise<void>;
+  down(key: string): Promise<void>;
+  up(key: string): Promise<void>;
+  insertText(text: string): Promise<void>;
 }
 
 export interface Mouse {
@@ -578,6 +602,7 @@ export interface Mouse {
    */
   wheel(deltaX: number, deltaY: number): Promise<void>;
   click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  dblclick(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; delay?: number }): Promise<void>;
 }
 
 export interface ViewportSize {
@@ -648,20 +673,36 @@ export interface Page {
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  on(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  once(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  off(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(event: 'request', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
+  waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   close(): Promise<void>;
   isClosed(): boolean;
@@ -814,6 +855,7 @@ export interface APIRequestContext {
 export interface APIRequestNewContextOptions {
   baseURL?: string;
   extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
   storageState?: string | StorageState;
   timeout?: number;
 }
@@ -861,6 +903,7 @@ export interface NewContextOptions {
   baseURL?: string;
   storageState?: string | StorageState;
   extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
   viewport?: { width: number; height: number } | null;
   deviceScaleFactor?: number;
   colorScheme?: 'light' | 'dark' | 'no-preference';
@@ -877,9 +920,14 @@ export interface Browser {
   isConnected(): boolean;
 }
 
+export interface Selectors {
+  setTestIdAttribute(attributeName: string): void;
+}
+
 /** The `playwright` fixture: the parts a test suite uses. */
 export interface PlaywrightFixture {
   request: { newContext(options?: APIRequestNewContextOptions): Promise<APIRequestContext> };
+  selectors: Selectors;
 }
 
 export interface BuiltinFixtures {
@@ -893,6 +941,7 @@ export interface BuiltinFixtures {
   playwright: PlaywrightFixture;
   storageState: string | StorageState | undefined;
   extraHTTPHeaders: Record<string, string> | undefined;
+  ignoreHTTPSErrors: boolean | undefined;
   viewport: { width: number; height: number } | null | undefined;
   locale: string | undefined;
   timezoneId: string | undefined;

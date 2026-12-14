@@ -3,10 +3,11 @@ mod format;
 mod headful;
 mod init_cmd;
 mod mcp;
-mod reaper;
+use playright_daemon::reaper;
 mod session_id;
 mod setup_cmd;
 mod test_runner;
+mod top;
 mod watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -288,6 +289,15 @@ enum Subcommands {
     },
     /// Show playrightd status, RAM RSS, and tab pool metrics
     Status,
+    /// Show live resource usage. JSON and redirected output default to one snapshot.
+    Top {
+        /// Print a single snapshot even in a terminal
+        #[arg(long, conflicts_with = "watch")]
+        once: bool,
+        /// Refresh every two seconds even when redirected (JSON Lines with --json)
+        #[arg(long)]
+        watch: bool,
+    },
     /// Run @crewkit/playright E2E suite against warm playrightd
     Test {
         targets: Vec<String>,
@@ -310,6 +320,36 @@ enum Subcommands {
         repeat_each: Option<usize>,
         #[arg(long)]
         forbid_only: bool,
+        /// Folder for output artifacts (overrides `outputDir` in config)
+        #[arg(long, value_name = "DIR")]
+        output: Option<String>,
+        /// Stop after the first N failures (0 disables)
+        #[arg(long, value_name = "N")]
+        max_failures: Option<usize>,
+        /// Stop after the first failure (shorthand for --max-failures=1)
+        #[arg(short = 'x')]
+        fail_fast: bool,
+        /// Maximum time in milliseconds for the whole test run (0 disables)
+        #[arg(long, value_name = "MS")]
+        global_timeout: Option<u64>,
+        /// Only run tests not matching this regular expression
+        #[arg(long, value_name = "PATTERN")]
+        grep_invert: Option<String>,
+        /// Collect all tests and print them without running
+        #[arg(long)]
+        list: bool,
+        /// Exit with code 0 when no tests are found
+        #[arg(long)]
+        pass_with_no_tests: bool,
+        /// Exit with code 1 if any test is flaky (passed on retry)
+        #[arg(long)]
+        fail_on_flaky_tests: bool,
+        /// Only re-run the tests that failed in the last run
+        #[arg(long)]
+        last_failed: bool,
+        /// Only run test files changed since the given git ref (defaults to HEAD)
+        #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", value_name = "REF")]
+        only_changed: Option<String>,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -403,6 +443,12 @@ enum Subcommands {
     },
     /// Verify Chromium, WebKit, @crewkit/playright SDK, JS runtime, and runtime health
     Doctor,
+    /// Reclaim expired, over-budget and orphaned PlayRight data
+    Gc {
+        /// Show what would be reclaimed without changing files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage background playrightd daemon
     Daemon {
         #[command(subcommand)]
@@ -690,6 +736,24 @@ async fn real_main() -> anyhow::Result<()> {
     }
     let paths = RuntimePaths::resolve()?;
 
+    if let Subcommands::Top { once, watch } = cli.command {
+        return top::run(&paths, cli.json, once, watch).await;
+    }
+
+    if let Subcommands::Gc { dry_run } = cli.command {
+        let cfg = playright_daemon::config::PlayRightConfig::load(&paths);
+        let disk = playright_daemon::retention::collect(&paths, &cfg, dry_run)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&disk)?);
+        } else if !cli.quiet {
+            disk.display(dry_run);
+        }
+        if disk.errors != 0 {
+            anyhow::bail!("could not process {} retention entries", disk.errors);
+        }
+        return Ok(());
+    }
+
     let uses_daemon = !matches!(
         cli.command,
         Subcommands::Init { .. }
@@ -866,6 +930,16 @@ async fn real_main() -> anyhow::Result<()> {
         retries,
         repeat_each,
         forbid_only,
+        output,
+        max_failures,
+        fail_fast,
+        global_timeout,
+        grep_invert,
+        list,
+        pass_with_no_tests,
+        fail_on_flaky_tests,
+        last_failed,
+        only_changed,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -873,6 +947,7 @@ async fn real_main() -> anyhow::Result<()> {
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
             _ => None,
         };
+        let max_failures = if fail_fast { Some(1) } else { max_failures };
         let code = test_runner::run_test_command(
             &paths,
             test_runner::TestCmdOpts {
@@ -888,6 +963,16 @@ async fn real_main() -> anyhow::Result<()> {
                 repeat_each,
                 forbid_only,
                 engine_override,
+                timeout_ms: cli.timeout,
+                output_dir: output,
+                max_failures,
+                global_timeout,
+                grep_invert,
+                list,
+                pass_with_no_tests,
+                fail_on_flaky_tests,
+                last_failed,
+                only_changed,
             },
         )
         .await?;
@@ -1220,6 +1305,8 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Install { .. }
         | Subcommands::Upgrade { .. }
         | Subcommands::Doctor
+        | Subcommands::Top { .. }
+        | Subcommands::Gc { .. }
         | Subcommands::Test { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
@@ -1284,8 +1371,9 @@ async fn handle_daemon_cmd(
             // leaves its group alone: it may share it with processes it did not start.
             let pid = std::process::id() as i32;
             let own_group = detached && unsafe { libc::getsid(0) } == pid;
+            // Foreground daemons also supervise dedicated webServer groups.
+            reaper::start();
             if own_group {
-                reaper::start();
                 reaper::track(reaper::Target::Group(pid));
             }
             let result = playright_daemon::run_daemon().await;
@@ -1338,10 +1426,12 @@ async fn handle_daemon_cmd(
             Ok(())
         }
         DaemonSubcommand::Logs => {
-            if !paths.log_path.exists() {
+            let log = playright_daemon::retention::log_path(paths);
+            let log = if log.exists() { log } else { paths.log_path.clone() };
+            if !log.exists() {
                 println!("No daemon log file yet at {}", paths.log_path.display());
             } else {
-                let txt = std::fs::read_to_string(&paths.log_path)?;
+                let txt = std::fs::read_to_string(log)?;
                 let lines: Vec<&str> = txt.lines().collect();
                 let start = lines.len().saturating_sub(100);
                 println!("{}", lines[start..].join("\n"));
