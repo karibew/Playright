@@ -161,17 +161,19 @@ impl RunnerEnv {
     }
 
     fn test_json(&self, args: &[&str]) -> Value {
-        let mut full = vec!["test", "--reporter=json"];
+        let mut full = vec!["test"];
         full.extend_from_slice(args);
+        full.push("--json");
         let out = self.run(&full);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        let start = stdout.find("{\n  \"stats\"").unwrap_or_else(|| {
             panic!(
-                "invalid json ({e})\nexit: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                out.status.code()
+                "no JSON report for {args:?}:\n{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
             )
-        })
+        });
+        serde_json::from_str(&stdout[start..])
+            .unwrap_or_else(|e| panic!("bad JSON report for {args:?}: {e}\n{stdout}"))
     }
 }
 
@@ -182,35 +184,37 @@ impl Drop for RunnerEnv {
     }
 }
 
-fn collect_outcomes(report: &Value) -> Vec<(String, String, String, String)> {
-    let mut out = Vec::new();
-    fn walk(suite: &Value, out: &mut Vec<(String, String, String, String)>) {
-        if let Some(specs) = suite["specs"].as_array() {
-            for s in specs {
-                let title = s["title"].as_str().unwrap_or("").to_string();
-                for t in s["tests"].as_array().into_iter().flatten() {
-                    let project = t["projectName"].as_str().unwrap_or("").to_string();
-                    let last = t["results"].as_array().and_then(|a| a.last());
-                    let status = last
-                        .and_then(|r| r["status"].as_str())
+fn assert_passed_on_all_engines(report: &Value, titles: &[&str]) {
+    let tests = report["tests"].as_array().expect("tests array");
+    let mut failures = Vec::new();
+    for title in titles {
+        for &engine in PROJECTS {
+            match tests
+                .iter()
+                .find(|t| t["title"] == *title && t["engine"] == engine)
+            {
+                None => failures.push(format!("{title} on {engine}: no result")),
+                Some(r) if r["status"] != "passed" => failures.push(format!(
+                    "{title} on {engine}: {} ({})",
+                    r["status"],
+                    r["errorMessage"]
+                        .as_str()
                         .unwrap_or("")
-                        .to_string();
-                    let err = last
-                        .and_then(|r| r["error"]["message"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    out.push((project, title.clone(), status, err));
-                }
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                )),
+                Some(_) => {}
             }
         }
-        for child in suite["suites"].as_array().into_iter().flatten() {
-            walk(child, out);
-        }
     }
-    for s in report["suites"].as_array().into_iter().flatten() {
-        walk(s, &mut out);
-    }
-    out
+    assert!(failures.is_empty(), "FAILED:\n{}", failures.join("\n"));
+    assert_eq!(
+        tests.len(),
+        titles.len() * PROJECTS.len(),
+        "unexpected test count: {tests:#?}"
+    );
 }
 
 #[test]
@@ -304,7 +308,13 @@ test('locator.tap rejects without hasTouch and dispatches touch events with hasT
   await page.goto('/ops');
 
   // Default context has hasTouch: false -> tap() must reject immediately with Playwright's message.
-  await expect(page.locator('#tap-btn').tap()).rejects.toThrow(/hasTouch/);
+  let tapErr = '';
+  try {
+    await page.locator('#tap-btn').tap();
+  } catch (err) {
+    tapErr = err instanceof Error ? err.message : String(err);
+  }
+  expect(tapErr).toContain('hasTouch');
 
   if (browserName === 'webkit') {
     return;
@@ -331,16 +341,13 @@ test('locator.tap rejects without hasTouch and dispatches touch events with hasT
     );
 
     let report = env.test_json(&["tests/locator-ops.spec.ts"]);
-    let outcomes = collect_outcomes(&report);
-    assert_eq!(
-        outcomes.len(),
-        PROJECTS.len() * 4,
-        "unexpected test outcomes: {outcomes:#?}"
+    assert_passed_on_all_engines(
+        &report,
+        &[
+            "locator.blur removes focus and fires blur event",
+            "locator.selectText selects text in paragraph, input, and textarea",
+            "locator.highlight renders non-intrusive overlay and replaces previous highlight",
+            "locator.tap rejects without hasTouch and dispatches touch events with hasTouch on Chromium",
+        ],
     );
-    for (project, title, status, err) in &outcomes {
-        assert_eq!(
-            status, "passed",
-            "[{project}] {title} failed: {err}"
-        );
-    }
 }
