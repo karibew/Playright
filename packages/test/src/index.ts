@@ -28,6 +28,7 @@ export type {
   Frame,
   FrameLocator,
   Locator,
+  LocatorWaitForOptions,
   NewContextOptions,
   Page,
   PlaywrightFixture,

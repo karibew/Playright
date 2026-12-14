@@ -15,6 +15,7 @@ import type {
   LocatorChainPayload,
   LocatorFilterOptions,
   LocatorStepPayload,
+  LocatorWaitForOptions,
   ScreenshotOptions,
   StringMatcherPayload,
   PressOptions,
@@ -561,12 +562,68 @@ export class LocatorImpl implements Locator {
     return this.runQuery<boolean>({ query: 'is_visible' }, options?.timeout);
   }
 
+  async isHidden(options?: TimeoutOption): Promise<boolean> {
+    return !(await this.runQuery<boolean>({ query: 'is_visible' }, options?.timeout));
+  }
+
   async isEnabled(options?: TimeoutOption): Promise<boolean> {
     return this.runQuery<boolean>({ query: 'is_enabled' }, options?.timeout);
   }
 
+  async isDisabled(options?: TimeoutOption): Promise<boolean> {
+    return !(await this.runQuery<boolean>({ query: 'is_enabled' }, options?.timeout));
+  }
+
+  async isEditable(options?: TimeoutOption): Promise<boolean> {
+    const res = await this.runQuery<boolean | { __pr_query_error?: string }>(
+      { query: 'is_editable' },
+      options?.timeout
+    );
+    if (res && typeof res === 'object' && typeof res.__pr_query_error === 'string') {
+      throw new Error(`${this.describe()}.isEditable: ${res.__pr_query_error}`);
+    }
+    return Boolean(res);
+  }
+
   async isChecked(options?: TimeoutOption): Promise<boolean> {
     return this.runQuery<boolean>({ query: 'is_checked' }, options?.timeout);
+  }
+
+  async waitFor(options?: LocatorWaitForOptions): Promise<void> {
+    const state = options?.state ?? 'visible';
+    let assertion: Record<string, unknown>;
+    switch (state) {
+      case 'visible':
+        assertion = { assert: 'to_be_visible' };
+        break;
+      case 'hidden':
+        assertion = { assert: 'to_be_hidden' };
+        break;
+      case 'attached':
+        assertion = { assert: 'to_be_attached', attached: true };
+        break;
+      case 'detached':
+        assertion = { assert: 'to_be_attached', attached: false };
+        break;
+      default:
+        throw new Error(
+          `locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`
+        );
+    }
+    const timeout = options?.timeout ?? this.defaultTimeout;
+    await this.client
+      .send(this.sessionId, 'assert_locator', {
+        locator: this.chain,
+        assertion,
+        negate: false,
+        timeout_ms: timeout,
+      })
+      .catch((err) => {
+        if (err instanceof PlayRightRpcError && err.code === 'ASSERTION_FAILED') {
+          err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`;
+        }
+        return this.noteFailure(err);
+      });
   }
 
   async count(): Promise<number> {
