@@ -906,6 +906,30 @@ function __prAccDescription(el, includeHidden = false) {
   });
 }
 
+// Accessible error message, per WAI-ARIA 1.2 `aria-errormessage` + `aria-invalid` spec and
+// Playwright 1.65 `roleUtils.ts` `getElementAccessibleErrorMessage`:
+// only exposed when `aria-invalid` is truthy (not missing, empty, or `"false"`), and referenced
+// elements hidden from the accessibility tree are ignored.
+function __prAccErrorMessage(el) {
+  return __prWithCache(() => {
+    if (__prAriaInvalid(el) === 'false') return '';
+    const refs = (el.ariaErrorMessageElements && el.ariaErrorMessageElements.length)
+      ? [...el.ariaErrorMessageElements]
+      : __prIdRefs(el, el.getAttribute('aria-errormessage'));
+    const parts = [];
+    for (const ref of refs) {
+      if (__prIsHiddenForAria(ref)) continue;
+      const txt = __prTextAlt(ref, {
+        includeHidden: false,
+        visited: new Set(),
+        inDescribedBy: { hidden: false },
+      });
+      if (txt) parts.push(txt);
+    }
+    return __prFlat(parts.join(' '));
+  });
+}
+
 // Playwright 1.65 `roleUtils.ts` `getReadonly` (Copyright Microsoft Corporation, Apache License
 // 2.0): true / false, or 'error' when the element can be neither edited nor read-only.
 const __prReadonlyRoles = ['checkbox', 'combobox', 'grid', 'gridcell', 'listbox', 'radiogroup', 'slider',
@@ -2319,13 +2343,29 @@ pub fn build_assert_locator_js(
         break;
       }}
       case 'to_have_accessible_name':
-      case 'to_have_accessible_description': {{
-        const isName = ASSERT.assert === 'to_have_accessible_name';
-        const actual = isName ? __prAccName(el) : __prAccDescription(el);
+      case 'to_have_accessible_description':
+      case 'to_have_accessible_error_message': {{
+        const actual = ASSERT.assert === 'to_have_accessible_name'
+          ? __prAccName(el)
+          : ASSERT.assert === 'to_have_accessible_description'
+            ? __prAccDescription(el)
+            : __prAccErrorMessage(el);
         const ic = !!ASSERT.ignore_case;
         rawOk = __prMatches(actual, ASSERT.expected, true, ic, ic);
-        call = isName ? 'toHaveAccessibleName(expected)' : 'toHaveAccessibleDescription(expected)';
+        call = ASSERT.assert === 'to_have_accessible_name'
+          ? 'toHaveAccessibleName(expected)'
+          : ASSERT.assert === 'to_have_accessible_description'
+            ? 'toHaveAccessibleDescription(expected)'
+            : 'toHaveAccessibleErrorMessage(expected)';
         expectedStr = showMatcher(ASSERT.expected);
+        actualStr = JSON.stringify(actual);
+        break;
+      }}
+      case 'to_have_role': {{
+        const actual = __prWithCache(() => __prGetRole(el));
+        rawOk = actual === ASSERT.role;
+        call = 'toHaveRole(expected)';
+        expectedStr = JSON.stringify(ASSERT.role);
         actualStr = JSON.stringify(actual);
         break;
       }}
@@ -2650,3 +2690,39 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
   if (fallbackCss) return `page.locator(${esc(fallbackCss)})`;
   return null;
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use playright_protocol::{LocatorStep, StringMatcher};
+
+    #[test]
+    fn build_assert_locator_js_includes_role_and_error_message() {
+        let chain = LocatorChain {
+            steps: vec![LocatorStep::Css { selector: "#field".into() }],
+        };
+
+        let role_js = build_assert_locator_js(
+            &chain,
+            &LocatorAssertionKind::ToHaveRole { role: "textbox".into() },
+            false,
+            1000,
+        );
+        assert!(role_js.contains(r#""assert":"to_have_role""#));
+        assert!(role_js.contains(r#""role":"textbox""#));
+        assert!(role_js.contains("case 'to_have_role':"));
+
+        let err_js = build_assert_locator_js(
+            &chain,
+            &LocatorAssertionKind::ToHaveAccessibleErrorMessage {
+                expected: StringMatcher::Exact { value: "Required".into() },
+                ignore_case: true,
+            },
+            true,
+            500,
+        );
+        assert!(err_js.contains(r#""assert":"to_have_accessible_error_message""#));
+        assert!(err_js.contains("function __prAccErrorMessage(el)"));
+        assert!(err_js.contains("case 'to_have_accessible_error_message':"));
+    }
+}

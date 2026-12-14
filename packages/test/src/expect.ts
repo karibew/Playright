@@ -8,6 +8,7 @@ import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
 import type {
+  AriaRole,
   Locator,
   Page,
   StringMatcherPayload,
@@ -617,6 +618,15 @@ export interface LocatorAssertions {
     description: string | RegExp,
     options?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
+  /** From `aria-errormessage` when `aria-invalid` is truthy (non-false) and the target is visible. */
+  toHaveAccessibleErrorMessage(
+    errorMessage: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
+  ): Promise<void>;
+  /** Asserts that the element has the given explicit or implicit ARIA role. */
+  toHaveRole(role: AriaRole, options?: TimeoutOption): Promise<void>;
+  /** Compares a JavaScript property (`el[name]`) of the element using deep equality. */
+  toHaveJSProperty(name: string, value: unknown, options?: TimeoutOption): Promise<void>;
   /**
    * Matches the element's accessibility tree against a YAML template, partially as in
    * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
@@ -819,7 +829,9 @@ function makeLocatorAssertions(
       ctx.lastActual = received;
     }
     handleSoftOrThrow(
-      new Error(`expect(locator).${negate ? 'not.' : ''}${label} failed after ${budget}ms`),
+      new Error(
+        `expect(locator).${negate ? 'not.' : ''}${label} failed after ${budget}ms\n\nExpected: ${negate ? 'not ' : ''}${expectedDesc}\nReceived: ${received}`
+      ),
       soft
     );
   };
@@ -954,6 +966,48 @@ function makeLocatorAssertions(
           expected: toStringMatcher(description, true),
           ignore_case: !!opts?.ignoreCase,
         },
+        opts?.timeout
+      ),
+    toHaveAccessibleErrorMessage: (errorMessage, opts) =>
+      runAssert(
+        {
+          assert: 'to_have_accessible_error_message',
+          expected: toStringMatcher(errorMessage, true),
+          ignore_case: !!opts?.ignoreCase,
+        },
+        opts?.timeout
+      ),
+    toHaveRole: (role, opts) =>
+      runAssert({ assert: 'to_have_role', role }, opts?.timeout),
+    toHaveJSProperty: (name, value, opts) =>
+      runPolled<unknown>(
+        `toHaveJSProperty(${JSON.stringify(name)})`,
+        fmtValue(value),
+        async () => {
+          const res = await loc.evaluate<unknown, string>(
+            `(el, prop) => {
+              const v = el[prop];
+              if (typeof v === 'number') {
+                if (Number.isNaN(v)) return { __pr_num: 'NaN' };
+                if (v === Infinity) return { __pr_num: 'Infinity' };
+                if (v === -Infinity) return { __pr_num: '-Infinity' };
+                if (Object.is(v, -0)) return { __pr_num: '-0' };
+              }
+              return v;
+            }`,
+            name,
+            { timeout: 0 }
+          );
+          if (res && typeof res === 'object' && '__pr_num' in (res as Record<string, unknown>)) {
+            const tag = (res as { __pr_num: string }).__pr_num;
+            if (tag === 'NaN') return NaN;
+            if (tag === 'Infinity') return Infinity;
+            if (tag === '-Infinity') return -Infinity;
+            if (tag === '-0') return -0;
+          }
+          return res;
+        },
+        (seen) => recursiveEquals(seen, value),
         opts?.timeout
       ),
     toMatchAriaSnapshot: async (expected, opts) => {

@@ -391,6 +391,14 @@ pub enum LocatorAssertionKind {
         #[serde(default)]
         ignore_case: bool,
     },
+    ToHaveAccessibleErrorMessage {
+        expected: StringMatcher,
+        #[serde(default)]
+        ignore_case: bool,
+    },
+    ToHaveRole {
+        role: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -517,4 +525,51 @@ pub struct OriginStorageSeedSpec {
     pub origin: String,
     #[serde(default)]
     pub local_storage: Vec<OriginStorageEntrySpec>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_have_role_serde_roundtrip() {
+        let a = LocatorAssertionKind::ToHaveRole { role: "button".into() };
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json, serde_json::json!({ "assert": "to_have_role", "role": "button" }));
+        let back: LocatorAssertionKind = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+    }
+
+    #[test]
+    fn to_have_accessible_error_message_serde_roundtrip() {
+        let a = LocatorAssertionKind::ToHaveAccessibleErrorMessage {
+            expected: StringMatcher::Exact { value: "Invalid email".into() },
+            ignore_case: true,
+        };
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "assert": "to_have_accessible_error_message",
+                "expected": { "match_kind": "exact", "value": "Invalid email" },
+                "ignore_case": true
+            })
+        );
+        let back: LocatorAssertionKind = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+
+        // `ignore_case` defaults to false when omitted.
+        let minimal = serde_json::json!({
+            "assert": "to_have_accessible_error_message",
+            "expected": { "match_kind": "regex", "source": "err", "flags": "i" }
+        });
+        let parsed: LocatorAssertionKind = serde_json::from_value(minimal).unwrap();
+        assert_eq!(
+            parsed,
+            LocatorAssertionKind::ToHaveAccessibleErrorMessage {
+                expected: StringMatcher::Regex { source: "err".into(), flags: "i".into() },
+                ignore_case: false,
+            }
+        );
+    }
 }
