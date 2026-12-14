@@ -994,6 +994,7 @@ async fn dispatch_command(
             color_scheme,
             reduced_motion,
             forced_colors,
+            contrast,
         } => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
@@ -1006,6 +1007,7 @@ async fn dispatch_command(
                         color_scheme.as_deref(),
                         reduced_motion.as_deref(),
                         forced_colors.as_deref(),
+                        contrast.as_deref(),
                     )
                     .await
                     .map_err(CodedAppError::from_engine)?;

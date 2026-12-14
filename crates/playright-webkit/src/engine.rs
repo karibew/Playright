@@ -1883,8 +1883,14 @@ impl EnginePage for WebKitPage {
         color_scheme: Option<&str>,
         reduced_motion: Option<&str>,
         forced_colors: Option<&str>,
+        contrast: Option<&str>,
     ) -> Result<(), EngineError> {
-        let unsupported = [("media", media), ("reducedMotion", reduced_motion), ("forcedColors", forced_colors)]
+        let unsupported = [
+            ("media", media),
+            ("reducedMotion", reduced_motion),
+            ("forcedColors", forced_colors),
+            ("contrast", contrast),
+        ]
             .into_iter()
             .filter(|(_, v)| v.is_some_and(|v| v != "null"))
             .map(|(name, _)| name)
