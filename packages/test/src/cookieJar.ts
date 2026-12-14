@@ -18,7 +18,11 @@ export interface JarCookie {
 
 export interface StorageStateLike {
   cookies?: Array<Partial<JarCookie> & { name: string; value: string; url?: string }>;
-  origins?: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+  origins?: Array<{
+    origin: string;
+    localStorage?: Array<{ name: string; value: string }>;
+    indexedDB?: unknown[];
+  }>;
 }
 
 function domainMatches(host: string, cookieDomain: string): boolean {

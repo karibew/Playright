@@ -2144,6 +2144,364 @@ pub fn build_storage_init_script(snapshots: &[OriginStorageSnapshot]) -> String 
     )
 }
 
+pub const CAPTURE_INDEXEDDB_JS: &str = r#"(async () => {
+  const origin = window.location.origin;
+  if (!origin || origin === 'null') return null;
+  if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+    return { origin, indexedDB: [] };
+  }
+
+  const isPlainJson = (val, seen) => {
+    if (val === null) return true;
+    const t = typeof val;
+    if (t === 'boolean' || t === 'string') return true;
+    if (t === 'number') return Number.isFinite(val) && !Object.is(val, -0);
+    if (t !== 'object') return false;
+    if (seen.has(val)) return false;
+    seen.add(val);
+    let ok = false;
+    if (Array.isArray(val)) {
+      ok = val.every((item) => isPlainJson(item, seen));
+    } else {
+      const proto = Object.getPrototypeOf(val);
+      if (proto === Object.prototype || proto === null) {
+        ok = Object.keys(val).every((k) => isPlainJson(val[k], seen));
+      }
+    }
+    seen.delete(val);
+    return ok;
+  };
+
+  const bytesToBase64 = (bytes) => {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  };
+
+  const typedArrayKind = (view) => {
+    if (view instanceof Int8Array) return 'i8';
+    if (view instanceof Uint8Array) return 'ui8';
+    if (view instanceof Uint8ClampedArray) return 'ui8c';
+    if (view instanceof Int16Array) return 'i16';
+    if (view instanceof Uint16Array) return 'ui16';
+    if (view instanceof Int32Array) return 'i32';
+    if (view instanceof Uint32Array) return 'ui32';
+    if (view instanceof Float32Array) return 'f32';
+    if (view instanceof Float64Array) return 'f64';
+    if (typeof BigInt64Array !== 'undefined' && view instanceof BigInt64Array) return 'bi64';
+    if (typeof BigUint64Array !== 'undefined' && view instanceof BigUint64Array) return 'bui64';
+    return 'ui8';
+  };
+
+  const encodeValue = (val, seen) => {
+    if (val === undefined) return { v: 'undefined' };
+    if (val === null) return { v: 'null' };
+    const t = typeof val;
+    if (t === 'boolean') return { b: val };
+    if (t === 'string') return { s: val };
+    if (t === 'number') {
+      if (Number.isNaN(val)) return { v: 'NaN' };
+      if (val === Infinity) return { v: 'Infinity' };
+      if (val === -Infinity) return { v: '-Infinity' };
+      if (Object.is(val, -0)) return { v: '-0' };
+      return { n: val };
+    }
+    if (t === 'bigint') return { bi: val.toString() };
+    if (val instanceof Date) return { d: val.toISOString() };
+    if (val instanceof RegExp) return { r: { p: val.source, f: val.flags } };
+    if (typeof URL !== 'undefined' && val instanceof URL) return { u: val.href };
+    if (ArrayBuffer.isView(val)) {
+      const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return { ta: { b: bytesToBase64(bytes), k: typedArrayKind(val) } };
+    }
+    if (val instanceof ArrayBuffer) {
+      return { ab: bytesToBase64(new Uint8Array(val)) };
+    }
+    if (seen.has(val)) return { v: 'undefined' };
+    seen.add(val);
+    let out;
+    if (val instanceof Map) {
+      out = { m: Array.from(val.entries()).map(([k, v]) => [encodeValue(k, seen), encodeValue(v, seen)]) };
+    } else if (val instanceof Set) {
+      out = { set: Array.from(val.values()).map((v) => encodeValue(v, seen)) };
+    } else if (Array.isArray(val)) {
+      out = { a: val.map((item) => encodeValue(item, seen)) };
+    } else {
+      out = { o: Object.keys(val).map((k) => ({ k, v: encodeValue(val[k], seen) })) };
+    }
+    seen.delete(val);
+    return out;
+  };
+
+  const reqToPromise = (req) => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+
+  let infos = [];
+  try {
+    infos = await indexedDB.databases();
+  } catch (_) {
+    return { origin, indexedDB: [] };
+  }
+
+  const databases = [];
+  for (const info of infos) {
+    if (!info || !info.name) continue;
+    let db;
+    try {
+      db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(info.name);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('blocked'));
+      });
+    } catch (_) {
+      continue;
+    }
+    try {
+      const storeNames = Array.from(db.objectStoreNames);
+      const stores = [];
+      if (storeNames.length > 0) {
+        const tx = db.transaction(storeNames, 'readonly');
+        for (const storeName of storeNames) {
+          const store = tx.objectStore(storeName);
+          const [values, keys] = await Promise.all([
+            reqToPromise(store.getAll()),
+            reqToPromise(store.getAllKeys()),
+          ]);
+          const indexes = Array.from(store.indexNames).map((idxName) => {
+            const idx = store.index(idxName);
+            const idxOut = {
+              name: idx.name,
+              multiEntry: !!idx.multiEntry,
+              unique: !!idx.unique,
+            };
+            if (typeof idx.keyPath === 'string') {
+              idxOut.keyPath = idx.keyPath;
+            } else if (Array.isArray(idx.keyPath)) {
+              idxOut.keyPathArray = Array.from(idx.keyPath);
+            }
+            return idxOut;
+          });
+          const hasInlineKey = store.keyPath !== null;
+          const records = [];
+          for (let i = 0; i < values.length; i++) {
+            const rec = {};
+            if (!hasInlineKey) {
+              const k = keys[i];
+              if (isPlainJson(k, new Set())) rec.key = k;
+              else rec.keyEncoded = encodeValue(k, new Set());
+            }
+            const v = values[i];
+            if (isPlainJson(v, new Set())) rec.value = v;
+            else rec.valueEncoded = encodeValue(v, new Set());
+            records.push(rec);
+          }
+          const storeOut = {
+            name: store.name,
+            autoIncrement: !!store.autoIncrement,
+            records,
+            indexes,
+          };
+          if (typeof store.keyPath === 'string') {
+            storeOut.keyPath = store.keyPath;
+          } else if (Array.isArray(store.keyPath)) {
+            storeOut.keyPathArray = Array.from(store.keyPath);
+          }
+          stores.push(storeOut);
+        }
+      }
+      databases.push({
+        name: db.name,
+        version: db.version,
+        stores,
+      });
+    } catch (_) {
+      // Skip database if it became unavailable mid-capture.
+    } finally {
+      try { db.close(); } catch (_) {}
+    }
+  }
+  return { origin, indexedDB: databases };
+})()"#;
+
+const RESTORE_INDEXEDDB_FN_JS: &str = r#"async (expectedOrigin, databases) => {
+  try {
+    if (window.location.origin !== expectedOrigin) {
+      return { ok: false, error: 'origin mismatch: ' + window.location.origin };
+    }
+    if (typeof indexedDB === 'undefined') {
+      return { ok: false, error: 'indexedDB unavailable' };
+    }
+
+    const base64ToBytes = (b64) => {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+
+    const decodeValue = (enc) => {
+      if (!enc || typeof enc !== 'object') return enc;
+      if (Object.prototype.hasOwnProperty.call(enc, 'v')) {
+        switch (enc.v) {
+          case 'undefined': return undefined;
+          case 'null': return null;
+          case 'NaN': return NaN;
+          case 'Infinity': return Infinity;
+          case '-Infinity': return -Infinity;
+          case '-0': return -0;
+          default: return undefined;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'b')) return !!enc.b;
+      if (Object.prototype.hasOwnProperty.call(enc, 'n')) return Number(enc.n);
+      if (Object.prototype.hasOwnProperty.call(enc, 's')) return String(enc.s);
+      if (Object.prototype.hasOwnProperty.call(enc, 'bi')) return BigInt(enc.bi);
+      if (Object.prototype.hasOwnProperty.call(enc, 'd')) return new Date(enc.d);
+      if (Object.prototype.hasOwnProperty.call(enc, 'u')) return new URL(enc.u);
+      if (Object.prototype.hasOwnProperty.call(enc, 'r')) return new RegExp(enc.r.p, enc.r.f);
+      if (Object.prototype.hasOwnProperty.call(enc, 'ab')) return base64ToBytes(enc.ab).buffer;
+      if (Object.prototype.hasOwnProperty.call(enc, 'ta')) {
+        const bytes = base64ToBytes(enc.ta.b);
+        const buf = bytes.buffer;
+        switch (enc.ta.k) {
+          case 'i8': return new Int8Array(buf);
+          case 'ui8': return bytes;
+          case 'ui8c': return new Uint8ClampedArray(buf);
+          case 'i16': return new Int16Array(buf);
+          case 'ui16': return new Uint16Array(buf);
+          case 'i32': return new Int32Array(buf);
+          case 'ui32': return new Uint32Array(buf);
+          case 'f32': return new Float32Array(buf);
+          case 'f64': return new Float64Array(buf);
+          case 'bi64': return new BigInt64Array(buf);
+          case 'bui64': return new BigUint64Array(buf);
+          default: return bytes;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'm')) {
+        return new Map(enc.m.map(([k, v]) => [decodeValue(k), decodeValue(v)]));
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'set')) {
+        return new Set(enc.set.map((v) => decodeValue(v)));
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'a')) {
+        return enc.a.map((item) => decodeValue(item));
+      }
+      if (Object.prototype.hasOwnProperty.call(enc, 'o')) {
+        const obj = {};
+        for (const entry of enc.o) {
+          Object.defineProperty(obj, entry.k, {
+            value: decodeValue(entry.v),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        return obj;
+      }
+      return enc;
+    };
+
+    let restored = 0;
+    for (const dbSpec of databases) {
+      if (!dbSpec || typeof dbSpec.name !== 'string' || !dbSpec.name) continue;
+      const version = Number.isInteger(dbSpec.version) && dbSpec.version >= 1 ? dbSpec.version : 1;
+      await new Promise((resolve) => {
+        const delReq = indexedDB.deleteDatabase(dbSpec.name);
+        delReq.onsuccess = () => resolve();
+        delReq.onerror = () => resolve();
+        delReq.onblocked = () => resolve();
+      });
+
+      const db = await new Promise((resolve, reject) => {
+        const openReq = indexedDB.open(dbSpec.name, version);
+        openReq.onupgradeneeded = () => {
+          const upgradeDb = openReq.result;
+          for (const storeSpec of dbSpec.stores || []) {
+            if (!storeSpec || typeof storeSpec.name !== 'string') continue;
+            const opts = { autoIncrement: !!storeSpec.autoIncrement };
+            if (typeof storeSpec.keyPath === 'string') {
+              opts.keyPath = storeSpec.keyPath;
+            } else if (Array.isArray(storeSpec.keyPathArray)) {
+              opts.keyPath = storeSpec.keyPathArray;
+            }
+            const store = upgradeDb.createObjectStore(storeSpec.name, opts);
+            for (const idxSpec of storeSpec.indexes || []) {
+              if (!idxSpec || typeof idxSpec.name !== 'string') continue;
+              const idxKeyPath = typeof idxSpec.keyPath === 'string'
+                ? idxSpec.keyPath
+                : Array.isArray(idxSpec.keyPathArray)
+                  ? idxSpec.keyPathArray
+                  : '';
+              store.createIndex(idxSpec.name, idxKeyPath, {
+                multiEntry: !!idxSpec.multiEntry,
+                unique: !!idxSpec.unique,
+              });
+            }
+          }
+        };
+        openReq.onsuccess = () => resolve(openReq.result);
+        openReq.onerror = () => reject(openReq.error || new Error('open failed'));
+        openReq.onblocked = () => reject(new Error('open blocked'));
+      });
+
+      try {
+        const storesWithRecords = (dbSpec.stores || []).filter(
+          (s) => s && typeof s.name === 'string' && Array.isArray(s.records) && s.records.length > 0
+        );
+        if (storesWithRecords.length > 0) {
+          const tx = db.transaction(storesWithRecords.map((s) => s.name), 'readwrite');
+          const txDone = new Promise((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error('transaction failed'));
+            tx.onabort = () => reject(tx.error || new Error('transaction aborted'));
+          });
+          for (const storeSpec of storesWithRecords) {
+            const store = tx.objectStore(storeSpec.name);
+            const hasInlineKey = store.keyPath !== null;
+            for (const rec of storeSpec.records) {
+              const val = Object.prototype.hasOwnProperty.call(rec, 'valueEncoded')
+                ? decodeValue(rec.valueEncoded)
+                : rec.value;
+              if (hasInlineKey) {
+                store.put(val);
+              } else if (Object.prototype.hasOwnProperty.call(rec, 'keyEncoded')) {
+                store.put(val, decodeValue(rec.keyEncoded));
+              } else if (Object.prototype.hasOwnProperty.call(rec, 'key')) {
+                store.put(val, rec.key);
+              } else {
+                store.put(val);
+              }
+            }
+          }
+          await txDone;
+        }
+        restored++;
+      } finally {
+        try { db.close(); } catch (_) {}
+      }
+    }
+    return { ok: true, restored };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}"#;
+
+pub fn build_restore_indexeddb_js(
+    expected_origin: &str,
+    databases: &[playright_protocol::IndexedDbDatabaseSpec],
+) -> String {
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
+    let dbs_json = serde_json::to_string(databases).unwrap_or_else(|_| "[]".to_string());
+    format!("({RESTORE_INDEXEDDB_FN_JS})({origin_json}, {dbs_json})")
+}
+
 pub fn build_restore_drafts_js(scroll_x: f64, scroll_y: f64, drafts: &[FormFieldDraft]) -> String {
     let payload = json!(drafts);
     format!(
@@ -2389,5 +2747,30 @@ console.log(resolved.id);
             rebound_role_for_lost_node(None, Some("body > div:nth-of-type(3) > button"), None),
             None
         );
+    }
+
+    #[test]
+    fn build_restore_indexeddb_js_embeds_origin_and_databases() {
+        let dbs = vec![playright_protocol::IndexedDbDatabaseSpec {
+            name: "firebaseLocalStorageDb".to_string(),
+            version: 2,
+            stores: vec![playright_protocol::IndexedDbStoreSpec {
+                name: "firebaseLocalStorage".to_string(),
+                auto_increment: false,
+                key_path: Some("fbase_key".to_string()),
+                key_path_array: None,
+                records: vec![playright_protocol::IndexedDbRecordSpec {
+                    key: None,
+                    key_encoded: None,
+                    value: Some(serde_json::json!({ "fbase_key": "k1", "token": "t1" })),
+                    value_encoded: None,
+                }],
+                indexes: vec![],
+            }],
+        }];
+        let js = build_restore_indexeddb_js("https://app.example.com", &dbs);
+        assert!(js.contains("\"https://app.example.com\""));
+        assert!(js.contains("firebaseLocalStorageDb"));
+        assert!(js.contains("\"keyPath\":\"fbase_key\""));
     }
 }

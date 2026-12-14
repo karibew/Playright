@@ -3703,6 +3703,184 @@ fn compute_layout_shifts(
     shifts
 }
 
+/// Base64 of `<!DOCTYPE html><html></html>`, used to fulfill synthetic origin-seeding
+/// navigations without making any network requests.
+const IDB_SEED_HTML_B64: &str = "PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg==";
+
+/// Normalize an origin string for IndexedDB seeding. Only `http://` and `https://`
+/// origins without embedded credentials or control characters are permitted; default ports
+/// (`:80` for `http`, `:443` for `https`) and any path/query/fragment are stripped.
+pub fn normalize_http_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "http" && scheme_lc != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let norm_authority = if let Some(rest_v6) = authority.strip_prefix('[') {
+        let (host, tail) = rest_v6.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port_part = if tail.is_empty() {
+            ""
+        } else {
+            let p = tail.strip_prefix(':')?;
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+            p
+        };
+        if (scheme_lc == "http" && port_part == "80")
+            || (scheme_lc == "https" && port_part == "443")
+            || port_part.is_empty()
+        {
+            format!("[{}]", host.to_ascii_lowercase())
+        } else {
+            format!("[{}]:{port_part}", host.to_ascii_lowercase())
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+            return None;
+        }
+        if (scheme_lc == "http" && port == "80") || (scheme_lc == "https" && port == "443") {
+            host.to_ascii_lowercase()
+        } else {
+            format!("{}:{port}", host.to_ascii_lowercase())
+        }
+    } else {
+        authority.to_ascii_lowercase()
+    };
+    Some(format!("{scheme_lc}://{norm_authority}"))
+}
+
+/// Populate IndexedDB databases for one or more HTTP(S) origins inside `ctx` using a
+/// short-lived child page that intercepts its own document request locally.
+pub async fn seed_indexeddb_origins(
+    ctx: &dyn EngineContext,
+    origins: &[(String, Vec<playright_protocol::IndexedDbDatabaseSpec>)],
+) -> Result<(), CodedAppError> {
+    let mut normalized: Vec<(String, &[playright_protocol::IndexedDbDatabaseSpec])> = Vec::new();
+    for (raw_origin, dbs) in origins {
+        if dbs.is_empty() {
+            continue;
+        }
+        let origin = normalize_http_origin(raw_origin).ok_or_else(|| {
+            CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("unsupported IndexedDB storageState origin: {raw_origin}"),
+                false,
+            )
+        })?;
+        normalized.push((origin, dbs.as_slice()));
+    }
+    if normalized.is_empty() {
+        return Ok(());
+    }
+
+    let seed_ctx = ctx
+        .new_page_context()
+        .await
+        .map_err(CodedAppError::from_engine)?;
+    let seed_res: Result<(), CodedAppError> = async {
+        let seed_page: Arc<dyn EnginePage> = Arc::from(
+            seed_ctx
+                .primary_page()
+                .await
+                .map_err(CodedAppError::from_engine)?,
+        );
+        let intercept_enabled = seed_page
+            .set_fetch_patterns(vec!["*".to_string()])
+            .await
+            .is_ok();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interceptor_task = if intercept_enabled {
+            let page_clone = Arc::clone(&seed_page);
+            let stop_clone = Arc::clone(&stop);
+            Some(tokio::spawn(async move {
+                let mut headers = BTreeMap::new();
+                headers.insert(
+                    "content-type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                );
+                while !stop_clone.load(Ordering::Acquire) {
+                    match page_clone.poll_route_intercept(250).await {
+                        Ok(Some(req)) => {
+                            let _ = page_clone
+                                .resolve_route_intercept(
+                                    &req.intercept_id,
+                                    playright_protocol::RouteResolution::Fulfill {
+                                        status: 200,
+                                        headers: headers.clone(),
+                                        body_base64: Some(IDB_SEED_HTML_B64.to_string()),
+                                    },
+                                )
+                                .await;
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let mut loop_res: Result<(), CodedAppError> = Ok(());
+        for (origin, dbs) in &normalized {
+            let seed_url = format!("{origin}/__playright_idb_seed__");
+            if let Err(e) = seed_page.navigate(&seed_url, 10_000).await {
+                loop_res = Err(CodedAppError::from_engine(e));
+                break;
+            }
+            let restore_js =
+                playright_engine::dom_js::build_restore_indexeddb_js(origin, dbs);
+            match seed_page.eval_json(&restore_js, true).await {
+                Ok(val) => {
+                    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                        let detail = val
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown IndexedDB restore failure");
+                        loop_res = Err(CodedAppError::simple(
+                            ErrorCode::ScriptEvaluationError,
+                            format!("failed to restore IndexedDB for {origin}: {detail}"),
+                            false,
+                        ));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    loop_res = Err(CodedAppError::from_engine(e));
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        if intercept_enabled {
+            let _ = seed_page.set_fetch_patterns(Vec::new()).await;
+        }
+        if let Some(handle) = interceptor_task {
+            handle.abort();
+            let _ = handle.await;
+        }
+        loop_res
+    }
+    .await;
+
+    let _ = seed_ctx.dispose().await;
+    seed_res
+}
+
 #[cfg(test)]
 mod target_parsing_tests {
     use super::*;
@@ -4252,5 +4430,30 @@ mod engine_recovery_tests {
         assert!(st.get_fast_session(&leased_sid).await.is_none());
 
         cleanup(&st).await;
+    }
+
+    #[test]
+    fn normalize_http_origin_validates_and_normalizes() {
+        assert_eq!(
+            normalize_http_origin("http://127.0.0.1:8080/app?x=1#h"),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            normalize_http_origin("HTTPS://Example.COM:443/"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            normalize_http_origin("http://localhost:80"),
+            Some("http://localhost".to_string())
+        );
+        assert_eq!(
+            normalize_http_origin("http://[::1]:3000/path"),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(normalize_http_origin("javascript:alert(1)"), None);
+        assert_eq!(normalize_http_origin("file:///etc/passwd"), None);
+        assert_eq!(normalize_http_origin("https://user:pass@example.com"), None);
+        assert_eq!(normalize_http_origin("http://example.com:notaport"), None);
+        assert_eq!(normalize_http_origin("http://example.com\n"), None);
     }
 }

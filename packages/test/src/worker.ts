@@ -289,9 +289,18 @@ async function leaseBrowserContext(
       await context.addCookies(rawState.cookies as AddCookieInput[]);
     }
     if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-      const origins = rawState.origins.filter(
-        (o) => o && typeof o.origin === 'string' && Array.isArray(o.localStorage) && o.localStorage.length > 0
-      );
+      const origins = rawState.origins
+        .filter((o) => {
+          if (!o || typeof o.origin !== 'string') return false;
+          const hasLs = Array.isArray(o.localStorage) && o.localStorage.length > 0;
+          const hasIdb = Array.isArray(o.indexedDB) && o.indexedDB.length > 0;
+          return hasLs || hasIdb;
+        })
+        .map((o) => ({
+          origin: o.origin,
+          localStorage: Array.isArray(o.localStorage) ? o.localStorage : [],
+          ...(Array.isArray(o.indexedDB) && o.indexedDB.length > 0 ? { indexedDB: o.indexedDB } : {}),
+        }));
       if (origins.length > 0) {
         await client.send(sessionId, 'context_seed_storage_origins', { origins });
       }

@@ -3787,21 +3787,32 @@ async fn dispatch_command(
                 } else {
                     Arc::clone(&ctx)
                 };
-                let pairs: Vec<(String, Vec<(String, String)>)> = origins
-                    .into_iter()
-                    .map(|o| {
+                let mut pairs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+                let mut idb_origins: Vec<(String, Vec<playright_protocol::IndexedDbDatabaseSpec>)> =
+                    Vec::new();
+                for o in origins {
+                    if !o.indexed_db.is_empty() {
+                        idb_origins.push((o.origin.clone(), o.indexed_db));
+                    }
+                    if !o.local_storage.is_empty() {
                         let kv = o
                             .local_storage
                             .into_iter()
                             .map(|e| (e.name, e.value))
                             .collect();
-                        (o.origin, kv)
-                    })
-                    .collect();
-                target_ctx
-                    .seed_storage_origins(pairs)
-                    .await
-                    .map_err(CodedAppError::from_engine)?;
+                        pairs.push((o.origin, kv));
+                    }
+                }
+                if !idb_origins.is_empty() {
+                    crate::session::seed_indexeddb_origins(target_ctx.as_ref(), &idb_origins)
+                        .await?;
+                }
+                if !pairs.is_empty() {
+                    target_ctx
+                        .seed_storage_origins(pairs)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
                 Ok(ResponsePayload::Ack {
                     message: "storage origins seeded".to_string(),
                 })
@@ -3809,7 +3820,7 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
-        Command::ContextStorageState => {
+        Command::ContextStorageState { indexed_db } => {
             let arc = state.get_or_create_session(&session_id).await;
             let (root_sid, ctx, initial_page) = {
                 let mut entry = arc.lock().await;
@@ -3845,9 +3856,13 @@ async fn dispatch_command(
                     context_sids.push(session_id.clone());
                 }
 
-                let mut origin_map: std::collections::BTreeMap<
+                let mut origin_ls_map: std::collections::BTreeMap<
                     String,
                     std::collections::BTreeMap<String, String>,
+                > = std::collections::BTreeMap::new();
+                let mut origin_idb_map: std::collections::BTreeMap<
+                    String,
+                    std::collections::BTreeMap<String, serde_json::Value>,
                 > = std::collections::BTreeMap::new();
                 for sid in context_sids {
                     let page_opt = if sid == session_id {
@@ -3861,28 +3876,74 @@ async fn dispatch_command(
                             if o.local_storage.is_empty() {
                                 continue;
                             }
-                            let slot = origin_map.entry(o.origin).or_default();
+                            let slot = origin_ls_map.entry(o.origin).or_default();
                             for (k, v) in o.local_storage {
                                 slot.insert(k, v);
                             }
                         }
                     }
+                    if !indexed_db {
+                        continue;
+                    }
+                    let Ok(val) = page
+                        .eval_json(playright_engine::dom_js::CAPTURE_INDEXEDDB_JS, true)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let (Some(origin), Some(dbs)) = (
+                        val.get("origin").and_then(|v| v.as_str()),
+                        val.get("indexedDB").and_then(|v| v.as_array()),
+                    ) else {
+                        continue;
+                    };
+                    if dbs.is_empty() {
+                        continue;
+                    }
+                    let slot = origin_idb_map.entry(origin.to_string()).or_default();
+                    for db in dbs {
+                        if let Some(name) = db.get("name").and_then(|v| v.as_str()) {
+                            slot.insert(name.to_string(), db.clone());
+                        }
+                    }
                 }
+
+                let mut all_origins: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                all_origins.extend(origin_ls_map.keys().cloned());
+                all_origins.extend(origin_idb_map.keys().cloned());
 
                 let pw_cookies: Vec<serde_json::Value> =
                     cookies.into_iter().map(cookie_to_pw_json).collect();
-                let pw_origins: Vec<serde_json::Value> = origin_map
+                let pw_origins: Vec<serde_json::Value> = all_origins
                     .into_iter()
-                    .filter(|(_, ls)| !ls.is_empty())
-                    .map(|(origin, ls)| {
-                        let arr: Vec<serde_json::Value> = ls
+                    .filter_map(|origin| {
+                        let ls_arr: Vec<serde_json::Value> = origin_ls_map
+                            .remove(&origin)
+                            .unwrap_or_default()
                             .into_iter()
                             .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
                             .collect();
-                        serde_json::json!({
-                            "origin": origin,
-                            "localStorage": arr,
-                        })
+                        let idb_arr: Vec<serde_json::Value> = origin_idb_map
+                            .remove(&origin)
+                            .unwrap_or_default()
+                            .into_values()
+                            .collect();
+                        if ls_arr.is_empty() && idb_arr.is_empty() {
+                            return None;
+                        }
+                        if indexed_db && !idb_arr.is_empty() {
+                            Some(serde_json::json!({
+                                "origin": origin,
+                                "localStorage": ls_arr,
+                                "indexedDB": idb_arr,
+                            }))
+                        } else {
+                            Some(serde_json::json!({
+                                "origin": origin,
+                                "localStorage": ls_arr,
+                            }))
+                        }
                     })
                     .collect();
                 Ok(ResponsePayload::QueryResult(serde_json::json!({

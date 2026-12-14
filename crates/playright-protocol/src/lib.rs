@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, GeolocationSpec, HttpCredentialsSpec, InterceptedDialogPayload,
+    CookieInputSpec, GeolocationSpec, HttpCredentialsSpec, IndexedDbDatabaseSpec,
+    IndexedDbIndexSpec, IndexedDbRecordSpec, IndexedDbStoreSpec, InterceptedDialogPayload,
     InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
     LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
     PageAssertionKind, RouteResolution, ScreenshotAnimations, ScreenshotCaret, ScreenshotClip,
@@ -499,7 +500,10 @@ pub enum Command {
     /// markup and waits for the requested load state (`"load"`, `"domcontentloaded"`, `"commit"`,
     /// `"networkidle"`, or `"smart"`).
     SetContent(SetContentOpts),
-    ContextStorageState,
+    ContextStorageState {
+        #[serde(default)]
+        indexed_db: bool,
+    },
     ExportTest {
         #[serde(default)]
         output_path: Option<String>,
