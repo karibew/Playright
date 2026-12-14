@@ -95,10 +95,7 @@ export interface PlayRightUseOptions {
   locale?: string;
   timezoneId?: string;
   colorScheme?: 'light' | 'dark' | 'no-preference';
-  /**
-   * Only `true` (the default) is supported: a test that sets `false` fails with an explicit
-   * message, because running it with scripts on would check nothing.
-   */
+  /** Whether or not to enable JavaScript in the context (defaults to `true`). */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
   /** Emulates network being offline (Chromium only). */
@@ -1333,6 +1330,7 @@ export interface NewContextOptions {
   isMobile?: boolean;
   hasTouch?: boolean;
   httpCredentials?: HttpCredentials;
+  javaScriptEnabled?: boolean;
 }
 
 export interface Browser {
@@ -1376,6 +1374,7 @@ export interface BuiltinFixtures {
   isMobile: boolean | undefined;
   hasTouch: boolean | undefined;
   httpCredentials: HttpCredentials | undefined;
+  javaScriptEnabled: boolean | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */

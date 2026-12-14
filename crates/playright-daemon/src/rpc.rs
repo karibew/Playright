@@ -2050,6 +2050,7 @@ async fn dispatch_command(
             entry.has_touch = opts.has_touch;
             entry.user_agent = opts.user_agent.clone();
             entry.http_credentials = opts.http_credentials.clone();
+            entry.javascript_enabled = opts.javascript_enabled;
             entry.sync_meta();
             let res = async {
                 let _ = state

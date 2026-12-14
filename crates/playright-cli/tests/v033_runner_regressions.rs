@@ -716,9 +716,25 @@ test('maxRedirects follows up to the limit', async ({{ request }}) => {{
 }});
 test.describe('scripts disabled', () => {{
   test.use({{ javaScriptEnabled: false }});
-  test('javaScriptEnabled false is refused, not ignored', async ({{ page }}) => {{
+  test('javaScriptEnabled false blocks inline scripts while DOM assertions pass', async ({{ page }}) => {{
     await page.goto(B + '/page');
+    await expect(page.locator('#h')).toBeVisible();
+    await expect(page.locator('#h')).toHaveText('Fixture');
+    await expect(page.locator('#lang')).toHaveText('');
   }});
+}});
+test('javaScriptEnabled resets to true for subsequent tests', async ({{ page }}) => {{
+  await page.goto(B + '/page');
+  await expect(page.locator('#lang')).not.toHaveText('');
+}});
+test('browser.newContext supports javaScriptEnabled false', async ({{ browser }}) => {{
+  const ctx = await browser.newContext({{ javaScriptEnabled: false }});
+  const p = await ctx.newPage();
+  await p.goto(B + '/page');
+  await expect(p.locator('#h')).toBeVisible();
+  await expect(p.locator('#h')).toHaveText('Fixture');
+  await expect(p.locator('#lang')).toHaveText('');
+  await ctx.close();
 }});
 test.describe('slow scope', () => {{
   test.slow();
@@ -757,19 +773,18 @@ test.describe('slow scope', () => {{
         "toEqual does not coerce, ignores undefined properties; toMatchObject compares RegExp as values",
         "slow declared on the describe and in the test triples once",
         "maxRedirects follows up to the limit",
+        "javaScriptEnabled false blocks inline scripts while DOM assertions pass",
+        "javaScriptEnabled resets to true for subsequent tests",
+        "browser.newContext supports javaScriptEnabled false",
     ] {
         assert_passed(&report, title);
     }
-    // The only failure allowed: an unsupported option is refused instead of silently ignored.
-    let refused = result(&report, "javaScriptEnabled false is refused, not ignored");
-    assert_eq!(refused["status"], "failed", "{refused:#}");
-    assert!(refused["errorMessage"].as_str().unwrap().contains("javaScriptEnabled: false"), "{refused:#}");
     // Soft failures are reported with the message given to `expect`.
     let soft = result(&report, "a soft assertion keeps its custom message");
     assert_eq!(soft["status"], "failed", "{soft:#}");
     let soft_msg = soft["errorMessage"].as_str().unwrap();
     assert!(soft_msg.contains("cart total is wrong") && soft_msg.contains("heading text is wrong"), "{soft_msg}");
-    assert_eq!(report["stats"]["failed"], 2, "{report:#}");
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
 }
 
 /// Review bug 5: a timed-out test was reported at 1.5s but its 20s wait ran to the end.

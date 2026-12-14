@@ -12,7 +12,8 @@ use playright_engine::dom_js::{
 };
 use playright_engine::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_locator_js, build_resolve_strict_locator_js, extract_resilient_selector_fn_js,
+    build_query_locator_js, build_resolve_strict_locator_js, build_resolve_strict_locator_sync_js,
+    extract_resilient_selector_fn_js,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
@@ -125,6 +126,7 @@ impl BrowserEngine for WebKitEngine {
                     "device_scale_factor": opts.viewport.device_scale_factor,
                     "extra_headers": opts.extra_headers,
                     "ignore_https_errors": opts.ignore_https_errors,
+                    "javascript_enabled": opts.javascript_enabled,
                 }),
             )
             .await?;
@@ -159,6 +161,7 @@ impl BrowserEngine for WebKitEngine {
             shm_reader: Arc::clone(&self.shm_reader),
             events_tx,
             route_sink,
+            javascript_enabled: opts.javascript_enabled,
         }))
     }
 
@@ -213,6 +216,7 @@ pub struct WebKitContext {
     shm_reader: Arc<ShmRingReader>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
+    javascript_enabled: bool,
 }
 
 #[async_trait]
@@ -230,6 +234,7 @@ impl EngineContext for WebKitContext {
             shm_reader: Arc::clone(&self.shm_reader),
             events_tx: self.events_tx.clone(),
             route_sink: Arc::clone(&self.route_sink),
+            javascript_enabled: self.javascript_enabled,
         }))
     }
 
@@ -425,6 +430,7 @@ impl EngineContext for WebKitContext {
             shm_reader: Arc::clone(&self.shm_reader),
             events_tx,
             route_sink,
+            javascript_enabled: self.javascript_enabled,
         }))
     }
 
@@ -473,6 +479,7 @@ impl EngineContext for WebKitContext {
                     shm_reader: Arc::clone(&self.shm_reader),
                     events_tx,
                     route_sink,
+                    javascript_enabled: self.javascript_enabled,
                 };
                 let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
                 loop {
@@ -613,6 +620,7 @@ pub struct WebKitPage {
     shm_reader: Arc<ShmRingReader>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
+    javascript_enabled: bool,
 }
 
 /// Fills `__PR_LOCALE__` / `__PR_TZ__` in one pass over the template, so a value that happens to
@@ -1028,6 +1036,41 @@ impl EnginePage for WebKitPage {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
+        if !self.javascript_enabled {
+            let script = playright_engine::dom_js::build_set_content_js(html, "commit", 0);
+            let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
+            let eval_timeout = effective_timeout.saturating_add(500);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_timeout);
+            self.eval_in_world_with_timeout("page", &script, true, eval_timeout)
+                .await?;
+            if wait_until != "commit" {
+                loop {
+                    if let Ok(rs) = self
+                        .eval_in_world("playright", "document.readyState", false)
+                        .await
+                    {
+                        let state = rs.as_str().unwrap_or("");
+                        let ready = if wait_until == "domcontentloaded" {
+                            state == "interactive" || state == "complete"
+                        } else {
+                            state == "complete"
+                        };
+                        if ready {
+                            break;
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(EngineError::coded(
+                            ErrorCode::NavigationTimeout,
+                            format!("page.setContent timed out after {timeout_ms}ms"),
+                            true,
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            return Ok(());
+        }
         let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
         let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
         let eval_timeout = effective_timeout.saturating_add(500);
@@ -1264,8 +1307,9 @@ impl EnginePage for WebKitPage {
     return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
   }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__);
-}})()"#
+  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
+}})()"#,
+                skip_frame_wait = !self.javascript_enabled,
             )
         } else {
             let resolve_js = build_resolve_selector_js(fallback_css, role_name, text_query);
@@ -1277,8 +1321,9 @@ impl EnginePage for WebKitPage {
     return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
   }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__);
-}})()"#
+  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
+}})()"#,
+                skip_frame_wait = !self.javascript_enabled,
             )
         };
         let strict_js = combined_js.replace("__PR_LENIENT__", "false");
@@ -1926,6 +1971,10 @@ impl EnginePage for WebKitPage {
     }
 
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
+        if !self.javascript_enabled {
+            tokio::time::sleep(Duration::from_millis((count as u64 * 16).max(16))).await;
+            return Ok(());
+        }
         let js = playright_engine::dom_js::build_wait_for_raf_js(count);
         let _ = self.eval_in_world("playright", &js, true).await?;
         Ok(())
@@ -2148,17 +2197,47 @@ impl EnginePage for WebKitPage {
         force: bool,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
-        let val = match self
-            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                build_resolve_strict_locator_js(chain, force, rem)
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                return Ok(ActionPointResult::NotFound);
+        let val = if !self.javascript_enabled {
+            let script = build_resolve_strict_locator_sync_js(chain, force);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_val = json!({ "status": "not_found" });
+            loop {
+                match self
+                    .eval_in_world_with_timeout("playright", &script, true, 5_000)
+                    .await
+                {
+                    Ok(v) => {
+                        let st = v["status"].as_str().unwrap_or("not_found");
+                        if st == "ready" || st == "strict_violation" || timeout_ms == 0 {
+                            break v;
+                        }
+                        last_val = v;
+                    }
+                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok(ActionPointResult::NotFound);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break last_val;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => return Err(err),
+        } else {
+            match self
+                .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                    build_resolve_strict_locator_js(chain, force, rem)
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                    return Ok(ActionPointResult::NotFound);
+                }
+                Err(err) => return Err(err),
+            }
         };
         let status = val["status"].as_str().unwrap_or("not_found");
         match status {
@@ -2212,7 +2291,45 @@ impl EnginePage for WebKitPage {
             query,
             LocatorQueryKind::Evaluate { .. } | LocatorQueryKind::EvaluateAll { .. }
         );
-        let evaluated = if user_fn {
+        let evaluated = if !self.javascript_enabled {
+            let world = if user_fn { "page" } else { "playright" };
+            let script = build_query_locator_js(chain, query, 0);
+            let immediate_only = matches!(
+                query,
+                LocatorQueryKind::PageContent
+                    | LocatorQueryKind::Count
+                    | LocatorQueryKind::EvaluateAll { .. }
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_val = json!({ "not_found": true });
+            loop {
+                match self
+                    .eval_in_world_with_timeout(world, &script, true, 5_000)
+                    .await
+                {
+                    Ok(v) => {
+                        if immediate_only
+                            || v["ok"].as_bool().unwrap_or(false)
+                            || v["strict_violation"].as_bool().unwrap_or(false)
+                            || timeout_ms == 0
+                        {
+                            break Ok(v);
+                        }
+                        last_val = v;
+                    }
+                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            break Err(err);
+                        }
+                    }
+                    Err(err) => break Err(err),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break Ok(last_val);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } else if user_fn {
             let script = build_query_locator_js(chain, query, timeout_ms);
             self.eval_in_world_with_timeout("page", &script, true, timeout_ms.saturating_add(5_000))
                 .await
@@ -2279,23 +2396,63 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let val = match self
-            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                build_assert_locator_js(chain, assertion, negate, rem)
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                return Ok(AssertionOutcome {
-                    passed: false,
-                    strict_violation: false,
-                    message: format!("locator assertion timed out across navigation: {err}"),
-                    expected: None,
-                    actual: None,
-                });
+        let val = if !self.javascript_enabled {
+            let script = build_assert_locator_js(chain, assertion, negate, 0);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_val = json!({ "passed": false, "message": "assertion failed" });
+            loop {
+                match self
+                    .eval_in_world_with_timeout("playright", &script, true, 5_000)
+                    .await
+                {
+                    Ok(v) => {
+                        if v["passed"].as_bool().unwrap_or(false)
+                            || v["fatal"].as_bool().unwrap_or(false)
+                            || timeout_ms == 0
+                        {
+                            break v;
+                        }
+                        last_val = v;
+                    }
+                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok(AssertionOutcome {
+                                passed: false,
+                                strict_violation: false,
+                                message: format!(
+                                    "locator assertion timed out across navigation: {err}"
+                                ),
+                                expected: None,
+                                actual: None,
+                            });
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break last_val;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => return Err(err),
+        } else {
+            match self
+                .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                    build_assert_locator_js(chain, assertion, negate, rem)
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                    return Ok(AssertionOutcome {
+                        passed: false,
+                        strict_violation: false,
+                        message: format!("locator assertion timed out across navigation: {err}"),
+                        expected: None,
+                        actual: None,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
         };
         Ok(AssertionOutcome {
             passed: val["passed"].as_bool().unwrap_or(false),

@@ -27,7 +27,8 @@ use tracing::warn;
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
 use crate::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_locator_js, build_resolve_strict_locator_js, extract_resilient_selector_fn_js,
+    build_query_locator_js, build_resolve_strict_locator_js, build_resolve_strict_locator_sync_js,
+    extract_resilient_selector_fn_js,
 };
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
@@ -659,6 +660,7 @@ impl BrowserEngine for ChromiumEngine {
             has_touch: opts.has_touch,
             user_agent: opts.user_agent.clone(),
             http_credentials: opts.http_credentials.clone(),
+            javascript_enabled: opts.javascript_enabled,
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
@@ -711,6 +713,15 @@ impl BrowserEngine for ChromiumEngine {
                     Some(&ctx.cdp_session_id),
                     "Security.setIgnoreCertificateErrors",
                     Some(json!({ "ignore": true })),
+                )
+                .await?;
+        }
+        if !opts.javascript_enabled {
+            ctx.conn
+                .call(
+                    Some(&ctx.cdp_session_id),
+                    "Emulation.setScriptExecutionDisabled",
+                    Some(json!({ "value": true })),
                 )
                 .await?;
         }
@@ -859,6 +870,7 @@ pub struct ChromiumContext {
     has_touch: bool,
     user_agent: Option<String>,
     http_credentials: Option<HttpCredentialsSpec>,
+    javascript_enabled: bool,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -1088,6 +1100,16 @@ impl ChromiumContext {
                 )
                 .await;
         }
+        if !self.javascript_enabled {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setScriptExecutionDisabled",
+                    Some(json!({ "value": true })),
+                )
+                .await;
+        }
 
         let vp = self.viewport.lock().await.clone();
         let child = ChromiumContext {
@@ -1116,6 +1138,7 @@ impl ChromiumContext {
             has_touch: self.has_touch,
             user_agent: self.user_agent.clone(),
             http_credentials: self.http_credentials.clone(),
+            javascript_enabled: self.javascript_enabled,
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))
@@ -1144,6 +1167,7 @@ impl EngineContext for ChromiumContext {
             is_mobile: self.is_mobile,
             user_agent: self.user_agent.clone(),
             http_credentials: self.http_credentials.clone(),
+            javascript_enabled: self.javascript_enabled,
         }))
     }
 
@@ -1806,6 +1830,7 @@ pub struct ChromiumPage {
     is_mobile: bool,
     user_agent: Option<String>,
     http_credentials: Option<HttpCredentialsSpec>,
+    javascript_enabled: bool,
 }
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
@@ -2493,6 +2518,37 @@ impl EnginePage for ChromiumPage {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
+        if !self.javascript_enabled {
+            let script = playright_engine::dom_js::build_set_content_js(html, "commit", 0);
+            let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_timeout);
+            self.eval_json_with_timeout(&script, true, effective_timeout)
+                .await?;
+            if wait_until != "commit" {
+                loop {
+                    if let Ok(rs) = self.eval_json("document.readyState", false).await {
+                        let state = rs.as_str().unwrap_or("");
+                        let ready = if wait_until == "domcontentloaded" {
+                            state == "interactive" || state == "complete"
+                        } else {
+                            state == "complete"
+                        };
+                        if ready {
+                            break;
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(EngineError::coded(
+                            ErrorCode::NavigationTimeout,
+                            format!("page.setContent timed out after {timeout_ms}ms"),
+                            true,
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            return Ok(());
+        }
         let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
         let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
         let outer_timeout = Duration::from_millis(effective_timeout.saturating_add(500));
@@ -2774,7 +2830,7 @@ impl EnginePage for ChromiumPage {
                         Some(json!({
                             "objectId": obj_id,
                             "functionDeclaration": CHECK_ACTIONABILITY_FN_JS,
-                            "arguments": [{ "value": force }, { "value": lenient }],
+                            "arguments": [{ "value": force }, { "value": lenient }, { "value": !self.javascript_enabled }],
                             "awaitPromise": true,
                             "returnByValue": true,
                         })),
@@ -3587,6 +3643,10 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
+        if !self.javascript_enabled {
+            tokio::time::sleep(Duration::from_millis((count as u64 * 16).max(16))).await;
+            return Ok(());
+        }
         let js = playright_engine::dom_js::build_wait_for_raf_js(count);
         let _ = self.eval_json(&js, true).await?;
         Ok(())
@@ -3941,17 +4001,44 @@ impl EnginePage for ChromiumPage {
         force: bool,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
-        let val = match self
-            .eval_with_nav_retry(timeout_ms, |rem| {
-                build_resolve_strict_locator_js(chain, force, rem)
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if Self::is_nav_interrupted(&err) => {
-                return Ok(ActionPointResult::NotFound);
+        let val = if !self.javascript_enabled {
+            let script = build_resolve_strict_locator_sync_js(chain, force);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_val = json!({ "status": "not_found" });
+            loop {
+                match self.eval_json_with_timeout(&script, true, 5_000).await {
+                    Ok(v) => {
+                        let st = v["status"].as_str().unwrap_or("not_found");
+                        if st == "ready" || st == "strict_violation" || timeout_ms == 0 {
+                            break v;
+                        }
+                        last_val = v;
+                    }
+                    Err(err) if Self::is_nav_interrupted(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok(ActionPointResult::NotFound);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break last_val;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => return Err(err),
+        } else {
+            match self
+                .eval_with_nav_retry(timeout_ms, |rem| {
+                    build_resolve_strict_locator_js(chain, force, rem)
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if Self::is_nav_interrupted(&err) => {
+                    return Ok(ActionPointResult::NotFound);
+                }
+                Err(err) => return Err(err),
+            }
         };
         let status = val["status"].as_str().unwrap_or("not_found");
         match status {
@@ -4024,25 +4111,77 @@ impl EnginePage for ChromiumPage {
         query: &LocatorQueryKind,
         timeout_ms: u64,
     ) -> Result<Value, EngineError> {
-        let val = match self
-            .eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if Self::is_nav_interrupted(&err) => match query {
-                LocatorQueryKind::Count => return Ok(json!(0)),
-                LocatorQueryKind::IsVisible
-                | LocatorQueryKind::IsEnabled
-                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
-                _ => {
-                    return Err(EngineError::coded(
-                        ErrorCode::ElementNotFound,
-                        format!("locator query interrupted across navigation: {err}"),
-                        true,
-                    ));
+        let val = if !self.javascript_enabled {
+            let script = build_query_locator_js(chain, query, 0);
+            let immediate_only = matches!(
+                query,
+                LocatorQueryKind::PageUrl
+                    | LocatorQueryKind::PageTitle
+                    | LocatorQueryKind::PageContent
+                    | LocatorQueryKind::Count
+                    | LocatorQueryKind::EvaluateAll { .. }
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_val = json!({ "not_found": true });
+            loop {
+                match self.eval_json_with_timeout(&script, true, 5_000).await {
+                    Ok(v) => {
+                        if immediate_only
+                            || v["ok"].as_bool().unwrap_or(false)
+                            || v["strict_violation"].as_bool().unwrap_or(false)
+                            || timeout_ms == 0
+                        {
+                            break v;
+                        }
+                        last_val = v;
+                    }
+                    Err(err) if Self::is_nav_interrupted(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            match query {
+                                LocatorQueryKind::Count => return Ok(json!(0)),
+                                LocatorQueryKind::IsVisible
+                                | LocatorQueryKind::IsEnabled
+                                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
+                                _ => {
+                                    return Err(EngineError::coded(
+                                        ErrorCode::ElementNotFound,
+                                        format!(
+                                            "locator query interrupted across navigation: {err}"
+                                        ),
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
-            },
-            Err(err) => return Err(err),
+                if tokio::time::Instant::now() >= deadline {
+                    break last_val;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } else {
+            match self
+                .eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if Self::is_nav_interrupted(&err) => match query {
+                    LocatorQueryKind::Count => return Ok(json!(0)),
+                    LocatorQueryKind::IsVisible
+                    | LocatorQueryKind::IsEnabled
+                    | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
+                    _ => {
+                        return Err(EngineError::coded(
+                            ErrorCode::ElementNotFound,
+                            format!("locator query interrupted across navigation: {err}"),
+                            true,
+                        ));
+                    }
+                },
+                Err(err) => return Err(err),
+            }
         };
         if matches!(
             query,
@@ -4087,23 +4226,60 @@ impl EnginePage for ChromiumPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let val = match self
-            .eval_with_nav_retry(timeout_ms, |rem| {
-                build_assert_locator_js(chain, assertion, negate, rem)
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if Self::is_nav_interrupted(&err) => {
-                return Ok(AssertionOutcome {
-                    passed: false,
-                    strict_violation: false,
-                    message: format!("locator assertion timed out across navigation: {err}"),
-                    expected: None,
-                    actual: None,
-                });
+        let val = if !self.javascript_enabled {
+            let script = build_assert_locator_js(chain, assertion, negate, 0);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_val = json!({ "passed": false, "message": "assertion failed" });
+            loop {
+                match self.eval_json_with_timeout(&script, true, 5_000).await {
+                    Ok(v) => {
+                        if v["passed"].as_bool().unwrap_or(false)
+                            || v["fatal"].as_bool().unwrap_or(false)
+                            || timeout_ms == 0
+                        {
+                            break v;
+                        }
+                        last_val = v;
+                    }
+                    Err(err) if Self::is_nav_interrupted(&err) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok(AssertionOutcome {
+                                passed: false,
+                                strict_violation: false,
+                                message: format!(
+                                    "locator assertion timed out across navigation: {err}"
+                                ),
+                                expected: None,
+                                actual: None,
+                            });
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break last_val;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(err) => return Err(err),
+        } else {
+            match self
+                .eval_with_nav_retry(timeout_ms, |rem| {
+                    build_assert_locator_js(chain, assertion, negate, rem)
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if Self::is_nav_interrupted(&err) => {
+                    return Ok(AssertionOutcome {
+                        passed: false,
+                        strict_violation: false,
+                        message: format!("locator assertion timed out across navigation: {err}"),
+                        expected: None,
+                        actual: None,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
         };
         Ok(AssertionOutcome {
             passed: val["passed"].as_bool().unwrap_or(false),

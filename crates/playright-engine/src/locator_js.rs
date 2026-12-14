@@ -1890,6 +1890,21 @@ pub fn build_resolve_strict_locator_js(
     force: bool,
     timeout_ms: u64,
 ) -> String {
+    build_resolve_strict_locator_js_inner(chain, force, timeout_ms, false)
+}
+
+/// Single-shot strict locator resolution that avoids in-page `setTimeout` / `requestAnimationFrame` /
+/// `MutationObserver`, used when page scripts are disabled (`javaScriptEnabled: false`).
+pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, force: bool) -> String {
+    build_resolve_strict_locator_js_inner(chain, force, 0, true)
+}
+
+fn build_resolve_strict_locator_js_inner(
+    chain: &LocatorChain,
+    force: bool,
+    timeout_ms: u64,
+    skip_frame_wait: bool,
+) -> String {
     let chain_json = json!(chain);
     format!(
         r#"(async () => {{
@@ -1897,6 +1912,7 @@ pub fn build_resolve_strict_locator_js(
   const CHAIN = {chain_json};
   const FORCE = {force};
   const TIMEOUT_MS = {timeout_ms};
+  const SKIP_FRAME_WAIT = {skip_frame_wait};
   const nextFrame = () => new Promise(resolve => {{
     let done = false;
     const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};
@@ -1921,10 +1937,17 @@ pub fn build_resolve_strict_locator_js(
     __prScrollIntoViewChain(el);
     if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
     if (!FORCE) {{
-      await nextFrame();
-      const r1 = __prTopViewportRect(el);
-      await nextFrame();
-      const r2 = __prTopViewportRect(el);
+      let r1;
+      let r2;
+      if (SKIP_FRAME_WAIT) {{
+        r1 = __prTopViewportRect(el);
+        r2 = r1;
+      }} else {{
+        await nextFrame();
+        r1 = __prTopViewportRect(el);
+        await nextFrame();
+        r2 = __prTopViewportRect(el);
+      }}
       if (!el.isConnected) return {{ status: 'not_found' }};
       if (r2.width <= 0 || r2.height <= 0 || !__prIsVisible(el)) return {{ status: 'not_visible' }};
       if (

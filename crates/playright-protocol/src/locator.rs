@@ -513,7 +513,7 @@ pub struct HttpCredentialsSpec {
     pub send: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseContextOpts {
     #[serde(default)]
     pub engine: Option<EngineKind>,
@@ -543,6 +543,30 @@ pub struct LeaseContextOpts {
     pub has_touch: bool,
     #[serde(default)]
     pub http_credentials: Option<HttpCredentialsSpec>,
+    #[serde(default = "default_true")]
+    pub javascript_enabled: bool,
+}
+
+impl Default for LeaseContextOpts {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            viewport: None,
+            color_scheme: None,
+            locale: None,
+            timezone_id: None,
+            extra_headers: BTreeMap::new(),
+            as_profile: None,
+            ignore_https_errors: false,
+            offline: false,
+            geolocation: None,
+            user_agent: None,
+            is_mobile: false,
+            has_touch: false,
+            http_credentials: None,
+            javascript_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

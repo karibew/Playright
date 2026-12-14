@@ -48,6 +48,10 @@ pub struct EngineHealth {
     pub prewarmed_count: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextOptions {
     pub viewport: ViewportConfig,
@@ -62,6 +66,8 @@ pub struct ContextOptions {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub http_credentials: Option<HttpCredentialsSpec>,
+    #[serde(default = "default_true")]
+    pub javascript_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
