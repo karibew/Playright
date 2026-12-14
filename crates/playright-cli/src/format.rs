@@ -387,9 +387,9 @@ fn frame_tag(origin: &Option<String>) -> String {
 
 fn format_telemetry_line(ev: &TelemetryEvent) -> String {
     match &ev.kind {
-        TelemetryEventKind::ConsoleError { message, frame_origin } => format!("console.error{}: {message}", frame_tag(frame_origin)),
-        TelemetryEventKind::ConsoleWarn { message, frame_origin } => format!("console.warn{}: {message}", frame_tag(frame_origin)),
-        TelemetryEventKind::ConsoleInfo { level, message, frame_origin } => format!("console.{level}{}: {message}", frame_tag(frame_origin)),
+        TelemetryEventKind::ConsoleError { message, frame_origin, .. } => format!("console.error{}: {message}", frame_tag(frame_origin)),
+        TelemetryEventKind::ConsoleWarn { message, frame_origin, .. } => format!("console.warn{}: {message}", frame_tag(frame_origin)),
+        TelemetryEventKind::ConsoleInfo { level, message, frame_origin, .. } => format!("console.{level}{}: {message}", frame_tag(frame_origin)),
         TelemetryEventKind::UncaughtError { message, frame_origin } => format!("pageerror{}: {message}", frame_tag(frame_origin)),
         TelemetryEventKind::HttpFailure {
             method,

@@ -1150,6 +1150,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           const jsonParse = JSON.parse, jsonStringify = JSON.stringify;
           const sUpper = uncurry(String.prototype.toUpperCase), abSlice = uncurry(ABuf.prototype.slice);
           const EventC = Event;
+          const ErrorC = Error, NodeC = typeof Node === 'function' ? Node : null;
+          const isFiniteNum = Number.isFinite;
+          const sSplit = uncurry(String.prototype.split);
           const etAdd = uncurry(EventTarget.prototype.addEventListener), etDispatch = uncurry(EventTarget.prototype.dispatchEvent);
           const xhrProto = XMLHttpRequest.prototype;
           const xhrStatus = getter(xhrProto, 'status'), xhrStatusText = getter(xhrProto, 'statusText');
@@ -1512,14 +1515,114 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
           const fmtArgs = (args) => Array.from(args).map(a => {
             if (typeof a === 'string') return a;
-            if (a instanceof Error) return a.stack || a.message;
-            try { return JSON.stringify(a); } catch (_) { return String(a); }
+            if (a instanceof ErrorC) return a.stack || a.message;
+            try { return jsonStringify(a); } catch (_) { return Str(a); }
           }).join(' ');
 
-          for (const lvl of ['error', 'warn', 'info', 'log']) {
+          const serializeConsoleArg = (a) => {
+            if (a === undefined) {
+              return { preview: 'undefined', unserializable: false };
+            }
+            if (a === null) {
+              return { value: null, preview: 'null', unserializable: false };
+            }
+            const t = typeof a;
+            if (t === 'string') {
+              return { value: a, preview: a.length > 1024 ? sSlice(a, 0, 1024) : a, unserializable: false };
+            }
+            if (t === 'boolean') {
+              return { value: a, preview: Str(a), unserializable: false };
+            }
+            if (t === 'number') {
+              if (!isFiniteNum(a)) {
+                return { preview: Str(a), unserializable: true };
+              }
+              return { value: a, preview: Str(a), unserializable: false };
+            }
+            if (t === 'function' || t === 'symbol' || t === 'bigint') {
+              let p = t;
+              try { p = Str(a); } catch (_) {}
+              return { preview: p.length > 1024 ? sSlice(p, 0, 1024) : p, unserializable: true };
+            }
+            if (a instanceof ErrorC) {
+              let p = 'Error';
+              try { p = Str(a.stack || a.message || a); } catch (_) {}
+              return { preview: p.length > 1024 ? sSlice(p, 0, 1024) : p, unserializable: true };
+            }
+            if (NodeC && a instanceof NodeC) {
+              let p = 'Node';
+              try { p = a.nodeName ? '<' + sLower(Str(a.nodeName)) + '>' : Str(a); } catch (_) {}
+              return { preview: p, unserializable: true };
+            }
+            let preview = 'Object';
+            try {
+              const s = jsonStringify(a);
+              if (typeof s === 'string' && s.length <= 65536) {
+                return {
+                  value: jsonParse(s),
+                  preview: s.length > 512 ? sSlice(s, 0, 512) : s,
+                  unserializable: false,
+                };
+              }
+              if (typeof s === 'string') {
+                preview = sSlice(s, 0, 512);
+              }
+            } catch (_) {
+              try { preview = Str(a); } catch (__) {}
+            }
+            return { preview: preview.length > 1024 ? sSlice(preview, 0, 1024) : preview, unserializable: true };
+          };
+
+          const parseCallerLocation = (stack) => {
+            if (typeof stack !== 'string' || !stack) return null;
+            const lines = sSplit(stack, '\\n');
+            for (let i = 1; i < lines.length; i++) {
+              const line = sTrim(lines[i]);
+              if (!line || line === '[native code]') continue;
+              let loc = line;
+              const atIdx = sIndexOf(loc, '@');
+              if (atIdx !== -1) {
+                const before = sSlice(loc, 0, atIdx);
+                if (sIndexOf(before, '://') === -1) {
+                  loc = sSlice(loc, atIdx + 1);
+                }
+              }
+              const m = reExec(/^(.*):(\\d+):(\\d+)$/, loc);
+              if (m) {
+                const url = m[1] || '';
+                const lineNo = Num(m[2]);
+                const colNo = Num(m[3]);
+                return {
+                  url: url === '[native code]' ? '' : url,
+                  line_number: lineNo > 0 ? lineNo - 1 : 0,
+                  column_number: colNo > 0 ? colNo - 1 : 0,
+                };
+              }
+              const m2 = reExec(/^(.*):(\\d+)$/, loc);
+              if (m2) {
+                const url = m2[1] || '';
+                const lineNo = Num(m2[2]);
+                return {
+                  url: url === '[native code]' ? '' : url,
+                  line_number: lineNo > 0 ? lineNo - 1 : 0,
+                  column_number: 0,
+                };
+              }
+            }
+            return null;
+          };
+
+          for (const lvl of ['error', 'warn', 'info', 'log', 'debug']) {
             const orig = console[lvl] ? console[lvl].bind(console) : () => {};
             console[lvl] = function(...args) {
-              postTel({ type: 'console', level: lvl, message: fmtArgs(args) });
+              let loc = null;
+              try { loc = parseCallerLocation((new ErrorC()).stack); } catch (_) {}
+              const sArgs = [];
+              const n = args.length > 64 ? 64 : args.length;
+              for (let i = 0; i < n; i++) sArgs[i] = serializeConsoleArg(args[i]);
+              const tel = { type: 'console', level: lvl, message: fmtArgs(args), args: sArgs };
+              if (loc) tel.location = loc;
+              postTel(tel);
               return orig(...args);
             };
           }
@@ -2376,6 +2479,41 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             var tagged = mapped
             if let o = origin { tagged["frame_origin"] = o }
+            if let rawArgs = dict["args"] as? [Any], !rawArgs.isEmpty {
+                var cleanArgs: [[String: Any]] = []
+                cleanArgs.reserveCapacity(min(rawArgs.count, 64))
+                for item in rawArgs.prefix(64) {
+                    guard let entry = item as? [String: Any] else { continue }
+                    var out: [String: Any] = [:]
+                    if let p = entry["preview"] as? String {
+                        out["preview"] = Self.clip(p, 1024)
+                    }
+                    let isUnserializable = (entry["unserializable"] as? Bool) ?? false
+                    if isUnserializable {
+                        out["unserializable"] = true
+                    } else if let val = entry["value"] {
+                        if JSONSerialization.isValidJSONObject(["v": val]) {
+                            out["value"] = val
+                        } else {
+                            out["unserializable"] = true
+                        }
+                    }
+                    cleanArgs.append(out)
+                }
+                if !cleanArgs.isEmpty {
+                    tagged["args"] = cleanArgs
+                }
+            }
+            if let locDict = dict["location"] as? [String: Any] {
+                let url = Self.clip(locDict["url"] as? String ?? "", 4096)
+                let line = max(0, (locDict["line_number"] as? NSNumber)?.intValue ?? 0)
+                let col = max(0, (locDict["column_number"] as? NSNumber)?.intValue ?? 0)
+                tagged["location"] = [
+                    "url": url,
+                    "line_number": line,
+                    "column_number": col,
+                ]
+            }
             server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": tagged])
         case "uncaught_error":
             var k: [String: Any] = ["type": "uncaught_error", "message": Self.clip(dict["message"] as? String ?? "Error", 8192)]
