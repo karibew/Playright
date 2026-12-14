@@ -9,13 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.3.13] - 2026-12-14
 
 ### Added
-- **Locator text & HTML helpers**: added `locator.allTextContents()`, `locator.allInnerTexts()`, and `locator.innerHTML()` across Chromium and WebKit (#30).
-- **Page script/style injection & default timeouts**: added `page.addScriptTag()`, `page.addStyleTag()` (#35), `page.setDefaultTimeout()`, and `page.setDefaultNavigationTimeout()` (#37).
-- **Context emulation & HTTP auth**: added `context.setOffline()`, `setGeolocation()`, `setExtraHTTPHeaders()`, plus `use.offline`, `use.geolocation`, `use.userAgent`, `use.isMobile`, `use.hasTouch`, and `use.httpCredentials` (#38).
-- **Context events & locator handlers**: added `context.on('page' | 'close' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'console' | 'weberror')` (#46) and `page.addLocatorHandler()` / `removeLocatorHandler()` (#48).
+- **Locator helpers & actions**: added `locator.allTextContents()`, `locator.allInnerTexts()`, `locator.innerHTML()` (#30), plus `locator.blur()`, `locator.tap()`, `locator.selectText()`, and `locator.highlight()` (#31) across Chromium and WebKit.
+- **Page script/style injection, timeouts & lifecycle APIs**: added `page.addScriptTag()`, `page.addStyleTag()` (#35), `page.setDefaultTimeout()`, `page.setDefaultNavigationTimeout()` (#37), `filechooser` event + `FileChooser` API (#44), and `page.bringToFront()`, `page.opener()`, `page.workers()`, `context.serviceWorkers()`, and `Worker` API (#51).
+- **Context emulation, storage & events**: added `context.setOffline()`, `setGeolocation()`, `setExtraHTTPHeaders()`, plus `use.offline`, `use.geolocation`, `use.userAgent`, `use.isMobile`, `use.hasTouch`, and `use.httpCredentials` (#38); `context.on(...)` events (#46); `page.addLocatorHandler()` / `removeLocatorHandler()` (#48); and IndexedDB support in `context.storageState({ indexedDB: true })` (#55).
+- **Screenshot options**: added `type` (`'png'` | `'jpeg'`), `quality`, `clip`, `omitBackground`, `mask`, `maskColor`, `animations`, `caret`, `scale`, and `style` to `page.screenshot()` and `locator.screenshot()` (#49).
 - **Web-first, ARIA & `.aria.yml` snapshot assertions**: added `expect(locator).toHaveJSProperty()`, `toHaveRole()`, WAI-ARIA 1.2 `toHaveAccessibleErrorMessage()` (#57), and full YAML 1.2 + `.aria.yml` snapshot file support for `toMatchAriaSnapshot()` (#60).
 - **Blob reporter, offline merging & config parity**: added Playwright-compatible `blob` reporter and offline `playright merge-reports <blob-dir>` (#69), plus `captureGitInfo`, `metadata`, `snapshotPathTemplate`, `preserveOutput`, and `tsconfig` config options (#71).
-- **Media contrast emulation**: added `contrast` (`'more'` | `'no-preference'` | `null`) to `page.emulateMedia()` on Chromium (#76).
+- **WebKit emulation & locale parity**: added `contrast` (`'more'` | `'no-preference'` | `null`) to `page.emulateMedia()` (#76); full `emulateMedia()` (`media`, `reducedMotion`, `forcedColors`, `contrast`) and `grantPermissions()` / `clearPermissions()` on WebKit (#78); and `Accept-Language`, `navigator.languages`, and `Intl` locale/timezone emulation on WebKit (#79).
 
 ### Fixed
 - **Hibernation & WebKit reload `@N` ref recovery**: hardened `@N` ref rebinding across hibernation checkpoints and same-URL WebKit reloads using non-positional stable CSS anchors and isolated-world `WeakMap`/`WeakRef` node IDs without persisting secret values (#81).
