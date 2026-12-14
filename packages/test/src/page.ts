@@ -1237,6 +1237,23 @@ export class PageImpl implements Page {
     return String(resp.data?.payload ?? '');
   }
 
+  async setContent(
+    html: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    }
+  ): Promise<void> {
+    await this.waitDialogReady();
+    await this.syncTelemetryWatermark();
+    await this.client.send(this.sessionId, 'set_content', {
+      html,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(options?.waitUntil),
+    });
+    await this.refreshFramesAfterNavigation();
+  }
+
   async setViewportSize(size: { width: number; height: number }): Promise<void> {
     await this.client.send(this.sessionId, 'set_viewport', {
       width: size.width,

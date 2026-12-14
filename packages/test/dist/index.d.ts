@@ -658,6 +658,14 @@ export interface Page {
   url(): string;
   title(): Promise<string>;
   content(): Promise<string>;
+  /** Replaces the page's HTML markup and waits for the requested load state (`waitUntil` as in `goto`). */
+  setContent(
+    html: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    }
+  ): Promise<void>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   /** The page's viewport size, or `null` when it has none. */
   viewportSize(): ViewportSize | null;

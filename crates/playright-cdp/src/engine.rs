@@ -2030,6 +2030,43 @@ impl EnginePage for ChromiumPage {
         Ok(NavigationOutcome { final_url, title })
     }
 
+    async fn set_content(
+        &self,
+        html: &str,
+        wait_until: &str,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
+        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
+        let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(500));
+        let res = tokio::time::timeout(
+            outer_timeout,
+            self.eval_json_with_timeout(&script, true, timeout_ms),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => {
+                if err
+                    .to_string()
+                    .contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
+                {
+                    Err(EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("page.setContent timed out after {timeout_ms}ms"),
+                        true,
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_) => Err(EngineError::coded(
+                ErrorCode::NavigationTimeout,
+                format!("page.setContent timed out after {timeout_ms}ms"),
+                true,
+            )),
+        }
+    }
+
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
         let hist = self
             .conn
