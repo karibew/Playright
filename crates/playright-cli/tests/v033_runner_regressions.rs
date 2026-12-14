@@ -319,7 +319,6 @@ fn test_sdk_matches_playwright_on_responses_status_locale_fixtures_and_apis() {
 const B = '{base}';
 let unusedRuns = 0;
 let autoRuns = 0;
-let nativeHints: any = null;
 const order: string[] = [];
 const test = base.extend<{{ unused: string; used: string; db: string; user: string; auto: void; flavor: string }}>({{
   unused: async ({{}}, use) => {{ unusedRuns++; await use('u'); }},
@@ -332,12 +331,6 @@ const test = base.extend<{{ unused: string; used: string; db: string; user: stri
 
 test('200 response exposes its body', async ({{ page }}) => {{
   await page.goto(B + '/page');
-  nativeHints = await page.evaluate(async () => {{
-    const d = (navigator as any).userAgentData;
-    if (!d || !d.getHighEntropyValues) return null;
-    const h = await d.getHighEntropyValues(['platformVersion', 'fullVersionList']);
-    return {{ brands: d.brands ?? [], fullVersionList: h.fullVersionList ?? [], platformVersion: h.platformVersion ?? '' }};
-  }});
   const [res] = await Promise.all([page.waitForResponse('**/api/ok'), page.locator('#go').click()]);
   expect(res.status()).toBe(200);
   expect(res.ok()).toBe(true);
@@ -380,7 +373,7 @@ test('goto reports the real document status', async ({{ page }}) => {{
 
 test.describe('locale', () => {{
   test.use({{ locale: 'fr-FR' }});
-  test('locale reaches navigator, Intl and Accept-Language', async ({{ page }}) => {{
+  test('locale reaches navigator, Intl and Accept-Language', async ({{ page, browser }}) => {{
     await page.goto(B + '/page');
     await expect(page.locator('#lang')).toHaveText('fr-FR|fr-FR');
     expect(await page.evaluate(() => (1234.5).toLocaleString())).toMatch(/^1\s234,5$/);
@@ -394,13 +387,25 @@ test.describe('locale', () => {{
     }});
     expect(derivedHints).not.toBeNull();
     expect(derivedHints.platformVersion).toMatch(/^\d+\.\d+\.\d+$/);
-    if (nativeHints) {{
-      expect(derivedHints.platformVersion).toBe(nativeHints.platformVersion);
-      const nonGrease = (list: Array<{{ brand: string }}>) =>
-        list.map((b) => b.brand).filter((b) => !/not.*brand/i.test(b)).sort();
-      expect(nonGrease(derivedHints.brands)).toEqual(nonGrease(nativeHints.brands));
-      expect(nonGrease(derivedHints.fullVersionList)).toEqual(nonGrease(nativeHints.fullVersionList));
-    }}
+    // The browser's real hints, read from a context without locale emulation: `newContext`
+    // starts from this describe's `use` options, so the locale is cleared explicitly.
+    const plainContext = await browser.newContext({{ locale: undefined }});
+    const plainPage = await plainContext.newPage();
+    await plainPage.goto(B + '/page');
+    expect(await plainPage.evaluate(() => navigator.language)).not.toBe('fr-FR');
+    const nativeHints = await plainPage.evaluate(async () => {{
+      const d = (navigator as any).userAgentData;
+      if (!d || !d.getHighEntropyValues) return null;
+      const h = await d.getHighEntropyValues(['platformVersion', 'fullVersionList']);
+      return {{ brands: d.brands ?? [], fullVersionList: h.fullVersionList ?? [], platformVersion: h.platformVersion ?? '' }};
+    }});
+    await plainContext.close();
+    expect(nativeHints).not.toBeNull();
+    expect(derivedHints.platformVersion).toBe(nativeHints.platformVersion);
+    const nonGrease = (list: Array<{{ brand: string }}>) =>
+      list.map((b) => b.brand).filter((b) => !/not.*brand/i.test(b)).sort();
+    expect(nonGrease(derivedHints.brands)).toEqual(nonGrease(nativeHints.brands));
+    expect(nonGrease(derivedHints.fullVersionList)).toEqual(nonGrease(nativeHints.fullVersionList));
   }});
   test('locale also applies to other pages of the context', async ({{ context }}) => {{
     const second = await context.newPage();

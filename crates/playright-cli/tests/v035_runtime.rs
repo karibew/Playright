@@ -1597,6 +1597,85 @@ fn test_v035_keyboard_down_up_insert_text() {
     assert_statuses(&report, &passed(&["keyboard down, up, and insertText"]));
 }
 
+const KEYBOARD_MOUSE_MODIFIERS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
+
+test('keyboard.press of a held modifier releases it', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="t" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">b</button>';
+    const w = window as any;
+    w.__clicks = [];
+    document.getElementById('t')!.addEventListener('click', (e) => w.__clicks.push(e.shiftKey));
+  });
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('Shift');
+  await page.mouse.click(100, 70);
+  expect(await page.evaluate(() => (window as any).__clicks)).toEqual([false]);
+});
+
+const setup = async (page: any) => {
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.body.innerHTML = '<button id="t" style="position:fixed;left:40px;top:40px;width:120px;height:60px;">b</button>';
+    const w = window as any;
+    w.__clicks = [];
+    w.__shiftUps = 0;
+    document.getElementById('t')!.addEventListener('click', (e) => w.__clicks.push(e.shiftKey));
+    document.addEventListener('keyup', (e) => { if (e.key === 'Shift') w.__shiftUps++; }, true);
+  });
+};
+const clicks = (page: any): Promise<boolean[]> => page.evaluate(() => (window as any).__clicks);
+const shiftUps = (page: any): Promise<number> => page.evaluate(() => (window as any).__shiftUps);
+
+test('keyboard-held Shift reaches mouse.click', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Shift');
+  await page.mouse.click(100, 70);
+  await page.keyboard.up('Shift');
+  await page.mouse.click(100, 70);
+  expect(await clicks(page)).toEqual([true, false]);
+});
+
+test('keyboard-held Shift reaches locator.click', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Shift');
+  await page.locator('#t').click();
+  await page.keyboard.up('Shift');
+  await page.locator('#t').click();
+  expect(await clicks(page)).toEqual([true, false]);
+});
+
+test('click({modifiers}) does not release a Shift the keyboard holds', async ({ page }) => {
+  await setup(page);
+  await page.keyboard.down('Shift');
+  await page.locator('#t').click({ modifiers: ['Shift'] });
+  expect(await shiftUps(page)).toBe(0);
+  await page.locator('#t').click();
+  expect(await shiftUps(page)).toBe(0);
+  await page.keyboard.up('Shift');
+  expect(await shiftUps(page)).toBe(1);
+  expect(await clicks(page)).toEqual([true, true]);
+});
+"#;
+
+/// Review R-41-1: `keyboard.down()` and the mouse share one set of held modifiers.
+#[test]
+fn test_v035_keyboard_modifiers_reach_mouse() {
+    let base = start_server();
+    let env = RunnerEnv::new("kbdmod41", &base);
+    env.write("tests/kbdmod.spec.ts", KEYBOARD_MOUSE_MODIFIERS_SPEC);
+    let report = env.test_json(&["tests/kbdmod.spec.ts"]);
+    assert_statuses(
+        &report,
+        &passed(&[
+            "keyboard.press of a held modifier releases it",
+            "keyboard-held Shift reaches mouse.click",
+            "keyboard-held Shift reaches locator.click",
+            "click({modifiers}) does not release a Shift the keyboard holds",
+        ]),
+    );
+}
+
 const MOUSE_DBLCLICK_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
 
 test('mouse.dblclick fires dblclick with and without delay', async ({ page }) => {
