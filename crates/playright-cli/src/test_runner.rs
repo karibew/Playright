@@ -95,6 +95,7 @@ where
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[allow(dead_code)]
 enum PreserveOutput {
     #[default]
     Always,
@@ -124,9 +125,12 @@ struct LoadedConfigMeta {
     global_setup: Option<String>,
     global_teardown: Option<String>,
     output_dir: Option<String>,
+    #[allow(dead_code)]
     snapshot_dir: Option<String>,
+    #[allow(dead_code)]
     snapshot_path_template: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     preserve_output: Option<PreserveOutput>,
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
     capture_git_info: Option<CaptureGitInfoConfig>,

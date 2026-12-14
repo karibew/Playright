@@ -190,6 +190,17 @@ fn screenshot_options_format_quality_clip_mask_omit_bg_anim_caret_scale() {
 import path from 'node:path';
 import { test, expect } from '@crewkit/playright';
 
+async function expectRejects(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeDefined();
+  expect(String(caught)).toMatch(pattern);
+}
+
 function pngDimensions(buf: Uint8Array): { width: number; height: number } {
   const b = Buffer.from(buf);
   expect(b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
@@ -223,7 +234,10 @@ test('png default, jpeg type, path inference, and quality validation', async ({ 
   const diskBytes = await fs.readFile(jpgPath);
   expect(diskBytes.length).toBe(fromPath.length);
 
-  await expect(page.screenshot({ type: 'png', quality: 50 })).rejects.toThrow(/quality is unsupported/i);
+  await expectRejects(
+    page.screenshot({ type: 'png', quality: 50 }),
+    /quality is unsupported/i
+  );
 });
 
 test('clip crops output dimensions and rejects empty clip', async ({ page }) => {
@@ -237,9 +251,10 @@ test('clip crops output dimensions and rejects empty clip', async ({ page }) => 
   expect(dims.width).toBe(120);
   expect(dims.height).toBe(80);
 
-  await expect(
-    page.screenshot({ clip: { x: 0, y: 0, width: 0, height: 50 } })
-  ).rejects.toThrow(/Clipped area/i);
+  await expectRejects(
+    page.screenshot({ clip: { x: 0, y: 0, width: 0, height: 50 } }),
+    /Clipped area/i
+  );
 });
 
 test('mask, maskColor, animations, caret, and locator.screenshot', async ({ page }) => {
