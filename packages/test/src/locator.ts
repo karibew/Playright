@@ -349,7 +349,8 @@ export class LocatorImpl implements Locator {
     kind: 'evaluate' | 'evaluate_all',
     fn: ((...args: any[]) => unknown) | string,
     arg: unknown,
-    timeout?: number
+    timeout?: number,
+    allowZero = false
   ): Promise<R> {
     const boxed = await this.runQuery<
       { __pr_val?: R; __pr_undef?: 1; __pr_eval_error?: string } | null
@@ -360,7 +361,7 @@ export class LocatorImpl implements Locator {
         arg: arg === undefined ? null : arg,
       },
       timeout,
-      kind === 'evaluate_all'
+      allowZero || kind === 'evaluate_all'
     );
     if (boxed && typeof boxed === 'object') {
       if (typeof boxed.__pr_eval_error === 'string') {
@@ -369,6 +370,14 @@ export class LocatorImpl implements Locator {
       if ('__pr_val' in boxed) return boxed.__pr_val as R;
     }
     return undefined as R;
+  }
+
+  /** Internal single-shot probe (timeout_ms: 0) for expect.ts polling loops. */
+  async evaluateImmediate<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    return this.runEvaluate<R>('evaluate', fn, arg, 0, true);
   }
 
   async evaluate<R, Arg = unknown>(

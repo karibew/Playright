@@ -846,7 +846,7 @@ function makeLocatorAssertions(
       return runPolled<number>(
         'toBeInViewport()',
         ratio === undefined ? 'viewport ratio > 0' : `viewport ratio >= ${ratio}`,
-        () => loc.evaluate<number>(VIEWPORT_RATIO_FN, undefined, { timeout: 0 }),
+        () => loc.evaluateImmediate<number>(VIEWPORT_RATIO_FN, undefined),
         (seen) => (ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 1e-9),
         opts?.timeout
       );
@@ -856,10 +856,9 @@ function makeLocatorAssertions(
         `toHaveCSS(${JSON.stringify(name)})`,
         fmtValue(value),
         () =>
-          loc.evaluate<string, string>(
+          loc.evaluateImmediate<string, string>(
             '(el, prop) => getComputedStyle(el).getPropertyValue(prop)',
-            name,
-            { timeout: 0 }
+            name
           ),
         (seen) =>
           value instanceof RegExp
@@ -984,7 +983,7 @@ function makeLocatorAssertions(
         `toHaveJSProperty(${JSON.stringify(name)})`,
         fmtValue(value),
         async () => {
-          const res = await loc.evaluate<unknown, string>(
+          const res = await loc.evaluateImmediate<unknown, string>(
             `(el, prop) => {
               const v = el[prop];
               if (typeof v === 'number') {
@@ -995,8 +994,7 @@ function makeLocatorAssertions(
               }
               return v;
             }`,
-            name,
-            { timeout: 0 }
+            name
           );
           if (res && typeof res === 'object' && '__pr_num' in (res as Record<string, unknown>)) {
             const tag = (res as { __pr_num: string }).__pr_num;

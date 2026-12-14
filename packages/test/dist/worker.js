@@ -1249,12 +1249,12 @@ class LocatorImpl {
     }).catch((err) => this.noteFailure(err));
     return resp.data?.payload;
   }
-  async runEvaluate(kind, fn, arg, timeout) {
+  async runEvaluate(kind, fn, arg, timeout, allowZero = false) {
     const boxed = await this.runQuery({
       query: kind,
       expression: typeof fn === "function" ? fn.toString() : fn,
       arg: arg === undefined ? null : arg
-    }, timeout, kind === "evaluate_all");
+    }, timeout, allowZero || kind === "evaluate_all");
     if (boxed && typeof boxed === "object") {
       if (typeof boxed.__pr_eval_error === "string") {
         throw new Error(`${this.describe()}.${kind === "evaluate" ? "evaluate" : "evaluateAll"}: ${boxed.__pr_eval_error}`);
@@ -1263,6 +1263,9 @@ class LocatorImpl {
         return boxed.__pr_val;
     }
     return;
+  }
+  async evaluateImmediate(fn, arg) {
+    return this.runEvaluate("evaluate", fn, arg, 0, true);
   }
   async evaluate(fn, arg, options) {
     return this.runEvaluate("evaluate", fn, arg, options?.timeout);
@@ -6190,9 +6193,9 @@ Received: ${received}`), soft);
     },
     toBeInViewport: (opts) => {
       const ratio = opts?.ratio;
-      return runPolled("toBeInViewport()", ratio === undefined ? "viewport ratio > 0" : `viewport ratio >= ${ratio}`, () => loc.evaluate(VIEWPORT_RATIO_FN, undefined, { timeout: 0 }), (seen) => ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 0.000000001, opts?.timeout);
+      return runPolled("toBeInViewport()", ratio === undefined ? "viewport ratio > 0" : `viewport ratio >= ${ratio}`, () => loc.evaluateImmediate(VIEWPORT_RATIO_FN, undefined), (seen) => ratio === undefined || ratio === 0 ? seen > 0 : seen >= ratio - 0.000000001, opts?.timeout);
     },
-    toHaveCSS: (name, value, opts) => runPolled(`toHaveCSS(${JSON.stringify(name)})`, fmtValue(value), () => loc.evaluate("(el, prop) => getComputedStyle(el).getPropertyValue(prop)", name, { timeout: 0 }), (seen) => value instanceof RegExp ? new RegExp(value.source, value.flags.replace(/g/g, "")).test(seen) : seen === value, opts?.timeout),
+    toHaveCSS: (name, value, opts) => runPolled(`toHaveCSS(${JSON.stringify(name)})`, fmtValue(value), () => loc.evaluateImmediate("(el, prop) => getComputedStyle(el).getPropertyValue(prop)", name), (seen) => value instanceof RegExp ? new RegExp(value.source, value.flags.replace(/g/g, "")).test(seen) : seen === value, opts?.timeout),
     toBeVisible: (opts) => runAssert({ assert: "to_be_visible" }, opts?.timeout),
     toBeHidden: (opts) => runAssert({ assert: "to_be_hidden" }, opts?.timeout),
     toBeEnabled: (opts) => runAssert({ assert: "to_be_enabled" }, opts?.timeout),
@@ -6257,7 +6260,7 @@ Received: ${received}`), soft);
     }, opts?.timeout),
     toHaveRole: (role, opts) => runAssert({ assert: "to_have_role", role }, opts?.timeout),
     toHaveJSProperty: (name, value, opts) => runPolled(`toHaveJSProperty(${JSON.stringify(name)})`, fmtValue(value), async () => {
-      const res = await loc.evaluate(`(el, prop) => {
+      const res = await loc.evaluateImmediate(`(el, prop) => {
               const v = el[prop];
               if (typeof v === 'number') {
                 if (Number.isNaN(v)) return { __pr_num: 'NaN' };
@@ -6266,7 +6269,7 @@ Received: ${received}`), soft);
                 if (Object.is(v, -0)) return { __pr_num: '-0' };
               }
               return v;
-            }`, name, { timeout: 0 });
+            }`, name);
       if (res && typeof res === "object" && "__pr_num" in res) {
         const tag = res.__pr_num;
         if (tag === "NaN")
