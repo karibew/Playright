@@ -297,6 +297,34 @@ export interface LocatorWaitForOptions extends TimeoutOption {
   state?: 'attached' | 'detached' | 'visible' | 'hidden';
 }
 
+export interface WaitForFunctionOptions {
+  /**
+   * `'raf'` (default) polls on animation-frame cadence; a positive number polls every N ms.
+   */
+  polling?: 'raf' | number;
+  /** Maximum time in milliseconds (defaults to the page action timeout; `0` disables). */
+  timeout?: number;
+}
+
+/** A handle to a value resolved in the page (returned by `page.waitForFunction`). */
+export interface JSHandle<T = unknown> {
+  /** Returns a JSON representation of the resolved value. */
+  jsonValue(): Promise<T>;
+  /** Releases the handle. */
+  dispose(): Promise<void>;
+  /** Evaluates `fn(value, arg)` in the page with this handle's value as the first argument. */
+  evaluate<R, Arg = unknown>(
+    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  /** Returns a single property of the handled object as a new handle. */
+  getProperty(propertyName: string): Promise<JSHandle<unknown>>;
+  /** Returns a map of own enumerable properties of the handled object. */
+  getProperties(): Promise<Map<string, JSHandle<unknown>>>;
+  /** Always `null` (element handles are not exposed). */
+  asElement(): null;
+}
+
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
 export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
@@ -704,6 +732,16 @@ export interface Page {
   /** The page's viewport size, or `null` when it has none. */
   viewportSize(): ViewportSize | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
+  waitForFunction<R, Arg>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg: Arg,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>>;
+  waitForFunction<R = unknown>(
+    pageFunction: (() => R | Promise<R>) | string,
+    arg?: unknown,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg

@@ -36,6 +36,7 @@ export type {
   DialogType,
   Frame,
   FrameLocator,
+  JSHandle,
   Locator,
   LocatorWaitForOptions,
   NewContextOptions,
@@ -58,6 +59,7 @@ export type {
   TestInfo,
   ViewportSize,
   VisualDiffOptions,
+  WaitForFunctionOptions,
   WorkerInfo,
 } from './types.ts';
 

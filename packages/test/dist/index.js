@@ -3101,6 +3101,79 @@ async function resolveInitScriptSource(script, arg) {
   throw new Error("addInitScript requires a function, string, or { path | content }");
 }
 var PAGE_BRAND = Symbol.for("playright.PageImpl");
+function isNavInterruptedError(err) {
+  if (!(err instanceof Error))
+    return false;
+  const msg = err.message;
+  return msg.includes("Execution context was destroyed") || msg.includes("Cannot find context") || msg.includes("Inspected target navigated or closed") || msg.includes("navigation committed during JS evaluation") || msg.includes("WebContent process terminated");
+}
+
+class JSHandleImpl {
+  page;
+  value;
+  unserializable;
+  disposed = false;
+  constructor(page, value, unserializable = false) {
+    this.page = page;
+    this.value = value;
+    this.unserializable = unserializable;
+  }
+  assertNotDisposed() {
+    if (this.disposed) {
+      throw new Error("JSHandle is disposed!");
+    }
+  }
+  async jsonValue() {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
+    }
+    return this.value;
+  }
+  async dispose() {
+    this.disposed = true;
+  }
+  async evaluate(fn, arg) {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
+    }
+    const serializedArgs = arg !== undefined ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}` : JSON.stringify(this.value);
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${serializedArgs})` : `(${fn})(${serializedArgs})`;
+    return this.page.evaluate(`() => (${rawExpr})`, 0);
+  }
+  async getProperty(propertyName) {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
+    }
+    const propVal = this.value !== null && this.value !== undefined ? this.value[propertyName] : undefined;
+    return new JSHandleImpl(this.page, propVal);
+  }
+  async getProperties() {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
+    }
+    const map = new Map;
+    if (this.value !== null && typeof this.value === "object") {
+      for (const [k, v] of Object.entries(this.value)) {
+        map.set(k, new JSHandleImpl(this.page, v));
+      }
+    }
+    return map;
+  }
+  asElement() {
+    return null;
+  }
+  toString() {
+    if (this.disposed)
+      return "JSHandle@disposed";
+    if (this.unserializable)
+      return "JSHandle@object";
+    return `JSHandle@${String(this.value)}`;
+  }
+}
 function isPageLike(val) {
   return val instanceof PageImpl || typeof val === "object" && val !== null && val[PAGE_BRAND] === true;
 }
@@ -3914,6 +3987,77 @@ class PageImpl {
       }
     }
     return rawPayload;
+  }
+  async waitForFunction(pageFunction, arg, options) {
+    const polling = options?.polling ?? "raf";
+    if (polling !== "raf") {
+      if (typeof polling !== "number" || !Number.isFinite(polling) || polling <= 0) {
+        throw new Error(typeof polling === "number" ? `Cannot poll with non-positive interval: ${polling}` : `Unknown polling option: ${String(polling)}`);
+      }
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const hasTimeout = rawTimeout !== 0;
+    const timeoutLabel = Math.max(0, rawTimeout);
+    const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
+    const intervalMs = polling === "raf" ? 16 : polling;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const expression = `(async () => {
+  const __v = await (
+${rawExpr}
+  );
+  if (!__v) return { __pr_done: false };
+  try {
+    const __s = JSON.stringify(__v);
+    if (__s === undefined) return { __pr_done: true, __pr_unserializable: true };
+    return { __pr_done: true, __pr_val: JSON.parse(__s) };
+  } catch {
+    return { __pr_done: true, __pr_unserializable: true };
+  }
+})()`;
+    await this.waitDialogReady();
+    while (true) {
+      if (this.closed) {
+        throw new Error("page.waitForFunction: Target page, context or browser has been closed");
+      }
+      const remaining = hasTimeout ? deadline - Date.now() : undefined;
+      if (remaining !== undefined && remaining <= 0) {
+        break;
+      }
+      try {
+        const resp = await this.client.send(this.sessionId, "eval", {
+          expression,
+          ...remaining !== undefined ? { timeout_ms: Math.max(1, Math.ceil(remaining)) } : {}
+        });
+        const payload = resp.data?.payload;
+        if (payload && typeof payload === "object" && payload.__pr_done) {
+          return new JSHandleImpl(this, payload.__pr_val, !!payload.__pr_unserializable);
+        }
+      } catch (err) {
+        if (this.closed) {
+          throw new Error("page.waitForFunction: Target page, context or browser has been closed");
+        }
+        if (isTestAbortedError(err)) {
+          throw err;
+        }
+        if (hasTimeout && (Date.now() >= deadline || err instanceof Error && err.message.includes("evaluation did not finish within"))) {
+          break;
+        }
+        if (isNavInterruptedError(err)) {
+          const left2 = hasTimeout ? deadline - Date.now() : 25;
+          if (hasTimeout && left2 <= 0)
+            break;
+          await abortableDelay(Math.min(25, Math.max(1, left2)));
+          continue;
+        }
+        throw err;
+      }
+      const left = hasTimeout ? deadline - Date.now() : intervalMs;
+      if (hasTimeout && left <= 0) {
+        break;
+      }
+      await abortableDelay(hasTimeout ? Math.min(intervalMs, left) : intervalMs);
+    }
+    throw new Error(`page.waitForFunction: Timeout ${timeoutLabel}ms exceeded.`);
   }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
