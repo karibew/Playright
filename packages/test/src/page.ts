@@ -37,6 +37,7 @@ import type {
   EmulateMediaOptions,
   ForceTimeoutOptions,
   FrameLocator,
+  Geolocation,
   JSHandle,
   Keyboard,
   LoadState,
@@ -2936,6 +2937,35 @@ export class BrowserContextImpl implements BrowserContext {
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_permissions');
   }
 
+  async setOffline(offline: boolean): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_offline', {
+      offline: Boolean(offline),
+    });
+  }
+
+  async setGeolocation(geolocation: Geolocation | null): Promise<void> {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_geolocation', {
+      geolocation:
+        geolocation === null
+          ? null
+          : {
+              latitude: geolocation.latitude,
+              longitude: geolocation.longitude,
+              ...(geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}),
+            },
+    });
+  }
+
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
+    const copy: Record<string, string> = { ...headers };
+    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_extra_headers', {
+      headers: copy,
+    });
+    if (this.request instanceof APIRequestContextImpl) {
+      this.request.setExtraHTTPHeaders(copy);
+    }
+  }
+
   async addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
@@ -3123,6 +3153,10 @@ export class APIRequestContextImpl implements APIRequestContext {
 
   async dispose(options?: { reason?: string }): Promise<void> {
     this.disposed = options?.reason ?? 'Request context disposed.';
+  }
+
+  setExtraHTTPHeaders(headers: Record<string, string>): void {
+    this.extraHeaders = { ...headers };
   }
 
   async fetch(

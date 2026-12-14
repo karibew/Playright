@@ -101,6 +101,18 @@ export interface PlayRightUseOptions {
    */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
+  /** Emulates network being offline (Chromium only). */
+  offline?: boolean;
+  /** Initial geolocation override for the context (Chromium only). */
+  geolocation?: Geolocation;
+  /** Custom user agent string for the context (Chromium only). */
+  userAgent?: string;
+  /** Whether the `meta viewport` tag is taken into account (Chromium only). */
+  isMobile?: boolean;
+  /** Whether the viewport supports touch events (Chromium only). */
+  hasTouch?: boolean;
+  /** Credentials for HTTP Basic/Digest authentication (Chromium only). */
+  httpCredentials?: HttpCredentials;
   /** Custom attribute name used by `getByTestId()` (defaults to `'data-testid'`). */
   testIdAttribute?: string;
   /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
@@ -872,6 +884,12 @@ export interface BrowserContext {
    */
   grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void>;
   clearPermissions(): Promise<void>;
+  /** Emulates network being offline (`true`) or online (`false`). Chromium only. */
+  setOffline(offline: boolean): Promise<void>;
+  /** Overrides geolocation for all pages in this context (`null` clears). Chromium only. */
+  setGeolocation(geolocation: Geolocation | null): Promise<void>;
+  /** Replaces the extra HTTP headers sent with every request in this context. */
+  setExtraHTTPHeaders(headers: Record<string, string>): Promise<void>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
@@ -1021,6 +1039,12 @@ export interface NewContextOptions {
   colorScheme?: 'light' | 'dark' | 'no-preference';
   locale?: string;
   timezoneId?: string;
+  offline?: boolean;
+  geolocation?: Geolocation;
+  userAgent?: string;
+  isMobile?: boolean;
+  hasTouch?: boolean;
+  httpCredentials?: HttpCredentials;
 }
 
 export interface Browser {
@@ -1058,6 +1082,12 @@ export interface BuiltinFixtures {
   locale: string | undefined;
   timezoneId: string | undefined;
   colorScheme: 'light' | 'dark' | 'no-preference' | undefined;
+  offline: boolean | undefined;
+  geolocation: Geolocation | undefined;
+  userAgent: string | undefined;
+  isMobile: boolean | undefined;
+  hasTouch: boolean | undefined;
+  httpCredentials: HttpCredentials | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */

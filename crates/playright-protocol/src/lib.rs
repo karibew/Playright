@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, InterceptedDialogPayload, InterceptedRequestPayload, LeaseContextOpts,
-    LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
-    OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
-    SelectOptionSpec, StringMatcher,
+    CookieInputSpec, GeolocationSpec, HttpCredentialsSpec, InterceptedDialogPayload,
+    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
+    LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
+    PageAssertionKind, RouteResolution, SelectOptionSpec, StringMatcher,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -426,6 +426,16 @@ pub enum Command {
         origin: Option<String>,
     },
     ContextClearPermissions,
+    ContextSetOffline {
+        offline: bool,
+    },
+    ContextSetGeolocation {
+        #[serde(default)]
+        geolocation: Option<GeolocationSpec>,
+    },
+    ContextSetExtraHeaders {
+        headers: std::collections::BTreeMap<String, String>,
+    },
     ContextAddInitScript {
         script: String,
         #[serde(default)]

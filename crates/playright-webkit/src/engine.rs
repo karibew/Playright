@@ -91,6 +91,29 @@ impl BrowserEngine for WebKitEngine {
         &self,
         opts: ContextOptions,
     ) -> Result<Box<dyn EngineContext>, EngineError> {
+        let mut unsupported: Vec<&'static str> = Vec::new();
+        if opts.user_agent.is_some() {
+            unsupported.push("userAgent");
+        }
+        if opts.is_mobile {
+            unsupported.push("isMobile");
+        }
+        if opts.has_touch {
+            unsupported.push("hasTouch");
+        }
+        if opts.http_credentials.is_some() {
+            unsupported.push("httpCredentials");
+        }
+        if !unsupported.is_empty() {
+            return Err(EngineError::coded(
+                ErrorCode::UnsupportedByEngine,
+                format!(
+                    "use.{{{}}} is not supported by the WebKit engine; run this test on Chromium",
+                    unsupported.join(", ")
+                ),
+                false,
+            ));
+        }
         let res = self
             .transport
             .call(
@@ -273,6 +296,27 @@ impl EngineContext for WebKitContext {
                  (WKWebView has no per-context permission API); run this test on Chromium",
                 permissions.join(", ")
             ),
+            false,
+        ))
+    }
+
+    async fn set_offline(&self, _offline: bool) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setOffline() is not supported by the WebKit engine; run this test on Chromium"
+                .to_string(),
+            false,
+        ))
+    }
+
+    async fn set_geolocation(
+        &self,
+        _geolocation: Option<playright_protocol::GeolocationSpec>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setGeolocation() is not supported by the WebKit engine; run this test on Chromium"
+                .to_string(),
             false,
         ))
     }

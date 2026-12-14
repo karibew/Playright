@@ -2016,7 +2016,17 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
-        Command::LeaseTestContext(opts) => {
+        Command::LeaseTestContext(mut opts) => {
+            if let Some(ref geo) = opts.geolocation {
+                if let Err(e) = validate_geolocation(geo) {
+                    return (Err(e), None);
+                }
+            }
+            if let Some(ref mut creds) = opts.http_credentials {
+                if let Err(e) = validate_http_credentials(creds) {
+                    return (Err(e), None);
+                }
+            }
             let test_sid = match state.allocate_lease_session_id().await {
                 Ok(id) => id,
                 Err(e) => return (Err(e), None),
@@ -2033,6 +2043,10 @@ async fn dispatch_command(
             entry.pinned = true;
             entry.allow_popups = true;
             entry.ignore_https_errors = opts.ignore_https_errors;
+            entry.is_mobile = opts.is_mobile;
+            entry.has_touch = opts.has_touch;
+            entry.user_agent = opts.user_agent.clone();
+            entry.http_credentials = opts.http_credentials.clone();
             entry.sync_meta();
             let res = async {
                 let _ = state
@@ -2047,7 +2061,22 @@ async fn dispatch_command(
                 let live = entry.live.as_ref().unwrap();
                 let _ = live.page.set_allow_popups(true).await;
                 if !opts.extra_headers.is_empty() {
-                    let _ = live.context.set_extra_headers(opts.extra_headers).await;
+                    live.context
+                        .set_extra_headers(opts.extra_headers)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                if opts.offline {
+                    live.context
+                        .set_offline(true)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                }
+                if let Some(geo) = opts.geolocation {
+                    live.context
+                        .set_geolocation(Some(geo))
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
                 }
                 live.page
                     .apply_emulation(
@@ -3357,6 +3386,60 @@ async fn dispatch_command(
             .await;
             (res, None)
         }
+        Command::ContextSetOffline { offline } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_offline(offline)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: if offline { "offline" } else { "online" }.to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextSetGeolocation { geolocation } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                if let Some(ref geo) = geolocation {
+                    validate_geolocation(geo)?;
+                }
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_geolocation(geolocation)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "geolocation updated".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
+        Command::ContextSetExtraHeaders { headers } => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.context
+                    .set_extra_headers(headers)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::Ack {
+                    message: "extra headers updated".to_string(),
+                })
+            }
+            .await;
+            (res, None)
+        }
         Command::ContextAddInitScript { script, page_only } => {
             let arc = state.get_or_create_session(&session_id).await;
             let (root_sid, ctx, page) = {
@@ -4141,6 +4224,70 @@ fn is_known_permission(name: &str) -> bool {
 }
 
 /// `new URL(origin).origin` for an http(s) origin or URL: `scheme://host[:port]`, default port dropped.
+fn validate_geolocation(geo: &playright_protocol::GeolocationSpec) -> Result<(), CodedAppError> {
+    if !geo.latitude.is_finite() || !(-90.0..=90.0).contains(&geo.latitude) {
+        return Err(CodedAppError::from_engine(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!(
+                "geolocation.latitude: expected a number between -90 and 90, got {}",
+                geo.latitude
+            ),
+            false,
+        )));
+    }
+    if !geo.longitude.is_finite() || !(-180.0..=180.0).contains(&geo.longitude) {
+        return Err(CodedAppError::from_engine(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            format!(
+                "geolocation.longitude: expected a number between -180 and 180, got {}",
+                geo.longitude
+            ),
+            false,
+        )));
+    }
+    if let Some(acc) = geo.accuracy {
+        if !acc.is_finite() || acc < 0.0 {
+            return Err(CodedAppError::from_engine(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("geolocation.accuracy: expected a non-negative number, got {acc}"),
+                false,
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_credentials(
+    creds: &mut playright_protocol::HttpCredentialsSpec,
+) -> Result<(), CodedAppError> {
+    if let Some(ref send) = creds.send {
+        if send != "unauthorized" && send != "always" {
+            return Err(CodedAppError::from_engine(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "httpCredentials.send: expected \"unauthorized\" or \"always\", got \"{send}\""
+                ),
+                false,
+            )));
+        }
+    }
+    if let Some(origin) = creds.origin.as_deref() {
+        if origin.trim().is_empty() {
+            creds.origin = None;
+        } else {
+            let normalized = normalize_origin(origin).ok_or_else(|| {
+                CodedAppError::from_engine(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("httpCredentials.origin: invalid URL \"{origin}\""),
+                    false,
+                ))
+            })?;
+            creds.origin = Some(normalized);
+        }
+    }
+    Ok(())
+}
+
 fn normalize_origin(raw: &str) -> Option<String> {
     let (scheme, rest) = raw.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();

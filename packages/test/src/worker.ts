@@ -185,6 +185,12 @@ async function leaseBrowserContext(
       extra_headers: useOpts.extraHTTPHeaders ?? {},
       as_profile: useOpts.as,
       ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
+      offline: !!useOpts.offline,
+      geolocation: useOpts.geolocation ?? undefined,
+      user_agent: useOpts.userAgent,
+      is_mobile: !!useOpts.isMobile,
+      has_touch: !!useOpts.hasTouch,
+      http_credentials: useOpts.httpCredentials ?? undefined,
     },
     { privileged: true }
   );
@@ -383,6 +389,12 @@ const CONTEXT_OPTION_KEYS = [
   'locale',
   'timezoneId',
   'colorScheme',
+  'offline',
+  'geolocation',
+  'userAgent',
+  'isMobile',
+  'hasTouch',
+  'httpCredentials',
 ] as const;
 
 function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
@@ -993,6 +1005,12 @@ async function main(): Promise<void> {
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
         colorScheme: fileUse.colorScheme,
+        offline: fileUse.offline,
+        geolocation: fileUse.geolocation,
+        userAgent: fileUse.userAgent,
+        isMobile: fileUse.isMobile,
+        hasTouch: fileUse.hasTouch,
+        httpCredentials: fileUse.httpCredentials,
       };
       const workerInfo: WorkerInfo = {
         project: { name: job.projectName ?? '', use: { ...fileUse } },
@@ -1412,6 +1430,12 @@ async function main(): Promise<void> {
                   locale: useOpts.locale,
                   timezoneId: useOpts.timezoneId,
                   colorScheme: useOpts.colorScheme,
+                  offline: useOpts.offline,
+                  geolocation: useOpts.geolocation,
+                  userAgent: useOpts.userAgent,
+                  isMobile: useOpts.isMobile,
+                  hasTouch: useOpts.hasTouch,
+                  httpCredentials: useOpts.httpCredentials,
                 },
                 testInfo,
                 effectiveTimeout,

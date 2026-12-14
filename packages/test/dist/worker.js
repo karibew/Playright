@@ -5257,6 +5257,29 @@ class BrowserContextImpl {
   async clearPermissions() {
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_clear_permissions");
   }
+  async setOffline(offline) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_offline", {
+      offline: Boolean(offline)
+    });
+  }
+  async setGeolocation(geolocation) {
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_geolocation", {
+      geolocation: geolocation === null ? null : {
+        latitude: geolocation.latitude,
+        longitude: geolocation.longitude,
+        ...geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}
+      }
+    });
+  }
+  async setExtraHTTPHeaders(headers) {
+    const copy = { ...headers };
+    await this.primaryPage.client.send(this.primaryPage.sessionId, "context_set_extra_headers", {
+      headers: copy
+    });
+    if (this.request instanceof APIRequestContextImpl) {
+      this.request.setExtraHTTPHeaders(copy);
+    }
+  }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
     await this.primaryPage.client.send(this.primaryPage.sessionId, "context_add_init_script", {
@@ -5395,6 +5418,9 @@ class APIRequestContextImpl {
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
+  }
+  setExtraHTTPHeaders(headers) {
+    this.extraHeaders = { ...headers };
   }
   async fetch(urlOrRequest, options) {
     if (this.disposed !== null) {
@@ -7688,7 +7714,13 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     timezone_id: useOpts.timezoneId,
     extra_headers: useOpts.extraHTTPHeaders ?? {},
     as_profile: useOpts.as,
-    ignore_https_errors: !!useOpts.ignoreHTTPSErrors
+    ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
+    offline: !!useOpts.offline,
+    geolocation: useOpts.geolocation ?? undefined,
+    user_agent: useOpts.userAgent,
+    is_mobile: !!useOpts.isMobile,
+    has_touch: !!useOpts.hasTouch,
+    http_credentials: useOpts.httpCredentials ?? undefined
   }, { privileged: true });
   let leaseAborted = false;
   let leaseResp;
@@ -7839,7 +7871,13 @@ var CONTEXT_OPTION_KEYS = [
   "deviceScaleFactor",
   "locale",
   "timezoneId",
-  "colorScheme"
+  "colorScheme",
+  "offline",
+  "geolocation",
+  "userAgent",
+  "isMobile",
+  "hasTouch",
+  "httpCredentials"
 ];
 function selectFixtures(t) {
   const defs = t.customFixtures;
@@ -8335,7 +8373,13 @@ async function main() {
         viewport: fileUse.viewport,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
-        colorScheme: fileUse.colorScheme
+        colorScheme: fileUse.colorScheme,
+        offline: fileUse.offline,
+        geolocation: fileUse.geolocation,
+        userAgent: fileUse.userAgent,
+        isMobile: fileUse.isMobile,
+        hasTouch: fileUse.hasTouch,
+        httpCredentials: fileUse.httpCredentials
       };
       const workerInfo = {
         project: { name: job.projectName ?? "", use: { ...fileUse } },
@@ -8685,7 +8729,13 @@ async function main() {
                 deviceScaleFactor: useOpts.deviceScaleFactor,
                 locale: useOpts.locale,
                 timezoneId: useOpts.timezoneId,
-                colorScheme: useOpts.colorScheme
+                colorScheme: useOpts.colorScheme,
+                offline: useOpts.offline,
+                geolocation: useOpts.geolocation,
+                userAgent: useOpts.userAgent,
+                isMobile: useOpts.isMobile,
+                hasTouch: useOpts.hasTouch,
+                httpCredentials: useOpts.httpCredentials
               }, testInfo, effectiveTimeout, (err) => {
                 const ids = new Set;
                 if (sessionId)
