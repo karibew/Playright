@@ -3734,11 +3734,10 @@ const IDB_SEED_HTML_B64: &str = "PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg==";
 /// origins without embedded credentials or control characters are permitted; default ports
 /// (`:80` for `http`, `:443` for `https`) and any path/query/fragment are stripped.
 pub fn normalize_http_origin(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
-    let (scheme, rest) = trimmed.split_once("://")?;
+    let (scheme, rest) = raw.split_once("://")?;
     let scheme_lc = scheme.to_ascii_lowercase();
     if scheme_lc != "http" && scheme_lc != "https" {
         return None;
