@@ -179,6 +179,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// Locale/timezone emulation script: always the first user script, so a clock or any other
     /// init script added later wraps the emulated `Date`/`Intl` rather than the system ones.
     var emulationScript: String?
+    /// Emulated BCP-47 locale (used to synthesize `Accept-Language` on HTTP requests).
+    var emulatedLocale: String?
+    /// Media feature emulation script (`prefers-reduced-motion`, `forced-colors`, `prefers-contrast`).
+    var mediaEmulationScript: String?
+    /// Per-origin granted permissions (`"*"` = all origins, or normalized `"scheme://host[:port]"`).
+    var grantedPermissions: [String: Set<String>] = [:]
     var pendingStorageOrigins: [String: [[String: String]]] = [:]
     var extraHeaders: [String: String]
     var routePatterns: [String] = []
@@ -376,8 +382,191 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         rebuildUserScripts()
     }
 
-    /// Extra headers as the bridge sees them (none in a popup).
-    var bridgeHeaders: [String: String] { isPopup ? [:] : extraHeaders }
+    static func acceptLanguageHeader(for locale: String) -> String {
+        let trimmed = locale.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.contains(",") || trimmed.contains(";") {
+            return trimmed
+        }
+        let normalized = trimmed.replacingOccurrences(of: "_", with: "-")
+        if let dashIdx = normalized.firstIndex(of: "-") {
+            let base = String(normalized[..<dashIdx])
+            if !base.isEmpty && base.lowercased() != normalized.lowercased() {
+                return "\(normalized),\(base);q=0.9"
+            }
+        }
+        return normalized
+    }
+
+    /// Context extra headers merged with an emulated `Accept-Language` (unless overridden explicitly).
+    var effectiveExtraHeaders: [String: String] {
+        var merged = extraHeaders
+        if let loc = emulatedLocale, !loc.isEmpty {
+            let hasAcceptLang = merged.keys.contains { $0.lowercased() == "accept-language" }
+            if !hasAcceptLang {
+                let headerVal = Self.acceptLanguageHeader(for: loc)
+                if !headerVal.isEmpty {
+                    merged["Accept-Language"] = headerVal
+                }
+            }
+        }
+        return merged
+    }
+
+    /// Extra headers as the bridge sees them (popups omit user `extraHeaders`, keeping only emulated `Accept-Language`).
+    var bridgeHeaders: [String: String] {
+        if isPopup {
+            if let loc = emulatedLocale, !loc.isEmpty {
+                let headerVal = Self.acceptLanguageHeader(for: loc)
+                if !headerVal.isEmpty {
+                    return ["Accept-Language": headerVal]
+                }
+            }
+            return [:]
+        }
+        return effectiveExtraHeaders
+    }
+
+    func hasPermission(_ name: String, forOrigin origin: String) -> Bool {
+        if let star = grantedPermissions["*"], star.contains(name) {
+            return true
+        }
+        if let scoped = grantedPermissions[origin], scoped.contains(name) {
+            return true
+        }
+        return false
+    }
+
+    func buildPermissionsScript() -> String {
+        let serializable: [String: [String]] = grantedPermissions.mapValues { Array($0).sorted() }
+        let grantsJson = encodeJsonString(serializable) ?? "{}"
+        return """
+        (() => {
+          'use strict';
+          const G = globalThis;
+          const REG = Symbol.for('playright.permissions');
+          const nextGrants = \(grantsJson);
+          const prior = G[REG];
+          if (prior) {
+            prior.set(nextGrants);
+            return;
+          }
+          let grants = {};
+          const tracked = [];
+          const isGranted = (name) => {
+            if (!name) return false;
+            const star = grants['*'];
+            if (Array.isArray(star) && star.includes(name)) return true;
+            const orig = (G.location && G.location.origin) || '';
+            if (orig && orig !== 'null') {
+              const list = grants[orig];
+              if (Array.isArray(list) && list.includes(name)) return true;
+            }
+            return false;
+          };
+          const makeStatus = (rawName, permName, fallbackState) => {
+            const listeners = new Set();
+            let onchangeFn = null;
+            const currentState = () => (isGranted(permName) ? 'granted' : fallbackState);
+            const st = { lastState: currentState() };
+            const statusObj = {
+              get name() { return rawName; },
+              get state() { return currentState(); },
+              get onchange() { return onchangeFn; },
+              set onchange(fn) { onchangeFn = typeof fn === 'function' ? fn : null; },
+              addEventListener(type, fn) { if (type === 'change' && typeof fn === 'function') listeners.add(fn); },
+              removeEventListener(type, fn) { if (type === 'change') listeners.delete(fn); },
+              dispatchEvent(ev) {
+                if (ev && ev.type === 'change') {
+                  if (typeof onchangeFn === 'function') { try { onchangeFn.call(statusObj, ev); } catch (_) {} }
+                  for (const fn of Array.from(listeners)) { try { fn.call(statusObj, ev); } catch (_) {} }
+                }
+                return true;
+              },
+            };
+            if (typeof WeakRef === 'function') {
+              tracked.push({ ref: new WeakRef(statusObj), st, currentState });
+            }
+            return statusObj;
+          };
+          if (G.navigator && G.navigator.permissions && typeof G.navigator.permissions.query === 'function') {
+            const permsObj = G.navigator.permissions;
+            const origQuery = permsObj.query.bind(permsObj);
+            const permsProto = Object.getPrototypeOf(permsObj);
+            const queryFn = function query(desc) {
+              const rawName = desc && typeof desc.name === 'string' ? desc.name : '';
+              const permName = rawName === 'midi' && desc && desc.sysex ? 'midi-sysex' : rawName;
+              if (isGranted(permName)) {
+                return Promise.resolve(makeStatus(rawName, permName, 'prompt'));
+              }
+              return origQuery(desc);
+            };
+            try {
+              Object.defineProperty(permsProto, 'query', {
+                value: queryFn, writable: true, configurable: true, enumerable: false,
+              });
+            } catch (_) {
+              try {
+                Object.defineProperty(permsObj, 'query', {
+                  value: queryFn, writable: true, configurable: true, enumerable: false,
+                });
+              } catch (_) {}
+            }
+          }
+          if (typeof G.Notification === 'function') {
+            try {
+              const origPermDesc = Object.getOwnPropertyDescriptor(G.Notification, 'permission');
+              if (origPermDesc && origPermDesc.configurable) {
+                Object.defineProperty(G.Notification, 'permission', {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    if (isGranted('notifications')) return 'granted';
+                    return origPermDesc.get ? origPermDesc.get.call(this) : 'default';
+                  },
+                });
+              }
+              const origReq = G.Notification.requestPermission;
+              if (typeof origReq === 'function') {
+                Object.defineProperty(G.Notification, 'requestPermission', {
+                  configurable: true,
+                  writable: true,
+                  enumerable: false,
+                  value: function requestPermission(cb) {
+                    if (isGranted('notifications')) {
+                      if (typeof cb === 'function') { try { cb('granted'); } catch (_) {} }
+                      return Promise.resolve('granted');
+                    }
+                    return origReq.apply(this, arguments);
+                  },
+                });
+              }
+            } catch (_) {}
+          }
+          Object.defineProperty(G, REG, {
+            configurable: true,
+            writable: true,
+            enumerable: false,
+            value: {
+              set(g) {
+                grants = g && typeof g === 'object' ? g : {};
+                for (let i = tracked.length - 1; i >= 0; i--) {
+                  const e = tracked[i];
+                  const obj = e.ref.deref();
+                  if (!obj) { tracked.splice(i, 1); continue; }
+                  const ns = e.currentState();
+                  if (ns !== e.st.lastState) {
+                    e.st.lastState = ns;
+                    obj.dispatchEvent(new Event('change'));
+                  }
+                }
+              },
+            },
+          });
+          G[REG].set(nextGrants);
+        })();
+        """
+    }
 
     func resetInFlight() {
         inFlight.removeAll()
@@ -425,14 +614,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func requestWithExtraHeaders(_ request: URLRequest) -> URLRequest? {
-        guard !extraHeaders.isEmpty,
+        let headers = effectiveExtraHeaders
+        guard !headers.isEmpty,
               let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https",
               (request.httpMethod ?? "GET") == "GET" else { return nil }
+        let userSetAcceptLang = extraHeaders.keys.contains { $0.lowercased() == "accept-language" }
         var out = request
         var changed = false
-        for (k, v) in extraHeaders where request.value(forHTTPHeaderField: k) == nil {
-            out.setValue(v, forHTTPHeaderField: k)
-            changed = true
+        for (k, v) in headers {
+            let isEmulatedAcceptLang = emulatedLocale != nil && !userSetAcceptLang && k.lowercased() == "accept-language"
+            if request.value(forHTTPHeaderField: k) == nil || (isEmulatedAcceptLang && request.value(forHTTPHeaderField: k) != v) {
+                out.setValue(v, forHTTPHeaderField: k)
+                changed = true
+            }
         }
         return changed ? out : nil
     }
@@ -649,6 +843,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
         if let emu = emulationScript {
             controller.addUserScript(WKUserScript(source: emu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if let mediaEmu = mediaEmulationScript {
+            controller.addUserScript(WKUserScript(source: mediaEmu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if !grantedPermissions.isEmpty {
+            controller.addUserScript(WKUserScript(source: buildPermissionsScript(), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
 
         // 1. Isolated PlayRight world MutationObserver for Smart Settle + credential-field tracking
@@ -1638,7 +1838,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return
         }
         var req = URLRequest(url: url, timeoutInterval: max(5.0, Double(timeoutMs) / 1000.0))
-        for (k, v) in extraHeaders {
+        for (k, v) in effectiveExtraHeaders {
             req.setValue(v, forHTTPHeaderField: k)
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
@@ -1917,6 +2117,22 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         let urls = pendingUploadURLs
         pendingUploadURLs = nil
         completionHandler(urls)
+    }
+
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
+        let originStr = Self.originString(origin)
+        let granted: Bool
+        switch type {
+        case .camera:
+            granted = hasPermission("camera", forOrigin: originStr)
+        case .microphone:
+            granted = hasPermission("microphone", forOrigin: originStr)
+        case .cameraAndMicrophone:
+            granted = hasPermission("camera", forOrigin: originStr) && hasPermission("microphone", forOrigin: originStr)
+        @unknown default:
+            granted = false
+        }
+        decisionHandler(granted ? .grant : .prompt)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) {
@@ -3268,7 +3484,11 @@ final class WebKitServer {
             injectedConfiguration: configuration,
             ignoreHttpsErrors: parent.ignoreHttpsErrors
         )
-        if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
+        host.emulatedLocale = parent.emulatedLocale
+        host.emulationScript = parent.emulationScript
+        host.grantedPermissions = parent.grantedPermissions
+        if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty
+            || host.emulationScript != nil || !host.grantedPermissions.isEmpty || host.emulatedLocale != nil {
             host.userInitScripts = parent.userInitScripts
             host.pendingStorageOrigins = parent.pendingStorageOrigins
             host.rebuildUserScripts()
@@ -3502,7 +3722,11 @@ final class WebKitServer {
                 sharedDataStore: parent.dataStore,
                 ignoreHttpsErrors: parent.ignoreHttpsErrors
             )
-            if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty {
+            childHost.emulatedLocale = parent.emulatedLocale
+            childHost.emulationScript = parent.emulationScript
+            childHost.grantedPermissions = parent.grantedPermissions
+            if !parent.userInitScripts.isEmpty || !parent.pendingStorageOrigins.isEmpty
+                || childHost.emulationScript != nil || !childHost.grantedPermissions.isEmpty || childHost.emulatedLocale != nil {
                 childHost.userInitScripts = parent.userInitScripts
                 childHost.pendingStorageOrigins = parent.pendingStorageOrigins
                 childHost.rebuildUserScripts()
@@ -3893,11 +4117,30 @@ final class WebKitServer {
                 sendErr(id: reqId, message: "Invalid timezone ID: \(tz)", to: clientFd)
                 return
             }
+            var scriptsChanged = false
+            if let loc = params["locale"] as? String {
+                page.emulatedLocale = loc.isEmpty ? nil : loc
+                scriptsChanged = true
+            }
             if let emu = params["emulation_script"] as? String {
                 // Installed for every later document and frame, and applied to the current one
                 // (the script is idempotent: it only updates the configuration the second time).
                 page.emulationScript = emu
+                scriptsChanged = true
+            }
+            if scriptsChanged {
                 page.rebuildUserScripts()
+            }
+            if let loc = params["locale"] as? String, !loc.isEmpty {
+                let hdrJson = encodeJsonString(page.bridgeHeaders) ?? "{}"
+                page.webView.evaluateJavaScript(
+                    "window['\(page.bridgeKey)'] && window['\(page.bridgeKey)'].setHeaders('\(page.bridgeToken)', \(hdrJson));",
+                    in: nil,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
+            if let emu = params["emulation_script"] as? String {
                 page.webView.evaluateJavaScript(emu, in: nil, in: .page, completionHandler: nil)
             }
             if let cs = params["color_scheme"] as? String {
@@ -3918,6 +4161,95 @@ final class WebKitServer {
                 }
             }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
+
+        case "emulate_media":
+            guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
+            if (params["media_updated"] as? Bool) == true {
+                if let m = params["media"] as? String, !m.isEmpty {
+                    page.webView.mediaType = m
+                } else {
+                    page.webView.mediaType = nil
+                }
+                page.webView.needsDisplay = true
+                page.webView.displayIfNeeded()
+            }
+            if let cs = params["color_scheme"] as? String {
+                let appearance: NSAppearance?
+                switch cs.lowercased() {
+                case "dark": appearance = NSAppearance(named: .darkAqua)
+                case "light": appearance = NSAppearance(named: .aqua)
+                default: appearance = nil
+                }
+                if appearance != nil || cs.lowercased() == "system" {
+                    page.window.appearance = appearance
+                    page.webView.appearance = appearance
+                    page.webView.needsDisplay = true
+                    page.webView.displayIfNeeded()
+                }
+            }
+            let persistScript = (params["persist_media_emulation_script"] as? Bool) ?? false
+            if let mediaScript = params["media_emulation_script"] as? String {
+                page.mediaEmulationScript = persistScript ? mediaScript : nil
+                page.rebuildUserScripts()
+                page.webView.evaluateJavaScript(mediaScript, in: nil, in: .page) { _ in
+                    self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
+                }
+            } else {
+                if !persistScript && page.mediaEmulationScript != nil {
+                    page.mediaEmulationScript = nil
+                    page.rebuildUserScripts()
+                }
+                sendOk(id: reqId, result: ["ok": true], to: clientFd)
+            }
+
+        case "grant_permissions":
+            guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
+                sendErr(id: reqId, message: "context not found", to: clientFd)
+                return
+            }
+            let perms = params["permissions"] as? [String] ?? []
+            let originKey: String
+            if let orig = params["origin"] as? String, !orig.isEmpty {
+                originKey = orig
+            } else {
+                originKey = "*"
+            }
+            let group = DispatchGroup()
+            for h in contexts.values where !h.isDisposed && h.rootContextId == host.rootContextId {
+                var set = h.grantedPermissions[originKey] ?? Set<String>()
+                for p in perms {
+                    set.insert(p)
+                }
+                h.grantedPermissions[originKey] = set
+                h.rebuildUserScripts()
+                let script = h.buildPermissionsScript()
+                group.enter()
+                h.webView.evaluateJavaScript(script, in: nil, in: .page) { _ in
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
+            }
+
+        case "clear_permissions":
+            guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
+                sendErr(id: reqId, message: "context not found", to: clientFd)
+                return
+            }
+            let group = DispatchGroup()
+            for h in contexts.values where !h.isDisposed && h.rootContextId == host.rootContextId {
+                h.grantedPermissions.removeAll()
+                h.rebuildUserScripts()
+                let script = h.buildPermissionsScript()
+                group.enter()
+                h.webView.evaluateJavaScript(script, in: nil, in: .page) { _ in
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
+            }
 
         default:
             sendErr(id: reqId, message: "unknown op: \(op)", to: clientFd)

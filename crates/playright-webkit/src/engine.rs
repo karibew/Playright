@@ -154,6 +154,7 @@ impl BrowserEngine for WebKitEngine {
             context_id: ctx_id,
             page_id,
             viewport: Arc::new(Mutex::new(opts.viewport)),
+            media_emulation: Arc::new(Mutex::new(MediaEmulationState::default())),
             transport: Arc::clone(&self.transport),
             shm_reader: Arc::clone(&self.shm_reader),
             events_tx,
@@ -167,10 +168,47 @@ impl BrowserEngine for WebKitEngine {
     }
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct MediaEmulationState {
+    media: Option<String>,
+    reduced_motion: Option<String>,
+    forced_colors: Option<String>,
+    contrast: Option<String>,
+}
+
+impl MediaEmulationState {
+    fn apply(
+        &mut self,
+        media: Option<&str>,
+        reduced_motion: Option<&str>,
+        forced_colors: Option<&str>,
+        contrast: Option<&str>,
+    ) {
+        let slots = [
+            (&mut self.media, media),
+            (&mut self.reduced_motion, reduced_motion),
+            (&mut self.forced_colors, forced_colors),
+            (&mut self.contrast, contrast),
+        ];
+        for (slot, incoming) in slots {
+            match incoming {
+                Some("null") => *slot = None,
+                Some(v) => *slot = Some(v.to_string()),
+                None => {}
+            }
+        }
+    }
+
+    fn has_css_feature_overrides(&self) -> bool {
+        self.reduced_motion.is_some() || self.forced_colors.is_some() || self.contrast.is_some()
+    }
+}
+
 pub struct WebKitContext {
     context_id: String,
     page_id: String,
     viewport: Arc<Mutex<ViewportConfig>>,
+    media_emulation: Arc<Mutex<MediaEmulationState>>,
     transport: Arc<WebKitTransport>,
     shm_reader: Arc<ShmRingReader>,
     events_tx: broadcast::Sender<EngineRawEvent>,
@@ -187,6 +225,7 @@ impl EngineContext for WebKitContext {
         Ok(Box::new(WebKitPage {
             page_id: self.page_id.clone(),
             viewport: Arc::clone(&self.viewport),
+            media_emulation: Arc::clone(&self.media_emulation),
             transport: Arc::clone(&self.transport),
             shm_reader: Arc::clone(&self.shm_reader),
             events_tx: self.events_tx.clone(),
@@ -282,23 +321,34 @@ impl EngineContext for WebKitContext {
     async fn grant_permissions(
         &self,
         permissions: &[String],
-        _origin: Option<&str>,
+        origin: Option<&str>,
     ) -> Result<(), EngineError> {
         if permissions.is_empty() {
             return Ok(());
         }
-        // WKWebView has no per-context permission store (geolocation, camera, microphone and
-        // clipboard prompts go through the system), and a fake grant would let tests pass on
-        // behaviour that never ran.
-        Err(EngineError::coded(
-            ErrorCode::UnsupportedByEngine,
-            format!(
-                "context.grantPermissions([{}]) is not supported by the WebKit engine \
-                 (WKWebView has no per-context permission API); run this test on Chromium",
-                permissions.join(", ")
-            ),
-            false,
-        ))
+        self.transport
+            .call(
+                "grant_permissions",
+                json!({
+                    "context_id": self.context_id,
+                    "permissions": permissions,
+                    "origin": origin,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_permissions(&self) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "clear_permissions",
+                json!({
+                    "context_id": self.context_id,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn set_offline(&self, _offline: bool) -> Result<(), EngineError> {
@@ -370,6 +420,7 @@ impl EngineContext for WebKitContext {
             context_id: ctx_id,
             page_id,
             viewport: Arc::new(Mutex::new(vp)),
+            media_emulation: Arc::new(Mutex::new(MediaEmulationState::default())),
             transport: Arc::clone(&self.transport),
             shm_reader: Arc::clone(&self.shm_reader),
             events_tx,
@@ -417,6 +468,7 @@ impl EngineContext for WebKitContext {
                     context_id: ctx_id,
                     page_id,
                     viewport: Arc::new(Mutex::new(vp)),
+                    media_emulation: Arc::new(Mutex::new(MediaEmulationState::default())),
                     transport: Arc::clone(&self.transport),
                     shm_reader: Arc::clone(&self.shm_reader),
                     events_tx,
@@ -556,6 +608,7 @@ impl NavigationSignals for WebKitNavigationSignals<'_> {
 pub struct WebKitPage {
     page_id: String,
     viewport: Arc<Mutex<ViewportConfig>>,
+    media_emulation: Arc<Mutex<MediaEmulationState>>,
     transport: Arc<WebKitTransport>,
     shm_reader: Arc<ShmRingReader>,
     events_tx: broadcast::Sender<EngineRawEvent>,
@@ -587,8 +640,43 @@ fn fill_emulation_shim(template: &str, locale: Option<&str>, timezone_id: Option
     out
 }
 
+/// Fills `__PR_REDUCED_MOTION__` / `__PR_FORCED_COLORS__` / `__PR_CONTRAST__` in one pass.
+fn fill_media_emulation_shim(
+    template: &str,
+    reduced_motion: Option<&str>,
+    forced_colors: Option<&str>,
+    contrast: Option<&str>,
+) -> String {
+    let js = |v: Option<&str>| serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    let (rm, fc, ct) = (js(reduced_motion), js(forced_colors), js(contrast));
+    let mut out = String::with_capacity(template.len() + rm.len() + fc.len() + ct.len());
+    let mut rest = template;
+    while let Some(i) = rest.find("__PR_") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(t) = tail.strip_prefix("__PR_REDUCED_MOTION__") {
+            out.push_str(&rm);
+            rest = t;
+        } else if let Some(t) = tail.strip_prefix("__PR_FORCED_COLORS__") {
+            out.push_str(&fc);
+            rest = t;
+        } else if let Some(t) = tail.strip_prefix("__PR_CONTRAST__") {
+            out.push_str(&ct);
+            rest = t;
+        } else {
+            out.push_str("__PR_");
+            rest = &tail["__PR_".len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Locale and timezone emulation page script; `__PR_LOCALE__` / `__PR_TZ__` are filled in.
 const EMULATION_SHIM_JS: &str = include_str!("emulation_shim.js");
+
+/// Media feature emulation page script (`prefers-reduced-motion`, `forced-colors`, `prefers-contrast`).
+const MEDIA_EMULATION_SHIM_JS: &str = include_str!("media_emulation_shim.js");
 
 /// `page.mouse.wheel()` as a page script: the wheel event at the pointer, then the scroll.
 const WHEEL_SHIM_JS: &str = include_str!("wheel_shim.js");
@@ -1924,7 +2012,8 @@ impl EnginePage for WebKitPage {
         timezone_id: Option<&str>,
     ) -> Result<(), EngineError> {
         // WKWebView has no locale or timezone override: both are emulated by a page-world
-        // user script (`emulation_shim.js`).
+        // user script (`emulation_shim.js`, which also propagates into dedicated Web Workers),
+        // and `locale` is also forwarded to the Swift host to set `Accept-Language`.
         let emulation_script = (locale.is_some() || timezone_id.is_some()).then(|| {
             fill_emulation_shim(EMULATION_SHIM_JS, locale, timezone_id)
         });
@@ -1935,6 +2024,7 @@ impl EnginePage for WebKitPage {
                 json!({
                     "page_id": self.page_id,
                     "color_scheme": color_scheme,
+                    "locale": locale,
                     "timezone_id": timezone_id,
                     "emulation_script": emulation_script,
                 }),
@@ -1958,37 +2048,97 @@ impl EnginePage for WebKitPage {
         forced_colors: Option<&str>,
         contrast: Option<&str>,
     ) -> Result<(), EngineError> {
-        let unsupported = [
-            ("media", media),
-            ("reducedMotion", reduced_motion),
-            ("forcedColors", forced_colors),
-            ("contrast", contrast),
-        ]
-            .into_iter()
-            .filter(|(_, v)| v.is_some_and(|v| v != "null"))
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>();
-        if !unsupported.is_empty() {
-            return Err(EngineError::coded(
-                ErrorCode::UnsupportedByEngine,
-                format!(
-                    "emulateMedia({{ {} }}) is not supported by the WebKit engine (only colorScheme is)",
-                    unsupported.join(", ")
-                ),
-                false,
-            ));
+        match media {
+            None | Some("screen" | "print" | "null") => {}
+            Some(v) => {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown media '{v}'"),
+                    false,
+                ));
+            }
         }
         match color_scheme {
-            Some("light") | Some("dark") => self.apply_emulation(color_scheme, None, None).await,
-            // `null` / `no-preference` goes back to the system appearance.
-            Some("null") | Some("no-preference") => self.apply_emulation(Some("system"), None, None).await,
-            Some(other) if other != "null" && other != "no-preference" => Err(EngineError::coded(
-                ErrorCode::InvalidRequest,
-                format!("unknown colorScheme '{other}'"),
-                false,
-            )),
-            _ => Ok(()),
+            None | Some("light" | "dark" | "no-preference" | "null") => {}
+            Some(v) => {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown colorScheme '{v}'"),
+                    false,
+                ));
+            }
         }
+        match reduced_motion {
+            None | Some("reduce" | "no-preference" | "null") => {}
+            Some(v) => {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown reducedMotion '{v}'"),
+                    false,
+                ));
+            }
+        }
+        match forced_colors {
+            None | Some("active" | "none" | "null") => {}
+            Some(v) => {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown forcedColors '{v}'"),
+                    false,
+                ));
+            }
+        }
+        match contrast {
+            None | Some("more" | "no-preference" | "null") => {}
+            Some(v) => {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("unknown contrast '{v}'"),
+                    false,
+                ));
+            }
+        }
+
+        let css_features_touched =
+            reduced_motion.is_some() || forced_colors.is_some() || contrast.is_some();
+        let (state, had_css_overrides) = {
+            let mut guard = self.media_emulation.lock().await;
+            let had = guard.has_css_feature_overrides();
+            guard.apply(media, reduced_motion, forced_colors, contrast);
+            (guard.clone(), had)
+        };
+
+        let color_scheme_wire = match color_scheme {
+            Some("light") => Some("light"),
+            Some("dark") => Some("dark"),
+            Some("null") | Some("no-preference") => Some("system"),
+            _ => None,
+        };
+        let has_css_overrides = state.has_css_feature_overrides();
+        let media_emulation_script = (has_css_overrides || (css_features_touched && had_css_overrides))
+            .then(|| {
+                fill_media_emulation_shim(
+                    MEDIA_EMULATION_SHIM_JS,
+                    state.reduced_motion.as_deref(),
+                    state.forced_colors.as_deref(),
+                    state.contrast.as_deref(),
+                )
+            });
+
+        self.transport
+            .call(
+                "emulate_media",
+                json!({
+                    "page_id": self.page_id,
+                    "media": state.media,
+                    "media_updated": media.is_some(),
+                    "color_scheme": color_scheme_wire,
+                    "media_emulation_script": media_emulation_script,
+                    "persist_media_emulation_script": has_css_overrides,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn resolve_strict_locator_for_action(
@@ -2719,5 +2869,54 @@ mod settle_probe_tests {
             WEBKIT_RESOLVE_TARGET_EL_JS.contains("for (const hostHit of deepQueryAllBranch(hostPart, root))"),
             "deepQueryBranch must iterate all matching shadow hosts"
         );
+    }
+
+    #[test]
+    fn media_emulation_state_merges_and_clears_dimensions() {
+        let mut st = MediaEmulationState::default();
+        assert!(!st.has_css_feature_overrides());
+        st.apply(Some("print"), Some("reduce"), None, Some("more"));
+        assert_eq!(st.media.as_deref(), Some("print"));
+        assert_eq!(st.reduced_motion.as_deref(), Some("reduce"));
+        assert_eq!(st.forced_colors, None);
+        assert_eq!(st.contrast.as_deref(), Some("more"));
+        assert!(st.has_css_feature_overrides());
+
+        // Absent options keep previous values; `"null"` clears only the named dimension.
+        st.apply(None, Some("null"), Some("active"), Some("null"));
+        assert_eq!(st.media.as_deref(), Some("print"));
+        assert_eq!(st.reduced_motion, None);
+        assert_eq!(st.forced_colors.as_deref(), Some("active"));
+        assert_eq!(st.contrast, None);
+        assert!(st.has_css_feature_overrides());
+
+        st.apply(Some("null"), None, Some("null"), None);
+        assert_eq!(st, MediaEmulationState::default());
+        assert!(!st.has_css_feature_overrides());
+    }
+
+    #[test]
+    fn fill_media_emulation_shim_substitutes_all_placeholders() {
+        let out = fill_media_emulation_shim(
+            MEDIA_EMULATION_SHIM_JS,
+            Some("reduce"),
+            Some("active"),
+            None,
+        );
+        assert!(!out.contains("__PR_REDUCED_MOTION__"));
+        assert!(!out.contains("__PR_FORCED_COLORS__"));
+        assert!(!out.contains("__PR_CONTRAST__"));
+        assert!(out.contains("const cfgReducedMotion = \"reduce\";"));
+        assert!(out.contains("const cfgForcedColors = \"active\";"));
+        assert!(out.contains("const cfgContrast = null;"));
+    }
+
+    #[test]
+    fn fill_emulation_shim_substitutes_placeholders_and_wraps_workers() {
+        let out = fill_emulation_shim(EMULATION_SHIM_JS, Some("fr-FR"), Some("Europe/Paris"));
+        assert!(!out.contains("__PR_LOCALE__"));
+        assert!(!out.contains("__PR_TZ__"));
+        assert!(out.contains("})(\"fr-FR\", \"Europe/Paris\");"));
+        assert!(out.contains("const WorkerProxy = new Proxy(NativeWorker"));
     }
 }
