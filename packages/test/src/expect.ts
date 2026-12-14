@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
 import { abortableDelay, isTestAbortedError, PlayRightRpcError, refreshPageUrls } from './ipc.ts';
@@ -34,6 +35,7 @@ export interface ActiveExpectContext {
   lastNearMatches?: Array<{ ref_id: number; role: string; name: string }>;
   softErrors?: Error[];
   screenshotSeq?: number;
+  snapshotSeq?: number;
 }
 
 export function setActiveExpectContext(ctx: ActiveExpectContext | null): void {
@@ -225,6 +227,78 @@ function hasProperty(obj: unknown, prop: string): boolean {
   if (obj === null || obj === undefined) return false;
   if (Object.prototype.hasOwnProperty.call(obj, prop)) return true;
   return hasProperty(Object.getPrototypeOf(obj), prop);
+}
+
+/**
+ * Splits a Jest/Playwright property path (`'a.b[0]["c.d"]'` or `['a', 'b', 0, 'c.d']`)
+ * into literal key segments. Array elements are never split on dots or brackets.
+ */
+function parsePropertyPath(propertyPath: string | Array<string | number>): string[] {
+  if (Array.isArray(propertyPath)) {
+    return propertyPath.map((segment) => String(segment));
+  }
+  const parts: string[] = [];
+  let i = 0;
+  const len = propertyPath.length;
+  while (i < len) {
+    if (propertyPath[i] === '.') {
+      i++;
+      continue;
+    }
+    if (propertyPath[i] === '[') {
+      i++;
+      if (i < len && (propertyPath[i] === '"' || propertyPath[i] === "'")) {
+        const quote = propertyPath[i++];
+        let segment = '';
+        while (i < len && propertyPath[i] !== quote) {
+          if (propertyPath[i] === '\\' && i + 1 < len) {
+            i++;
+          }
+          segment += propertyPath[i++];
+        }
+        if (i < len && propertyPath[i] === quote) i++;
+        if (i < len && propertyPath[i] === ']') i++;
+        parts.push(segment);
+      } else {
+        let segment = '';
+        while (i < len && propertyPath[i] !== ']') {
+          segment += propertyPath[i++];
+        }
+        if (i < len && propertyPath[i] === ']') i++;
+        parts.push(segment);
+      }
+    } else {
+      let segment = '';
+      while (i < len && propertyPath[i] !== '.' && propertyPath[i] !== '[') {
+        segment += propertyPath[i++];
+      }
+      parts.push(segment);
+    }
+  }
+  return parts;
+}
+
+function getPropertyPath(
+  obj: unknown,
+  segments: string[]
+): { hasEndProp: boolean; value: unknown; traversedPath: string[] } {
+  if (segments.length === 0) {
+    return { hasEndProp: false, value: undefined, traversedPath: [] };
+  }
+  let cur: unknown = obj;
+  const traversedPath: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    if (cur === null || cur === undefined) {
+      return { hasEndProp: false, value: undefined, traversedPath };
+    }
+    const seg = segments[i];
+    if (!hasProperty(cur, seg)) {
+      return { hasEndProp: false, value: undefined, traversedPath };
+    }
+    traversedPath.push(seg);
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return { hasEndProp: true, value: cur, traversedPath };
 }
 
 abstract class AsymmetricMatcher<T> implements AsymmetricLike {
@@ -593,6 +667,10 @@ export interface ValueAssertions {
   toBeNull(): void;
   toBeUndefined(): void;
   toBeDefined(): void;
+  /** Passes when the received value is `NaN` (`Number.isNaN(received)`). */
+  toBeNaN(): void;
+  /** Passes when `received instanceof expected`. */
+  toBeInstanceOf(expected: unknown): void;
   toBeGreaterThan(n: number): void;
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
@@ -603,12 +681,31 @@ export interface ValueAssertions {
    */
   toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
+  /**
+   * Passes when the property at `keyPath` (dot/bracket path string or key segment array) exists
+   * on the received value, and — when `value` is provided — deeply equals (`toEqual`) `value`.
+   */
+  toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
+  /** Alias for `toThrow`. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrowError(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
   /** An item of the array (or any iterable) is deeply equal (`toEqual`) to `expected`. */
   toContainEqual(expected: unknown): void;
+  /**
+   * Compares a `string` or `Buffer`/`Uint8Array` against a snapshot file on disk.
+   * Creates the baseline on first run (failing unless `--update-snapshots` is active).
+   */
+  toMatchSnapshot(
+    name?: string | string[],
+    options?: { maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+  ): void;
+  toMatchSnapshot(
+    options: { name?: string | string[]; maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+  ): void;
   /**
    * The response (`request.get()`, `page.goto()`…: anything with `ok()` and `status()`) has a
    * 2xx status. The failure lists the status and, for a text body, the start of the body.
@@ -633,12 +730,15 @@ export interface PollValueAssertions {
   toBeNull(): Promise<void>;
   toBeUndefined(): Promise<void>;
   toBeDefined(): Promise<void>;
+  toBeNaN(): Promise<void>;
+  toBeInstanceOf(expected: unknown): Promise<void>;
   toBeGreaterThan(n: number): Promise<void>;
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
   toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
+  toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
 }
@@ -1187,6 +1287,64 @@ function makeValueAssertions(
     handleSoftOrThrow(err, soft);
   };
 
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const runToThrow = (
+    matcher: 'toThrow' | 'toThrowError',
+    expected?: string | RegExp | Error | (new (...args: any[]) => unknown)
+  ) => {
+    if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
+    if (typeof actual !== 'function') {
+      handleSoftOrThrow(new Error(`expect(fn).${matcher}() requires a function`), soft);
+      return;
+    }
+    let threw: unknown = undefined;
+    let didThrow = false;
+    try {
+      (actual as () => unknown)();
+    } catch (e) {
+      didThrow = true;
+      threw = e;
+    }
+    const matchesExpected = (errVal: unknown): boolean => {
+      if (expected === undefined) return true;
+      const msg = errVal instanceof Error ? errVal.message : String(errVal);
+      if (expected instanceof RegExp) {
+        expected.lastIndex = 0;
+        return expected.test(msg);
+      }
+      if (typeof expected === 'function') {
+        return errVal instanceof expected;
+      }
+      if (expected instanceof Error) {
+        return (
+          errVal instanceof (expected.constructor as new (...args: unknown[]) => unknown) &&
+          msg.includes(expected.message)
+        );
+      }
+      return msg.includes(String(expected));
+    };
+    if (!negate) {
+      if (!didThrow) {
+        handleSoftOrThrow(new Error('Expected function to throw, but it did not'), soft);
+        return;
+      }
+      if (!matchesExpected(threw)) {
+        const msg = threw instanceof Error ? threw.message : String(threw);
+        handleSoftOrThrow(
+          new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`),
+          soft
+        );
+      }
+    } else if (didThrow && matchesExpected(threw)) {
+      handleSoftOrThrow(
+        new Error(
+          `Expected function not to throw matching ${expected ?? 'any'}, but threw ${String(threw)}`
+        ),
+        soft
+      );
+    }
+  };
+
   return attachCustomMatchers(
     {
       get not() {
@@ -1240,6 +1398,70 @@ function makeValueAssertions(
     },
     toBeDefined() {
       check(actual !== undefined, 'Expected value to be defined');
+    },
+    toBeNaN() {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      const pass = Number.isNaN(actual);
+      if (pass !== negate) return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = negate ? 'not NaN' : 'NaN';
+        ctx.lastActual = fmtValue(actual);
+      }
+      handleSoftOrThrow(
+        new Error(
+          `expect(received).${negate ? 'not.' : ''}toBeNaN()\n\n` +
+            `Expected: ${negate ? 'not ' : ''}NaN\n` +
+            `Received: ${fmtValue(actual)}`
+        ),
+        soft
+      );
+    },
+    toBeInstanceOf(expected) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      const head = `expect(received).${negate ? 'not.' : ''}toBeInstanceOf(expected)`;
+      if (typeof expected !== 'function') {
+        const type =
+          expected === null ? 'null' : Array.isArray(expected) ? 'array' : typeof expected;
+        handleSoftOrThrow(
+          new Error(
+            `${head}\n\nMatcher error: expected value must be a prototype function\n\n` +
+              (expected === null || expected === undefined ? '' : `Expected has type:  ${type}\n`) +
+              `Expected has value: ${fmtValue(expected)}`
+          ),
+          soft
+        );
+        return;
+      }
+      let pass: boolean;
+      try {
+        pass = actual instanceof (expected as new (...args: unknown[]) => unknown);
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+        return;
+      }
+      if (pass !== negate) return;
+      const expectedName = (expected as { name?: string }).name || 'Function';
+      const receivedCtorName =
+        actual !== null && actual !== undefined && typeof (actual as { constructor?: { name?: string } }).constructor === 'function'
+          ? (actual as { constructor: { name?: string } }).constructor.name || 'Function'
+          : undefined;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? 'not ' : ''}${expectedName}`;
+        ctx.lastActual = receivedCtorName ?? fmtValue(actual);
+      }
+      const receivedLine = receivedCtorName
+        ? `Received constructor: ${receivedCtorName}`
+        : `Received value: ${fmtValue(actual)}`;
+      handleSoftOrThrow(
+        new Error(
+          `${head}\n\n` +
+            `Expected constructor: ${negate ? 'not ' : ''}${expectedName}\n` +
+            (negate ? '' : `${receivedLine}`)
+        ),
+        soft
+      );
     },
     toBeGreaterThan(n) {
       check(Number(actual) > n, `Expected ${actual} > ${n}`);
@@ -1305,56 +1527,57 @@ function makeValueAssertions(
       const actualLen = (actual as { length?: number })?.length;
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
     },
-    toThrow(expected) {
-      if (!soft && !inPoll) clearTransientErrorMeta(getActiveExpectContext());
-      if (typeof actual !== 'function') {
-        handleSoftOrThrow(new Error('expect(fn).toThrow() requires a function'), soft);
-        return;
-      }
-      let threw: unknown = undefined;
-      let didThrow = false;
-      try {
-        (actual as () => unknown)();
-      } catch (e) {
-        didThrow = true;
-        threw = e;
-      }
-      const matchesExpected = (errVal: unknown): boolean => {
-        if (expected === undefined) return true;
-        const msg = errVal instanceof Error ? errVal.message : String(errVal);
-        if (expected instanceof RegExp) {
-          expected.lastIndex = 0;
-          return expected.test(msg);
-        }
-        if (typeof expected === 'function') {
-          return errVal instanceof expected;
-        }
-        if (expected instanceof Error) {
-          return (
-            errVal instanceof (expected.constructor as new (...args: unknown[]) => unknown) &&
-            msg.includes(expected.message)
-          );
-        }
-        return msg.includes(String(expected));
-      };
-      if (!negate) {
-        if (!didThrow) {
-          handleSoftOrThrow(new Error('Expected function to throw, but it did not'), soft);
-          return;
-        }
-        if (!matchesExpected(threw)) {
-          const msg = threw instanceof Error ? threw.message : String(threw);
-          handleSoftOrThrow(
-            new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`),
-            soft
-          );
-        }
-      } else if (didThrow && matchesExpected(threw)) {
+    toHaveProperty(keyPath, ...rest) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      const hasExpectedValue = rest.length > 0;
+      const expectedValue = rest[0];
+      const head =
+        `expect(received).${negate ? 'not.' : ''}toHaveProperty(path` +
+        `${hasExpectedValue ? ', value' : ''})`;
+      if (typeof keyPath !== 'string' && !Array.isArray(keyPath)) {
+        const type =
+          keyPath === null ? 'null' : typeof keyPath;
         handleSoftOrThrow(
-          new Error(`Expected function not to throw matching ${expected ?? 'any'}, but threw ${String(threw)}`),
+          new Error(
+            `${head}\n\nMatcher error: expected path must be a string or array\n\n` +
+              (keyPath === null || keyPath === undefined ? '' : `Expected has type:  ${type}\n`) +
+              `Expected has value: ${fmtValue(keyPath)}`
+          ),
           soft
         );
+        return;
       }
+      const segments = parsePropertyPath(keyPath);
+      const { hasEndProp, value: propValue } = getPropertyPath(actual, segments);
+      const pass = hasEndProp && (!hasExpectedValue || recursiveEquals(propValue, expectedValue));
+      if (pass !== negate) return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = hasExpectedValue
+          ? `${negate ? 'not ' : ''}${fmtValue(keyPath)} = ${fmtValue(expectedValue)}`
+          : `${negate ? 'not ' : ''}${fmtValue(keyPath)}`;
+        ctx.lastActual = hasEndProp ? fmtValue(propValue) : fmtValue(actual);
+      }
+      const lines = [
+        head,
+        '',
+        `Expected path: ${negate ? 'not ' : ''}${fmtValue(keyPath)}`,
+      ];
+      if (hasExpectedValue) {
+        lines.push(`Expected value: ${negate ? 'not ' : ''}${fmtValue(expectedValue)}`);
+      }
+      if (hasEndProp) {
+        lines.push(`Received value: ${fmtValue(propValue)}`);
+      } else {
+        lines.push(`Received value: ${fmtValue(actual)}`);
+      }
+      handleSoftOrThrow(new Error(lines.join('\n')), soft);
+    },
+    toThrow(expected) {
+      runToThrow('toThrow', expected);
+    },
+    toThrowError(expected) {
+      runToThrow('toThrowError', expected);
     },
     toContainEqual(expected) {
       const ctx = getActiveExpectContext();
@@ -1388,6 +1611,124 @@ function makeValueAssertions(
         ),
         soft
       );
+    },
+    toMatchSnapshot(
+      nameOrOptions?:
+        | string
+        | string[]
+        | { name?: string | string[]; maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number },
+      _options?: { maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+    ) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll) clearTransientErrorMeta(ctx);
+      if (negate) {
+        handleSoftOrThrow(
+          new Error('expect(received).not.toMatchSnapshot() cannot be used with .not'),
+          soft
+        );
+        return;
+      }
+      const isStr = typeof actual === 'string';
+      const isBin = Buffer.isBuffer(actual) || actual instanceof Uint8Array;
+      if (!isStr && !isBin) {
+        const type = actual === null ? 'null' : Array.isArray(actual) ? 'array' : typeof actual;
+        handleSoftOrThrow(
+          new Error(
+            `expect(received).toMatchSnapshot()\n\nMatcher error: received value must be a string or Buffer\n\n` +
+              (actual === null || actual === undefined ? '' : `Received has type:  ${type}\n`) +
+              `Received has value: ${fmtValue(actual)}`
+          ),
+          soft
+        );
+        return;
+      }
+      let rawName: string | string[] | undefined;
+      if (typeof nameOrOptions === 'string' || Array.isArray(nameOrOptions)) {
+        rawName = nameOrOptions;
+      } else if (nameOrOptions && typeof nameOrOptions === 'object') {
+        rawName = nameOrOptions.name;
+      }
+      let segments: string[];
+      if (typeof rawName === 'string' && rawName.length > 0) {
+        segments = [rawName];
+      } else if (Array.isArray(rawName) && rawName.length > 0) {
+        segments = rawName;
+      } else {
+        const seq = ctx ? (ctx.snapshotSeq = (ctx.snapshotSeq ?? 0) + 1) : 1;
+        const baseTitle = ctx?.testInfo.titlePath.join('-') || 'snapshot';
+        const safeBase = baseTitle.replace(/[^a-zA-Z0-9._-]+/g, '-');
+        const ext = isStr ? '.txt' : '.dat';
+        segments = [`${safeBase}-${seq}${ext}`];
+      }
+      let snapshotPath: string;
+      if (typeof ctx?.testInfo.snapshotPath === 'function') {
+        snapshotPath = ctx.testInfo.snapshotPath(...segments);
+      } else {
+        const specFile = ctx?.testInfo.file ?? path.join(process.cwd(), 'default.spec.ts');
+        const specDir = path.dirname(specFile);
+        const specBase = path.basename(specFile);
+        const snapshotDir = ctx?.snapshotDir ?? '__screenshots__';
+        snapshotPath = path.join(specDir, snapshotDir, specBase, ...segments);
+      }
+      const actualBuf = isStr
+        ? Buffer.from(actual as string, 'utf8')
+        : Buffer.isBuffer(actual)
+          ? actual
+          : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
+
+      if (!fs.existsSync(snapshotPath)) {
+        fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
+        fs.writeFileSync(snapshotPath, actualBuf);
+        if (ctx?.updateSnapshots) {
+          return;
+        }
+        handleSoftOrThrow(
+          new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`),
+          soft
+        );
+        return;
+      }
+
+      const expectedBuf = fs.readFileSync(snapshotPath);
+      if (expectedBuf.equals(actualBuf)) {
+        return;
+      }
+      if (ctx?.updateSnapshots) {
+        fs.writeFileSync(snapshotPath, actualBuf);
+        return;
+      }
+      if (isStr) {
+        const expectedStr = expectedBuf.toString('utf8');
+        if (ctx && !inPoll) {
+          ctx.lastExpected = fmtValue(expectedStr);
+          ctx.lastActual = fmtValue(actual);
+        }
+        handleSoftOrThrow(
+          new Error(
+            `expect(received).toMatchSnapshot(expected)\n\n` +
+              `Snapshot comparison failed:\n` +
+              `  Snapshot: ${snapshotPath}\n` +
+              `Expected: ${fmtValue(expectedStr)}\n` +
+              `Received: ${fmtValue(actual)}`
+          ),
+          soft
+        );
+      } else {
+        if (ctx && !inPoll) {
+          ctx.lastExpected = `Buffer(${expectedBuf.length} bytes)`;
+          ctx.lastActual = `Buffer(${actualBuf.length} bytes)`;
+        }
+        handleSoftOrThrow(
+          new Error(
+            `expect(received).toMatchSnapshot(expected)\n\n` +
+              `Snapshot comparison failed:\n` +
+              `  Snapshot: ${snapshotPath}\n` +
+              `  Expected: ${expectedBuf.length} bytes\n` +
+              `  Received: ${actualBuf.length} bytes`
+          ),
+          soft
+        );
+      }
     },
     async toBeOK() {
       const ctx = getActiveExpectContext();
@@ -1716,12 +2057,15 @@ function makePollAssertions<T>(
     toBeNull: () => pollRun((v) => (v as unknown as ValueAssertions).toBeNull()),
     toBeUndefined: () => pollRun((v) => (v as unknown as ValueAssertions).toBeUndefined()),
     toBeDefined: () => pollRun((v) => (v as unknown as ValueAssertions).toBeDefined()),
+    toBeNaN: () => pollRun((v) => (v as unknown as ValueAssertions).toBeNaN()),
+    toBeInstanceOf: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toBeInstanceOf(expected)),
     toBeGreaterThan: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeGreaterThan(n)),
     toBeGreaterThanOrEqual: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => (v as unknown as ValueAssertions).toBeLessThanOrEqual(n)),
     toBeCloseTo: (expected, numDigits) => pollRun((v) => (v as unknown as ValueAssertions).toBeCloseTo(expected, numDigits)),
     toHaveLength: (len) => pollRun((v) => (v as unknown as ValueAssertions).toHaveLength(len)),
+    toHaveProperty: (...args) => pollRun((v) => (v as unknown as ValueAssertions).toHaveProperty(...args)),
     toMatchObject: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => (v as unknown as ValueAssertions).toContainEqual(expected)),
   };

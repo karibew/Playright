@@ -1098,6 +1098,10 @@ export interface ValueAssertions {
   toBeNull(): void;
   toBeUndefined(): void;
   toBeDefined(): void;
+  /** Passes when the received value is `NaN` (`Number.isNaN(received)`). */
+  toBeNaN(): void;
+  /** Passes when `received instanceof expected`. */
+  toBeInstanceOf(expected: unknown): void;
   toBeGreaterThan(n: number): void;
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
@@ -1108,12 +1112,31 @@ export interface ValueAssertions {
    */
   toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
+  /**
+   * Passes when the property at `keyPath` (dot/bracket path string or key segment array) exists
+   * on the received value, and — when `value` is provided — deeply equals (`toEqual`) `value`.
+   */
+  toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
+  /** Alias for `toThrow`. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrowError(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
   /** An item of the array (or any iterable) is deeply equal (`toEqual`) to `expected`. */
   toContainEqual(expected: unknown): void;
+  /**
+   * Compares a `string` or `Buffer`/`Uint8Array` against a snapshot file on disk.
+   * Creates the baseline on first run (failing unless `--update-snapshots` is active).
+   */
+  toMatchSnapshot(
+    name?: string | string[],
+    options?: { maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+  ): void;
+  toMatchSnapshot(
+    options: { name?: string | string[]; maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+  ): void;
   /**
    * The response (`request.get()`, `page.goto()`…: anything with `ok()` and `status()`) has a
    * 2xx status. The failure lists the status and, for a text body, the start of the body.
@@ -1138,12 +1161,15 @@ export interface PollValueAssertions {
   toBeNull(): Promise<void>;
   toBeUndefined(): Promise<void>;
   toBeDefined(): Promise<void>;
+  toBeNaN(): Promise<void>;
+  toBeInstanceOf(expected: unknown): Promise<void>;
   toBeGreaterThan(n: number): Promise<void>;
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
   toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
+  toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
 }
