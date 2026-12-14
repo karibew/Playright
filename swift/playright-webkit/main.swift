@@ -511,6 +511,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                      error: canceled ? "canceled" : ns.localizedDescription)
     }
 
+    func download(_ download: WKDownload, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if ignoreHttpsErrors,
+           challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
     func cancelDownload(id: String) -> Bool {
         guard let d = downloadsById[id] else { return false }
         // `WKDownload.cancel` does not report through the delegate: report it here.
@@ -1120,6 +1130,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                   // A body still being read counts against the budget as its bytes arrive (the
                   // entry may be evicted by this very call, which cancels the read).
                   if (mapGet(bodies, id) === entry) { entry.size += got; bodyBytes += got; evictBodies(); }
+                  if (stop) { finish(mkRes(null, false, 'unavailable'), 0); return; }
                   rearm();
                   pump();
                 }, () => finish(mkRes(null, false, 'unavailable'), 0));
@@ -2737,12 +2748,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         let base = parts.last ?? chord
         if parts.count > 1 {
             for mod in parts.dropLast() {
-                switch mod.lowercased() {
-                case "meta", "cmd", "command", "controlormeta": mods.insert(.command)
-                case "control", "ctrl": mods.insert(.control)
-                case "alt", "option": mods.insert(.option)
-                case "shift": mods.insert(.shift)
-                default: break
+                if let (flag, _) = modifierFlagForKey(mod) {
+                    mods.insert(flag)
                 }
             }
         }

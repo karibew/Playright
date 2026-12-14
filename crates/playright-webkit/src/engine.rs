@@ -1714,9 +1714,10 @@ impl EnginePage for WebKitPage {
         .await?;
         let (pending_descriptions, last_dom_mutation_ms, now_ms) = probe_state(&outcome, &globset);
 
-        // The host's `settle_probe` RPC predates animation tracking; ask the page directly.
-        let finite_animations_running = self
-            .eval_in_world_with_timeout(
+        // The host's `settle_probe` RPC predates animation tracking; ask the page directly,
+        // unless the page is already gone or unresponsive.
+        let finite_animations_running = if matches!(outcome, ProbeOutcome::Answer(_)) {
+            self.eval_in_world_with_timeout(
                 "playright",
                 playright_engine::dom_js::FINITE_ANIMATIONS_JS,
                 false,
@@ -1725,7 +1726,10 @@ impl EnginePage for WebKitPage {
             .await
             .ok()
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
+            .unwrap_or(0) as usize
+        } else {
+            0
+        };
 
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
