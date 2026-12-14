@@ -6309,6 +6309,32 @@ var expect = Object.assign((actual, message) => expectImpl(actual, false, messag
   ...asymmetricFactories
 });
 
+// src/warmup.ts
+async function warmEngine(client, engine, boundMs) {
+  const warm = (async () => {
+    try {
+      const resp = await client.send("default", "lease_test_context", { engine }, { privileged: true });
+      const sid = resp.data?.payload?.session_id;
+      if (!sid)
+        return "failed";
+      await client.send(sid, "release_test_context", {}, { privileged: true });
+      return "ready";
+    } catch {
+      return "failed";
+    }
+  })();
+  let timer;
+  const stalled = new Promise((resolve) => {
+    timer = setTimeout(() => resolve("stalled"), boundMs);
+  });
+  try {
+    return await Promise.race([warm, stalled]);
+  } finally {
+    if (timer)
+      clearTimeout(timer);
+  }
+}
+
 // src/runner.ts
 function fixtureParamNames(fn) {
   if (typeof fn !== "function")
@@ -6663,6 +6689,7 @@ function detailList(value) {
 var test = buildTestFn({});
 
 // src/worker.ts
+var WARMUP_MIN_BOUND_MS = 60000;
 function emitEvent(ev) {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}
 `);
@@ -6945,14 +6972,18 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     disarm();
     testInfo.timeout = ms;
     const effective = ms > 0 && Number.isFinite(ms) ? Math.round(ms) : 0;
-    emitEvent({ type: "test_timeout", timeoutMs: effective, ...resetClock ? { resetClock: true } : {} });
+    emitEvent({
+      type: "test_timeout",
+      timeoutMs: effective,
+      ...resetClock ? { resetClock: true, retry: testInfo.retry } : {}
+    });
     if (ms > 0 && Number.isFinite(ms)) {
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
         const err = testTimeoutError(ms);
         timedOut = true;
-        emitEvent({ type: "test_teardown" });
+        emitEvent({ type: "test_teardown", timedOut: true });
         onTimeout(err);
         rejectTimeout?.(err);
       }, remaining);
@@ -7033,10 +7064,6 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       if (primaryError === null)
         primaryError = err;
     } finally {
-      disarm();
-      setTestDeadline(null);
-      if (!timedOut)
-        emitEvent({ type: "test_teardown" });
       if (timedOut) {
         const stopped = await Promise.race([
           body.then(() => true, () => true),
@@ -7079,6 +7106,8 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
   } finally {
     disarm();
     setTestDeadline(null);
+    if (!timedOut)
+      emitEvent({ type: "test_teardown" });
     endTestAbortScope();
     delete g.__playrightSetActiveTestTimeout;
     delete g.__playrightActiveTestInfo;
@@ -7338,27 +7367,48 @@ async function main() {
       };
       const activeScopes = [];
       const failedScopeErrors = new Map;
-      const runHook = async (h) => {
-        const wanted = fixtureParamNames(h);
-        if (!hookRequest && (wanted === null || wanted.includes("request"))) {
-          hookRequest = await newHookRequestContext();
+      const runHook = async (h, kind, hookTimeoutMs) => {
+        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
+        if (bounded) {
+          emitEvent({ type: "test_timeout", timeoutMs: hookTimeoutMs, resetClock: true });
         }
-        const prevAttr = getTestIdAttribute();
-        if (fileUse.testIdAttribute) {
-          selectors.setTestIdAttribute(fileUse.testIdAttribute);
-        }
+        let timer;
         try {
-          await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+          const running = (async () => {
+            const wanted = fixtureParamNames(h);
+            if (!hookRequest && (wanted === null || wanted.includes("request"))) {
+              hookRequest = await newHookRequestContext();
+            }
+            const prevAttr = getTestIdAttribute();
+            if (fileUse.testIdAttribute) {
+              selectors.setTestIdAttribute(fileUse.testIdAttribute);
+            }
+            try {
+              await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+            } finally {
+              selectors.setTestIdAttribute(prevAttr);
+            }
+          })();
+          if (!bounded)
+            return await running;
+          running.catch(() => {});
+          const expired = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)), hookTimeoutMs);
+          });
+          await Promise.race([running, expired]);
         } finally {
-          selectors.setTestIdAttribute(prevAttr);
+          if (timer)
+            clearTimeout(timer);
+          if (bounded)
+            emitEvent({ type: "test_timeout", timeoutMs: 0 });
         }
       };
-      const closeScopesDownTo = async (targetLen) => {
+      const closeScopesDownTo = async (targetLen, hookTimeoutMs) => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop();
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h);
+              await runHook(h, "afterAll", hookTimeoutMs);
             } catch (hookErr) {
               hookFailures.push(hookErr);
             }
@@ -7393,6 +7443,33 @@ async function main() {
             });
             continue;
           }
+          const testTimeoutMs = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
+          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          const resumed = (job.resumeAttempts ?? []).find((r) => r.file === absFile && r.line === t.line && r.titlePath.length === t.titlePath.length && r.titlePath.every((part, i) => part === t.titlePath[i]));
+          if (resumed && resumed.attempt >= maxAttempts) {
+            emitEvent({
+              type: "test_result",
+              file: absFile,
+              line: t.line,
+              title: t.title,
+              titlePath: t.titlePath,
+              projectName,
+              engine,
+              status: "failed",
+              retry: resumed.attempt - 1,
+              durationMs: resumed.durationMs,
+              errorMessage: resumed.errorMessage,
+              telemetryEvents: []
+            });
+            if (t.serialScopeId !== undefined)
+              failedSerial.add(t.serialScopeId);
+            continue;
+          }
+          let commonLen = 0;
+          while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
+            commonLen++;
+          }
+          await closeScopesDownTo(commonLen, testTimeoutMs);
           emitEvent({
             type: "test_begin",
             file: absFile,
@@ -7401,13 +7478,8 @@ async function main() {
             titlePath: t.titlePath,
             projectName,
             engine,
-            timeoutMs: (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1)
+            timeoutMs: testTimeoutMs
           });
-          let commonLen = 0;
-          while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
-            commonLen++;
-          }
-          await closeScopesDownTo(commonLen);
           let scopeBeforeAllErr = null;
           let beforeAllFailedHere = false;
           for (let i = 0;i < commonLen; i++) {
@@ -7422,7 +7494,7 @@ async function main() {
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h);
+                  await runHook(h, "beforeAll", testTimeoutMs);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -7469,21 +7541,23 @@ async function main() {
             continue;
           }
           if (!warmedEngines.has(engine)) {
-            warmedEngines.add(engine);
+            const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
+            emitEvent({ type: "test_timeout", timeoutMs: warmBoundMs, resetClock: true });
             const warmClient = new DaemonSocketClient(job.socketPath);
             try {
-              const warmResp = await warmClient.send("default", "lease_test_context", { engine }, { privileged: true });
-              const warmSid = warmResp.data?.payload?.session_id;
-              if (warmSid) {
-                await warmClient.send(warmSid, "release_test_context", {}, { privileged: true });
+              const outcome = await warmEngine(warmClient, engine, warmBoundMs);
+              if (outcome === "ready") {
+                warmedEngines.add(engine);
+              } else if (outcome === "stalled") {
+                console.error(`[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`);
               }
-            } catch {} finally {
+            } finally {
               warmClient.close();
             }
+            emitEvent({ type: "test_timeout", timeoutMs: 0 });
           }
-          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
           let finalEvent = null;
-          for (let attempt = 0;attempt < maxAttempts; attempt++) {
+          for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
             const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
@@ -7763,7 +7837,7 @@ ${softSummary}`);
           }
         }
       } finally {
-        await closeScopesDownTo(0);
+        await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30000);
         await closeContexts(hookContexts);
         for (const rc of hookRequestContexts)
           await rc.dispose();
