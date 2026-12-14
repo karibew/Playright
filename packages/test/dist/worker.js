@@ -1384,11 +1384,56 @@ class LocatorImpl {
   async isVisible(options) {
     return this.runQuery({ query: "is_visible" }, options?.timeout);
   }
+  async isHidden(options) {
+    return !await this.runQuery({ query: "is_visible" }, options?.timeout);
+  }
   async isEnabled(options) {
     return this.runQuery({ query: "is_enabled" }, options?.timeout);
   }
+  async isDisabled(options) {
+    return !await this.runQuery({ query: "is_enabled" }, options?.timeout);
+  }
+  async isEditable(options) {
+    const res = await this.runQuery({ query: "is_editable" }, options?.timeout);
+    if (res && typeof res === "object" && typeof res.__pr_query_error === "string") {
+      throw new Error(`${this.describe()}.isEditable: ${res.__pr_query_error}`);
+    }
+    return Boolean(res);
+  }
   async isChecked(options) {
     return this.runQuery({ query: "is_checked" }, options?.timeout);
+  }
+  async waitFor(options) {
+    const state2 = options?.state ?? "visible";
+    let assertion;
+    switch (state2) {
+      case "visible":
+        assertion = { assert: "to_be_visible" };
+        break;
+      case "hidden":
+        assertion = { assert: "to_be_hidden" };
+        break;
+      case "attached":
+        assertion = { assert: "to_be_attached", attached: true };
+        break;
+      case "detached":
+        assertion = { assert: "to_be_attached", attached: false };
+        break;
+      default:
+        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+    }
+    const timeout = options?.timeout ?? this.defaultTimeout;
+    await this.client.send(this.sessionId, "assert_locator", {
+      locator: this.chain,
+      assertion,
+      negate: false,
+      timeout_ms: timeout
+    }).catch((err) => {
+      if (err instanceof PlayRightRpcError && err.code === "ASSERTION_FAILED") {
+        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state2}`;
+      }
+      return this.noteFailure(err);
+    });
   }
   async count() {
     return this.runQuery({ query: "count" });

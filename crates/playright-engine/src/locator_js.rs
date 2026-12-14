@@ -2067,6 +2067,19 @@ pub fn build_query_locator_js(
       case 'input_value': return {{ ok: true, value: el.value ?? '' }};
       case 'get_attribute': return {{ ok: true, value: el.getAttribute(QUERY.name) }};
       case 'is_enabled': return {{ ok: true, value: __prIsEnabled(el) }};
+      case 'is_editable': {{
+        const target = __prRetargetFollowLabel(el);
+        const readonly = __prReadonly(target);
+        if (readonly === 'error') {{
+          return {{
+            ok: true,
+            value: {{
+              __pr_query_error: 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]',
+            }},
+          }};
+        }}
+        return {{ ok: true, value: !__prAriaDisabled(target) && !readonly }};
+      }}
       case 'is_checked': return {{ ok: true, value: __prIsChecked(el) }};
       case 'evaluate': return __prCallUser(el);
       case 'aria_snapshot': return {{ ok: true, value: __prAriaRender(__prAriaTree(el)) }};

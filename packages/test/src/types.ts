@@ -279,6 +279,10 @@ export interface ForceTimeoutOptions extends TimeoutOption {
   force?: boolean;
 }
 
+export interface LocatorWaitForOptions extends TimeoutOption {
+  state?: 'attached' | 'detached' | 'visible' | 'hidden';
+}
+
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
 export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
@@ -382,8 +386,12 @@ export interface Locator {
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;
   isVisible(options?: TimeoutOption): Promise<boolean>;
+  isHidden(options?: TimeoutOption): Promise<boolean>;
   isEnabled(options?: TimeoutOption): Promise<boolean>;
+  isDisabled(options?: TimeoutOption): Promise<boolean>;
+  isEditable(options?: TimeoutOption): Promise<boolean>;
   isChecked(options?: TimeoutOption): Promise<boolean>;
+  waitFor(options?: LocatorWaitForOptions): Promise<void>;
   count(): Promise<number>;
   all(): Promise<Locator[]>;
   boundingBox(
