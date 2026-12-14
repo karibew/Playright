@@ -3169,34 +3169,21 @@ pub async fn typed_field_is_secret(
 ) -> bool {
     match target {
         Some((bnid, css)) => page.target_is_secret(bnid, css).await.unwrap_or(true),
-        None => page
-            .eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
-            .await
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+        None => page.focused_field_is_secret(false).await.unwrap_or(true),
     }
 }
 
 /// Second look after the action, for fields that only became credential fields while being
 /// filled. Additive only: it can mark a value secret, never clear the earlier verdict.
 pub async fn focused_field_is_secret(page: &dyn playright_engine::EnginePage) -> bool {
-    page.eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
-        .await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    page.focused_field_is_secret(false).await.unwrap_or(false)
 }
 
 /// Post-`key_press` companion to `typed_field_is_secret(..., None)` (S-82-5): checks both the
 /// previously focused element and the newly focused element so keys that mutate a field into a
 /// secret or move focus into a secret field are never exported in clear.
 pub async fn focused_field_is_secret_after_press(page: &dyn playright_engine::EnginePage) -> bool {
-    page.eval_internal_json(&crate::recorder::focused_field_is_secret_after_press_js(), false)
-        .await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    page.focused_field_is_secret(true).await.unwrap_or(false)
 }
 
 fn is_non_typing_key(key: &str) -> bool {

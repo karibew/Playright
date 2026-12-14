@@ -117,8 +117,11 @@ const PAGE_LOGIN: &str = r#"<!doctype html><html><head><title>Login</title></hea
 /// PIN/OTP widgets (S-82-1), S-82-3 named/labeled/value-shaped fields, and a secret toast (#82).
 const PAGE_SECRETS2: &str = r#"<!doctype html><html><body>
   <div id="decl-host"><template shadowrootmode="closed" shadowrootdelegatesfocus><input type="password" placeholder="Declarative inner"></template></div>
+  <div id="decl-tabindex" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999"><template shadowrootmode="closed" shadowrootdelegatesfocus><input type="password" placeholder="Decl tabindex inner"></template></div>
+  <div id="plain-tabindex" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Plain widget</div>
   <iframe id="fr" src="/secrets2-frame" width="320" height="120"></iframe>
   <button id="focus-frame-vault" onclick="document.getElementById('fr').contentDocument.getElementById('fvault').focus()">Focus frame vault</button>
+  <button id="focus-frame-div" onclick="document.getElementById('fr').contentDocument.getElementById('fdiv').focus()">Focus frame div</button>
   <button id="focus-frame-pw" onclick="const d = document.getElementById('fr').contentDocument; d.getElementById('fpw').focus()">Focus frame field</button>
   <pin-pad id="pin-pad" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Pin pad</pin-pad>
   <otp-input id="otp-input" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">OTP</otp-input>
@@ -153,6 +156,7 @@ const PAGE_SECRETS2: &str = r#"<!doctype html><html><body>
 
 const PAGE_SECRETS2_FRAME: &str = r#"<!doctype html><html><body>
   <closed-vault id="fvault" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Frame vault</closed-vault>
+  <div id="fdiv" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Frame div host</div>
   <input id="fpw" type="password" placeholder="Frame hidden">
   <script>
     (() => {
@@ -162,6 +166,10 @@ const PAGE_SECRETS2_FRAME: &str = r#"<!doctype html><html><body>
       const csr = host.attachShadow({ mode: 'closed' });
       csr.innerHTML = `<input type="password" placeholder="Frame closed inner">`;
       host.addEventListener('focus', () => csr.querySelector('input').focus());
+      const fdiv = document.getElementById('fdiv');
+      const dsr = fdiv.attachShadow({ mode: 'closed' });
+      dsr.innerHTML = `<input type="password" placeholder="Frame div inner">`;
+      fdiv.addEventListener('focus', () => dsr.querySelector('input').focus());
     })();
   </script>
 </body></html>"#;
@@ -1373,6 +1381,17 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
         json_ok(&["open", &format!("{base}/secrets2")]);
         // (a) declarative closed shadow root, text typed into the host.
         json_ok(&["type", "#decl-host", "declpw-S3cret!"]);
+        // S-82-2: declarative closed shadow root on a div[tabindex=0], typed and pressed.
+        json_ok(&["type", "#decl-tabindex", "decltab-S3cret!"]);
+        json_ok(&["click", "#decl-tabindex"]);
+        json_ok(&["press", "w"]);
+        // S-82-2: div[tabindex=0] host with script-attached closed root inside a same-origin frame.
+        json_ok(&["click", "#focus-frame-div"]);
+        json_ok(&["press", "y"]);
+        // S-82-2 negative control / engine contrast: ordinary div[tabindex=0] with NO closed
+        // shadow root stays literal on Chromium (CDP pierce) and fails closed on WebKit.
+        json_ok(&["click", "#plain-tabindex"]);
+        json_ok(&["press", "k"]);
         // (b) closed root inside a same-origin frame, then an untargeted key.
         json_ok(&["click", "#focus-frame-vault"]);
         json_ok(&["press", "q"]);
@@ -1426,6 +1445,9 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
         let code = std::fs::read_to_string(&spec_path).unwrap();
         for leaked in [
             "declpw-S3cret!",
+            "decltab-S3cret!",
+            ".press(\"w\")",
+            ".press(\"y\")",
             ".press(\"q\")",
             ".press(\"r\")",
             "4821",
@@ -1448,6 +1470,17 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
         }
         assert!(code.contains("\"94107\""), "{engine}: postal_code was over-redacted:\n{code}");
         assert!(code.contains(r#".press("x")"#), "{engine}: a plain key lost its value:\n{code}");
+        if engine == "chromium" {
+            assert!(
+                code.contains(r#".press("k")"#),
+                "chromium: ordinary div[tabindex=0] should not be over-redacted:\n{code}"
+            );
+        } else {
+            assert!(
+                !code.contains(r#".press("k")"#),
+                "webkit: div[tabindex=0] should fail closed:\n{code}"
+            );
+        }
         assert!(code.contains("ArrowLeft"), "{engine}: a navigation key in a secret field should stay:\n{code}");
         assert!(code.contains(r#".press("enter")"#), "{engine}: lower-case enter submit should stay:\n{code}");
         assert!(code.contains(r#".press("NumpadEnter")"#), "{engine}: NumpadEnter submit should stay:\n{code}");

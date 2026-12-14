@@ -1306,8 +1306,10 @@ macro_rules! secret_field_fn_js {
 pub const SECRET_FIELD_FN_JS: &str = secret_field_fn_js!();
 
 /// `SECRET_FIELD_FN_JS` applied to the focused element, through open shadow roots and
-/// same-origin frames. A frame or closed shadow host whose inner focus cannot be inspected
-/// counts as secret (fail-closed).
+/// same-origin frames. Used on engines without CDP `DOM.describeNode` pierce (WebKit):
+/// any focused element that is not a native non-host control (`input`, `textarea`, `select`,
+/// `button`, `dialog`, `a[href]`, `area[href]`, `summary`) — including `div[tabindex]`,
+/// `contenteditable` hosts, custom elements, and `<body>` — fails closed.
 pub fn focused_field_is_secret_js() -> String {
     format!(
         r#"(() => {{
@@ -1326,20 +1328,14 @@ pub fn focused_field_is_secret_js() -> String {
   }}
   if (steps >= 12) return true;
   try {{ window.__prLastFocusedEl = el || null; }} catch (_) {{}}
-  if (el) {{
-    // Closed hosts are recorded by the window that owns them (a frame has its own set), and
-    // only when script attached the root. A declarative root or an unseen frame leaves no
-    // trace, so any focused element that is neither a native control nor shows an open root
-    // is a host whose inner focus cannot be seen: fail closed, whatever the set says.
-    const doc = el.ownerDocument || document;
-    let owner = window;
-    try {{ owner = doc.defaultView || window; }} catch (_) {{}}
-    if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
-    if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
-      const customEl = typeof el.tagName === 'string' && el.tagName.includes('-') && !el.isContentEditable;
-      const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary,[tabindex]'));
-      if (customEl || !nativeFocusable) return true;
-    }}
+  if (!el) return true;
+  const doc = el.ownerDocument || document;
+  let owner = window;
+  try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+  if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+  if (!el.shadowRoot) {{
+    const nativeNonHost = el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary');
+    if (!nativeNonHost) return true;
   }}
   return isSecret(el);
 }})()"#
@@ -1372,18 +1368,63 @@ pub fn focused_field_is_secret_after_press_js() -> String {
   if (prev && prev !== el) {{
     try {{ if (isSecret(prev)) return true; }} catch (_) {{ return true; }}
   }}
-  if (el) {{
-    const doc = el.ownerDocument || document;
-    let owner = window;
-    try {{ owner = doc.defaultView || window; }} catch (_) {{}}
-    if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
-    if (el !== doc.body && el !== doc.documentElement && !el.shadowRoot) {{
-      const customEl = typeof el.tagName === 'string' && el.tagName.includes('-') && !el.isContentEditable;
-      const nativeFocusable = el.isContentEditable || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary,[tabindex]'));
-      if (customEl || !nativeFocusable) return true;
-    }}
+  if (!el) return true;
+  const doc = el.ownerDocument || document;
+  let owner = window;
+  try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+  if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+  if (!el.shadowRoot) {{
+    const nativeNonHost = el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary');
+    if (!nativeNonHost) return true;
   }}
   return isSecret(el);
+}})()"#
+    )
+}
+
+/// Chromium CDP companion: evaluates in the page and returns either a boolean verdict (`true` =
+/// secret / cross-origin frame / closed host, `false` = definitely non-secret native control or
+/// open-shadow element) OR the focused DOM element itself when it is a potential shadow host
+/// (`div[tabindex]`, `contenteditable`, `<body>`, custom element, etc.) so CDP
+/// `DOM.describeNode({ objectId, depth: 0, pierce: true })` can inspect whether it actually
+/// hosts a closed shadow root (S-82-2 Option 1).
+pub fn focused_field_probe_for_cdp_js(after_press: bool) -> String {
+    let prev_check = if after_press {
+        r#"  let prev = null;
+  try { prev = window.__prLastFocusedEl || null; window.__prLastFocusedEl = null; } catch (_) {}
+  if (prev && prev !== el) {
+    try { if (isSecret(prev)) return true; } catch (_) { return true; }
+  }"#
+    } else {
+        r#"  try { window.__prLastFocusedEl = el || null; } catch (_) {}"#
+    };
+    format!(
+        r#"(() => {{
+  const isSecret = {SECRET_FIELD_FN_JS};
+  let el = document.activeElement;
+  let steps = 0;
+  for (; steps < 12 && el; steps++) {{
+    if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }}
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
+      let doc = null;
+      try {{ doc = el.contentDocument; }} catch (_) {{}}
+      if (!doc) return true;
+      if (doc.activeElement) {{ el = doc.activeElement; continue; }}
+    }}
+    break;
+  }}
+  if (steps >= 12) return true;
+{prev_check}
+  if (!el) return false;
+  const doc = el.ownerDocument || document;
+  let owner = window;
+  try {{ owner = doc.defaultView || window; }} catch (_) {{}}
+  if (owner.__prClosedShadowHosts && owner.__prClosedShadowHosts.has(el)) return true;
+  if (isSecret(el)) return true;
+  if (el.shadowRoot || (el.matches && el.matches('input,textarea,select,button,dialog,a[href],area[href],summary'))) {{
+    return false;
+  }}
+  return el;
 }})()"#
     )
 }

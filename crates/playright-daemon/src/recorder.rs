@@ -1277,7 +1277,9 @@ fn url_param_is_credential(
             return true;
         }
         if depth > 0 {
-            if authority_start(value).is_some() && url_has_credentials_depth(value, depth - 1) {
+            if (authority_start(value).is_some() || value.starts_with('/'))
+                && url_has_credentials_depth(value, depth - 1)
+            {
                 return true;
             }
             let decoded = percent_decode_lossy(value);
@@ -1767,6 +1769,7 @@ mod tests {
         for (url, leaked) in [
             ("https://app.test/login?next=https://admin:S3cret@host.test/home", "S3cret"),
             ("https://app.test/login?next=https%3A%2F%2Fadmin%3AS3cret%40host.test%2Fhome", "S3cret"),
+            ("https://app.test/login?next=/invite/cjld2cjxh0000qzrmn831i7rn", "cjld2cjxh0000qzrmn831i7rn"),
             ("https://app.test/login?next=%2Finvite%2Fcjld2cjxh0000qzrmn831i7rn", "cjld2cjxh0000qzrmn831i7rn"),
             ("blob:https://admin:S3cret@host.test/550e8400-e29b-41d4-a716-446655440000", "S3cret"),
             ("data:text/html,<p>sk_live_51MowQVLkdIwHu7ix</p>", "51MowQVLkdIwHu7ix"),

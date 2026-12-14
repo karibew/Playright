@@ -660,6 +660,29 @@ pub trait EnginePage: Send + Sync {
         ))
     }
 
+    /// Whether the currently focused element (piercing open shadow roots and same-origin frames)
+    /// is a credential field or an opaque host whose inner focus cannot be inspected (closed
+    /// shadow root / cross-origin frame).
+    ///
+    /// Default implementation uses the strict fail-closed JS check (WebKit); Chromium overrides
+    /// this with CDP `DOM.describeNode({ objectId, depth: 0, pierce: true })` to detect closed
+    /// shadow roots precisely without over-redacting ordinary `div[tabindex]` or `<body>`.
+    async fn focused_field_is_secret(&self, after_press: bool) -> Result<bool, EngineError> {
+        let js = if after_press {
+            dom_js::focused_field_is_secret_after_press_js()
+        } else {
+            dom_js::focused_field_is_secret_js()
+        };
+        let val = self.eval_internal_json(&js, false).await?;
+        val.as_bool().ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field classification returned no verdict".to_string(),
+                false,
+            )
+        })
+    }
+
     /// Full body of a response seen by this page: `(body, is_base64)`.
     async fn response_body(&self, _request_id: &str) -> Result<(String, bool), EngineError> {
         Err(EngineError::coded(

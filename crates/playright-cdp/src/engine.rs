@@ -3664,6 +3664,66 @@ impl EnginePage for ChromiumPage {
         })
     }
 
+    async fn focused_field_is_secret(&self, after_press: bool) -> Result<bool, EngineError> {
+        let expr = playright_engine::dom_js::focused_field_probe_for_cdp_js(after_press);
+        let ev = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "returnByValue": false,
+                })),
+            )
+            .await?;
+        if ev.get("exceptionDetails").is_some() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field probe threw an exception".to_string(),
+                false,
+            ));
+        }
+        if ev["result"]["type"].as_str() == Some("boolean") {
+            return ev["result"]["value"].as_bool().ok_or_else(|| {
+                EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    "focused secret-field probe returned invalid boolean".to_string(),
+                    false,
+                )
+            });
+        }
+        let Some(obj_id) = ev["result"]["objectId"].as_str() else {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field probe returned neither boolean nor node".to_string(),
+                false,
+            ));
+        };
+        let desc = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.describeNode",
+                Some(json!({
+                    "objectId": obj_id,
+                    "depth": 0,
+                    "pierce": true,
+                })),
+            )
+            .await;
+        self.release_object(obj_id).await;
+        let desc = desc?;
+        let has_closed_shadow = desc["node"]["shadowRoots"]
+            .as_array()
+            .is_some_and(|roots| {
+                roots
+                    .iter()
+                    .any(|r| r["shadowRootType"].as_str() == Some("closed"))
+            });
+        Ok(has_closed_shadow)
+    }
+
     async fn extract_resilient_ts_locator(
         &self,
         backend_node_id: Option<i64>,
