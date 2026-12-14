@@ -166,6 +166,8 @@ pub struct LiveSessionHandles {
 pub struct SessionMetaSnapshot {
     pub state_since: Instant,
     pub worker_pid: Option<u32>,
+    /// Kernel-authenticated peer PID of the process holding the test lease, if leased.
+    pub lease_owner_pid: Option<u32>,
     pub session_id: String,
     pub engine: EngineKind,
     pub state: TabLifecycleState,
@@ -187,6 +189,8 @@ pub struct SessionFastHandle {
 pub struct SessionEntry {
     pub session_id: String,
     pub parent_session_id: Option<String>,
+    /// Kernel-authenticated peer PID of the process holding this test lease (and its children).
+    pub lease_owner_pid: Option<u32>,
     /// `(color_scheme, locale, timezone_id)` requested by the test that leased this context;
     /// every other page of the context inherits it.
     pub test_emulation: Option<(Option<String>, Option<String>, Option<String>)>,
@@ -296,6 +300,7 @@ impl SessionEntry {
         let meta = Arc::new(StdRwLock::new(SessionMetaSnapshot {
             state_since: Instant::now(),
             worker_pid: None,
+            lease_owner_pid: None,
             session_id: session_id.clone(),
             engine: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
@@ -311,6 +316,7 @@ impl SessionEntry {
             hibernated_file: retention::checkpoint(paths, &session_id),
             session_id,
             parent_session_id: None,
+            lease_owner_pid: None,
             test_emulation: None,
             child_sessions: Vec::new(),
             allow_popups: false,
@@ -364,6 +370,7 @@ impl SessionEntry {
             }
             m.state = self.state;
             m.pinned = self.pinned;
+            m.lease_owner_pid = self.lease_owner_pid;
             m.url = self.url.clone();
             m.title = self.title.clone();
             m.viewport = self.viewport.clone();
@@ -405,7 +412,6 @@ pub struct DaemonState {
     pub fast_sessions: Arc<RwLock<HashMap<String, SessionFastHandle>>>,
     pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
     pub route_contexts: Arc<RwLock<HashMap<String, Arc<dyn EngineContext>>>>,
-    pub next_lease_id: AtomicU64,
     pub capacity_lock: Mutex<()>,
     /// Sessions that passed the capacity check and are getting their context, outside
     /// `capacity_lock`: counted as hot by the next checks.
@@ -559,7 +565,6 @@ impl DaemonState {
             fast_sessions: Arc::new(RwLock::new(initial_fast)),
             route_pages: Arc::new(RwLock::new(HashMap::new())),
             route_contexts: Arc::new(RwLock::new(HashMap::new())),
-            next_lease_id: AtomicU64::new(1),
             capacity_lock: Mutex::new(()),
             hot_reservations: Arc::new(AtomicUsize::new(0)),
             start_time: Instant::now(),
@@ -612,6 +617,74 @@ impl DaemonState {
 
     pub async fn get_fast_session(&self, session_id: &str) -> Option<SessionFastHandle> {
         self.fast_sessions.read().await.get(session_id).cloned()
+    }
+
+    /// Generates a cryptographically random, unguessable `test-<32 hex>` lease session ID.
+    pub fn generate_lease_session_id() -> Result<String, CodedAppError> {
+        use std::fmt::Write as _;
+        use std::io::Read as _;
+
+        let mut bytes = [0u8; 16];
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
+            CodedAppError::simple(
+                ErrorCode::EngineUnavailable,
+                format!("failed to open /dev/urandom for lease session id: {e}"),
+                false,
+            )
+        })?;
+        f.read_exact(&mut bytes).map_err(|e| {
+            CodedAppError::simple(
+                ErrorCode::EngineUnavailable,
+                format!("failed to read random bytes for lease session id: {e}"),
+                false,
+            )
+        })?;
+        let mut id = String::with_capacity(5 + 32);
+        id.push_str("test-");
+        for b in bytes {
+            let _ = write!(&mut id, "{b:02x}");
+        }
+        Ok(id)
+    }
+
+    /// Allocates an unused cryptographically random lease session ID.
+    pub async fn allocate_lease_session_id(&self) -> Result<String, CodedAppError> {
+        let sessions = self.sessions.lock().await;
+        for _ in 0..8 {
+            let candidate = Self::generate_lease_session_id()?;
+            if !sessions.contains_key(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(CodedAppError::simple(
+            ErrorCode::EngineUnavailable,
+            "failed to allocate unique lease session id",
+            false,
+        ))
+    }
+
+    /// Rejects commands targeting a leased test session from any process other than the
+    /// lease holder (authenticated via Unix socket peer credentials).
+    pub async fn check_lease_access(
+        &self,
+        session_id: &str,
+        peer_pid: Option<u32>,
+    ) -> Result<(), CodedAppError> {
+        let owner_pid = {
+            let fast = self.fast_sessions.read().await;
+            fast.get(session_id)
+                .and_then(|h| h.meta.read().ok().and_then(|m| m.lease_owner_pid))
+        };
+        if let Some(owner) = owner_pid {
+            if peer_pid != Some(owner) {
+                return Err(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    format!("session '{session_id}' is leased by another process"),
+                    false,
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn touch_activity(&self) {
@@ -1139,20 +1212,25 @@ impl DaemonState {
             }
         };
 
-        let (inherited_emulation, worker_pid) = {
+        let (inherited_emulation, worker_pid, lease_owner_pid) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
                 Some(arc) => {
                     let root = arc.lock().await;
                     let pid = root.meta.read().ok().and_then(|m| m.worker_pid);
-                    (root.test_emulation.clone(), pid)
+                    (root.test_emulation.clone(), pid, root.lease_owner_pid)
                 }
-                None => (None, None),
+                None => (None, None, None),
             }
         };
 
-        let lease_num = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
-        let child_sid = format!("test-{lease_num}");
+        let child_sid = match self.allocate_lease_session_id().await {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = ctx.dispose().await;
+                return Err(e);
+            }
+        };
         let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx);
 
         let arc = match self.get_or_create_session_checked(&child_sid).await {
@@ -1174,6 +1252,7 @@ impl DaemonState {
         let engine_epoch = parent_epoch.unwrap_or_else(|| self.engine_epoch_for(engine));
         let mut entry = arc.lock().await;
         entry.parent_session_id = Some(root_parent_sid.clone());
+        entry.lease_owner_pid = lease_owner_pid;
         if let Ok(mut meta) = entry.meta.write() {
             meta.worker_pid = worker_pid;
         }
@@ -2482,23 +2561,25 @@ impl DaemonState {
         })
     }
 
-    pub async fn close_all_sessions(&self) -> usize {
-        self.route_pages.write().await.clear();
-        self.route_contexts.write().await.clear();
-        self.fast_sessions.write().await.clear();
-        let drained: Vec<Arc<Mutex<SessionEntry>>> = {
-            let mut map = self.sessions.lock().await;
-            map.drain().map(|(_, v)| v).collect()
+    pub async fn close_all_sessions(&self, peer_pid: Option<u32>) -> usize {
+        let to_close: Vec<String> = {
+            let fast = self.fast_sessions.read().await;
+            fast.iter()
+                .filter_map(|(sid, handle)| {
+                    let owner = handle.meta.read().ok().and_then(|m| m.lease_owner_pid);
+                    if owner.is_none() || owner == peer_pid {
+                        Some(sid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         };
-        let count = drained.len();
-        for arc in drained {
-            let mut entry = arc.lock().await;
-            if let Some(live) = entry.live.take() {
-                live._event_task.abort();
-                let _ = live.context.dispose().await;
+        let mut count = 0;
+        for sid in to_close {
+            if self.close_session(&sid).await {
+                count += 1;
             }
-            retention::consume_checkpoint(&self.paths, &mut entry);
-            retention::close_frames(&self.paths, &entry.session_id);
         }
         count
     }
@@ -3976,6 +4057,65 @@ mod engine_recovery_tests {
         st.force_restart_engine(EngineKind::Chromium, first).await;
         let (_, second) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
         assert_eq!(second, first + 1);
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn lease_session_ids_are_random_unguessable_hex() {
+        let st = state("lease-ids");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let sid = st.allocate_lease_session_id().await.unwrap();
+            assert!(playright_protocol::validate_session_id(&sid).is_ok(), "invalid sid: {sid}");
+            let suffix = sid.strip_prefix("test-").expect("must start with test-");
+            assert_eq!(suffix.len(), 32, "expected 32 hex chars, got {sid}");
+            assert!(
+                suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "expected lowercase hex suffix, got {sid}"
+            );
+            assert!(seen.insert(sid), "duplicate lease session id generated");
+        }
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn lease_access_enforces_owner_pid_and_close_all_preserves_other_leases() {
+        let st = state("lease-acl");
+
+        // Regular (unleased) session named test-manual: any PID allowed.
+        let manual = st.get_or_create_session("test-manual").await;
+        manual.lock().await.sync_meta();
+        assert!(st.check_lease_access("test-manual", Some(1111)).await.is_ok());
+        assert!(st.check_lease_access("test-manual", Some(2222)).await.is_ok());
+        assert!(st.check_lease_access("test-manual", None).await.is_ok());
+
+        // Leased session owned by PID 1111.
+        let leased_sid = st.allocate_lease_session_id().await.unwrap();
+        let leased = st.get_or_create_session(&leased_sid).await;
+        {
+            let mut entry = leased.lock().await;
+            entry.pinned = true;
+            entry.lease_owner_pid = Some(1111);
+            entry.sync_meta();
+        }
+        assert!(st.check_lease_access(&leased_sid, Some(1111)).await.is_ok());
+        let err_other = st.check_lease_access(&leased_sid, Some(2222)).await.unwrap_err();
+        assert_eq!(err_other.code, ErrorCode::InvalidRequest);
+        assert!(err_other.message.contains("leased by another process"));
+        let err_none = st.check_lease_access(&leased_sid, None).await.unwrap_err();
+        assert_eq!(err_none.code, ErrorCode::InvalidRequest);
+
+        // close_all_sessions from PID 2222 closes unleased sessions but leaves PID 1111's lease intact.
+        let closed = st.close_all_sessions(Some(2222)).await;
+        assert_eq!(closed, 1);
+        assert!(st.get_fast_session("test-manual").await.is_none());
+        assert!(st.get_fast_session(&leased_sid).await.is_some());
+
+        // close_all_sessions from PID 1111 closes its own leased session.
+        let closed_own = st.close_all_sessions(Some(1111)).await;
+        assert_eq!(closed_own, 1);
+        assert!(st.get_fast_session(&leased_sid).await.is_none());
+
         cleanup(&st).await;
     }
 }
