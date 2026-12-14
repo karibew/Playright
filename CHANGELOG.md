@@ -11,9 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Locator text & HTML helpers**: added `locator.allTextContents()`, `locator.allInnerTexts()`, and `locator.innerHTML()` across Chromium and WebKit (#30).
 - **Page script/style injection & default timeouts**: added `page.addScriptTag()`, `page.addStyleTag()` (#35), `page.setDefaultTimeout()`, and `page.setDefaultNavigationTimeout()` (#37).
-- **Web-first & ARIA assertions**: added `expect(locator).toHaveJSProperty()`, `toHaveRole()`, and WAI-ARIA 1.2 `toHaveAccessibleErrorMessage()` (#57).
-- **Blob reporter & offline report merging**: added Playwright-compatible `blob` reporter (`.zip` with `report.jsonl`) and offline `playright merge-reports <blob-dir>` command (#69).
+- **Context emulation & HTTP auth**: added `context.setOffline()`, `setGeolocation()`, `setExtraHTTPHeaders()`, plus `use.offline`, `use.geolocation`, `use.userAgent`, `use.isMobile`, `use.hasTouch`, and `use.httpCredentials` (#38).
+- **Context events & locator handlers**: added `context.on('page' | 'close' | 'request' | 'response' | 'requestfinished' | 'requestfailed' | 'console' | 'weberror')` (#46) and `page.addLocatorHandler()` / `removeLocatorHandler()` (#48).
+- **Web-first, ARIA & `.aria.yml` snapshot assertions**: added `expect(locator).toHaveJSProperty()`, `toHaveRole()`, WAI-ARIA 1.2 `toHaveAccessibleErrorMessage()` (#57), and full YAML 1.2 + `.aria.yml` snapshot file support for `toMatchAriaSnapshot()` (#60).
+- **Blob reporter, offline merging & config parity**: added Playwright-compatible `blob` reporter and offline `playright merge-reports <blob-dir>` (#69), plus `captureGitInfo`, `metadata`, `snapshotPathTemplate`, `preserveOutput`, and `tsconfig` config options (#71).
 - **Media contrast emulation**: added `contrast` (`'more'` | `'no-preference'` | `null`) to `page.emulateMedia()` on Chromium (#76).
+
+### Fixed
+- **Hibernation & WebKit reload `@N` ref recovery**: hardened `@N` ref rebinding across hibernation checkpoints and same-URL WebKit reloads using non-positional stable CSS anchors and isolated-world `WeakMap`/`WeakRef` node IDs without persisting secret values (#81).
 
 ## [0.3.12] - 2026-12-14
 

@@ -2224,6 +2224,7 @@ async fn run_git_capture(dir: &Path, args: &[&str]) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .output();
     let out = tokio::time::timeout(GIT_INFO_TIMEOUT, fut).await.ok()?.ok()?;
     if !out.status.success() {

@@ -595,8 +595,12 @@ fn build_extract_interactive_js_inner(
     if (!raw || raw.length > 120) return null;
     if (/[\s?@=&]/.test(raw)) return null;
     if (/^(?:javascript|data|blob|vbscript):/i.test(raw)) return null;
+    const secretPrefixRe = /^(?:sk_live_|sk_test_|rk_live_|rk_test_|pk_live_|pk_test_|whsec_|cs_live_|cs_test_|tok_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|npm_|shpat_|shpca_|shppa_|shpss_|glpat-|xox[bpoars]-|pypi-|AKIA|ASIA)/;
+    const capSegRe = /^(?:reset|verify|invite|token|auth|oauth|magic|secret|confirm|activate|recover|share|claim|redeem|password|passcode|otp|key|keys|voucher|coupon)s?$/i;
     for (const seg of raw.split(/[\/#]/)) {{
-      if (seg.length >= 24 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)) return null;
+      if (!seg) continue;
+      if (secretPrefixRe.test(seg) || capSegRe.test(seg)) return null;
+      if (seg.length >= 16 && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)) return null;
     }}
     return raw;
   }}

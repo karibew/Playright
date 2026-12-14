@@ -23,6 +23,7 @@ export type {
   APIRequestOptions,
   APIResponse,
   AriaRole,
+  AriaSnapshotOptions,
   Browser,
   BrowserContext,
   BuiltinFixtures,

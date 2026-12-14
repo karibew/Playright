@@ -780,6 +780,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::Install { .. }
             | Subcommands::Upgrade { .. }
             | Subcommands::Doctor
+            | Subcommands::MergeReports { .. }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
