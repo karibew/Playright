@@ -2916,6 +2916,34 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn touchscreen_tap(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        self.ensure_active_target().await;
+        let modifiers = self.mouse.lock().unwrap().modifiers;
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchTouchEvent",
+                Some(json!({
+                    "type": "touchStart",
+                    "modifiers": modifiers,
+                    "touchPoints": [{ "x": x.round(), "y": y.round() }],
+                })),
+            )
+            .await?;
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Input.dispatchTouchEvent",
+                Some(json!({
+                    "type": "touchEnd",
+                    "modifiers": modifiers,
+                    "touchPoints": [],
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn fill_target(
         &self,
         x: f64,

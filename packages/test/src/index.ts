@@ -33,6 +33,7 @@ export type {
   ClickOptions,
   HoverOptions,
   PressOptions,
+  TapOptions,
   KeyModifier,
   Clock,
   ConsoleMessage,

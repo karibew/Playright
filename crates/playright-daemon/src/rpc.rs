@@ -2169,6 +2169,25 @@ async fn dispatch_command(
                 // progress).
                 let action_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout);
                 let live = entry.live.as_ref().unwrap();
+                if matches!(action, LocatorActionKind::Highlight) {
+                    let label = locator.describe();
+                    let js =
+                        playright_engine::locator_js::build_highlight_locator_js(&locator, &label);
+                    live.page
+                        .eval_internal_json(&js, false)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    return Ok(ResponsePayload::Ack {
+                        message: entry.url.clone(),
+                    });
+                }
+                if matches!(action, LocatorActionKind::Tap { .. }) && !entry.has_touch {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        "The page does not support tap. Use hasTouch context option to enable touch support.",
+                        false,
+                    ));
+                }
                 let force = matches!(
                     action,
                     LocatorActionKind::Click { force: true, .. }
@@ -2177,6 +2196,9 @@ async fn dispatch_command(
                         | LocatorActionKind::Hover { force: true, .. }
                         | LocatorActionKind::ScrollIntoView
                         | LocatorActionKind::Focus
+                        | LocatorActionKind::Blur
+                        | LocatorActionKind::Tap { force: true, .. }
+                        | LocatorActionKind::SelectText { force: true }
                         | LocatorActionKind::SetInputFiles { .. }
                         | LocatorActionKind::DragTo { force: true, .. }
                 );
@@ -2306,6 +2328,74 @@ async fn dispatch_command(
                             )
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Blur => {
+                        live.page
+                            .eval_internal_json(
+                                r#"(() => {
+                                  const el = window.__pr_loc_target;
+                                  if (!el) return false;
+                                  el.blur?.();
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Tap {
+                        modifiers, trial, ..
+                    } => {
+                        if !trial {
+                            act_on_hit_target(
+                                live.page.as_ref(),
+                                &locator,
+                                force,
+                                timeout,
+                                action_deadline,
+                                (x, y, bnid),
+                                |x, y, _| {
+                                    let (page, modifiers) = (&live.page, &modifiers);
+                                    async move {
+                                        with_modifiers(page, modifiers, async {
+                                            page.touchscreen_tap(x, y).await
+                                        })
+                                        .await
+                                    }
+                                },
+                            )
+                            .await?;
+                            should_settle = true;
+                        }
+                    }
+                    LocatorActionKind::SelectText { .. } => {
+                        live.page
+                            .eval_internal_json(
+                                r#"(() => {
+                                  const el = window.__pr_loc_target;
+                                  if (!el) return false;
+                                  const tag = (el.nodeName || '').toUpperCase();
+                                  if ((tag === 'INPUT' || tag === 'TEXTAREA') && typeof el.select === 'function') {
+                                    el.select();
+                                    return true;
+                                  }
+                                  const doc = el.ownerDocument || document;
+                                  const range = doc.createRange();
+                                  range.selectNodeContents(el);
+                                  const selection = doc.defaultView?.getSelection?.();
+                                  if (selection) {
+                                    selection.removeAllRanges();
+                                    selection.addRange(range);
+                                  }
+                                  return true;
+                                })()"#,
+                                false,
+                            )
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                    }
+                    LocatorActionKind::Highlight => {
+                        unreachable!("Highlight is handled before actionability resolution")
                     }
                     LocatorActionKind::ScrollIntoView => {}
                     LocatorActionKind::SetInputFiles { files } => {
