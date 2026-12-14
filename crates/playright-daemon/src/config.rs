@@ -214,6 +214,7 @@ impl PlayRightConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(cfg.daemon.max_workers)
             .clamp(1, tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+        cfg.daemon.max_web_servers = cfg.daemon.max_web_servers.max(1);
         if let Ok(v) = std::env::var("PLAYRIGHT_MAX_HOT_TABS") {
             if let Ok(n) = v.parse::<usize>() {
                 cfg.memory.max_hot_tabs = n.max(1);
@@ -263,5 +264,23 @@ mod tests {
         let cfg = MemoryConfig::default();
         assert_eq!(cfg.freeze_after_secs, 30);
         assert_eq!(cfg.hibernate_after_secs, 600);
+    }
+
+    #[test]
+    fn max_web_servers_is_clamped_to_at_least_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "pr-cfg-mws-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths::from_root(dir.clone());
+        std::fs::write(&paths.config_path, "[daemon]\nmax_web_servers = 0\n").unwrap();
+        let cfg = PlayRightConfig::load(&paths);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cfg.daemon.max_web_servers, 1);
     }
 }

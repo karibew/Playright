@@ -104,7 +104,7 @@ impl Endpoint {
             _ => (authority, if https { 443 } else { 80 }),
         };
         anyhow::ensure!(
-            !host.is_empty() && !url.contains(['\r', '\n']),
+            !host.is_empty() && !url.bytes().any(|b| b.is_ascii_control()),
             "invalid webServer URL"
         );
         if port == 0 {
@@ -648,6 +648,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
     };
     state.touch_activity().await;
     let mut announced = false;
+    let mut started_at: Option<Instant> = None;
     for attempt in 0..3 {
         let mut byte = [0];
         let (endpoint, id, mut address, reused_idle) = match acquire(&state, req.clone(), &mut stream, &mut announced).await {
@@ -659,8 +660,8 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
             }
         };
         address.managed = id.is_some();
-        // Time spent queued does not count against the server's startup timeout.
-        let started = Instant::now();
+        // Time spent queued does not count against the server's startup timeout; retries share one budget.
+        let started = *started_at.get_or_insert_with(Instant::now);
         let ms = req
             .timeout_ms
             .saturating_sub(started.elapsed().as_millis() as u64);
@@ -705,5 +706,25 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         }
         state.touch_activity().await;
         break;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_parse_rejects_ascii_control_chars() {
+        assert!(Endpoint::parse("http://127.0.0.1:3000/health").is_ok());
+        for bad in [
+            "http://127.0.0.1:3000/\r\nX-Injected: 1",
+            "http://127.0.0.1:3000/a\nb",
+            "http://127.0.0.1:3000/a\0b",
+            "http://127.0.0.1:3000/a\tb",
+            "http://127.0.0.1:3000/a\x1fb",
+            "http://127.0.0.1:3000/a\x7fb",
+        ] {
+            assert!(Endpoint::parse(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

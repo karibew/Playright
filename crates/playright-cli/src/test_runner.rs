@@ -810,7 +810,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     }
 
     use playright_daemon::top::{Phase, Reporter as RunReporter};
-    let monitor = RunReporter::start(paths);
+    let monitor = if opts.list {
+        RunReporter::noop()
+    } else {
+        RunReporter::start(paths)
+    };
     let config_dir = config_path
         .as_deref()
         .and_then(|p| p.parent())
@@ -1131,12 +1135,11 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             if run.files.is_empty() {
                 continue;
             }
-            let proj_key = run.name.clone().unwrap_or_default();
             let job = WorkerJobPayload {
                 spec_files: run.files.clone(),
                 project_name: run.name.clone(),
                 project_use: run.r#use.clone(),
-                include_tests: last_failed_by_project.get(&proj_key).cloned().unwrap_or_default(),
+                include_tests: last_failed_for(&last_failed_by_project, run.name.as_deref()),
                 collect_only: true,
                 list_only: true,
                 ..job_template.clone()
@@ -1364,7 +1367,18 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         // Never bail out here: globalTeardown still has to run.
         let requested = worker_count.max(1).min(jobs.len());
         monitor.update(Phase::Waiting, requested);
-        let (lease, slots) = match playright_daemon::budget::reserve(paths, requested).await {
+        let reserve = playright_daemon::budget::reserve(paths, requested);
+        let reserved = match stop.global_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, reserve).await {
+                Ok(res) => res,
+                Err(_) => {
+                    stop.trigger_global_timeout();
+                    break;
+                }
+            },
+            None => reserve.await,
+        };
+        let (lease, slots) = match reserved {
             Ok(grant) => grant,
             Err(err) => {
                 eprintln!("Could not reserve test workers: {err}");
