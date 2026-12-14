@@ -1314,11 +1314,20 @@ class LocatorImpl {
   async textContent(options) {
     return this.runQuery({ query: "text_content" }, options?.timeout);
   }
+  async allTextContents() {
+    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.textContent ?? "")', undefined, 0);
+  }
   async ariaSnapshot(options) {
     return this.runQuery({ query: "aria_snapshot" }, options?.timeout);
   }
   async innerText(options) {
     return this.runQuery({ query: "inner_text" }, options?.timeout);
+  }
+  async allInnerTexts() {
+    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.innerText ?? "")', undefined, 0);
+  }
+  async innerHTML(options) {
+    return this.runEvaluate("evaluate", "(el) => el.innerHTML", undefined, options?.timeout);
   }
   async inputValue(options) {
     return this.runQuery({ query: "input_value" }, options?.timeout);

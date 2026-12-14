@@ -539,12 +539,39 @@ export class LocatorImpl implements Locator {
     return this.runQuery<string | null>({ query: 'text_content' }, options?.timeout);
   }
 
+  async allTextContents(): Promise<string[]> {
+    return this.runEvaluate<string[]>(
+      'evaluate_all',
+      '(els) => els.map((e) => e.textContent ?? "")',
+      undefined,
+      0
+    );
+  }
+
   async ariaSnapshot(options?: TimeoutOption): Promise<string> {
     return this.runQuery<string>({ query: 'aria_snapshot' }, options?.timeout);
   }
 
   async innerText(options?: TimeoutOption): Promise<string> {
     return this.runQuery<string>({ query: 'inner_text' }, options?.timeout);
+  }
+
+  async allInnerTexts(): Promise<string[]> {
+    return this.runEvaluate<string[]>(
+      'evaluate_all',
+      '(els) => els.map((e) => e.innerText ?? "")',
+      undefined,
+      0
+    );
+  }
+
+  async innerHTML(options?: TimeoutOption): Promise<string> {
+    return this.runEvaluate<string>(
+      'evaluate',
+      '(el) => el.innerHTML',
+      undefined,
+      options?.timeout
+    );
   }
 
   async inputValue(options?: TimeoutOption): Promise<string> {
