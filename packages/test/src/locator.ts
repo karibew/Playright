@@ -102,16 +102,22 @@ export class LocatorImpl implements Locator {
   readonly chain: LocatorChainPayload;
   readonly client: DaemonSocketClient;
   readonly sessionId: string;
-  readonly defaultTimeout: number;
+  readonly defaultTimeoutProvider: number | (() => number);
   readonly settleMode: string;
   readonly beforeAction?: () => Promise<void>;
   readonly onUrlUpdate?: (url: string) => void;
+
+  get defaultTimeout(): number {
+    return typeof this.defaultTimeoutProvider === 'function'
+      ? this.defaultTimeoutProvider()
+      : this.defaultTimeoutProvider;
+  }
 
   constructor(
     client: DaemonSocketClient,
     sessionId: string,
     steps: LocatorStepPayload[],
-    defaultTimeout = 5000,
+    defaultTimeout: number | (() => number) = 5000,
     settleMode = 'navigation',
     beforeAction?: () => Promise<void>,
     onUrlUpdate?: (url: string) => void
@@ -119,7 +125,7 @@ export class LocatorImpl implements Locator {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
-    this.defaultTimeout = defaultTimeout;
+    this.defaultTimeoutProvider = defaultTimeout;
     this.settleMode = settleMode;
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
@@ -130,7 +136,7 @@ export class LocatorImpl implements Locator {
       this.client,
       this.sessionId,
       [...this.chain.steps, step],
-      this.defaultTimeout,
+      this.defaultTimeoutProvider,
       this.settleMode,
       this.beforeAction,
       this.onUrlUpdate
@@ -305,11 +311,13 @@ export class LocatorImpl implements Locator {
     if (this.beforeAction) {
       await this.beforeAction();
     }
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
     const resp = await this.client
       .send(this.sessionId, 'locator_action', {
         locator: this.chain,
         action,
-        timeout_ms: timeout ?? this.defaultTimeout,
+        timeout_ms: timeoutMs,
         settle_mode: noWaitAfter ? 'none' : this.settleMode,
       })
       .catch((err) => this.noteFailure(err));
@@ -324,12 +332,14 @@ export class LocatorImpl implements Locator {
     return resp.data?.payload;
   }
 
-  private async runQuery<T>(query: unknown, timeout?: number): Promise<T> {
+  private async runQuery<T>(query: unknown, timeout?: number, allowZero = false): Promise<T> {
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = allowZero && rawTimeout === 0 ? 0 : rawTimeout === 0 ? 300_000 : rawTimeout;
     const resp = await this.client
       .send(this.sessionId, 'locator_query', {
         locator: this.chain,
         query,
-        timeout_ms: timeout ?? this.defaultTimeout,
+        timeout_ms: timeoutMs,
       })
       .catch((err) => this.noteFailure(err));
     return resp.data?.payload as T;
@@ -349,7 +359,8 @@ export class LocatorImpl implements Locator {
         expression: typeof fn === 'function' ? fn.toString() : fn,
         arg: arg === undefined ? null : arg,
       },
-      timeout
+      timeout,
+      kind === 'evaluate_all'
     );
     if (boxed && typeof boxed === 'object') {
       if (typeof boxed.__pr_eval_error === 'string') {
@@ -610,7 +621,8 @@ export class LocatorImpl implements Locator {
           `locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`
         );
     }
-    const timeout = options?.timeout ?? this.defaultTimeout;
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeout = rawTimeout === 0 ? 300_000 : rawTimeout;
     await this.client
       .send(this.sessionId, 'assert_locator', {
         locator: this.chain,
@@ -734,7 +746,7 @@ export class FrameLocatorImpl implements FrameLocator {
       this.frameOwner.client,
       this.frameOwner.sessionId,
       [...this.frameOwner.chain.steps, { kind: 'enter_frame' }],
-      this.frameOwner.defaultTimeout,
+      this.frameOwner.defaultTimeoutProvider,
       this.frameOwner.settleMode,
       this.frameOwner.beforeAction,
       this.frameOwner.onUrlUpdate

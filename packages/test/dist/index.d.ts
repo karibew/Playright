@@ -658,6 +658,28 @@ export interface ViewportSize {
   height: number;
 }
 
+export interface AddScriptTagOptions {
+  /** URL of a script to be added. */
+  url?: string;
+  /** Path to the JavaScript file to be injected into the page. */
+  path?: string;
+  /** Raw JavaScript content to be injected into the page. */
+  content?: string;
+  /** Script type (e.g. `'module'` to load an ES module). */
+  type?: string;
+  /** Optional `id` attribute to set on the injected `<script>` element. */
+  id?: string;
+}
+
+export interface AddStyleTagOptions {
+  /** URL of the `<link rel="stylesheet">` tag to be added. */
+  url?: string;
+  /** Path to the CSS file to be injected into the page. */
+  path?: string;
+  /** Raw CSS content to be injected into the page. */
+  content?: string;
+}
+
 export interface Page {
   goto(
     url: string,
@@ -712,6 +734,14 @@ export interface Page {
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
   ): Promise<void>;
+  /** Injects a `<script>` tag into the page from a URL, local file path, or raw content. */
+  addScriptTag(options: AddScriptTagOptions): Promise<void>;
+  /** Injects a `<link rel="stylesheet">` or `<style>` tag into the page from a URL, local file path, or raw content. */
+  addStyleTag(options: AddStyleTagOptions): Promise<void>;
+  /** Changes the default timeout (ms) for actions and waits on this page (`0` disables). */
+  setDefaultTimeout(timeout: number): void;
+  /** Changes the default navigation timeout (ms) for this page (`0` disables). */
+  setDefaultNavigationTimeout(timeout: number): void;
   waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
@@ -839,6 +869,10 @@ export interface BrowserContext {
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
   ): Promise<void>;
+  /** Changes the default timeout (ms) for actions and waits on this context and its pages (`0` disables). */
+  setDefaultTimeout(timeout: number): void;
+  /** Changes the default navigation timeout (ms) for this context and its pages (`0` disables). */
+  setDefaultNavigationTimeout(timeout: number): void;
   storageState(options?: { path?: string }): Promise<StorageState>;
   /**
    * A raw Chrome DevTools Protocol session attached to `page`'s target. Chromium only: on WebKit
