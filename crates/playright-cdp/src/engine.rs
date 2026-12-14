@@ -6664,45 +6664,45 @@ async fn cdp_event_router(
                     guard.file_chooser_notify.notify_one();
                 }
             }
-            "Runtime.bindingCalled" => {
-                if ev.params["name"].as_str() == Some(CDP_INTERNAL_BINDING_NAME) {
-                    if let Some(payload_str) = ev.params["payload"].as_str() {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(payload_str) {
-                            let binding_name =
-                                parsed["name"].as_str().unwrap_or_default().to_string();
-                            let page_seq = parsed["seq"].as_u64().unwrap_or(0);
-                            let exec_ctx_id =
-                                ev.params["executionContextId"].as_i64().unwrap_or(0);
-                            let args = parsed["args"].as_array().cloned().unwrap_or_default();
-                            let is_main_frame = parsed["isMainFrame"].as_bool().unwrap_or(true);
-                            let frame_url = parsed["frameUrl"].as_str().map(ToString::to_string);
-                            let frame_name = parsed["frameName"].as_str().map(ToString::to_string);
-                            let mut guard = state_arc.lock().await;
-                            if guard.exposed_bindings.contains(&binding_name) {
-                                let cid = format!("cdp-bind-{}", guard.next_binding_call_id);
-                                guard.next_binding_call_id += 1;
-                                while guard.pending_bindings.len() >= 1024 {
-                                    match guard.pending_binding_order.pop_front() {
-                                        Some(oldest) => {
-                                            guard.pending_bindings.remove(&oldest);
-                                        }
-                                        None => break,
+            "Runtime.bindingCalled"
+                if ev.params["name"].as_str() == Some(CDP_INTERNAL_BINDING_NAME) =>
+            {
+                if let Some(payload_str) = ev.params["payload"].as_str() {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(payload_str) {
+                        let binding_name =
+                            parsed["name"].as_str().unwrap_or_default().to_string();
+                        let page_seq = parsed["seq"].as_u64().unwrap_or(0);
+                        let exec_ctx_id =
+                            ev.params["executionContextId"].as_i64().unwrap_or(0);
+                        let args = parsed["args"].as_array().cloned().unwrap_or_default();
+                        let is_main_frame = parsed["isMainFrame"].as_bool().unwrap_or(true);
+                        let frame_url = parsed["frameUrl"].as_str().map(ToString::to_string);
+                        let frame_name = parsed["frameName"].as_str().map(ToString::to_string);
+                        let mut guard = state_arc.lock().await;
+                        if guard.exposed_bindings.contains(&binding_name) {
+                            let cid = format!("cdp-bind-{}", guard.next_binding_call_id);
+                            guard.next_binding_call_id += 1;
+                            while guard.pending_bindings.len() >= 1024 {
+                                match guard.pending_binding_order.pop_front() {
+                                    Some(oldest) => {
+                                        guard.pending_bindings.remove(&oldest);
                                     }
+                                    None => break,
                                 }
-                                guard.pending_binding_order.push_back(cid.clone());
-                                guard
-                                    .pending_bindings
-                                    .insert(cid.clone(), (exec_ctx_id, page_seq));
-                                guard.binding_queue.push_back(ExposedBindingCallPayload {
-                                    call_id: cid,
-                                    name: binding_name,
-                                    args,
-                                    is_main_frame,
-                                    frame_url,
-                                    frame_name,
-                                });
-                                guard.binding_notify.notify_one();
                             }
+                            guard.pending_binding_order.push_back(cid.clone());
+                            guard
+                                .pending_bindings
+                                .insert(cid.clone(), (exec_ctx_id, page_seq));
+                            guard.binding_queue.push_back(ExposedBindingCallPayload {
+                                call_id: cid,
+                                name: binding_name,
+                                args,
+                                is_main_frame,
+                                frame_url,
+                                frame_name,
+                            });
+                            guard.binding_notify.notify_one();
                         }
                     }
                 }

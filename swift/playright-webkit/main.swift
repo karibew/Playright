@@ -315,7 +315,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     private var pendingRoutes: [String: PendingRouteReply] = [:]
     private var dialogCounter: UInt64 = 1
     private var pendingDialogs: [String: PendingDialogHandler] = [:]
-    private var exposedBindings: Set<String> = []
+    private var prExposedBindings: Set<String> = []
     private var bindingScripts: [String] = []
     private var bindingCounter: UInt64 = 1
     private var pendingBindings: [String: @MainActor (Any?, String?) -> Void] = [:]
@@ -900,7 +900,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func exposeBinding(name: String, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
-        if exposedBindings.contains(name) {
+        if prExposedBindings.contains(name) {
             completion(.failure(NSError(
                 domain: "WebKitPage",
                 code: 10,
@@ -908,7 +908,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             )))
             return
         }
-        exposedBindings.insert(name)
+        prExposedBindings.insert(name)
         let wrapperJs = Self.bindingWrapperSource(name: name)
         bindingScripts.append(wrapperJs)
         rebuildUserScripts()
@@ -2927,7 +2927,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               let data = raw.data(using: .utf8),
               let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let name = parsed["name"] as? String,
-              exposedBindings.contains(name) else {
+              prExposedBindings.contains(name) else {
             replyHandler(Self.jsonReply(["error": "Unknown exposed binding"]), nil)
             return
         }
