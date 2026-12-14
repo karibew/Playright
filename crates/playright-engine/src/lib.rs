@@ -505,6 +505,14 @@ pub trait EngineContext: Send + Sync {
 pub trait EnginePage: Send + Sync {
     fn page_id(&self) -> &str;
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError>;
+    /// `page.setContent(html, { timeout, waitUntil })`: replaces the current document's HTML
+    /// markup and waits for `"commit"`, `"domcontentloaded"`, or `"load"`.
+    async fn set_content(
+        &self,
+        html: &str,
+        wait_until: &str,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError>;
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError>;
     async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError>;
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError>;

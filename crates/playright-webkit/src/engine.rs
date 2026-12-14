@@ -849,6 +849,44 @@ impl EnginePage for WebKitPage {
         })
     }
 
+    async fn set_content(
+        &self,
+        html: &str,
+        wait_until: &str,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
+        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
+        let eval_timeout = timeout_ms.saturating_add(500);
+        let outer_timeout = Duration::from_millis(eval_timeout);
+        let res = tokio::time::timeout(
+            outer_timeout,
+            self.eval_in_world_with_timeout("page", &script, true, eval_timeout),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                if msg.contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
+                    || msg.contains("JavaScript evaluation timed out")
+                {
+                    Err(EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("page.setContent timed out after {timeout_ms}ms"),
+                        true,
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_) => Err(EngineError::coded(
+                ErrorCode::NavigationTimeout,
+                format!("page.setContent timed out after {timeout_ms}ms"),
+                true,
+            )),
+        }
+    }
+
     async fn document_http_status(&self) -> Option<u16> {
         let res = self
             .transport

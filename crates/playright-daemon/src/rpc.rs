@@ -1033,6 +1033,71 @@ async fn dispatch_command(
             drop(entry);
             (res, None)
         }
+        Command::SetContent(opts) => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let (engine_wait_until, do_smart_settle) = match opts.wait_until.as_deref() {
+                    Some("commit") => ("commit", false),
+                    Some("domcontentloaded") => ("domcontentloaded", false),
+                    Some("load") => ("load", false),
+                    Some("smart" | "networkidle") | None => ("load", true),
+                    Some(other) => {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!("invalid waitUntil value: {other}"),
+                            false,
+                        ));
+                    }
+                };
+                let timeout = match opts.timeout_ms {
+                    Some(0) => 300_000,
+                    Some(ms) => ms,
+                    None => state.config.settle.default_timeout_ms,
+                };
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let set_started = Instant::now();
+                {
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .set_content(&opts.html, engine_wait_until, timeout)
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    if do_smart_settle {
+                        let elapsed = set_started.elapsed().as_millis() as u64;
+                        let remaining = timeout.saturating_sub(elapsed).max(50);
+                        wait_for_smart_settle(
+                            live.page.as_ref(),
+                            &state.config.settle.ignore_url_patterns,
+                            state.config.settle.quiet_window_ms,
+                            remaining,
+                            false,
+                        )
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    }
+                }
+                let (settled_url, settled_title) = {
+                    let live = entry.live.as_ref().unwrap();
+                    let url = live
+                        .page
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| entry.url.clone());
+                    let title = live.page.current_title().await.unwrap_or_default();
+                    (url, title)
+                };
+                entry.url = settled_url;
+                entry.title = settled_title;
+                entry.next_ref_reason = Some("set_content".to_string());
+                Ok(ResponsePayload::Ack {
+                    message: "content set".to_string(),
+                })
+            }
+            .await;
+            drop(entry);
+            (res, None)
+        }
         Command::Snap(opts) => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;

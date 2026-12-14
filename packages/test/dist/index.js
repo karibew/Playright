@@ -3953,6 +3953,16 @@ class PageImpl {
     });
     return String(resp.data?.payload ?? "");
   }
+  async setContent(html, options) {
+    await this.waitDialogReady();
+    await this.syncTelemetryWatermark();
+    await this.client.send(this.sessionId, "set_content", {
+      html,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(options?.waitUntil)
+    });
+    await this.refreshFramesAfterNavigation();
+  }
   async setViewportSize(size) {
     await this.client.send(this.sessionId, "set_viewport", {
       width: size.width,
