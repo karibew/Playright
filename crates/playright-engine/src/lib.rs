@@ -929,6 +929,44 @@ pub trait EnginePage: Send + Sync {
         ))
     }
 
+    /// `page.exposeFunction` / `page.exposeBinding`: registers a Promise-returning `window[name]`
+    /// function that forwards calls back to the SDK.
+    async fn expose_binding(&self, _name: &str) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "exposeBinding() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Wait up to `timeout_ms` for an exposed binding invocation on this page.
+    async fn poll_exposed_binding(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<Option<playright_protocol::ExposedBindingCallPayload>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "exposeBinding() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Settle the Promise for a previously polled exposed binding invocation (`call_id`).
+    async fn resolve_exposed_binding(
+        &self,
+        _call_id: &str,
+        _result: Option<serde_json::Value>,
+        _has_result: bool,
+        _error: Option<&str>,
+        _error_stack: Option<&str>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "exposeBinding() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
     /// Brings the page to the front (activates the tab).
     async fn bring_to_front(&self) -> Result<(), EngineError> {
         Err(EngineError::coded(

@@ -23,9 +23,9 @@ use playright_engine::{
     SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
-    RouteResolution, SelectOptionSpec, ViewportConfig,
+    EngineKind, ErrorCode, ExposedBindingCallPayload, InterceptedDialogPayload,
+    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
+    PageAssertionKind, RouteResolution, SelectOptionSpec, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -2570,6 +2570,62 @@ impl EnginePage for WebKitPage {
                 }),
             )
             .await;
+        Ok(())
+    }
+
+    async fn expose_binding(&self, name: &str) -> Result<(), EngineError> {
+        self.transport
+            .call(
+                "expose_binding",
+                json!({
+                    "page_id": self.page_id,
+                    "name": name,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_exposed_binding(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<ExposedBindingCallPayload>, EngineError> {
+        let notify = {
+            let mut guard = self.route_sink.lock().await;
+            if let Some(item) = guard.binding_queue.pop_front() {
+                return Ok(Some(item));
+            }
+            Arc::clone(&guard.binding_notify)
+        };
+
+        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
+        let mut guard = self.route_sink.lock().await;
+        Ok(guard.binding_queue.pop_front())
+    }
+
+    async fn resolve_exposed_binding(
+        &self,
+        call_id: &str,
+        result: Option<serde_json::Value>,
+        has_result: bool,
+        error: Option<&str>,
+        error_stack: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let mut params = json!({
+            "page_id": self.page_id,
+            "call_id": call_id,
+            "has_result": has_result,
+        });
+        if let Some(v) = result {
+            params["result"] = v;
+        }
+        if let Some(e) = error {
+            params["error"] = json!(e);
+        }
+        if let Some(s) = error_stack {
+            params["error_stack"] = json!(s);
+        }
+        let _ = self.transport.call("resolve_binding", params).await;
         Ok(())
     }
 

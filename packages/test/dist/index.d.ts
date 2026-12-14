@@ -705,6 +705,16 @@ export interface StorageStateOptions {
   indexedDB?: boolean;
 }
 
+export interface BindingSource {
+  context: BrowserContext;
+  page: Page;
+  frame: Frame;
+}
+
+export interface ExposeBindingOptions {
+  handle?: boolean;
+}
+
 export interface StorageStateIndexedDBIndex {
   name: string;
   keyPath?: string;
@@ -934,6 +944,19 @@ export interface Page {
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
+  ): Promise<void>;
+  /** Adds a function called `name` on the `window` object of every frame in this page. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void>;
+  /**
+   * Adds a function called `name` on the `window` object of every frame in this page, passing
+   * `{ context, page, frame }` as the first argument to `callback`.
+   */
+  exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
   ): Promise<void>;
   /** Injects a `<script>` tag into the page from a URL, local file path, or raw content. */
   addScriptTag(options: AddScriptTagOptions): Promise<void>;
@@ -1179,6 +1202,19 @@ export interface BrowserContext {
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
+  ): Promise<void>;
+  /** Adds a function called `name` on the `window` object of every frame of every page in this context. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void>;
+  /**
+   * Adds a function called `name` on the `window` object of every frame of every page in this
+   * context, passing `{ context, page, frame }` as the first argument to `callback`.
+   */
+  exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
   ): Promise<void>;
   /** Changes the default timeout (ms) for actions and waits on this context and its pages (`0` disables). */
   setDefaultTimeout(timeout: number): void;

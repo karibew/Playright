@@ -3536,6 +3536,81 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::ExposeBinding { name } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = if let Some(page) = page_opt {
+                page.expose_binding(&name)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: format!("binding '{name}' exposed"),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let page_res = {
+                    let mut entry = arc.lock().await;
+                    state
+                        .ensure_session_hot(&mut entry, None, None, None, false)
+                        .await
+                        .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                };
+                match page_res {
+                    Ok(page) => page
+                        .expose_binding(&name)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: format!("binding '{name}' exposed"),
+                        })
+                        .map_err(CodedAppError::from_engine),
+                    Err(e) => Err(e),
+                }
+            };
+            (res, None)
+        }
+        Command::PollExposedBinding { timeout_ms } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .poll_exposed_binding(timeout_ms)
+                    .await
+                    .map(|opt| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(opt).unwrap_or(serde_json::Value::Null),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
+            };
+            (res, None)
+        }
+        Command::ResolveExposedBinding {
+            call_id,
+            result,
+            has_result,
+            error,
+            error_stack,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .resolve_exposed_binding(
+                        &call_id,
+                        result,
+                        has_result,
+                        error.as_deref(),
+                        error_stack.as_deref(),
+                    )
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "binding resolved".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::Ack {
+                    message: "session already closed".to_string(),
+                }),
+            };
+            (res, None)
+        }
         Command::BringToFront => {
             let arc = state.get_or_create_session(&session_id).await;
             let res = async {

@@ -298,6 +298,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     private var pendingRoutes: [String: PendingRouteReply] = [:]
     private var dialogCounter: UInt64 = 1
     private var pendingDialogs: [String: PendingDialogHandler] = [:]
+    private var exposedBindings: Set<String> = []
+    private var bindingScripts: [String] = []
+    private var bindingCounter: UInt64 = 1
+    private var pendingBindings: [String: @MainActor (Any?, String?) -> Void] = [:]
     private var eventCounter: Int = 1
 
     init(
@@ -388,6 +392,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
         self.controller.add(self, contentWorld: .page, name: "prTelemetry")
         self.controller.addScriptMessageHandler(self, contentWorld: .page, name: "prRoute")
+        self.controller.addScriptMessageHandler(self, contentWorld: .page, name: "prBinding")
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
         // Same-document changes (History API, fragments) never reach the navigation delegate:
@@ -775,10 +780,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             parentHost = nil
         }
         abortPendingRoutes(reason: "page closed")
+        abortPendingBindings(reason: "page closed")
         clearPendingDialogs()
         controller.removeAllUserScripts()
         controller.removeScriptMessageHandler(forName: "prTelemetry", contentWorld: .page)
         controller.removeScriptMessageHandler(forName: "prRoute", contentWorld: .page)
+        controller.removeScriptMessageHandler(forName: "prBinding", contentWorld: .page)
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -804,6 +811,93 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         for (_, pending) in drained {
             pending.replyHandler(Self.jsonReply(["resolution": "abort", "error_reason": reason]), nil)
         }
+    }
+
+    private func abortPendingBindings(reason: String) {
+        guard !pendingBindings.isEmpty else { return }
+        let drained = pendingBindings
+        pendingBindings.removeAll()
+        let reply = Self.jsonReply(["error": reason])
+        for (_, handler) in drained {
+            handler(reply, nil)
+        }
+    }
+
+    static func jsonStringLiteral(_ s: String) -> String {
+        if let data = try? JSONEncoder().encode(s), let out = String(data: data, encoding: .utf8) {
+            return out
+        }
+        return "\"\""
+    }
+
+    static func bindingWrapperSource(name: String) -> String {
+        let nameJson = jsonStringLiteral(name)
+        return """
+        (() => {
+          const __name = \(nameJson);
+          const __encodeArg = (v) => (v === undefined ? { __pr_undef: true } : v);
+          globalThis[__name] = function(...args) {
+            let payload;
+            try {
+              payload = JSON.stringify({
+                name: __name,
+                args: args.map(__encodeArg),
+                isMainFrame: window === window.top,
+                frameUrl: String(window.location ? window.location.href : ''),
+                frameName: String(window.name || '')
+              });
+            } catch (e) {
+              return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+            }
+            const mh = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.prBinding;
+            if (!mh) {
+              return Promise.reject(new Error('PlayRight WebKit binding bridge unavailable'));
+            }
+            return mh.postMessage(payload).then((raw) => {
+              const res = typeof raw === 'string' ? JSON.parse(raw) : raw;
+              if (res && res.error !== undefined && res.error !== null) {
+                const err = new Error(String(res.error));
+                if (res.error_stack) err.stack = String(res.error_stack);
+                throw err;
+              }
+              return res && res.has_result ? res.result : undefined;
+            });
+          };
+        })();
+        """
+    }
+
+    func exposeBinding(name: String, completion: @escaping @MainActor (Result<Void, Error>) -> Void) {
+        if exposedBindings.contains(name) {
+            completion(.failure(NSError(
+                domain: "WebKitPage",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "Function \"\(name)\" has been already registered"]
+            )))
+            return
+        }
+        exposedBindings.insert(name)
+        let wrapperJs = Self.bindingWrapperSource(name: name)
+        bindingScripts.append(wrapperJs)
+        rebuildUserScripts()
+        webView.evaluateJavaScript(wrapperJs + "\ntrue;", in: nil, in: .page) { _ in
+            completion(.success(()))
+        }
+    }
+
+    func resolveBinding(callId: String, hasResult: Bool, result: Any?, error: String?, errorStack: String?) {
+        guard let handler = pendingBindings.removeValue(forKey: callId) else { return }
+        var obj: [String: Any] = ["has_result": hasResult]
+        if let err = error {
+            obj["error"] = err
+        }
+        if let stack = errorStack {
+            obj["error_stack"] = stack
+        }
+        if hasResult {
+            obj["result"] = result ?? NSNull()
+        }
+        handler(Self.jsonReply(obj), nil)
     }
 
     static func isNonBlankUrl(_ raw: String?) -> Bool {
@@ -1047,6 +1141,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         controller.addUserScript(WKUserScript(source: pageBridgeSource(trusted: false, patternsJson: patternsJson, headersJson: headersJson), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
 
         for s in userInitScripts {
+            controller.addUserScript(WKUserScript(source: s, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        for s in bindingScripts {
             controller.addUserScript(WKUserScript(source: s, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
 
@@ -1945,6 +2042,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         resetInFlight()
         abortPendingRoutes(reason: "navigation committed")
+        abortPendingBindings(reason: "navigation committed")
         // Before failing the evaluations: an input action's epilogue waits on one of them.
         server?.emitEvent(event: "navigation_committed", pageId: pageId, payload: ["url": webView.url?.absoluteString ?? "about:blank"])
         failPendingEvals(reason: "navigation committed during JS evaluation")
@@ -1954,6 +2052,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         provisionalNavigationInFlight = false
         resetInFlight()
         abortPendingRoutes(reason: "WebContent process terminated")
+        abortPendingBindings(reason: "WebContent process terminated")
         clearPendingDialogs()
         failPendingEvals(reason: "WebContent process terminated during JS evaluation")
         server?.emitEvent(event: "target_crashed", pageId: pageId, payload: ["reason": "WebContent process terminated"])
@@ -2438,7 +2537,42 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return MessageSender(origin: o, crossOrigin: !page.isSameOriginAsTop(message))
     }
 
+    private func handleBindingMessage(_ message: WKScriptMessage, replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        guard let raw = message.body as? String,
+              let data = raw.data(using: .utf8),
+              let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let name = parsed["name"] as? String,
+              exposedBindings.contains(name) else {
+            replyHandler(Self.jsonReply(["error": "Unknown exposed binding"]), nil)
+            return
+        }
+        if pendingBindings.count >= 1024 {
+            replyHandler(Self.jsonReply(["error": "Too many pending exposed binding calls"]), nil)
+            return
+        }
+        let callId = "wk-bind-\(bindingCounter)"
+        bindingCounter += 1
+        pendingBindings[callId] = replyHandler
+        let args = parsed["args"] as? [Any] ?? []
+        let isMainFrame = (parsed["isMainFrame"] as? Bool) ?? message.frameInfo.isMainFrame
+        let frameUrl = (parsed["frameUrl"] as? String) ?? message.frameInfo.request.url?.absoluteString ?? ""
+        let frameName = (parsed["frameName"] as? String) ?? ""
+        let payload: [String: Any] = [
+            "call_id": callId,
+            "name": name,
+            "args": args,
+            "is_main_frame": isMainFrame,
+            "frame_url": frameUrl,
+            "frame_name": frameName,
+        ]
+        server?.emitEvent(event: "binding_called", pageId: pageId, payload: payload)
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        if message.name == "prBinding" {
+            handleBindingMessage(message, replyHandler: replyHandler)
+            return
+        }
         guard message.name == "prRoute", let dict = message.body as? [String: Any],
               let sender = Self.authenticate(self, message, dict) else {
             replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
@@ -3841,6 +3975,38 @@ final class WebKitServer {
             }
             page.addInitScript(script)
             sendOk(id: reqId, result: ["added": true], to: clientFd)
+
+        case "expose_binding":
+            guard let page = pageFor(params), let name = params["name"] as? String else {
+                sendErr(id: reqId, message: "invalid expose_binding args", to: clientFd)
+                return
+            }
+            page.exposeBinding(name: name) { res in
+                switch res {
+                case .success:
+                    self.sendOk(id: reqId, result: ["exposed": true], to: clientFd)
+                case .failure(let err):
+                    self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
+                }
+            }
+
+        case "resolve_binding":
+            guard let page = pageFor(params), let callId = params["call_id"] as? String else {
+                sendErr(id: reqId, message: "invalid resolve_binding args", to: clientFd)
+                return
+            }
+            let hasResult = (params["has_result"] as? Bool) ?? false
+            let result = params["result"]
+            let error = params["error"] as? String
+            let errorStack = params["error_stack"] as? String
+            page.resolveBinding(
+                callId: callId,
+                hasResult: hasResult,
+                result: result,
+                error: error,
+                errorStack: errorStack
+            )
+            sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
         case "seed_storage_origins":
             guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId],

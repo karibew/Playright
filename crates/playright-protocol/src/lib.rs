@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
-    IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec, IndexedDbStoreSpec,
-    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
-    LeaseContextOpts, LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind,
-    LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
-    ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotImageType, ScreenshotScale,
-    SelectOptionSpec, StringMatcher, WorkerTargetInfo,
+    CookieInputSpec, ExposedBindingCallPayload, FileChooserPayloadFile, GeolocationSpec,
+    HttpCredentialsSpec, IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec,
+    IndexedDbStoreSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
+    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
+    LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
+    PageAssertionKind, RouteResolution, ScreenshotAnimations, ScreenshotCaret, ScreenshotClip,
+    ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -423,6 +423,27 @@ pub enum Command {
         files: Vec<String>,
         #[serde(default)]
         payloads: Vec<FileChooserPayloadFile>,
+    },
+    /// `page.exposeFunction` / `page.exposeBinding`: registers a Promise-returning `window[name]`
+    /// binding on the page (for the current document and all future documents/frames).
+    ExposeBinding {
+        name: String,
+    },
+    /// Wait up to `timeout_ms` for an exposed binding invocation on this page.
+    PollExposedBinding {
+        timeout_ms: u64,
+    },
+    /// Settle the page-side Promise for a previously polled exposed binding call (`call_id`).
+    ResolveExposedBinding {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default)]
+        has_result: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_stack: Option<String>,
     },
     BringToFront,
     ListWorkers,
