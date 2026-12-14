@@ -2913,10 +2913,10 @@ fn render_report(
 ) -> anyhow::Result<()> {
     let save_report = |name: &str, data: &[u8]| {
         let path = results_dir.join(name);
-        match retention::artifact(paths, Kind::Results, &path, data) {
-            Ok(other) if other != path => eprintln!("[playright] preserved {} and saved report to {}", path.display(), other.display()),
-            Err(e) => eprintln!("[playright] could not save {}: {e}", path.display()),
-            _ => {}
+        // The runner owns these fixed names in its results directory: the new report
+        // replaces any earlier one, so CI and agents never read stale results.
+        if let Err(e) = retention::write_report(paths, Kind::Results, &path, data) {
+            eprintln!("[playright] could not save {}: {e}", path.display());
         }
     };
     let passed = results.iter().filter(|r| r.status == "passed").count();

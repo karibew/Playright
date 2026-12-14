@@ -342,10 +342,46 @@ fn owned(dir: &Path, path: &Path, kind: Kind) -> bool {
 /// Write only to a fresh location or one we still own. The temporary inode
 /// also keeps a checkpoint atomic if the daemon is killed during the write.
 pub fn write(paths: &RuntimePaths, kind: Kind, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_inner(paths, kind, path, bytes, false)
+}
+
+/// Write a report at a fixed name the runner itself is configured to produce
+/// (`results.json`, `junit.xml`): the new report atomically replaces whatever is
+/// there, recorded or not, so readers never see stale results. A symlink or hard
+/// link at that name is replaced, never followed. Anything else (a directory)
+/// still fails.
+pub fn write_report(paths: &RuntimePaths, kind: Kind, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_inner(paths, kind, path, bytes, true)
+}
+
+// Remember the directory before the first temporary file lands in it: a writer killed
+// mid-write leaves no record, and a directory whose records were all collected is no
+// longer reachable through one.
+fn remember_dir(index: &Path, path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else { return Ok(()) };
+    let marker = index.join(format!("dir-{:x}.dir", Sha256::digest(parent.as_os_str().as_bytes())));
+    if marker.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let tmp = marker.with_extension(format!("{}.new", nonce()));
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(parent.as_os_str().as_bytes())?;
+    fs::rename(tmp, marker)
+}
+
+fn write_inner(
+    paths: &RuntimePaths,
+    kind: Kind,
+    path: &Path,
+    bytes: &[u8],
+    force: bool,
+) -> io::Result<()> {
     let path = absolute(path)?;
     let _lock = lock_index(paths, true)?;
     let dir = index(paths);
-    let replace = owned(&dir, &path, kind);
+    remember_dir(&dir, &path)?;
+    let forced = force && path.symlink_metadata().is_ok_and(|m| !m.is_dir());
+    let replace = forced || owned(&dir, &path, kind);
     let tmp = path.with_file_name(format!(".playright-{}-{}.tmp", std::process::id(), nonce()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -354,7 +390,7 @@ pub fn write(paths: &RuntimePaths, kind: Kind, path: &Path, bytes: &[u8]) -> io:
         .open(&tmp)?;
     let result = (|| {
         file.write_all(bytes)?;
-        if replace && owned(&dir, &path, kind) {
+        if replace && (forced || owned(&dir, &path, kind)) {
             fs::rename(&tmp, &path)?;
         } else {
             // Atomic no-clobber even if an unrelated file appeared in the meantime.
@@ -524,10 +560,18 @@ pub fn init_downloads(paths: &RuntimePaths) -> io::Result<()> {
     Ok(())
 }
 
+// A live browser deletes files while we count: an entry that vanishes is gone, not an error.
 fn tree_bytes(path: &Path) -> io::Result<u64> {
     let mut total = 0u64;
-    for item in fs::read_dir(path)? {
-        let item = item?;
+    let items = match fs::read_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        other => other?,
+    };
+    for item in items {
+        let item = match item {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
         let meta = match item.metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             other => other?,
@@ -714,12 +758,25 @@ fn sweep(
     drop(daemon);
     let dir = index(paths);
     let mut candidates = Vec::new();
+    // Directories we write temporary files into, to reclaim what a killed writer left.
+    let mut written_dirs = std::collections::BTreeSet::new();
     for item in fs::read_dir(&dir)? {
         let item = item?;
         if cache_only && !item.file_name().as_bytes().starts_with(b"cache-") {
             continue;
         }
         let file = item.path();
+        if file.extension().is_some_and(|s| s == "dir") {
+            if let Ok(bytes) = fs::read(&file) {
+                let known = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+                if known.is_absolute() && known.is_dir() {
+                    written_dirs.insert(known);
+                } else if known.is_absolute() && !dry_run {
+                    let _ = fs::remove_file(&file);
+                }
+            }
+            continue;
+        }
         if file.extension().is_none_or(|s| s != "json") {
             continue;
         }
@@ -733,6 +790,11 @@ fn sweep(
         if receipt(&dir, &r.path, r.kind) != file || !r.in_scope(&runtime) {
             report.errors += 1;
             continue;
+        }
+        if !r.tree() {
+            if let Some(parent) = r.path.parent() {
+                written_dirs.insert(parent.to_path_buf());
+            }
         }
         let Some(meta) = r.current() else {
             // A deleted, moved, edited or replaced file is no longer ours.
@@ -816,6 +878,20 @@ fn sweep(
         usage.reclaimable_bytes += c.bytes;
         usage.candidates += 1;
     }
+    if !cache_only {
+        written_dirs.insert(runtime.clone());
+        written_dirs.insert(paths.hibernated_dir.clone());
+        written_dirs.insert(paths.frames_dir.clone());
+        let usage = report.kinds.entry(Kind::Temp).or_default();
+        for dir in &written_dirs {
+            reclaim_stale_tmp(dir, now, dry_run, usage, &mut report.errors);
+        }
+        // Only a collector run by hand, with nothing serving or testing, may touch the
+        // profile an older daemon used directly.
+        if state.is_none() && !serving && !testing {
+            reclaim_legacy_profile(paths, cfg, now, dry_run, &mut report);
+        }
+    }
     for usage in report.kinds.values() {
         report.bytes += usage.bytes;
         report.reclaimable_bytes += usage.reclaimable_bytes;
@@ -824,10 +900,299 @@ fn sweep(
     Ok(report)
 }
 
+/// `.playright-<pid>-<nonce>.tmp` is the scratch name of `write`. A writer killed
+/// between create and rename leaves it with no record, so no other rule finds it.
+fn stale_tmp(name: &str, modified: SystemTime, now: SystemTime) -> bool {
+    let Some(pid) = name
+        .strip_prefix(".playright-")
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .and_then(|n| n.split_once('-'))
+        .and_then(|(pid, nonce)| (!nonce.is_empty()).then_some(pid))
+        .and_then(|pid| pid.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    // A reused pid must not keep it forever: no write takes a day.
+    !alive(pid) || now.duration_since(modified).unwrap_or_default().as_secs() >= 86400
+}
+
+fn reclaim_stale_tmp(
+    dir: &Path,
+    now: SystemTime,
+    dry_run: bool,
+    usage: &mut Usage,
+    errors: &mut u64,
+) {
+    let Ok(items) = fs::read_dir(dir) else { return };
+    for item in items.flatten() {
+        let name = item.file_name();
+        let Some(name) = name.to_str().filter(|n| n.starts_with(".playright-")) else {
+            continue;
+        };
+        let Ok(meta) = item.path().symlink_metadata() else { continue };
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || !stale_tmp(name, meta.modified().unwrap_or(now), now)
+        {
+            continue;
+        }
+        usage.bytes = usage.bytes.saturating_add(meta.len());
+        usage.files += 1;
+        if !dry_run {
+            if fs::remove_file(item.path()).is_err() {
+                *errors += 1;
+                continue;
+            }
+            usage.reclaimed_bytes += meta.len();
+            usage.removed += 1;
+        }
+        usage.reclaimable_bytes += meta.len();
+        usage.candidates += 1;
+    }
+}
+
+/// Before per-launch `pr-*` directories, Chromium used `chrome-profile/` itself.
+/// What is left at its top level has no record; reclaim it by the `Profiles` age.
+fn reclaim_legacy_profile(
+    paths: &RuntimePaths,
+    cfg: &PlayRightConfig,
+    now: SystemTime,
+    dry_run: bool,
+    report: &mut Report,
+) {
+    // Chromium's SingletonLock is a symlink to `host-<pid>`. A live pid (or one we may
+    // not signal) means a browser from an older daemon may still be using the folder.
+    if let Ok(target) = fs::read_link(paths.chrome_profile_dir.join("SingletonLock")) {
+        let pid = target
+            .to_string_lossy()
+            .rsplit_once('-')
+            .and_then(|(_, p)| p.parse::<u32>().ok());
+        if pid.is_none_or(alive) {
+            return;
+        }
+    }
+    let Ok(items) = fs::read_dir(&paths.chrome_profile_dir) else {
+        return;
+    };
+    let (age, _) = Kind::Profiles.limits(cfg);
+    let usage = report.kinds.entry(Kind::Profiles).or_default();
+    for item in items.flatten() {
+        if item.file_name().as_bytes().starts_with(b"pr-") {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if meta.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        let bytes = if meta.is_dir() {
+            tree_bytes(&path).unwrap_or(0)
+        } else {
+            meta.len()
+        };
+        usage.bytes = usage.bytes.saturating_add(bytes);
+        usage.files += 1;
+        let modified = meta.modified().unwrap_or(now);
+        if now.duration_since(modified).unwrap_or_default().as_secs() < age {
+            continue;
+        }
+        if !dry_run {
+            let removed = if meta.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if removed.is_err() {
+                report.errors += 1;
+                continue;
+            }
+            usage.reclaimed_bytes += bytes;
+            usage.removed += 1;
+        }
+        usage.reclaimable_bytes += bytes;
+        usage.candidates += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::DaemonState;
+
+    fn test_paths(tag: &str) -> RuntimePaths {
+        let paths = RuntimePaths::from_root(std::env::temp_dir().join(format!(
+            "pr-{tag}-{}-{}",
+            std::process::id(),
+            nonce()
+        )));
+        paths.ensure_dirs().unwrap();
+        paths
+    }
+
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn report_replaces_an_unrecorded_fixed_name_file_in_place() {
+        // R-PR-1: after an upgrade the old `results.json` has no record. The report the runner
+        // is configured to write must still replace it, or CI keeps reading stale results.
+        let paths = test_paths("report");
+        let results = paths.runtime_dir.join("test-results");
+        fs::create_dir_all(&results).unwrap();
+        let target = results.join("results.json");
+        fs::write(&target, b"stale").unwrap();
+        write_report(&paths, Kind::Results, &target, b"fresh").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh");
+        assert!(owned(&index(&paths), &target.canonicalize().unwrap(), Kind::Results));
+        // Replaced again later: still in place, no stray temp file.
+        write_report(&paths, Kind::Results, &target, b"fresher").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresher");
+        assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
+        // A symlink at the fixed name is replaced, never followed.
+        let victim = paths.runtime_dir.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write_report(&paths, Kind::Results, &target, b"again").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(fs::read(&target).unwrap(), b"again");
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn gc_reclaims_temp_files_of_dead_writers_only() {
+        // R-PR-2: a SIGKILL between create and rename leaves `.playright-<pid>-<n>.tmp` behind.
+        let paths = test_paths("tmp");
+        let results = paths.runtime_dir.join("out");
+        fs::create_dir_all(&results).unwrap();
+        write(&paths, Kind::Results, &results.join("results.json"), b"x").unwrap();
+        let dead = results.join(format!(".playright-{}-1.tmp", dead_pid()));
+        let live = results.join(format!(".playright-{}-2.tmp", std::process::id()));
+        let other = results.join(".playright-notapid-3.tmp");
+        for f in [&dead, &live, &other] {
+            fs::write(f, b"partial").unwrap();
+        }
+        let cfg = PlayRightConfig::default();
+        let preview = collect(&paths, &cfg, true).unwrap();
+        assert!(dead.exists(), "dry run must not remove");
+        assert_eq!(preview.kinds[&Kind::Temp].reclaimable_bytes, 7);
+        let report = collect(&paths, &cfg, false).unwrap();
+        assert_eq!(report.kinds[&Kind::Temp].reclaimed_bytes, 7);
+        assert!(!dead.exists());
+        assert!(live.exists() && other.exists());
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn walking_a_vanished_tree_is_not_an_error() {
+        // R-PR-3: a live Chromium deletes files while the collector counts them.
+        let paths = test_paths("walk");
+        let gone = paths.runtime_dir.join("never-existed");
+        assert_eq!(tree_bytes(&gone).unwrap(), 0);
+        let tree = paths.runtime_dir.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/a"), b"abc").unwrap();
+        assert_eq!(tree_bytes(&tree).unwrap(), 3);
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn gc_reclaims_the_legacy_chrome_profile_but_not_current_launch_dirs() {
+        // R-PR-5: before per-launch `pr-*` dirs, Chromium used chrome-profile/ directly.
+        let paths = test_paths("legacy");
+        let mine = browser_dir(&paths, Kind::Profiles).unwrap();
+        fs::write(mine.join("Cookies"), b"live").unwrap();
+        let legacy = paths.chrome_profile_dir.join("Default");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("History"), b"12345").unwrap();
+        fs::write(paths.chrome_profile_dir.join("SingletonLock"), b"x").unwrap();
+        let mut cfg = PlayRightConfig::default();
+        cfg.retention.entry(Kind::Profiles).or_default().max_age_days = Some(0);
+        let preview = collect(&paths, &cfg, true).unwrap();
+        assert_eq!(preview.kinds[&Kind::Profiles].reclaimable_bytes, 6);
+        assert!(legacy.exists(), "dry run must not remove");
+        let report = collect(&paths, &cfg, false).unwrap();
+        assert_eq!(report.kinds[&Kind::Profiles].reclaimed_bytes, 6);
+        assert!(!legacy.exists());
+        assert!(!paths.chrome_profile_dir.join("SingletonLock").exists());
+        assert!(mine.join("Cookies").exists(), "a live launch dir is never touched");
+        // Nothing is reclaimed while a daemon is serving: it may still be the old one.
+        let again = paths.chrome_profile_dir.join("Default");
+        fs::create_dir_all(&again).unwrap();
+        let _serving = File::create(paths.runtime_dir.join("daemon-instance.lock")).unwrap();
+        _serving.lock().unwrap();
+        let busy = collect(&paths, &cfg, false).unwrap();
+        assert_eq!(busy.kinds[&Kind::Profiles].reclaimed_bytes, 0);
+        assert!(again.exists());
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_profile_is_kept_while_its_browser_lives() {
+        // R-daemon-2: a Chromium that outlived a SIGKILLed daemon still uses the folder.
+        let paths = test_paths("singleton");
+        let legacy = paths.chrome_profile_dir.join("Default");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("History"), b"1").unwrap();
+        let lock = paths.chrome_profile_dir.join("SingletonLock");
+        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), &lock).unwrap();
+        let mut cfg = PlayRightConfig::default();
+        cfg.retention.entry(Kind::Profiles).or_default().max_age_days = Some(0);
+        write(&paths, Kind::Results, &paths.runtime_dir.join("results.json"), b"x").unwrap();
+        assert_eq!(collect(&paths, &cfg, false).unwrap().kinds[&Kind::Profiles].removed, 0);
+        assert!(legacy.exists());
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(format!("host-{}", dead_pid()), &lock).unwrap();
+        assert!(collect(&paths, &cfg, false).unwrap().kinds[&Kind::Profiles].removed >= 1);
+        assert!(!legacy.exists());
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn stale_temp_files_are_found_in_dirs_whose_records_are_gone() {
+        // R-daemon-4: the directory is remembered from the first write, not from a live record.
+        let paths = test_paths("tmpdir");
+        let out = paths.runtime_dir.join("elsewhere");
+        fs::create_dir_all(&out).unwrap();
+        write(&paths, Kind::Results, &out.join("results.json"), b"x").unwrap();
+        let mut cfg = PlayRightConfig::default();
+        cfg.retention.entry(Kind::Results).or_default().max_age_days = Some(0);
+        assert_eq!(collect(&paths, &cfg, false).unwrap().kinds[&Kind::Results].removed, 1);
+        assert!(!out.join("results.json").exists());
+        let dead = out.join(format!(".playright-{}-9.tmp", dead_pid()));
+        fs::write(&dead, b"partial").unwrap();
+        collect(&paths, &cfg, false).unwrap();
+        assert!(!dead.exists());
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
+
+    #[test]
+    fn startup_takes_the_index_lock_before_any_checkpoint_load() {
+        // R-PR-12: `init_downloads` (via `browser_dir`) must wait for a running collector, and
+        // must run before `DaemonState::new` can load a checkpoint.
+        let paths = test_paths("startup");
+        let held = lock_index(&paths, true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = paths.clone();
+        let t = std::thread::spawn(move || {
+            let dir = browser_dir(&p, Kind::Downloads).unwrap();
+            tx.send(()).unwrap();
+            dir
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        t.join().unwrap();
+        let lib = include_str!("lib.rs");
+        let init = lib.find("retention::init_downloads(").unwrap();
+        let state = lib.find("DaemonState::new(").unwrap();
+        assert!(init < state);
+        fs::remove_dir_all(paths.runtime_dir).unwrap();
+    }
 
     #[tokio::test]
     async fn idle_only_evicts_unleased_cold_sessions_and_never_revives_legacy_data() {

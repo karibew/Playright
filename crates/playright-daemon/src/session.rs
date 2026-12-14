@@ -575,6 +575,41 @@ impl DaemonState {
         }
     }
 
+    /// Whether the engine process is still there. Runs for every command on a hot
+    /// session, so it must stay a cheap in-process check (`browser_pid` / `helper_pid` read
+    /// the child's state; `health_check` would also measure its memory through `ps`).
+    async fn engine_is_alive(&self, kind: EngineKind) -> bool {
+        match kind {
+            EngineKind::Chromium => match self.chromium_engine.read().await.as_ref() {
+                Some(eng) => eng.browser_pid().is_some(),
+                None => false,
+            },
+            EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
+                Some(eng) => eng.helper_pid().is_some(),
+                None => false,
+            },
+        }
+    }
+
+    /// The engine together with the epoch it belongs to, read under the same engine lock:
+    /// the epoch only changes while that lock is held for writing, so another worker's
+    /// restart can no longer slip between the two reads.
+    pub async fn ensure_engine_with_epoch(
+        &self,
+        kind: EngineKind,
+    ) -> Result<(Arc<dyn BrowserEngine>, u64), CodedAppError> {
+        match kind {
+            EngineKind::Chromium => {
+                let (eng, epoch) = self.ensure_chromium_engine_with_epoch().await?;
+                Ok((eng as Arc<dyn BrowserEngine>, epoch))
+            }
+            EngineKind::WebKit => {
+                let (eng, epoch) = self.ensure_webkit_engine_with_epoch().await?;
+                Ok((eng as Arc<dyn BrowserEngine>, epoch))
+            }
+        }
+    }
+
     pub async fn get_fast_session(&self, session_id: &str) -> Option<SessionFastHandle> {
         self.fast_sessions.read().await.get(session_id).cloned()
     }
@@ -600,12 +635,18 @@ impl DaemonState {
     }
 
     pub async fn ensure_chromium_engine(&self) -> Result<Arc<ChromiumEngine>, CodedAppError> {
+        Ok(self.ensure_chromium_engine_with_epoch().await?.0)
+    }
+
+    async fn ensure_chromium_engine_with_epoch(
+        &self,
+    ) -> Result<(Arc<ChromiumEngine>, u64), CodedAppError> {
         {
             let guard = self.chromium_engine.read().await;
             if let Some(eng) = guard.as_ref() {
                 if let Ok(h) = eng.health_check().await {
                     if h.alive {
-                        return Ok(Arc::clone(eng));
+                        return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::Chromium)));
                     }
                 }
             }
@@ -615,7 +656,7 @@ impl DaemonState {
         if let Some(eng) = guard.as_ref() {
             if let Ok(h) = eng.health_check().await {
                 if h.alive {
-                    return Ok(Arc::clone(eng));
+                    return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::Chromium)));
                 }
             }
             warn!("Chromium engine is no longer alive; restarting and demoting active Chromium sessions to COLD");
@@ -623,9 +664,7 @@ impl DaemonState {
             self.demote_live_for_engine(EngineKind::Chromium).await;
             let _ = eng.shutdown().await;
             *guard = None;
-            if let Some(old_profile) = self.chromium_profile_dir.lock().await.take() {
-                retention::discard(&self.paths, &old_profile, Kind::Profiles);
-            }
+            self.discard_chromium_profile().await;
         }
 
         let bin = discover_chrome_binary_for_mode(
@@ -661,16 +700,29 @@ impl DaemonState {
             eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
         );
         *guard = Some(Arc::clone(&eng));
-        Ok(eng)
+        Ok((eng, self.engine_epoch_for(EngineKind::Chromium)))
+    }
+
+    /// The profile folder of the Chromium that just went away: never keep one per restart.
+    async fn discard_chromium_profile(&self) {
+        if let Some(old_profile) = self.chromium_profile_dir.lock().await.take() {
+            retention::discard(&self.paths, &old_profile, Kind::Profiles);
+        }
     }
 
     pub async fn ensure_webkit_engine(&self) -> Result<Arc<WebKitEngine>, CodedAppError> {
+        Ok(self.ensure_webkit_engine_with_epoch().await?.0)
+    }
+
+    async fn ensure_webkit_engine_with_epoch(
+        &self,
+    ) -> Result<(Arc<WebKitEngine>, u64), CodedAppError> {
         {
             let guard = self.webkit_engine.read().await;
             if let Some(eng) = guard.as_ref() {
                 if let Ok(h) = eng.health_check().await {
                     if h.alive {
-                        return Ok(Arc::clone(eng));
+                        return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::WebKit)));
                     }
                 }
             }
@@ -680,7 +732,7 @@ impl DaemonState {
         if let Some(eng) = guard.as_ref() {
             if let Ok(h) = eng.health_check().await {
                 if h.alive {
-                    return Ok(Arc::clone(eng));
+                    return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::WebKit)));
                 }
             }
             warn!("WebKit engine is no longer alive; restarting and demoting active WebKit sessions to COLD");
@@ -698,7 +750,7 @@ impl DaemonState {
             eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
         );
         *guard = Some(Arc::clone(&eng));
-        Ok(eng)
+        Ok((eng, self.engine_epoch_for(EngineKind::WebKit)))
     }
 
     pub async fn force_restart_engine(&self, kind: EngineKind, failed_epoch: u64) {
@@ -713,6 +765,7 @@ impl DaemonState {
                     self.chromium_epoch.fetch_add(1, Ordering::AcqRel);
                     self.demote_live_for_engine(EngineKind::Chromium).await;
                     let _ = eng.shutdown().await;
+                    self.discard_chromium_profile().await;
                 }
             }
             EngineKind::WebKit => {
@@ -1076,6 +1129,16 @@ impl DaemonState {
             }
         }
 
+        // The popup context was created by the parent's engine: it belongs to the epoch the
+        // parent's context was claimed in, whatever the engine has been restarted into since.
+        let parent_epoch = {
+            let parent = { self.sessions.lock().await.get(parent_sid).cloned() };
+            match parent {
+                Some(arc) => arc.lock().await.live.as_ref().map(|l| l.engine_epoch),
+                None => None,
+            }
+        };
+
         let (inherited_emulation, worker_pid) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
@@ -1108,7 +1171,7 @@ impl DaemonState {
             return Err(e);
         }
 
-        let engine_epoch = self.engine_epoch_for(engine);
+        let engine_epoch = parent_epoch.unwrap_or_else(|| self.engine_epoch_for(engine));
         let mut entry = arc.lock().await;
         entry.parent_session_id = Some(root_parent_sid.clone());
         if let Ok(mut meta) = entry.meta.write() {
@@ -1207,16 +1270,7 @@ impl DaemonState {
 
         if let Some(ref live) = entry.live {
             let current_epoch = self.engine_epoch_for(entry.engine_kind);
-            let engine_alive = match entry.engine_kind {
-                EngineKind::Chromium => match self.chromium_engine.read().await.as_ref() {
-                    Some(eng) => eng.health_check().await.map(|h| h.alive).unwrap_or(false),
-                    None => false,
-                },
-                EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
-                    Some(eng) => eng.health_check().await.map(|h| h.alive).unwrap_or(false),
-                    None => false,
-                },
-            };
+            let engine_alive = self.engine_is_alive(entry.engine_kind).await;
             if live.engine_epoch != current_epoch || !engine_alive {
                 if let Some(stale) = entry.live.take() {
                     stale._event_task.abort();
@@ -1254,8 +1308,8 @@ impl DaemonState {
             loop {
                 let cap_guard = self.capacity_lock.lock().await;
                 self.ensure_hot_capacity(&entry.session_id).await?;
-                let engine = self.ensure_engine_for(entry.engine_kind).await?;
-                engine_epoch = self.engine_epoch_for(entry.engine_kind);
+                let (engine, epoch) = self.ensure_engine_with_epoch(entry.engine_kind).await?;
+                engine_epoch = epoch;
                 _reservation = HotReservation::new(&self.hot_reservations);
                 drop(cap_guard);
 
@@ -3664,5 +3718,155 @@ mod target_parsing_tests {
             let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
             assert_eq!(err.code, ErrorCode::StaleRef, "landing_url={landing_url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod engine_recovery_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn state(tag: &str) -> DaemonState {
+        let root = std::env::temp_dir().join(format!(
+            "pr-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = RuntimePaths::from_root(root);
+        paths.ensure_dirs().unwrap();
+        DaemonState::new(paths, PlayRightConfig::default())
+    }
+
+    fn launch_dirs(state: &DaemonState) -> usize {
+        std::fs::read_dir(&state.paths.chrome_profile_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pr-"))
+            .count()
+    }
+
+    async fn cleanup(state: &DaemonState) {
+        if let Some(eng) = state.chromium_engine.write().await.take() {
+            let _ = eng.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&state.paths.runtime_dir);
+    }
+
+    // R-PR-12b: (Detects the regression on macOS only, where health_check measures memory
+    // through `ps`; on Linux it reads /proc, which this fake `ps` does not see.)
+    // The per-command liveness check must not run `ps` (health_check measures
+    // the process tree's memory through it, while holding the engine lock).
+    #[tokio::test]
+    async fn hot_path_liveness_check_spawns_no_process() {
+        let st = state("alive");
+        st.ensure_chromium_engine().await.unwrap();
+        assert!(st.engine_is_alive(EngineKind::Chromium).await);
+
+        let bin = st.paths.runtime_dir.join("fake-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let counter = st.paths.runtime_dir.join("ps-calls");
+        let fake = bin.join("ps");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho x >> '{}'\nexec /bin/ps \"$@\"\n", counter.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":");
+        path.push(&old_path);
+        // SAFETY: tests of this crate run with --test-threads=1.
+        unsafe { std::env::set_var("PATH", &path) };
+        for _ in 0..5 {
+            assert!(st.engine_is_alive(EngineKind::Chromium).await);
+        }
+        let calls = std::fs::read_to_string(&counter).map(|c| c.lines().count()).unwrap_or(0);
+        unsafe { std::env::set_var("PATH", old_path) };
+        cleanup(&st).await;
+        assert_eq!(calls, 0, "the hot-path liveness check spawned `ps`");
+    }
+
+    #[tokio::test]
+    async fn liveness_check_notices_a_killed_engine() {
+        let st = state("killed");
+        let eng = st.ensure_chromium_engine().await.unwrap();
+        let pid = eng.browser_pid().unwrap();
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let mut dead = false;
+        for _ in 0..100 {
+            if !st.engine_is_alive(EngineKind::Chromium).await {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(eng);
+        cleanup(&st).await;
+        assert!(dead, "a SIGKILLed engine must read as not alive");
+    }
+
+    // R-PR-6: a forced restart must discard the old browser profile like a normal one.
+    #[tokio::test]
+    async fn forced_restart_discards_the_old_profile() {
+        let st = state("force");
+        st.ensure_chromium_engine().await.unwrap();
+        let old = st.chromium_profile_dir.lock().await.clone().unwrap();
+        assert!(old.exists());
+        let epoch = st.engine_epoch_for(EngineKind::Chromium);
+        st.force_restart_engine(EngineKind::Chromium, epoch).await;
+        assert!(!old.exists(), "old profile leaked after a forced restart");
+        assert!(st.chromium_profile_dir.lock().await.is_none());
+        st.ensure_chromium_engine().await.unwrap();
+        assert_eq!(launch_dirs(&st), 1);
+        cleanup(&st).await;
+    }
+
+    // R-PR-7: the epoch is read in the same lock acquisition as the engine, so it always
+    // names the engine returned (a restart in between used to pair the new epoch with the old
+    // engine, or the reverse).
+    // R-daemon-1: a popup belongs to the epoch of the context that opened it, even if the
+    // engine epoch moved on before the child was installed.
+    #[tokio::test]
+    async fn popup_keeps_the_epoch_of_its_parent_context() {
+        let st = state("popup");
+        let arc = st.get_or_create_session("p").await;
+        let parent_epoch = {
+            let mut entry = arc.lock().await;
+            st.ensure_session_hot(&mut entry, None, None, None, false).await.unwrap();
+            entry.live.as_ref().unwrap().engine_epoch
+        };
+        st.chromium_epoch.fetch_add(1, Ordering::AcqRel);
+        let (eng, _) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        let ctx = eng
+            .claim_context(ContextOptions {
+                viewport: ViewportConfig::default(),
+                extra_headers: BTreeMap::new(),
+                ignore_https_errors: false,
+            })
+            .await
+            .unwrap();
+        let child = st
+            .install_child_context("p", EngineKind::Chromium, ViewportConfig::default(), None, ctx)
+            .await
+            .unwrap();
+        let child_arc = st.get_or_create_session(&child).await;
+        let child_epoch = child_arc.lock().await.live.as_ref().unwrap().engine_epoch;
+        cleanup(&st).await;
+        assert_eq!(child_epoch, parent_epoch);
+    }
+
+    #[tokio::test]
+    async fn engine_comes_with_its_own_epoch() {
+        let st = state("epoch");
+        let (_, first) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        assert_eq!(first, st.engine_epoch_for(EngineKind::Chromium));
+        st.force_restart_engine(EngineKind::Chromium, first).await;
+        let (_, second) = st.ensure_engine_with_epoch(EngineKind::Chromium).await.unwrap();
+        assert_eq!(second, first + 1);
+        cleanup(&st).await;
     }
 }
