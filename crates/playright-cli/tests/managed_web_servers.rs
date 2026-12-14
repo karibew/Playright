@@ -192,6 +192,29 @@ impl Drop for Env {
     }
 }
 
+const WAITING: &str = "waiting for a webServer slot";
+
+/// A setup-only run whose stderr goes to `<dir>/<name>`.
+fn spawn_waiting(mut cmd: Command, dir: &std::path::Path, name: &str) -> Runner {
+    cmd.current_dir(dir)
+        .args(["test", "--workers=1", "--grep", "no such test"])
+        .stderr(fs::File::create(dir.join(name)).unwrap());
+    Runner(cmd.spawn().unwrap())
+}
+
+fn wait_for_text(path: &std::path::Path, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(path).is_ok_and(|s| s.contains(text)) {
+        assert!(
+            Instant::now() < deadline,
+            "{text:?} never appeared in {}: {:?}",
+            path.display(),
+            fs::read_to_string(path)
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
 fn wait_for_shutdown(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
@@ -298,11 +321,12 @@ fn worktrees_and_environment_are_isolated_and_only_idle_servers_are_evicted() {
     assert_ne!(original.0, other.0);
     assert_ne!(original.1, other.1);
 
+    // The pool is full of leased servers: a third distinct server waits instead of failing.
     let mut different = a.command();
     different.env("SERVER_MODE", "different");
-    let out = different.args(["test", "--workers=1"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("max_web_servers"));
+    let waiting = spawn_waiting(different, &a.0, "stderr-different");
+    wait_for_text(&a.0.join("stderr-different"), WAITING);
+    drop(waiting);
 
     fs::remove_file(b.0.join("hold")).unwrap();
     second.finish();
@@ -481,4 +505,137 @@ if (!io.existsSync('requested')) {{
     });
     let server = env.probe();
     assert_ne!(server.1, rival.join().unwrap().local_addr().unwrap().port());
+}
+
+fn single_slot(env: &Env) {
+    fs::write(
+        env.0.join("rt/config.toml"),
+        "[daemon]\nmax_web_servers = 1\nweb_server_idle_secs = 60\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_full_pool_queues_the_next_run_until_a_slot_frees() {
+    let a = Env::new(60, "");
+    let b = Env::new(60, "");
+    single_slot(&a);
+    fs::write(a.0.join("hold"), "").unwrap();
+    let (first, held) = a.start(true);
+
+    // Another worktree, same daemon: needs its own server, so it must wait.
+    let second = spawn_waiting(a.command(), &b.0, "stderr");
+    wait_for_text(&b.0.join("stderr"), WAITING);
+    assert!(!b.0.join(format!("ready-{}", second.0.id())).exists());
+
+    fs::remove_file(a.0.join("hold")).unwrap();
+    first.finish();
+    second.finish();
+    let stderr = fs::read_to_string(b.0.join("stderr")).unwrap();
+    assert!(!stderr.contains("slots are busy"), "{stderr}");
+    // The first run's idle server was evicted to make room.
+    wait_for_shutdown(held.1);
+}
+
+#[test]
+fn a_killed_waiting_run_leaves_the_queue() {
+    let a = Env::new(60, "");
+    let b = Env::new(60, "");
+    let c = Env::new(60, "");
+    single_slot(&a);
+    fs::write(a.0.join("hold"), "").unwrap();
+    let (first, _) = a.start(true);
+    let mut second = spawn_waiting(a.command(), &b.0, "stderr");
+    wait_for_text(&b.0.join("stderr"), WAITING);
+    let third = spawn_waiting(a.command(), &c.0, "stderr");
+    wait_for_text(&c.0.join("stderr"), WAITING);
+    // `second` is at the head. Killing it must hand its place to `third`.
+    second.0.kill().unwrap();
+    second.0.wait().unwrap();
+    fs::remove_file(a.0.join("hold")).unwrap();
+    first.finish();
+    third.finish();
+    // The killed run never got a slot, so its server never started.
+    assert!(!b.0.join("starts").exists());
+}
+
+#[test]
+fn global_timeout_ends_a_queued_wait() {
+    let a = Env::new(60, "");
+    let b = Env::new(60, "");
+    single_slot(&a);
+    fs::write(a.0.join("hold"), "").unwrap();
+    let (first, _) = a.start(true);
+    let mut cmd = a.command();
+    cmd.current_dir(&b.0)
+        .args(["test", "--workers=1", "--grep", "no such test", "--global-timeout=1500"])
+        .stderr(fs::File::create(b.0.join("stderr")).unwrap());
+    let started = Instant::now();
+    let mut waiting = Runner(cmd.spawn().unwrap());
+    let deadline = started + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = waiting.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the wait ignored --global-timeout");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert!(!status.success());
+    let stderr = fs::read_to_string(b.0.join("stderr")).unwrap();
+    assert!(stderr.contains(WAITING), "{stderr}");
+    assert!(stderr.contains("global timeout reached while waiting"), "{stderr}");
+    fs::remove_file(a.0.join("hold")).unwrap();
+    first.finish();
+}
+
+#[test]
+fn a_run_cannot_wait_for_a_slot_it_holds_itself() {
+    let env = Env::new(60, "");
+    single_slot(&env);
+    fs::write(
+        env.0.join("playright.config.ts"),
+        r#"export default {
+  webServer: ['api', 'app'].map(tag => ({
+    command: 'node server.cjs', url: 'http://127.0.0.1:0/ready',
+    env: { SERVER_TAG: tag }, timeout: 10000,
+  })),
+};
+"#,
+    )
+    .unwrap();
+    let out = env
+        .command()
+        .args(["test", "--grep", "no such test"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("can never get another"));
+}
+
+#[test]
+fn a_server_inherits_the_users_umask_not_the_daemons() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    let env = Env::new(60, "");
+    fs::write(
+        env.0.join("server.cjs"),
+        fs::read_to_string(env.0.join("server.cjs")).unwrap()
+            + "require('node:fs').writeFileSync('made-by-server', '');\n",
+    )
+    .unwrap();
+    let mut cmd = env.command();
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o027);
+            Ok(())
+        });
+    }
+    let (runner, _) = env.start_with(cmd, true);
+    runner.finish();
+    let mode = fs::metadata(env.0.join("made-by-server"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o640);
 }

@@ -49,7 +49,7 @@ The daemon shares a FIFO semaphore across runner projects. Each project opens a 
 
 Each runner holds a private Unix connection to `servers.sock` per server through global teardown. Both peers check the effective UID. A single MessagePack request carries the canonical working directory, command, runner environment with server overrides, readiness URL and policy. The daemon starts the shell with that environment and returns the allocated address after readiness. Browser RPC and MCP expose no server launch command. EOF releases the lease even after runner SIGKILL.
 
-A daemon-wide pool serializes admission and process creation. Concurrent runs with the same directory, command, environment and origin share one process group, including during startup. Each run probes its own path with its own timeout outside the pool lock. Fixed ports are released on the last disconnect. Port-zero servers receive an allocated `PORT` and may remain warm until idle expiry or capacity pressure. The pool evicts the oldest idle server first and rejects excess demand when all slots are in use. A lease belongs to one generation, so late disconnects cannot release a replacement server.
+A daemon-wide pool serializes admission and process creation. Concurrent runs with the same directory, command, environment and origin share one process group, including during startup. Each run probes its own path with its own timeout outside the pool lock. Fixed ports are released on the last disconnect. Port-zero servers receive an allocated `PORT` and may remain warm until idle expiry or capacity pressure. The pool evicts the oldest idle server first. When all slots are actively leased, the request waits in a FIFO queue: the daemon sends a `Queued` frame (the runner prints that it is waiting), then the final `Ready` or `Failed` frame. EOF removes a queued request, so a killed runner leaves the queue, and the runner bounds the wait with `--global-timeout`. Time spent queued does not count against the server's `timeout`. A run takes all its server leases before any worker slots and holds them to the end, so a run waiting for workers never waits for a server; runs with several servers lease them under `web-server-gate.lock` so two of them cannot each hold part of the pool. That lock is polled, so those runs wait outside the FIFO order. A run that already holds as many servers as `max_web_servers` gets an error instead of waiting for itself. The server inherits the umask the daemon had before it tightened its own to 0o077 (the user's), and its working directory is the config directory, as in Playwright. A lease belongs to one generation, so late disconnects cannot release a replacement server.
 
 The reaper handles daemon death immediately. As a fallback on Linux and macOS, the daemon also records each group's leader PID and kernel start time in the private runtime directory. The next daemon holds the instance lock and checks both values and group leadership before killing a surviving group. It skips unverifiable identities. No command or environment is written to disk.
 
@@ -341,6 +341,11 @@ When an agent sends a command targeting a `COLD` tab:
 ├── playrightd.sock             # Unix Domain Socket (0600)
 ├── playrightd.pid              # Daemon PID
 ├── playrightd.lock             # `flock` startup mutex
+├── daemon-instance.lock        # Held by the running daemon; a second daemon exits
+├── workers.sock                # Worker budget (#94), 0600
+├── servers.sock                # webServer leases (#96), 0600
+├── web-server-gate.lock        # `flock` taken by runs that lease several webServers
+├── web-servers/                # Private identity records (leader PID, start time) of live servers, for reaping after a daemon crash
 ├── playrightd.log              # Append-only while running, truncated at the configured limit
 ├── retention-v1/               # Private ownership records for garbage collection
 ├── playright-downloads/        # Private per-process downloads, separated by engine and context
@@ -358,6 +363,9 @@ When an agent sends a command targeting a `COLD` tab:
 [daemon]
 idle_timeout_secs = 1800          # Daemon shuts down after 30 min with zero active/cold sessions
 max_sessions = 64
+max_workers = 4                   # Shared test-worker budget (default: min(cores/2, RAM/4 GiB), 1-8)
+max_web_servers = 2               # Managed webServer processes at once; further runs wait in a queue
+web_server_idle_secs = 30         # Dynamically allocated servers stay warm this long after the last run
 frame_cache_max_mb = 256          # Auto-prune oldest cached screenshots above 256 MB
 
 [memory]
@@ -403,7 +411,7 @@ temp       = { max_age_days = 1,  max_mb = 64 }
 logs       = { max_age_days = 7,  max_mb = 16 }
 ```
 
-These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`, `PLAYRIGHT_CHROME_GPU=1`.
+These are every key `PlayRightConfig` reads (`crates/playright-daemon/src/config.rs`); the WebKit engine has no config section. Environment overrides: `PLAYRIGHT_RUNTIME_DIR`, `PLAYRIGHT_MAX_WORKERS`, `PLAYRIGHT_MAX_HOT_TABS`, `PLAYRIGHT_FREEZE_SECS`, `PLAYRIGHT_HIBERNATE_SECS`, `PLAYRIGHT_DAEMON_IDLE_SECS`, `PLAYRIGHT_NO_HIBERNATE=1`, `PLAYRIGHT_HEADED=1`, `PLAYRIGHT_CHROME_GPU=1`.
 
 ### 6.3 Disk retention
 
