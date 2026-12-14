@@ -1220,15 +1220,33 @@ impl DaemonState {
             }
         };
 
-        let (inherited_emulation, worker_pid, lease_owner_pid) = {
+        let (
+            inherited_emulation,
+            worker_pid,
+            lease_owner_pid,
+            has_touch,
+            is_mobile,
+            ignore_https_errors,
+            user_agent,
+            http_credentials,
+        ) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
                 Some(arc) => {
                     let root = arc.lock().await;
                     let pid = root.meta.read().ok().and_then(|m| m.worker_pid);
-                    (root.test_emulation.clone(), pid, root.lease_owner_pid)
+                    (
+                        root.test_emulation.clone(),
+                        pid,
+                        root.lease_owner_pid,
+                        root.has_touch,
+                        root.is_mobile,
+                        root.ignore_https_errors,
+                        root.user_agent.clone(),
+                        root.http_credentials.clone(),
+                    )
                 }
-                None => (None, None, None),
+                None => (None, None, None, false, false, false, None, None),
             }
         };
 
@@ -1270,6 +1288,11 @@ impl DaemonState {
         entry.pinned = true;
         entry.viewport = viewport;
         entry.auth_profile = auth_profile;
+        entry.has_touch = has_touch;
+        entry.is_mobile = is_mobile;
+        entry.ignore_https_errors = ignore_https_errors;
+        entry.user_agent = user_agent;
+        entry.http_credentials = http_credentials;
 
         let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
@@ -3796,43 +3819,39 @@ pub async fn seed_indexeddb_origins(
                 .await
                 .map_err(CodedAppError::from_engine)?,
         );
-        let intercept_enabled = seed_page
+        seed_page
             .set_fetch_patterns(vec!["*".to_string()])
             .await
-            .is_ok();
+            .map_err(CodedAppError::from_engine)?;
 
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let interceptor_task = if intercept_enabled {
-            let page_clone = Arc::clone(&seed_page);
-            let stop_clone = Arc::clone(&stop);
-            Some(tokio::spawn(async move {
-                let mut headers = BTreeMap::new();
-                headers.insert(
-                    "content-type".to_string(),
-                    "text/html; charset=utf-8".to_string(),
-                );
-                while !stop_clone.load(Ordering::Acquire) {
-                    match page_clone.poll_route_intercept(250).await {
-                        Ok(Some(req)) => {
-                            let _ = page_clone
-                                .resolve_route_intercept(
-                                    &req.intercept_id,
-                                    playright_protocol::RouteResolution::Fulfill {
-                                        status: 200,
-                                        headers: headers.clone(),
-                                        body_base64: Some(IDB_SEED_HTML_B64.to_string()),
-                                    },
-                                )
-                                .await;
-                        }
-                        Ok(None) => {}
-                        Err(_) => break,
+        let page_clone = Arc::clone(&seed_page);
+        let stop_clone = Arc::clone(&stop);
+        let interceptor_task = tokio::spawn(async move {
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            );
+            while !stop_clone.load(Ordering::Acquire) {
+                match page_clone.poll_route_intercept(250).await {
+                    Ok(Some(req)) => {
+                        let _ = page_clone
+                            .resolve_route_intercept(
+                                &req.intercept_id,
+                                playright_protocol::RouteResolution::Fulfill {
+                                    status: 200,
+                                    headers: headers.clone(),
+                                    body_base64: Some(IDB_SEED_HTML_B64.to_string()),
+                                },
+                            )
+                            .await;
                     }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
-            }))
-        } else {
-            None
-        };
+            }
+        });
 
         let mut loop_res: Result<(), CodedAppError> = Ok(());
         for (origin, dbs) in &normalized {
@@ -3866,13 +3885,9 @@ pub async fn seed_indexeddb_origins(
         }
 
         stop.store(true, Ordering::Release);
-        if intercept_enabled {
-            let _ = seed_page.set_fetch_patterns(Vec::new()).await;
-        }
-        if let Some(handle) = interceptor_task {
-            handle.abort();
-            let _ = handle.await;
-        }
+        let _ = seed_page.set_fetch_patterns(Vec::new()).await;
+        interceptor_task.abort();
+        let _ = interceptor_task.await;
         loop_res
     }
     .await;

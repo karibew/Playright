@@ -203,31 +203,17 @@ impl Drop for RunnerEnv {
 
 fn collect_outcomes(report: &Value) -> Vec<(String, String, String, String)> {
     let mut out = Vec::new();
-    fn walk(suite: &Value, out: &mut Vec<(String, String, String, String)>) {
-        if let Some(specs) = suite["specs"].as_array() {
-            for s in specs {
-                let title = s["title"].as_str().unwrap_or("").to_string();
-                for t in s["tests"].as_array().into_iter().flatten() {
-                    let project = t["projectName"].as_str().unwrap_or("").to_string();
-                    let last = t["results"].as_array().and_then(|a| a.last());
-                    let status = last
-                        .and_then(|r| r["status"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let err = last
-                        .and_then(|r| r["error"]["message"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    out.push((project, title.clone(), status, err));
-                }
-            }
-        }
-        for child in suite["suites"].as_array().into_iter().flatten() {
-            walk(child, out);
-        }
-    }
-    for s in report["suites"].as_array().into_iter().flatten() {
-        walk(s, &mut out);
+    for t in report["tests"].as_array().into_iter().flatten() {
+        let project = t["projectName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| t["engine"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = t["title"].as_str().unwrap_or("").to_string();
+        let status = t["status"].as_str().unwrap_or("").to_string();
+        let err = t["errorMessage"].as_str().unwrap_or("").to_string();
+        out.push((project, title, status, err));
     }
     out
 }
@@ -241,6 +227,17 @@ fn context_emulation_methods_and_use_options() {
         "tests/emulation.spec.ts",
         r#"
 import { test, expect } from '@crewkit/playright';
+
+async function expectRejects(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeDefined();
+  expect(String(caught)).toMatch(pattern);
+}
 
 test('context.setExtraHTTPHeaders updates page, child page, and context.request', async ({ page, context }) => {
   await context.setExtraHTTPHeaders({ 'x-dyn': 'alpha', 'x-second': 'one' });
@@ -268,7 +265,7 @@ test('context.setExtraHTTPHeaders updates page, child page, and context.request'
 
 test('context.setOffline toggles offline mode', async ({ page, context, browserName }) => {
   if (browserName === 'webkit') {
-    await expect(context.setOffline(true)).rejects.toThrow(/not supported by the WebKit engine/i);
+    await expectRejects(context.setOffline(true), /not supported by the WebKit engine/i);
     return;
   }
   await page.goto('/plain');
@@ -294,21 +291,25 @@ test('context.setOffline toggles offline mode', async ({ page, context, browserN
 
 test('context.setGeolocation sets, updates, validates, and clears coordinates', async ({ page, context, browserName }) => {
   if (browserName === 'webkit') {
-    await expect(
-      context.setGeolocation({ latitude: 48.8566, longitude: 2.3522 })
-    ).rejects.toThrow(/not supported by the WebKit engine/i);
+    await expectRejects(
+      context.setGeolocation({ latitude: 48.8566, longitude: 2.3522 }),
+      /not supported by the WebKit engine/i
+    );
     return;
   }
 
-  await expect(
-    context.setGeolocation({ latitude: 95, longitude: 0 })
-  ).rejects.toThrow(/latitude/i);
-  await expect(
-    context.setGeolocation({ latitude: 0, longitude: -181 })
-  ).rejects.toThrow(/longitude/i);
-  await expect(
-    context.setGeolocation({ latitude: 0, longitude: 0, accuracy: -5 })
-  ).rejects.toThrow(/accuracy/i);
+  await expectRejects(
+    context.setGeolocation({ latitude: 95, longitude: 0 }),
+    /latitude/i
+  );
+  await expectRejects(
+    context.setGeolocation({ latitude: 0, longitude: -181 }),
+    /longitude/i
+  );
+  await expectRejects(
+    context.setGeolocation({ latitude: 0, longitude: 0, accuracy: -5 }),
+    /accuracy/i
+  );
 
   await context.grantPermissions(['geolocation']);
   await context.setGeolocation({ latitude: 48.8566, longitude: 2.3522, accuracy: 15 });
@@ -337,9 +338,10 @@ test('context.setGeolocation sets, updates, validates, and clears coordinates', 
 
 test('use.userAgent and use.locale work together via browser.newContext', async ({ browser, browserName }) => {
   if (browserName === 'webkit') {
-    await expect(
-      browser.newContext({ userAgent: 'PlayRightBot/2.0' })
-    ).rejects.toThrow(/not supported by the WebKit engine/i);
+    await expectRejects(
+      browser.newContext({ userAgent: 'PlayRightBot/2.0' }),
+      /not supported by the WebKit engine/i
+    );
     return;
   }
 
@@ -359,9 +361,10 @@ test('use.userAgent and use.locale work together via browser.newContext', async 
 
 test('use.isMobile and use.hasTouch emulate mobile/touch and survive setViewportSize', async ({ browser, browserName }) => {
   if (browserName === 'webkit') {
-    await expect(
-      browser.newContext({ isMobile: true, hasTouch: true })
-    ).rejects.toThrow(/not supported by the WebKit engine/i);
+    await expectRejects(
+      browser.newContext({ isMobile: true, hasTouch: true }),
+      /not supported by the WebKit engine/i
+    );
     return;
   }
 
@@ -390,9 +393,10 @@ test('use.isMobile and use.hasTouch emulate mobile/touch and survive setViewport
 
 test('use.httpCredentials handles 401 challenge, wrong creds, origin scoping, and send: always', async ({ browser, browserName }) => {
   if (browserName === 'webkit') {
-    await expect(
-      browser.newContext({ httpCredentials: { username: 'alice', password: 's3cr3t' } })
-    ).rejects.toThrow(/not supported by the WebKit engine/i);
+    await expectRejects(
+      browser.newContext({ httpCredentials: { username: 'alice', password: 's3cr3t' } }),
+      /not supported by the WebKit engine/i
+    );
     return;
   }
 
@@ -440,14 +444,14 @@ test('use.httpCredentials handles 401 challenge, wrong creds, origin scoping, an
 });
 
 test.describe('test.use() context emulation options', () => {
-  test.skip(({ browserName }) => browserName === 'webkit', 'Chromium-only emulation options');
   test.use({
     offline: true,
     geolocation: { latitude: 35.6762, longitude: 139.6503 },
     userAgent: 'TestUseUA/1.0',
   });
 
-  test('applies use.offline, use.geolocation, and use.userAgent at context lease time', async ({ page, context }) => {
+  test('applies use.offline, use.geolocation, and use.userAgent at context lease time', async ({ page, context, browserName }) => {
+    test.skip(browserName === 'webkit', 'Chromium-only emulation options');
     expect(await page.evaluate(() => navigator.onLine)).toBe(false);
     expect(await page.evaluate(() => navigator.userAgent)).toBe('TestUseUA/1.0');
 
