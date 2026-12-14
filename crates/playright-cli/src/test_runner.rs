@@ -3411,26 +3411,25 @@ fn format_list_line(index: usize, r: &TestResultEvent, base: &Path) -> String {
 
 /// Thread-safe live state for the `list` reporter, printing one line per test as it finishes.
 struct LiveListReporter {
-    counter: AtomicUsize,
     base: PathBuf,
     machine_stdout: bool,
-    write_lock: Mutex<()>,
+    write_lock: Mutex<usize>,
 }
 
 impl LiveListReporter {
     fn new(base: PathBuf, machine_stdout: bool) -> Self {
         Self {
-            counter: AtomicUsize::new(1),
             base,
             machine_stdout,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(1),
         }
     }
 
     fn on_result(&self, r: &TestResultEvent) {
-        let idx = self.counter.fetch_add(1, Ordering::Relaxed);
+        let mut next_idx = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = *next_idx;
+        *next_idx += 1;
         let line = format_list_line(idx, r, &self.base);
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         forward_line(self.machine_stdout, &line);
     }
 }

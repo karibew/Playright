@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-14
+
+### Added
+- **Test sharding (`--shard=<x/y>`)**: balanced spec-file partitioning via CLI `--shard` and `shard` config, with dependency project closure, `--list` support, and empty-shard handling (#61).
+- **Streaming `list` & enhanced `github` reporters**: real-time streaming `list` reporter (#68) plus GitHub Actions `::warning` (flaky) and `::notice` (slow, via `reportSlowTests`) annotations alongside `::error` (#70).
+- **Composable test & matcher APIs**: `expect.extend()`, `mergeExpects()`, and `mergeTests()` / `test.mergeTests()` with diamond fixture deduplication and mixed option/fn override support (#58).
+- **Locator waits & state checks**: `locator.waitFor({ state, timeout })` (#28) plus `locator.isHidden()`, `locator.isDisabled()`, and `locator.isEditable()` (#29).
+- **PDF generation (`page.pdf()`)**: Chromium `Page.printToPDF` support with paper format, unit, margin, scale, header/footer, and `path` options; WebKit rejects explicitly with `UnsupportedByEngine` (#50).
+- **Open-source community documentation**: added `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `.github/` issue & PR templates (#87).
+
+### Fixed
+- **Request-start network events**: `page.on("request")` now fires immediately when requests start on both Chromium and WebKit via incremental `since_seq` telemetry polling and lazy `request.response()` resolution (#113).
+
+### Security
+- **Unguessable leased test session IDs & peer-PID isolation**: leased test sessions now use 128-bit CSPRNG `test-<32 hex>` IDs and enforce kernel `peer_cred().pid()` ownership across commands, child popups, and `close --all` (#112).
+
+## [0.3.10] - 2026-12-14
+
 ### Added
 - **Live resource monitor (`playright top`)**: terminal and JSON (`--once`, `--json`, `--json --watch`) views of daemon, browser, runner, worker, session, and web-server CPU/RSS usage (#95).
 - **Disk retention & garbage collection (`playright gc`)**: bounded disk usage for recorded artifacts and `--dry-run` / `--json` reclamation (#93).
@@ -98,7 +116,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial public release**: single-binary Rust daemon and CLI (`playright` / `playrightd`) with shared Chromium CDP (`--remote-debugging-pipe`), native macOS Swift 6 `WKWebView` helper over POSIX shared memory, Set-of-Mark WebP Context Capsules, 1-turn `playright do` batching, HMR-aware Smart Settle, `0600` Auth Vault, embedded 12-tool MCP stdio server, `playright watch` Mission Control, `playright export-test` / `record`, `playright diff-engines`, and the TypeScript E2E test SDK.
 
-[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.9...HEAD
+[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.11...HEAD
+[0.3.11]: https://github.com/karibew/Playright/compare/v0.3.10...v0.3.11
+[0.3.10]: https://github.com/karibew/Playright/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/karibew/Playright/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/karibew/Playright/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/karibew/Playright/compare/v0.3.6...v0.3.7

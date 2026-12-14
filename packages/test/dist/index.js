@@ -6350,7 +6350,7 @@ function makePollAssertions(fn, negate, options, soft = false, customMatchers = 
   };
   const out = assertions;
   for (const name of Object.keys(customMatchers)) {
-    if (typeof customMatchers[name] !== "function")
+    if (name === "not" || typeof customMatchers[name] !== "function")
       continue;
     out[name] = (...args) => pollRun((v) => v[name](...args));
   }
@@ -6423,6 +6423,8 @@ function attachCustomMatchers(target, actual, negate, soft, inPoll, customMatche
     return target;
   const out = target;
   for (const name of keys) {
+    if (name === "not")
+      continue;
     const matcher = customMatchers[name];
     if (typeof matcher !== "function")
       continue;

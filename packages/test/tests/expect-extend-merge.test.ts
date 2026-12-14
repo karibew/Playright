@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   expect,
   mergeExpects,
@@ -673,5 +679,168 @@ describe('mergeTests() and test.mergeTests()', () => {
     const reg = resetRegistry('dist-smoke.spec.ts');
     mergedTest('dist merged', () => {});
     assert.deepEqual(Object.keys(reg.tests[0].customFixtures).sort(), ['a', 'b']);
+  });
+
+  it('ignores a custom matcher named "not" so the .not getter stays intact', async () => {
+    const ext = expect.extend({
+      not() {
+        return { pass: false, message: () => 'custom not should be ignored' };
+      },
+      toBeOk(received: unknown) {
+        return { pass: received === 'ok', message: () => `not ok: ${received}` };
+      },
+    });
+    ext('nope').not.toBeOk();
+    await ext.poll(() => 'nope', { timeout: 200 }).not.toBeOk();
+  });
+
+  it('worker resolves mixed fn-to-option and option-to-fn fixture overrides', async () => {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const pkgRoot = path.resolve(__dirname, '..');
+    const distIndexUrl = JSON.stringify(pathToFileURL(path.join(pkgRoot, 'dist', 'index.js')).href);
+    const distWorkerJs = path.join(pkgRoot, 'dist', 'worker.js');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-mixed-fix-'));
+    const specPath = path.join(tmpDir, 'mixed.spec.mjs');
+
+    fs.writeFileSync(
+      specPath,
+      `import { test, expect } from ${distIndexUrl};
+
+let fnRan = false;
+const fnOverriddenByOpt = test
+  .extend({
+    f: async ({}, use) => {
+      fnRan = true;
+      await use('fn');
+    },
+  })
+  .extend({
+    f: ['opt', { option: true }],
+  });
+
+fnOverriddenByOpt('fn overridden by option uses option default without running old fn', ({ f }) => {
+  expect(f).toBe('opt');
+  expect(fnRan).toBe(false);
+});
+
+fnOverriddenByOpt.describe('fn overridden by option with test.use', () => {
+  fnOverriddenByOpt.use({ f: 'custom-opt' });
+  fnOverriddenByOpt('receives test.use value', ({ f }) => {
+    expect(f).toBe('custom-opt');
+    expect(fnRan).toBe(false);
+  });
+});
+
+const optOverriddenByFn = test
+  .extend({
+    opt: ['default', { option: true }],
+  })
+  .extend({
+    opt: async ({ opt }, use) => {
+      await use(opt + '-1');
+    },
+  });
+
+optOverriddenByFn('option overridden by fn seeds default option value', ({ opt }) => {
+  expect(opt).toBe('default-1');
+});
+
+optOverriddenByFn.describe('option overridden by fn with test.use', () => {
+  optOverriddenByFn.use({ opt: 'configured' });
+  optOverriddenByFn('seeds test.use option value', ({ opt }) => {
+    expect(opt).toBe('configured-1');
+  });
+});
+`,
+      'utf8'
+    );
+
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const server = net.createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      let handshook = false;
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!handshook && buf.length >= 1) {
+          if (buf[0] === 0x4a) buf = buf.subarray(1);
+          handshook = true;
+        }
+        while (buf.length >= 4) {
+          const len = buf.readUInt32LE(0);
+          if (buf.length < 4 + len) break;
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+          buf = buf.subarray(4 + len);
+          const payload =
+            req.command?.type === 'lease_test_context'
+              ? { session_id: 'mock-sess', url: 'about:blank' }
+              : {};
+          const body = Buffer.from(
+            JSON.stringify({
+              protocol_version: 1,
+              request_id: req.request_id,
+              session_id: req.session_id ?? 'mock-sess',
+              status: 'ok',
+              elapsed_ms: 0,
+              data: { kind: 'ack', payload },
+            }),
+            'utf8'
+          );
+          const hdr = Buffer.alloc(4);
+          hdr.writeUInt32LE(body.length, 0);
+          socket.write(Buffer.concat([hdr, body]));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+
+    const job = {
+      socketPath: sockPath,
+      specFiles: [specPath],
+      resultsDir: path.join(tmpDir, 'results'),
+      retries: 0,
+      updateSnapshots: false,
+      workerIndex: 0,
+    };
+
+    try {
+      const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const child = spawn(process.execPath, [distWorkerJs], {
+            env: { ...process.env, PLAYRIGHT_WORKER_JOB: JSON.stringify(job) },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (c) => {
+            stdout += c.toString('utf8');
+          });
+          child.stderr.on('data', (c) => {
+            stderr += c.toString('utf8');
+          });
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`worker timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+          }, 15_000);
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+        }
+      );
+
+      assert.equal(res.status, 0, `worker failed:\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+      const results = res.stdout
+        .split('\n')
+        .filter((line) => line.startsWith('__PR_EVENT__:'))
+        .map((line) => JSON.parse(line.slice('__PR_EVENT__:'.length)))
+        .filter((ev) => ev.type === 'test_result');
+      assert.equal(results.length, 4, `expected 4 test_result events, got:\n${res.stdout}`);
+      for (const r of results) {
+        assert.equal(r.status, 'passed', `test failed: ${r.title}: ${r.errorMessage ?? ''}`);
+      }
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

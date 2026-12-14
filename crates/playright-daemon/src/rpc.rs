@@ -220,9 +220,10 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             }
             _ => None,
         };
+        let has_session_target = target_for_access.is_some();
         let (result, telemetry_delta) = dispatch_command(&state, req, started, peer_pid).await;
-        // A released or closed session has no page left to report.
-        let page_url = if closed_target.is_none() && !is_shutdown {
+        // A released, closed, or session-less command has no page left to report.
+        let page_url = if has_session_target && closed_target.is_none() && !is_shutdown {
             session_page_url(&state, &session_id).await
         } else {
             None

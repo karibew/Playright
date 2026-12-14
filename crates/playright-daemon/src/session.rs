@@ -1255,6 +1255,7 @@ impl DaemonState {
         entry.lease_owner_pid = lease_owner_pid;
         if let Ok(mut meta) = entry.meta.write() {
             meta.worker_pid = worker_pid;
+            meta.lease_owner_pid = lease_owner_pid;
         }
         entry.allow_popups = true;
         entry.engine_kind = engine;

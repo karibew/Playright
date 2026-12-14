@@ -1728,7 +1728,7 @@ function makePollAssertions<T>(
 
   const out = assertions as unknown as Record<string, unknown>;
   for (const name of Object.keys(customMatchers)) {
-    if (typeof customMatchers[name] !== 'function') continue;
+    if (name === 'not' || typeof customMatchers[name] !== 'function') continue;
     out[name] = (...args: unknown[]) =>
       pollRun((v) => (v[name] as (...a: unknown[]) => unknown)(...args));
   }
@@ -1829,6 +1829,7 @@ function attachCustomMatchers<T extends object>(
   if (keys.length === 0) return target;
   const out = target as Record<string, unknown>;
   for (const name of keys) {
+    if (name === 'not') continue;
     const matcher = customMatchers[name];
     if (typeof matcher !== 'function') continue;
     out[name] = (...args: unknown[]) => {

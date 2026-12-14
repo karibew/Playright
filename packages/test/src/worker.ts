@@ -473,9 +473,12 @@ async function runWithFixtures(
   const resolved: Record<string, unknown> = { ...builtin };
   delete resolved.__createBrowserFixtures;
   for (const [name, def] of Object.entries(t.customFixtures)) {
-    if (def.isOption) {
-      // Config `use`, project `use` and `test.use()` merged, the most specific last.
-      resolved[name] = name in useOptions ? useOptions[name] : def.optionDefault;
+    for (let layer: RegisteredFixture | undefined = def; layer; layer = layer.parent) {
+      if (layer.isOption) {
+        // Config `use`, project `use` and `test.use()` merged, the most specific last.
+        resolved[name] = name in useOptions ? useOptions[name] : layer.optionDefault;
+        break;
+      }
     }
   }
   let timedOut = false;
@@ -536,6 +539,7 @@ async function runWithFixtures(
   const pushLayers = (name: string) => {
     const layers: RegisteredFixture[] = [];
     for (let layer: RegisteredFixture | undefined = t.customFixtures[name]; layer; layer = layer.parent) {
+      if (layer.isOption) break;
       if (layer.fn) layers.unshift(layer);
     }
     for (const def of layers) steps.push({ name, def });
