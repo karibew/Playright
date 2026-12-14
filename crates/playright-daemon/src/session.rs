@@ -2062,7 +2062,9 @@ impl DaemonState {
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.value);
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
@@ -2092,11 +2094,15 @@ impl DaemonState {
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret_focused_before = typed_field_is_secret(live.page.as_ref(), None).await;
                 live.page
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || secret_focused_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.text);
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
@@ -2125,12 +2131,16 @@ impl DaemonState {
                 }
                 let (settle, url_after, secret_key) = {
                     let live = entry.live.as_ref().unwrap();
-                    let secret_key = is_character_key(&opts.key)
+                    let char_key = is_character_key(&opts.key);
+                    let mut secret_key = char_key
                         && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                     live.page
                         .key_press(&opts.key)
                         .await
                         .map_err(CodedAppError::from_engine)?;
+                    if char_key && !secret_key {
+                        secret_key = focused_field_is_secret_after_press(live.page.as_ref()).await;
+                    }
                     let settle = wait_for_smart_settle(
                         live.page.as_ref(),
                         &self.config.settle.ignore_url_patterns,
@@ -3213,72 +3223,107 @@ pub async fn typed_field_is_secret(
 ) -> bool {
     match target {
         Some((bnid, css)) => page.target_is_secret(bnid, css).await.unwrap_or(true),
-        None => page
-            .eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
-            .await
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+        None => page.focused_field_is_secret(false).await.unwrap_or(true),
     }
 }
 
 /// Second look after the action, for fields that only became credential fields while being
 /// filled. Additive only: it can mark a value secret, never clear the earlier verdict.
 pub async fn focused_field_is_secret(page: &dyn playright_engine::EnginePage) -> bool {
-    page.eval_internal_json(&crate::recorder::focused_field_is_secret_js(), false)
-        .await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    page.focused_field_is_secret(false).await.unwrap_or(false)
 }
 
-/// A key press that types one character (as opposed to Enter, Tab, shortcuts…).
+/// Post-`key_press` companion to `typed_field_is_secret(..., None)` (S-82-5): checks both the
+/// previously focused element and the newly focused element so keys that mutate a field into a
+/// secret or move focus into a secret field are never exported in clear.
+pub async fn focused_field_is_secret_after_press(page: &dyn playright_engine::EnginePage) -> bool {
+    page.focused_field_is_secret(true).await.unwrap_or(false)
+}
+
+fn is_non_typing_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "enter"
+            | "numpadenter"
+            | "tab"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "arrowup"
+            | "arrowdown"
+            | "arrowleft"
+            | "arrowright"
+            | "shift"
+            | "shiftleft"
+            | "shiftright"
+            | "control"
+            | "controlleft"
+            | "controlright"
+            | "ctrl"
+            | "alt"
+            | "altleft"
+            | "altright"
+            | "option"
+            | "altgraph"
+            | "altgr"
+            | "meta"
+            | "metaleft"
+            | "metaright"
+            | "cmd"
+            | "command"
+            | "controlormeta"
+            | "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "contextmenu"
+            | "pause"
+            | "printscreen"
+    ) || (lower.len() >= 2
+        && lower.starts_with('f')
+        && lower[1..].chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A key press that may type a character, asked only about a secret field: there everything
+/// that is not plainly navigation or an allowlisted editing shortcut counts as typing (fail
+/// closed). Uses the same chord parser as the engine (`parse_key_chord`).
+///
+/// - Any unknown modifier (`Foo+3`) counts as typing.
+/// - `Control+Alt+<key>` (AltGr) counts as typing unless `<key>` is non-typing.
+/// - Standard editing shortcuts (`Control`/`Meta` + `a`/`c`/`v`/`x`/`z`/`y`, `Arrow*`,
+///   `Backspace`, `Delete`, `Home`, `End`) are kept; other `Control`/`Meta+<char>` fail closed.
+/// - `Enter`, `enter`, `NumpadEnter`, `Tab`, `Escape`, arrows, F-keys are non-typing.
 pub fn is_character_key(key: &str) -> bool {
     if key.chars().count() == 1 {
         return true;
     }
-    // `Shift+A` / `Shift++` still type a character; `Control+A` / `Meta+V` do not.
-    let (mods_raw, last) = if let Some(prefix) = key.strip_suffix("++") {
-        (prefix, "+")
-    } else if let Some((prefix, tail)) = key.rsplit_once('+') {
-        (prefix, tail)
-    } else {
-        ("", key)
-    };
-    let typing_modifiers_only = mods_raw
-        .split('+')
-        .filter(|m| !m.is_empty())
-        .all(|m| m.eq_ignore_ascii_case("shift"));
-    if !typing_modifiers_only {
-        return false;
-    }
-    if last.chars().count() == 1 || last.eq_ignore_ascii_case("space") {
+    let chord = playright_engine::parse_key_chord(key);
+    if chord.has_unknown_modifier {
         return true;
     }
-    // Physical key codes that type a character (`KeyA`, `Digit1`, `Numpad0`..`9`, punctuation).
-    let key_letter = last.len() == 4 && last.starts_with("Key") && last.as_bytes()[3].is_ascii_uppercase();
-    let digit_code = last.len() == 6 && last.starts_with("Digit") && last.as_bytes()[5].is_ascii_digit();
-    let numpad_digit = last.len() == 7 && last.starts_with("Numpad") && last.as_bytes()[6].is_ascii_digit();
-    let punct_code = matches!(
-        last,
-        "NumpadDecimal"
-            | "NumpadAdd"
-            | "NumpadSubtract"
-            | "NumpadMultiply"
-            | "NumpadDivide"
-            | "Minus"
-            | "Equal"
-            | "BracketLeft"
-            | "BracketRight"
-            | "Backslash"
-            | "Semicolon"
-            | "Quote"
-            | "Backquote"
-            | "Comma"
-            | "Period"
-            | "Slash"
-    );
-    key_letter || digit_code || numpad_digit || punct_code
+    let non_typing = is_non_typing_key(chord.key);
+    if chord.has_control() && chord.has_alt() {
+        return !non_typing;
+    }
+    if chord.has_control() || chord.has_meta() {
+        if non_typing {
+            return false;
+        }
+        let is_editing_shortcut = !chord.has_alt()
+            && chord.key.len() == 1
+            && matches!(
+                chord.key.as_bytes()[0].to_ascii_lowercase(),
+                b'a' | b'c' | b'v' | b'x' | b'z' | b'y'
+            );
+        return !is_editing_shortcut;
+    }
+    !non_typing
 }
 
 /// Up to three elements that plausibly are what `query` meant. Elements sharing nothing with
@@ -3717,6 +3762,70 @@ mod target_parsing_tests {
 
             let err = parse_target_descriptor(&mut entry, "@1").err().unwrap();
             assert_eq!(err.code, ErrorCode::StaleRef, "landing_url={landing_url}");
+        }
+    }
+
+    #[test]
+    fn is_character_key_classifies_chords_and_fails_closed() {
+        for key in [
+            "a",
+            "1",
+            "+",
+            "Shift+A",
+            "ShiftLeft+a",
+            "ShiftRight+z",
+            "Shift++",
+            "Alt+3",
+            "AltLeft+3",
+            "AltRight+e",
+            "Option+3",
+            "AltGr+e",
+            "AltGraph+2",
+            "Foo+3",
+            "Control+Alt+2",
+            "Control+Alt+q",
+            "Control+q",
+            "Meta+1",
+            "ControlOrMeta+k",
+            "Numpad4",
+            "IntlBackslash",
+            "SomeUnknownKey",
+        ] {
+            assert!(is_character_key(key), "expected {key:?} to count as typing");
+        }
+        for key in [
+            "Enter",
+            "enter",
+            "NumpadEnter",
+            "numpadenter",
+            "Tab",
+            "Escape",
+            "Esc",
+            "Backspace",
+            "Delete",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "ArrowUp",
+            "ArrowDown",
+            "F1",
+            "F12",
+            "f5",
+            "Control+a",
+            "Control+A",
+            "Meta+v",
+            "ControlOrMeta+c",
+            "Control+Shift+z",
+            "Meta+x",
+            "Control+y",
+            "Control+ArrowLeft",
+            "Control+Backspace",
+            "Control+Alt+Delete",
+        ] {
+            assert!(!is_character_key(key), "expected {key:?} to be non-typing");
         }
     }
 }

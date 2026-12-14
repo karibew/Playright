@@ -112,6 +112,68 @@ const PAGE_LOGIN: &str = r#"<!doctype html><html><head><title>Login</title></hea
   <button onclick="document.title='signed-in'">Sign in</button>
 </body></html>"#;
 
+/// Closed shadow roots the page script never attaches (declarative shadow DOM), a
+/// same-origin frame holding a closed root and a revealed password field, auto-advancing
+/// PIN/OTP widgets (S-82-1), S-82-3 named/labeled/value-shaped fields, and a secret toast (#82).
+const PAGE_SECRETS2: &str = r#"<!doctype html><html><body>
+  <div id="decl-host"><template shadowrootmode="closed" shadowrootdelegatesfocus><input type="password" placeholder="Declarative inner"></template></div>
+  <div id="decl-tabindex" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999"><template shadowrootmode="closed" shadowrootdelegatesfocus><input type="password" placeholder="Decl tabindex inner"></template></div>
+  <div id="plain-tabindex" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Plain widget</div>
+  <iframe id="fr" src="/secrets2-frame" width="320" height="120"></iframe>
+  <button id="focus-frame-vault" onclick="document.getElementById('fr').contentDocument.getElementById('fvault').focus()">Focus frame vault</button>
+  <button id="focus-frame-div" onclick="document.getElementById('fr').contentDocument.getElementById('fdiv').focus()">Focus frame div</button>
+  <button id="focus-frame-pw" onclick="const d = document.getElementById('fr').contentDocument; d.getElementById('fpw').focus()">Focus frame field</button>
+  <pin-pad id="pin-pad" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Pin pad</pin-pad>
+  <otp-input id="otp-input" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">OTP</otp-input>
+  <input id="api_token" placeholder="Token">
+  <input id="apiKey" placeholder="Key">
+  <input id="pinCode" placeholder="PIN">
+  <label for="lbl-tok">API key</label><input id="lbl-tok">
+  <input id="postal_code" placeholder="Postal">
+  <input id="plain-box" placeholder="Plain box">
+  <div role="status" id="toast">API key created: sk_live_51MowQVLkdIwHu7ix</div>
+  <script>
+    (() => {
+      const pp = document.getElementById('pin-pad');
+      const psr = pp.attachShadow({ mode: 'closed' });
+      psr.innerHTML = `<input type="password" placeholder="Pin inner">`;
+      const pinIn = psr.querySelector('input');
+      pp.addEventListener('focus', () => pinIn.focus());
+      pinIn.addEventListener('input', () => {
+        if (pinIn.value.length >= 4) document.getElementById('plain-box').focus();
+      });
+      const oi = document.getElementById('otp-input');
+      const osr = oi.attachShadow({ mode: 'open' });
+      osr.innerHTML = `<input autocomplete="one-time-code" placeholder="OTP inner">`;
+      const otpIn = osr.querySelector('input');
+      oi.addEventListener('focus', () => otpIn.focus());
+      otpIn.addEventListener('input', () => {
+        if (otpIn.value.length >= 4) document.getElementById('plain-box').focus();
+      });
+    })();
+  </script>
+</body></html>"#;
+
+const PAGE_SECRETS2_FRAME: &str = r#"<!doctype html><html><body>
+  <closed-vault id="fvault" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Frame vault</closed-vault>
+  <div id="fdiv" tabindex="0" style="display:inline-block;padding:4px;border:1px solid #999">Frame div host</div>
+  <input id="fpw" type="password" placeholder="Frame hidden">
+  <script>
+    (() => {
+      // Revealed during load, before any PlayRight call can look at it as a password input.
+      document.getElementById('fpw').type = 'text';
+      const host = document.getElementById('fvault');
+      const csr = host.attachShadow({ mode: 'closed' });
+      csr.innerHTML = `<input type="password" placeholder="Frame closed inner">`;
+      host.addEventListener('focus', () => csr.querySelector('input').focus());
+      const fdiv = document.getElementById('fdiv');
+      const dsr = fdiv.attachShadow({ mode: 'closed' });
+      dsr.innerHTML = `<input type="password" placeholder="Frame div inner">`;
+      fdiv.addEventListener('focus', () => dsr.querySelector('input').focus());
+    })();
+  </script>
+</body></html>"#;
+
 const AUTOFILL_SCRIPT: &str = r#"<script>
   setTimeout(() => {
     const set = (sel, v) => { const el = document.querySelector(sel); el.focus(); el.value = v;
@@ -158,6 +220,8 @@ fn start_server() -> String {
                 match path {
                     "/page" => respond(&mut socket, "200 OK", html, "", PAGE),
                     "/login" => respond(&mut socket, "200 OK", html, "", PAGE_LOGIN),
+                    "/secrets2" => respond(&mut socket, "200 OK", html, "", PAGE_SECRETS2),
+                    "/secrets2-frame" => respond(&mut socket, "200 OK", html, "", PAGE_SECRETS2_FRAME),
                     // The login page, filled in by a script the way a person would.
                     "/login-typed" => {
                         let body = PAGE_LOGIN.replace("</body>", AUTOFILL_SCRIPT);
@@ -1302,6 +1366,137 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     assert_passed(&css_report, "comma and deep css parity");
 }
 
+/// Review of #82: a closed shadow root the page script never attached (declarative shadow
+/// DOM), a closed root inside a same-origin frame and a revealed password field inside a frame
+/// must all stay out of the exported spec, as must content-derived locators, Alt chords and
+/// `Intl*` keys typed into secret fields.
+#[test]
+fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
+    let base = start_server();
+    let env = RunnerEnv::new("secrets2");
+    let run_engine = |engine: &str| {
+        let session = format!("sec2-{engine}");
+        let json_ok = |args: &[&str]| {
+            let mut full = vec!["--session", &session, "--engine", engine, "--json"];
+            full.extend_from_slice(args);
+            let out = env.run(&full);
+            let v: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{engine} {args:?}: {e}\n{}", RunnerEnv::text(&out)));
+            assert_eq!(v["status"], "ok", "{engine} {args:?}: {v:#}");
+            v
+        };
+        json_ok(&["open", &format!("{base}/secrets2")]);
+        // (a) declarative closed shadow root, text typed into the host.
+        json_ok(&["type", "#decl-host", "declpw-S3cret!"]);
+        // S-82-2: declarative closed shadow root on a div[tabindex=0], typed and pressed.
+        json_ok(&["type", "#decl-tabindex", "decltab-S3cret!"]);
+        json_ok(&["click", "#decl-tabindex"]);
+        json_ok(&["press", "w"]);
+        // S-82-2: div[tabindex=0] host with script-attached closed root inside a same-origin frame.
+        json_ok(&["click", "#focus-frame-div"]);
+        json_ok(&["press", "y"]);
+        // S-82-2 negative control / engine contrast: ordinary div[tabindex=0] with NO closed
+        // shadow root stays literal on Chromium (CDP pierce) and fails closed on WebKit.
+        json_ok(&["click", "#plain-tabindex"]);
+        json_ok(&["press", "k"]);
+        // (b) closed root inside a same-origin frame, then an untargeted key.
+        json_ok(&["click", "#focus-frame-vault"]);
+        json_ok(&["press", "q"]);
+        // (c) password field revealed as text inside a frame, then an untargeted key.
+        json_ok(&["click", "#focus-frame-pw"]);
+        json_ok(&["press", "r"]);
+        // S-82-1: auto-advancing closed-root <pin-pad> and open-root <otp-input> move focus
+        // to #plain-box after 4 chars — before-type focus check must still redact both.
+        json_ok(&["type", "#pin-pad", "4821"]);
+        json_ok(&["type", "#otp-input", "9182"]);
+        // S-82-3: extended name/id vocabulary, label text, and value-shape redaction;
+        // negative control: #postal_code stays literal.
+        let v_tok = json_ok(&["fill", "#api_token", "ghp_1234567890abcdefghij"]);
+        assert!(!v_tok.to_string().contains("ghp_1234567890abcdefghij"), "{engine}: {v_tok:#}");
+        let v_key = json_ok(&["fill", "#apiKey", "sk_live_51MowQVLkdIwHu7ix"]);
+        assert!(!v_key.to_string().contains("sk_live_51MowQVLkdIwHu7ix"), "{engine}: {v_key:#}");
+        let v_pin = json_ok(&["fill", "#pinCode", "1234"]);
+        assert!(!v_pin.to_string().contains("\"1234\""), "{engine}: {v_pin:#}");
+        let v_lbl = json_ok(&["fill", "#lbl-tok", "lbl-S3cret!"]);
+        assert!(!v_lbl.to_string().contains("lbl-S3cret!"), "{engine}: {v_lbl:#}");
+        json_ok(&["press", "x", "--target", "#plain-box"]);
+        let v_val = json_ok(&["fill", "#plain-box", "sk_live_9999999999999999"]);
+        assert!(!v_val.to_string().contains("sk_live_9999999999999999"), "{engine}: {v_val:#}");
+        json_ok(&["fill", "#postal_code", "94107"]);
+
+        let spec_toast = env.project_dir.join(format!("tests/closed-toast-{engine}.spec.ts"));
+        json_ok(&["export-test", spec_toast.to_str().unwrap(), "--name", "toast flow"]);
+        let toast_code = std::fs::read_to_string(&spec_toast).unwrap();
+        // S-82-9: role=status toast containing a secret token must be omitted from export.
+        assert!(!toast_code.contains("sk_live_51MowQVLkdIwHu7ix"), "{engine}: toast leaked:\n{toast_code}");
+
+        json_ok(&["open", &format!("{base}/login")]);
+        // A contenteditable named secret: its content must not become the locator.
+        json_ok(&["type", "#secret-note", "note2-S3cret!"]);
+        json_ok(&["press", "Enter", "--target", "#secret-note"]);
+        // Alt chords, Left/Right modifiers, unknown modifiers, AltGr, and international keys
+        // typed into a secret field (S-82-6, R-sec-3, R-sec-7).
+        json_ok(&["press", "Alt+3", "--target", "#pin"]);
+        json_ok(&["press", "Alt+KeyA", "--target", "#pin"]);
+        json_ok(&["press", "ShiftLeft+a", "--target", "#pin"]);
+        json_ok(&["press", "AltLeft+3", "--target", "#pin"]);
+        json_ok(&["press", "Foo+3", "--target", "#pin"]);
+        json_ok(&["press", "Control+Alt+2", "--target", "#pin"]);
+        json_ok(&["press", "IntlBackslash", "--target", "#pin"]);
+        json_ok(&["press", "ArrowLeft", "--target", "#pin"]);
+        json_ok(&["press", "enter", "--target", "#pin"]);
+        json_ok(&["press", "NumpadEnter", "--target", "#pin"]);
+
+        let spec_path = env.project_dir.join(format!("tests/closed-{engine}.spec.ts"));
+        json_ok(&["export-test", spec_path.to_str().unwrap(), "--name", "closed flow"]);
+        let code = std::fs::read_to_string(&spec_path).unwrap();
+        for leaked in [
+            "declpw-S3cret!",
+            "decltab-S3cret!",
+            ".press(\"w\")",
+            ".press(\"y\")",
+            ".press(\"q\")",
+            ".press(\"r\")",
+            "4821",
+            "9182",
+            "ghp_1234567890abcdefghij",
+            "sk_live_51MowQVLkdIwHu7ix",
+            "\"1234\"",
+            "lbl-S3cret!",
+            "sk_live_9999999999999999",
+            "note2-S3cret!",
+            "Alt+3",
+            "Alt+KeyA",
+            "ShiftLeft+a",
+            "AltLeft+3",
+            "Foo+3",
+            "Control+Alt+2",
+            "IntlBackslash",
+        ] {
+            assert!(!code.contains(leaked), "{engine}: {leaked:?} leaked into the spec:\n{code}");
+        }
+        assert!(code.contains("\"94107\""), "{engine}: postal_code was over-redacted:\n{code}");
+        assert!(code.contains(r#".press("x")"#), "{engine}: a plain key lost its value:\n{code}");
+        if engine == "chromium" {
+            assert!(
+                code.contains(r#".press("k")"#),
+                "chromium: ordinary div[tabindex=0] should not be over-redacted:\n{code}"
+            );
+        } else {
+            assert!(
+                !code.contains(r#".press("k")"#),
+                "webkit: div[tabindex=0] should fail closed:\n{code}"
+            );
+        }
+        assert!(code.contains("ArrowLeft"), "{engine}: a navigation key in a secret field should stay:\n{code}");
+        assert!(code.contains(r#".press("enter")"#), "{engine}: lower-case enter submit should stay:\n{code}");
+        assert!(code.contains(r#".press("NumpadEnter")"#), "{engine}: NumpadEnter submit should stay:\n{code}");
+    };
+    run_engine("chromium");
+    #[cfg(target_os = "macos")]
+    run_engine("webkit");
+}
+
 /// The headed recorder injects its own script into the page. Assemble it the way `record`
 /// does and feed it the same attack inputs: nothing typed into a credential field may be kept.
 #[test]
@@ -1310,7 +1505,7 @@ fn test_headed_recorder_script_never_keeps_secret_values() {
     assert!(body.contains("__PR_SECRET_FIELD_FN__"), "placeholder missing from the recorder script");
     let script = body.replace("__PR_SECRET_FIELD_FN__", playright_engine::dom_js::SECRET_FIELD_FN_JS);
     let probe = format!(
-        "{script}\n;(() => {{\n  const setEl = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};\n  const set = (sel, v) => setEl(document.querySelector(sel), v);\n  const sr = document.querySelector('#shadow-login').shadowRoot;\n  set('#user', 'demo@example.test');\n  document.querySelector('#f1').type = 'text';\n  set('#f1', 'revealed-S3cret!');\n  set('#pw', 'hunter2-S3cret!');\n  document.querySelector('#pw').type = 'text';\n  set('#pw', 'hunter2-S3cret!!');\n  setEl(sr.querySelector('#spw'), 'shadow-S3cret!');\n  sr.querySelector('#sf1').type = 'text';\n  setEl(sr.querySelector('#sf1'), 'srevealed-S3cret!');\n  setEl(sr.querySelector('.anon-wrap input'), 'sanon-S3cret!');\n  document.querySelector('#mount-dyn-shadow').click();\n  setEl(document.querySelector('#dyn-shadow-mount').shadowRoot.querySelector('#dyn-spw'), 'dyn-S3cret!');\n  set('input[name=cvv]', '737-S3cret');\n  set('input[name=newPassword]', 'camel-S3cret!');\n  set('#f2', 'multi-S3cret!');\n  set('#f3', '2031');\n  set('#f4', 'teal');\n  return JSON.stringify(window.__prDrainRecEvents());\n}})()"
+        "{script}\n;(() => {{\n  const setEl = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};\n  const set = (sel, v) => setEl(document.querySelector(sel), v);\n  const sr = document.querySelector('#shadow-login').shadowRoot;\n  set('#user', 'demo@example.test');\n  document.querySelector('#f1').type = 'text';\n  set('#f1', 'revealed-S3cret!');\n  set('#pw', 'hunter2-S3cret!');\n  document.querySelector('#pw').type = 'text';\n  set('#pw', 'hunter2-S3cret!!');\n  setEl(sr.querySelector('#spw'), 'shadow-S3cret!');\n  sr.querySelector('#sf1').type = 'text';\n  setEl(sr.querySelector('#sf1'), 'srevealed-S3cret!');\n  setEl(sr.querySelector('.anon-wrap input'), 'sanon-S3cret!');\n  document.querySelector('#mount-dyn-shadow').click();\n  setEl(document.querySelector('#dyn-shadow-mount').shadowRoot.querySelector('#dyn-spw'), 'dyn-S3cret!');\n  set('input[name=cvv]', '737-S3cret');\n  set('input[name=newPassword]', 'camel-S3cret!');\n  set('#f2', 'multi-S3cret!');\n  set('#f3', '2031');\n  set('#f4', 'teal');\n  const note = document.querySelector('#secret-note');\n  note.innerHTML = '<button type=\"button\">child-S3cret!</button>';\n  note.querySelector('button').click();\n  return JSON.stringify(window.__prDrainRecEvents());\n}})()"
     );
     let base = start_server();
     let env = RunnerEnv::new("recorder");

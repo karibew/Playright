@@ -22,7 +22,8 @@ use tracing::{debug, warn};
 use crate::auth::{list_profiles, load_profile, remove_profile};
 use crate::recorder::{compile_exported_test, RecordedActionKind};
 use crate::session::{
-    focused_field_is_secret, is_character_key, locator_near_matches, typed_field_is_secret, CodedAppError, CodedAppErrorDetails, DaemonState,
+    focused_field_is_secret, focused_field_is_secret_after_press, is_character_key,
+    locator_near_matches, typed_field_is_secret, CodedAppError, CodedAppErrorDetails, DaemonState,
     CaptureOutput, SessionEntry,
 };
 use crate::settle::wait_for_smart_settle;
@@ -1090,7 +1091,9 @@ async fn dispatch_command(
                     .fill_target(x, y, bnid, css.as_deref(), &opts.value, opts.clear)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.value);
                 entry.record_action(
                     RecordedActionKind::Fill {
                         locator_ts: loc_ts,
@@ -1149,11 +1152,15 @@ async fn dispatch_command(
                     .mouse_click(x, y, MouseButton::Left, 1)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let secret_focused_before = typed_field_is_secret(live.page.as_ref(), None).await;
                 live.page
                     .type_text(&opts.text, opts.delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
-                let secret = secret_before || focused_field_is_secret(live.page.as_ref()).await;
+                let secret = secret_before
+                    || secret_focused_before
+                    || focused_field_is_secret(live.page.as_ref()).await
+                    || crate::recorder::value_looks_secret(&opts.text);
                 entry.record_action(
                     RecordedActionKind::Type {
                         locator_ts: loc_ts,
@@ -1218,12 +1225,16 @@ async fn dispatch_command(
                         .map_err(CodedAppError::from_engine)?;
                 }
                 let live = entry.live.as_ref().unwrap();
-                let secret_key = is_character_key(&opts.key)
+                let char_key = is_character_key(&opts.key);
+                let mut secret_key = char_key
                     && (target_secret || typed_field_is_secret(live.page.as_ref(), None).await);
                 live.page
                     .key_press(&opts.key)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                if char_key && !secret_key {
+                    secret_key = focused_field_is_secret_after_press(live.page.as_ref()).await;
+                }
                 // `page.keyboard.press()` in Playwright waits for nothing after the key.
                 let navigation_mode = crate::settle::is_navigation_mode(opts.settle_mode.as_deref());
                 let settle = match navigation_mode {

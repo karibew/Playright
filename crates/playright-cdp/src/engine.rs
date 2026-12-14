@@ -2653,12 +2653,9 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
-        let parts: Vec<&str> = key_chord.split('+').collect();
-        let mut modifiers = self.mouse.lock().unwrap().modifiers;
-        let key_token = *parts.last().unwrap_or(&"");
-        for &m in &parts[..parts.len().saturating_sub(1)] {
-            modifiers |= modifier_bit_for_token(m);
-        }
+        let parsed = playright_engine::parse_key_chord(key_chord);
+        let modifiers = self.mouse.lock().unwrap().modifiers | parsed.modifiers;
+        let key_token = parsed.key;
 
         let (key, code, vk, text) = map_key_descriptor(key_token);
         let text = if modifiers & 8 != 0 {
@@ -3665,6 +3662,66 @@ impl EnginePage for ChromiumPage {
         })
     }
 
+    async fn focused_field_is_secret(&self, after_press: bool) -> Result<bool, EngineError> {
+        let expr = playright_engine::dom_js::focused_field_probe_for_cdp_js(after_press);
+        let ev = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "returnByValue": false,
+                })),
+            )
+            .await?;
+        if ev.get("exceptionDetails").is_some() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field probe threw an exception".to_string(),
+                false,
+            ));
+        }
+        if ev["result"]["type"].as_str() == Some("boolean") {
+            return ev["result"]["value"].as_bool().ok_or_else(|| {
+                EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    "focused secret-field probe returned invalid boolean".to_string(),
+                    false,
+                )
+            });
+        }
+        let Some(obj_id) = ev["result"]["objectId"].as_str() else {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "focused secret-field probe returned neither boolean nor node".to_string(),
+                false,
+            ));
+        };
+        let desc = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "DOM.describeNode",
+                Some(json!({
+                    "objectId": obj_id,
+                    "depth": 0,
+                    "pierce": true,
+                })),
+            )
+            .await;
+        self.release_object(obj_id).await;
+        let desc = desc?;
+        let has_closed_shadow = desc["node"]["shadowRoots"]
+            .as_array()
+            .is_some_and(|roots| {
+                roots
+                    .iter()
+                    .any(|r| r["shadowRootType"].as_str() == Some("closed"))
+            });
+        Ok(has_closed_shadow)
+    }
+
     async fn extract_resilient_ts_locator(
         &self,
         backend_node_id: Option<i64>,
@@ -4577,20 +4634,7 @@ async fn cdp_event_router(
 }
 
 fn modifier_bit_for_token(token: &str) -> u32 {
-    match token.to_lowercase().as_str() {
-        "alt" | "altleft" | "altright" | "option" => 1,
-        "control" | "controlleft" | "controlright" | "ctrl" => 2,
-        "meta" | "metaleft" | "metaright" | "cmd" | "command" => 4,
-        "shift" | "shiftleft" | "shiftright" => 8,
-        "controlormeta" => {
-            if cfg!(target_os = "macos") {
-                4
-            } else {
-                2
-            }
-        }
-        _ => 0,
-    }
+    playright_engine::modifier_bit_for_token(token)
 }
 
 fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
