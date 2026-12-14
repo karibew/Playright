@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-14
+
+### Added
+- **Locator text & HTML helpers**: added `locator.allTextContents()`, `locator.allInnerTexts()`, and `locator.innerHTML()` across Chromium and WebKit (#30).
+- **Page script/style injection & default timeouts**: added `page.addScriptTag()`, `page.addStyleTag()` (#35), `page.setDefaultTimeout()`, and `page.setDefaultNavigationTimeout()` (#37).
+- **Web-first & ARIA assertions**: added `expect(locator).toHaveJSProperty()`, `toHaveRole()`, and WAI-ARIA 1.2 `toHaveAccessibleErrorMessage()` (#57).
+- **Blob reporter & offline report merging**: added Playwright-compatible `blob` reporter (`.zip` with `report.jsonl`) and offline `playright merge-reports <blob-dir>` command (#69).
+- **Media contrast emulation**: added `contrast` (`'more'` | `'no-preference'` | `null`) to `page.emulateMedia()` on Chromium (#76).
+
 ## [0.3.12] - 2026-12-14
 
 ### Added
@@ -128,7 +137,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial public release**: single-binary Rust daemon and CLI (`playright` / `playrightd`) with shared Chromium CDP (`--remote-debugging-pipe`), native macOS Swift 6 `WKWebView` helper over POSIX shared memory, Set-of-Mark WebP Context Capsules, 1-turn `playright do` batching, HMR-aware Smart Settle, `0600` Auth Vault, embedded 12-tool MCP stdio server, `playright watch` Mission Control, `playright export-test` / `record`, `playright diff-engines`, and the TypeScript E2E test SDK.
 
-[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.12...HEAD
+[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.13...HEAD
+[0.3.13]: https://github.com/karibew/Playright/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/karibew/Playright/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/karibew/Playright/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/karibew/Playright/compare/v0.3.9...v0.3.10
