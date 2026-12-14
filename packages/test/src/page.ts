@@ -18,6 +18,8 @@ import { instrumentApi } from './apiCall.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
   AddCookieInput,
+  AddScriptTagOptions,
+  AddStyleTagOptions,
   APIRequestContext,
   APIRequestOptions,
   APIResponse,
@@ -491,13 +493,18 @@ function pageErrorFrom(description: string): Error {
   return err;
 }
 
+const DEFAULT_ACTION_TIMEOUT_MS = 5000;
+const DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
+
 export class PageImpl implements Page {
   readonly [PAGE_BRAND] = true;
   readonly client: DaemonSocketClient;
   readonly sessionId: string;
   readonly baseURL?: string;
-  readonly defaultTimeout: number;
-  readonly navigationTimeout: number;
+  private readonly initialActionTimeout?: number;
+  private readonly initialNavigationTimeout?: number;
+  private defaultTimeoutOverride?: number;
+  private defaultNavigationTimeoutOverride?: number;
   readonly settleMode: string;
   readonly socketPath: string;
   readonly initOptions: PageInitOptions;
@@ -554,8 +561,8 @@ export class PageImpl implements Page {
       settleMode: options.settleMode,
     };
     this.baseURL = options.baseURL;
-    this.defaultTimeout = options.actionTimeout ?? 5000;
-    this.navigationTimeout = options.navigationTimeout ?? 15000;
+    this.initialActionTimeout = options.actionTimeout;
+    this.initialNavigationTimeout = options.navigationTimeout;
     // Unset: wait like Playwright (see `PlayRightUseOptions.settleMode`).
     this.settleMode = options.settleMode ?? 'navigation';
     this.ownsClient = !!options.ownsClient;
@@ -580,7 +587,7 @@ export class PageImpl implements Page {
           key,
           snap: false,
           strict_settle: false,
-          timeout_ms: this.defaultTimeout,
+          timeout_ms: this.defaultTimeout === 0 ? 300_000 : this.defaultTimeout,
           ...(this.settleMode === 'navigation' ? { settle_mode: 'navigation' } : {}),
         });
         const cap = resp.data?.payload as { url?: string } | undefined;
@@ -1222,8 +1229,65 @@ export class PageImpl implements Page {
     }
   }
 
+  get defaultTimeout(): number {
+    return this.resolveActionTimeout();
+  }
+
+  get navigationTimeout(): number {
+    return this.resolveNavigationTimeoutRaw();
+  }
+
+  setDefaultTimeout(timeout: number): void {
+    this.defaultTimeoutOverride = timeout;
+  }
+
+  setDefaultNavigationTimeout(timeout: number): void {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+
+  /**
+   * Resolves the action timeout following Playwright's precedence:
+   * per-call option > page.setDefaultTimeout > context.setDefaultTimeout > fallback.
+   */
+  resolveActionTimeout(override?: number, fallback = DEFAULT_ACTION_TIMEOUT_MS): number {
+    if (override !== undefined) return override;
+    if (this.defaultTimeoutOverride !== undefined) return this.defaultTimeoutOverride;
+    if (this.browserContext) {
+      const ctxTimeout = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxTimeout !== undefined) return ctxTimeout;
+    } else if (this.initialActionTimeout !== undefined) {
+      return this.initialActionTimeout;
+    }
+    return fallback;
+  }
+
+  /**
+   * Resolves the navigation timeout following Playwright's precedence:
+   * per-call option > page.setDefaultNavigationTimeout > page.setDefaultTimeout
+   * > context.setDefaultNavigationTimeout > context.setDefaultTimeout > fallback.
+   */
+  private resolveNavigationTimeoutRaw(override?: number): number {
+    if (override !== undefined) return override;
+    if (this.defaultNavigationTimeoutOverride !== undefined) {
+      return this.defaultNavigationTimeoutOverride;
+    }
+    if (this.defaultTimeoutOverride !== undefined) {
+      return this.defaultTimeoutOverride;
+    }
+    if (this.browserContext) {
+      const ctxNav = this.browserContext.getDefaultNavigationTimeoutOverride();
+      if (ctxNav !== undefined) return ctxNav;
+      const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxDefault !== undefined) return ctxDefault;
+    } else {
+      if (this.initialNavigationTimeout !== undefined) return this.initialNavigationTimeout;
+      if (this.initialActionTimeout !== undefined) return this.initialActionTimeout;
+    }
+    return DEFAULT_NAVIGATION_TIMEOUT_MS;
+  }
+
   private resolveNavTimeout(override?: number): number {
-    const raw = override ?? this.navigationTimeout;
+    const raw = this.resolveNavigationTimeoutRaw(override);
     return raw === 0 ? 300_000 : raw;
   }
 
@@ -1536,6 +1600,139 @@ ${rawExpr}
     });
   }
 
+  async addScriptTag(options: AddScriptTagOptions): Promise<void> {
+    if (
+      !options ||
+      (typeof options.url !== 'string' &&
+        typeof options.path !== 'string' &&
+        typeof options.content !== 'string')
+    ) {
+      throw new Error(
+        'page.addScriptTag: Provide an object with a `url`, `path` or `content` property'
+      );
+    }
+
+    if (typeof options.url === 'string') {
+      const result = await this.evaluate<
+        { ok: true } | { ok: false; error: string },
+        { url: string; type?: string; id?: string }
+      >(
+        async ({ url, type, id }) => {
+          const script = document.createElement('script');
+          if (type) script.type = type;
+          if (id) script.id = id;
+          script.src = url;
+          return await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+            script.addEventListener('load', () => resolve({ ok: true }), { once: true });
+            script.addEventListener(
+              'error',
+              () => resolve({ ok: false, error: `Loading script from ${url} failed` }),
+              { once: true }
+            );
+            (document.head || document.documentElement).appendChild(script);
+          });
+        },
+        { url: options.url, type: options.type, id: options.id }
+      );
+      if (!result.ok) {
+        throw new Error(`page.addScriptTag: ${result.error}`);
+      }
+      return;
+    }
+
+    let content = options.content ?? '';
+    if (typeof options.path === 'string') {
+      const absPath = path.resolve(options.path);
+      const raw = await fs.readFile(absPath, 'utf8');
+      content = `${raw}\n//# sourceURL=${options.path.replace(/\n/g, '')}`;
+    }
+
+    await this.evaluate<void, { content: string; type?: string; id?: string }>(
+      async ({ content: code, type, id }) => {
+        const script = document.createElement('script');
+        if (type) script.type = type;
+        if (id) script.id = id;
+        script.text = code;
+        (document.head || document.documentElement).appendChild(script);
+        if (type === 'module') {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+      },
+      { content, type: options.type, id: options.id }
+    );
+  }
+
+  async addStyleTag(options: AddStyleTagOptions): Promise<void> {
+    if (
+      !options ||
+      (typeof options.url !== 'string' &&
+        typeof options.path !== 'string' &&
+        typeof options.content !== 'string')
+    ) {
+      throw new Error(
+        'page.addStyleTag: Provide an object with a `url`, `path` or `content` property'
+      );
+    }
+
+    if (typeof options.url === 'string') {
+      const result = await this.evaluate<
+        { ok: true } | { ok: false; error: string },
+        { url: string }
+      >(
+        async ({ url }) => {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = url;
+          return await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+            link.addEventListener('load', () => resolve({ ok: true }), { once: true });
+            link.addEventListener(
+              'error',
+              () => resolve({ ok: false, error: `Loading style from ${url} failed` }),
+              { once: true }
+            );
+            (document.head || document.documentElement).appendChild(link);
+          });
+        },
+        { url: options.url }
+      );
+      if (!result.ok) {
+        throw new Error(`page.addStyleTag: ${result.error}`);
+      }
+      return;
+    }
+
+    let content = options.content ?? '';
+    if (typeof options.path === 'string') {
+      const absPath = path.resolve(options.path);
+      const raw = await fs.readFile(absPath, 'utf8');
+      content = `${raw}\n/*# sourceURL=${options.path.replace(/\n/g, '')} */`;
+    }
+
+    const result = await this.evaluate<
+      { ok: true } | { ok: false; error: string },
+      { content: string }
+    >(
+      async ({ content: css }) => {
+        const style = document.createElement('style');
+        style.type = 'text/css';
+        style.appendChild(document.createTextNode(css));
+        return await new Promise<{ ok: true } | { ok: false; error: string }>((resolve) => {
+          style.addEventListener('load', () => resolve({ ok: true }), { once: true });
+          style.addEventListener(
+            'error',
+            () => resolve({ ok: false, error: 'Failed to load style tag' }),
+            { once: true }
+          );
+          (document.head || document.documentElement).appendChild(style);
+        });
+      },
+      { content }
+    );
+    if (!result.ok) {
+      throw new Error(`page.addStyleTag: ${result.error}`);
+    }
+  }
+
   async waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
@@ -1631,7 +1828,8 @@ ${rawExpr}
     method: string,
     requestId: string | undefined
   ): Promise<Response | null> {
-    const deadline = Date.now() + this.defaultTimeout;
+    const rawTimeout = this.defaultTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + rawTimeout;
     let cursor = startedSeq;
     while (!this.closed && Date.now() < deadline) {
       const resp = await this.client.send(
@@ -1764,10 +1962,10 @@ ${rawExpr}
     predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Response> {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -1808,10 +2006,10 @@ ${rawExpr}
     predicate: string | RegExp | ((req: Request) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Request> {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -2354,21 +2552,24 @@ ${rawExpr}
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   async waitForEvent(event: string, options?: TimeoutOption): Promise<any> {
-    const timeout = options?.timeout ?? this.defaultTimeout;
+    const timeout = this.resolveActionTimeout(options?.timeout);
     if (event === 'dialog') {
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise<Dialog>((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
-          reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
-        }, timeout);
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
+                reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
+              }, timeout);
         const waiter = (dialog: Dialog) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
@@ -2379,16 +2580,19 @@ ${rawExpr}
       this.ensurePopupLoop();
       return await raceTestAbort(new Promise<Page>((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
-          reject(new Error(`waitForEvent('popup') timed out after ${timeout}ms`));
-        }, timeout);
+        const timer =
+          timeout === 0
+            ? null
+            : setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
+                reject(new Error(`waitForEvent('popup') timed out after ${timeout}ms`));
+              }, timeout);
         const waiter = (popupPage: Page) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
@@ -2400,15 +2604,18 @@ ${rawExpr}
       const handler = (...args: unknown[]) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve(args.length <= 1 ? args[0] : args);
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.off(event, handler);
-        reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
-      }, timeout);
+      const timer =
+        timeout === 0
+          ? null
+          : setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              this.off(event, handler);
+              reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+            }, timeout);
       this.once(event, handler);
     }));
   }
@@ -2418,7 +2625,7 @@ ${rawExpr}
       this.client,
       this.sessionId,
       [],
-      this.defaultTimeout,
+      () => this.defaultTimeout,
       this.settleMode,
       () => this.waitDialogReady(),
       (u) => {
@@ -2482,8 +2689,26 @@ export class BrowserContextImpl implements BrowserContext {
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
   private clockImpl: ClockImpl | null = null;
+  private defaultTimeoutOverride?: number;
+  private defaultNavigationTimeoutOverride?: number;
   /** The engine this context runs on (`browserName`). */
   engineName: 'chromium' | 'webkit' = 'chromium';
+
+  setDefaultTimeout(timeout: number): void {
+    this.defaultTimeoutOverride = timeout;
+  }
+
+  setDefaultNavigationTimeout(timeout: number): void {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+
+  getDefaultTimeoutOverride(): number | undefined {
+    return this.defaultTimeoutOverride;
+  }
+
+  getDefaultNavigationTimeoutOverride(): number | undefined {
+    return this.defaultNavigationTimeoutOverride;
+  }
 
   get clock(): Clock {
     if (!this.clockImpl) {
@@ -2551,6 +2776,12 @@ export class BrowserContextImpl implements BrowserContext {
   constructor(page: PageImpl) {
     this.primaryPage = page;
     this.openPages = [page];
+    if (page.initOptions.actionTimeout !== undefined) {
+      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
+    }
+    if (page.initOptions.navigationTimeout !== undefined) {
+      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
+    }
     page.setBrowserContext(this);
   }
 
@@ -2626,19 +2857,23 @@ export class BrowserContextImpl implements BrowserContext {
     if (event !== 'page') {
       throw new Error(`Unsupported context event '${event}'`);
     }
-    const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
+    const timeout =
+      options?.timeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
     return await raceTestAbort(new Promise<Page>((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
-        reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
-      }, timeout);
+      const timer =
+        timeout === 0
+          ? null
+          : setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              this.pageWaiters = this.pageWaiters.filter((w) => w !== waiter);
+              reject(new Error(`context.waitForEvent('page') timed out after ${timeout}ms`));
+            }, timeout);
       const waiter = (page: Page) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve(page);
       };
       this.pageWaiters.push(waiter);

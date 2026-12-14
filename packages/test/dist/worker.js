@@ -1074,21 +1074,24 @@ class LocatorImpl {
   chain;
   client;
   sessionId;
-  defaultTimeout;
+  defaultTimeoutProvider;
   settleMode;
   beforeAction;
   onUrlUpdate;
+  get defaultTimeout() {
+    return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
+  }
   constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
-    this.defaultTimeout = defaultTimeout;
+    this.defaultTimeoutProvider = defaultTimeout;
     this.settleMode = settleMode;
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeout, this.settleMode, this.beforeAction, this.onUrlUpdate);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate);
   }
   locator(selector, options) {
     let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
@@ -1222,10 +1225,12 @@ class LocatorImpl {
     if (this.beforeAction) {
       await this.beforeAction();
     }
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
     const resp = await this.client.send(this.sessionId, "locator_action", {
       locator: this.chain,
       action,
-      timeout_ms: timeout ?? this.defaultTimeout,
+      timeout_ms: timeoutMs,
       settle_mode: noWaitAfter ? "none" : this.settleMode
     }).catch((err) => this.noteFailure(err));
     const payload = resp.data?.payload;
@@ -1234,11 +1239,13 @@ class LocatorImpl {
     }
     return resp.data?.payload;
   }
-  async runQuery(query, timeout) {
+  async runQuery(query, timeout, allowZero = false) {
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = allowZero && rawTimeout === 0 ? 0 : rawTimeout === 0 ? 300000 : rawTimeout;
     const resp = await this.client.send(this.sessionId, "locator_query", {
       locator: this.chain,
       query,
-      timeout_ms: timeout ?? this.defaultTimeout
+      timeout_ms: timeoutMs
     }).catch((err) => this.noteFailure(err));
     return resp.data?.payload;
   }
@@ -1247,7 +1254,7 @@ class LocatorImpl {
       query: kind,
       expression: typeof fn === "function" ? fn.toString() : fn,
       arg: arg === undefined ? null : arg
-    }, timeout);
+    }, timeout, kind === "evaluate_all");
     if (boxed && typeof boxed === "object") {
       if (typeof boxed.__pr_eval_error === "string") {
         throw new Error(`${this.describe()}.${kind === "evaluate" ? "evaluate" : "evaluateAll"}: ${boxed.__pr_eval_error}`);
@@ -1432,7 +1439,8 @@ class LocatorImpl {
       default:
         throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
     }
-    const timeout = options?.timeout ?? this.defaultTimeout;
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
     await this.client.send(this.sessionId, "assert_locator", {
       locator: this.chain,
       assertion,
@@ -1529,7 +1537,7 @@ class FrameLocatorImpl {
     this.frameOwner = frameOwner;
   }
   entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeout, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate);
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate);
   }
   locator(selector, options) {
     return this.entered().locator(selector, options);
@@ -3324,14 +3332,18 @@ function pageErrorFrom(description) {
   err.stack = body;
   return err;
 }
+var DEFAULT_ACTION_TIMEOUT_MS = 5000;
+var DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
 
 class PageImpl {
   [PAGE_BRAND] = true;
   client;
   sessionId;
   baseURL;
-  defaultTimeout;
-  navigationTimeout;
+  initialActionTimeout;
+  initialNavigationTimeout;
+  defaultTimeoutOverride;
+  defaultNavigationTimeoutOverride;
   settleMode;
   socketPath;
   initOptions;
@@ -3373,8 +3385,8 @@ class PageImpl {
       settleMode: options.settleMode
     };
     this.baseURL = options.baseURL;
-    this.defaultTimeout = options.actionTimeout ?? 5000;
-    this.navigationTimeout = options.navigationTimeout ?? 15000;
+    this.initialActionTimeout = options.actionTimeout;
+    this.initialNavigationTimeout = options.navigationTimeout;
     this.settleMode = options.settleMode ?? "navigation";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
@@ -3395,7 +3407,7 @@ class PageImpl {
           key,
           snap: false,
           strict_settle: false,
-          timeout_ms: this.defaultTimeout,
+          timeout_ms: this.defaultTimeout === 0 ? 300000 : this.defaultTimeout,
           ...this.settleMode === "navigation" ? { settle_mode: "navigation" } : {}
         });
         const cap = resp.data?.payload;
@@ -3923,8 +3935,58 @@ class PageImpl {
       this.claimedRequestSeqs.clear();
     } catch {}
   }
+  get defaultTimeout() {
+    return this.resolveActionTimeout();
+  }
+  get navigationTimeout() {
+    return this.resolveNavigationTimeoutRaw();
+  }
+  setDefaultTimeout(timeout) {
+    this.defaultTimeoutOverride = timeout;
+  }
+  setDefaultNavigationTimeout(timeout) {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+  resolveActionTimeout(override, fallback = DEFAULT_ACTION_TIMEOUT_MS) {
+    if (override !== undefined)
+      return override;
+    if (this.defaultTimeoutOverride !== undefined)
+      return this.defaultTimeoutOverride;
+    if (this.browserContext) {
+      const ctxTimeout = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxTimeout !== undefined)
+        return ctxTimeout;
+    } else if (this.initialActionTimeout !== undefined) {
+      return this.initialActionTimeout;
+    }
+    return fallback;
+  }
+  resolveNavigationTimeoutRaw(override) {
+    if (override !== undefined)
+      return override;
+    if (this.defaultNavigationTimeoutOverride !== undefined) {
+      return this.defaultNavigationTimeoutOverride;
+    }
+    if (this.defaultTimeoutOverride !== undefined) {
+      return this.defaultTimeoutOverride;
+    }
+    if (this.browserContext) {
+      const ctxNav = this.browserContext.getDefaultNavigationTimeoutOverride();
+      if (ctxNav !== undefined)
+        return ctxNav;
+      const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxDefault !== undefined)
+        return ctxDefault;
+    } else {
+      if (this.initialNavigationTimeout !== undefined)
+        return this.initialNavigationTimeout;
+      if (this.initialActionTimeout !== undefined)
+        return this.initialActionTimeout;
+    }
+    return DEFAULT_NAVIGATION_TIMEOUT_MS;
+  }
   resolveNavTimeout(override) {
-    const raw = override ?? this.navigationTimeout;
+    const raw = this.resolveNavigationTimeoutRaw(override);
     return raw === 0 ? 300000 : raw;
   }
   resolveUrl(target) {
@@ -4141,6 +4203,90 @@ ${rawExpr}
       page_only: true
     });
   }
+  async addScriptTag(options) {
+    if (!options || typeof options.url !== "string" && typeof options.path !== "string" && typeof options.content !== "string") {
+      throw new Error("page.addScriptTag: Provide an object with a `url`, `path` or `content` property");
+    }
+    if (typeof options.url === "string") {
+      const result = await this.evaluate(async ({ url, type, id }) => {
+        const script = document.createElement("script");
+        if (type)
+          script.type = type;
+        if (id)
+          script.id = id;
+        script.src = url;
+        return await new Promise((resolve) => {
+          script.addEventListener("load", () => resolve({ ok: true }), { once: true });
+          script.addEventListener("error", () => resolve({ ok: false, error: `Loading script from ${url} failed` }), { once: true });
+          (document.head || document.documentElement).appendChild(script);
+        });
+      }, { url: options.url, type: options.type, id: options.id });
+      if (!result.ok) {
+        throw new Error(`page.addScriptTag: ${result.error}`);
+      }
+      return;
+    }
+    let content = options.content ?? "";
+    if (typeof options.path === "string") {
+      const absPath = path3.resolve(options.path);
+      const raw = await fs3.readFile(absPath, "utf8");
+      content = `${raw}
+//# sourceURL=${options.path.replace(/\n/g, "")}`;
+    }
+    await this.evaluate(async ({ content: code, type, id }) => {
+      const script = document.createElement("script");
+      if (type)
+        script.type = type;
+      if (id)
+        script.id = id;
+      script.text = code;
+      (document.head || document.documentElement).appendChild(script);
+      if (type === "module") {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }, { content, type: options.type, id: options.id });
+  }
+  async addStyleTag(options) {
+    if (!options || typeof options.url !== "string" && typeof options.path !== "string" && typeof options.content !== "string") {
+      throw new Error("page.addStyleTag: Provide an object with a `url`, `path` or `content` property");
+    }
+    if (typeof options.url === "string") {
+      const result2 = await this.evaluate(async ({ url }) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = url;
+        return await new Promise((resolve) => {
+          link.addEventListener("load", () => resolve({ ok: true }), { once: true });
+          link.addEventListener("error", () => resolve({ ok: false, error: `Loading style from ${url} failed` }), { once: true });
+          (document.head || document.documentElement).appendChild(link);
+        });
+      }, { url: options.url });
+      if (!result2.ok) {
+        throw new Error(`page.addStyleTag: ${result2.error}`);
+      }
+      return;
+    }
+    let content = options.content ?? "";
+    if (typeof options.path === "string") {
+      const absPath = path3.resolve(options.path);
+      const raw = await fs3.readFile(absPath, "utf8");
+      content = `${raw}
+/*# sourceURL=${options.path.replace(/\n/g, "")} */`;
+    }
+    const result = await this.evaluate(async ({ content: css }) => {
+      const style = document.createElement("style");
+      style.type = "text/css";
+      style.appendChild(document.createTextNode(css));
+      return await new Promise((resolve) => {
+        style.addEventListener("load", () => resolve({ ok: true }), { once: true });
+        style.addEventListener("error", () => resolve({ ok: false, error: "Failed to load style tag" }), { once: true });
+        (document.head || document.documentElement).appendChild(style);
+      });
+    }, { content });
+    if (!result.ok) {
+      throw new Error(`page.addStyleTag: ${result.error}`);
+    }
+  }
   async waitForURL(url, options) {
     const timeout = this.resolveNavTimeout(options?.timeout);
     if (typeof url === "function") {
@@ -4213,7 +4359,8 @@ ${rawExpr}
     });
   }
   async waitForRequestOutcome(startedSeq, reqUrl, method, requestId) {
-    const deadline = Date.now() + this.defaultTimeout;
+    const rawTimeout = this.defaultTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + rawTimeout;
     let cursor = startedSeq;
     while (!this.closed && Date.now() < deadline) {
       const resp = await this.client.send(this.sessionId, "get_network", {
@@ -4327,10 +4474,10 @@ ${rawExpr}
     return docResponse;
   }
   async waitForResponse(predicate, options) {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
@@ -4366,10 +4513,10 @@ ${rawExpr}
     throw new Error(`waitForResponse timed out after ${timeout}ms`);
   }
   async waitForRequest(predicate, options) {
-    const timeout = options?.timeout ?? 15000;
+    const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
-    while (Date.now() - start < timeout) {
+    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
@@ -4804,12 +4951,12 @@ ${rawExpr}
     }
   }
   async waitForEvent(event, options) {
-    const timeout = options?.timeout ?? this.defaultTimeout;
+    const timeout = this.resolveActionTimeout(options?.timeout);
     if (event === "dialog") {
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
+        const timer = timeout === 0 ? null : setTimeout(() => {
           if (settled)
             return;
           settled = true;
@@ -4820,7 +4967,8 @@ ${rawExpr}
           if (settled)
             return;
           settled = true;
-          clearTimeout(timer);
+          if (timer)
+            clearTimeout(timer);
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
@@ -4830,7 +4978,7 @@ ${rawExpr}
       this.ensurePopupLoop();
       return await raceTestAbort(new Promise((resolve, reject) => {
         let settled = false;
-        const timer = setTimeout(() => {
+        const timer = timeout === 0 ? null : setTimeout(() => {
           if (settled)
             return;
           settled = true;
@@ -4841,7 +4989,8 @@ ${rawExpr}
           if (settled)
             return;
           settled = true;
-          clearTimeout(timer);
+          if (timer)
+            clearTimeout(timer);
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
@@ -4853,10 +5002,11 @@ ${rawExpr}
         if (settled)
           return;
         settled = true;
-        clearTimeout(timer);
+        if (timer)
+          clearTimeout(timer);
         resolve(args.length <= 1 ? args[0] : args);
       };
-      const timer = setTimeout(() => {
+      const timer = timeout === 0 ? null : setTimeout(() => {
         if (settled)
           return;
         settled = true;
@@ -4867,7 +5017,7 @@ ${rawExpr}
     }));
   }
   rootLocator() {
-    return new LocatorImpl(this.client, this.sessionId, [], this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
+    return new LocatorImpl(this.client, this.sessionId, [], () => this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
       this.currentUrl = u;
     });
   }
@@ -4911,7 +5061,21 @@ class BrowserContextImpl {
   primaryDeferred = false;
   contextRoutes = [];
   clockImpl = null;
+  defaultTimeoutOverride;
+  defaultNavigationTimeoutOverride;
   engineName = "chromium";
+  setDefaultTimeout(timeout) {
+    this.defaultTimeoutOverride = timeout;
+  }
+  setDefaultNavigationTimeout(timeout) {
+    this.defaultNavigationTimeoutOverride = timeout;
+  }
+  getDefaultTimeoutOverride() {
+    return this.defaultTimeoutOverride;
+  }
+  getDefaultNavigationTimeoutOverride() {
+    return this.defaultNavigationTimeoutOverride;
+  }
   get clock() {
     if (!this.clockImpl) {
       this.clockImpl = new ClockImpl({
@@ -4957,6 +5121,12 @@ class BrowserContextImpl {
   constructor(page) {
     this.primaryPage = page;
     this.openPages = [page];
+    if (page.initOptions.actionTimeout !== undefined) {
+      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
+    }
+    if (page.initOptions.navigationTimeout !== undefined) {
+      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
+    }
     page.setBrowserContext(this);
   }
   async attachChildSession(sessionId, viewport) {
@@ -5019,10 +5189,10 @@ class BrowserContextImpl {
     if (event !== "page") {
       throw new Error(`Unsupported context event '${event}'`);
     }
-    const timeout = options?.timeout ?? this.primaryPage.defaultTimeout;
+    const timeout = options?.timeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
     return await raceTestAbort(new Promise((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      const timer = timeout === 0 ? null : setTimeout(() => {
         if (settled)
           return;
         settled = true;
@@ -5033,7 +5203,8 @@ class BrowserContextImpl {
         if (settled)
           return;
         settled = true;
-        clearTimeout(timer);
+        if (timer)
+          clearTimeout(timer);
         resolve(page);
       };
       this.pageWaiters.push(waiter);

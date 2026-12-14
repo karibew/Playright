@@ -15,6 +15,8 @@ export { selectors } from './selectors.ts';
 export type { Selectors } from './selectors.ts';
 export type {
   AddCookieInput,
+  AddScriptTagOptions,
+  AddStyleTagOptions,
   APIRequestContext,
   APIRequestNewContextOptions,
   APIRequestOptions,
