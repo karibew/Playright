@@ -5939,7 +5939,10 @@ function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
       ctx.lastExpected = negate ? `not ${expectedDesc}` : expectedDesc;
       ctx.lastActual = received;
     }
-    handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms`), soft);
+    handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms
+
+Expected: ${negate ? "not " : ""}${expectedDesc}
+Received: ${received}`), soft);
   };
   return attachCustomMatchers({
     get not() {
@@ -6007,6 +6010,36 @@ function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
       expected: toStringMatcher(description, true),
       ignore_case: !!opts?.ignoreCase
     }, opts?.timeout),
+    toHaveAccessibleErrorMessage: (errorMessage, opts) => runAssert({
+      assert: "to_have_accessible_error_message",
+      expected: toStringMatcher(errorMessage, true),
+      ignore_case: !!opts?.ignoreCase
+    }, opts?.timeout),
+    toHaveRole: (role, opts) => runAssert({ assert: "to_have_role", role }, opts?.timeout),
+    toHaveJSProperty: (name, value, opts) => runPolled(`toHaveJSProperty(${JSON.stringify(name)})`, fmtValue(value), async () => {
+      const res = await loc.evaluate(`(el, prop) => {
+              const v = el[prop];
+              if (typeof v === 'number') {
+                if (Number.isNaN(v)) return { __pr_num: 'NaN' };
+                if (v === Infinity) return { __pr_num: 'Infinity' };
+                if (v === -Infinity) return { __pr_num: '-Infinity' };
+                if (Object.is(v, -0)) return { __pr_num: '-0' };
+              }
+              return v;
+            }`, name, { timeout: 0 });
+      if (res && typeof res === "object" && "__pr_num" in res) {
+        const tag = res.__pr_num;
+        if (tag === "NaN")
+          return NaN;
+        if (tag === "Infinity")
+          return Infinity;
+        if (tag === "-Infinity")
+          return -Infinity;
+        if (tag === "-0")
+          return -0;
+      }
+      return res;
+    }, (seen) => recursiveEquals(seen, value), opts?.timeout),
     toMatchAriaSnapshot: async (expected, opts) => {
       let assertion;
       try {

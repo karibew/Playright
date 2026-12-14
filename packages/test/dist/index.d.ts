@@ -1094,6 +1094,15 @@ export interface LocatorAssertions {
     description: string | RegExp,
     options?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
+  /** From `aria-errormessage` when `aria-invalid` is truthy (non-false) and the target is visible. */
+  toHaveAccessibleErrorMessage(
+    errorMessage: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
+  ): Promise<void>;
+  /** Asserts that the element has the given explicit or implicit ARIA role. */
+  toHaveRole(role: AriaRole, options?: TimeoutOption): Promise<void>;
+  /** Compares a JavaScript property (`el[name]`) of the element using deep equality. */
+  toHaveJSProperty(name: string, value: unknown, options?: TimeoutOption): Promise<void>;
   /**
    * Matches the element's accessibility tree against a YAML template, partially as in
    * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
