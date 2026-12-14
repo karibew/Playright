@@ -16,7 +16,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **WebKit**: probe all matching shadow hosts in `WEBKIT_RESOLVE_TARGET_EL_JS` (`deepQueryAllBranch`); handle `"+"` and `"++"` key chords cleanly in `WebKitPageHost.keyPress`; correlate `request_id` consistently across `request_started`, `http_request`, `http_failure`, `request_failed`, and stored response bodies.
-- **Chromium**: avoid duplicate `RequestStarted` emission in `settle_intercept` for already-in-flight requests.
 - **Test runner**: bound initial `lease_server` `read_frame` by `--global-timeout`, and scope project dependency closure per project when any project configures `grep` or `grepInvert`.
 
 ## [0.3.11] - 2026-12-14

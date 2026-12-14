@@ -229,13 +229,29 @@ impl PageTelemetryState {
     /// request is reported under that URL from now on, as in Playwright.
     /// Chrome may report the request (`requestWillBeSent`) only after the handler is done: the
     /// rewrite then waits for it. Bounded like `early_request_headers`.
-    /// When `requestWillBeSent` already ran for `network_id`, `RequestStarted` was already emitted
-    /// once for that `request_id`, so we only update `rewritten_url` and do not emit a duplicate.
+    /// When `requestWillBeSent` already ran with the pre-rewrite URL and the route changed it,
+    /// emit `RequestStarted` under the rewritten URL so `waitForRequest(rewrittenUrl)` resolves.
     fn settle_intercept(&mut self, intercept_id: &str, url: Option<&str>) {
         let network_id = self.intercept_network_ids.remove(intercept_id);
         let (Some(network_id), Some(url)) = (network_id, url) else { return };
         if let Some(req) = self.in_flight.get_mut(&network_id) {
+            let changed = req.rewritten_url.as_deref().unwrap_or(&req.url) != url;
             req.rewritten_url = Some(url.to_string());
+            if changed {
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(
+                    TelemetryEventKind::RequestStarted {
+                        method: req.method.clone(),
+                        url: url.to_string(),
+                        request_id: Some(network_id),
+                        resource_type: Some(req.resource_type.to_ascii_lowercase()),
+                        detail: NetworkDetail {
+                            request_headers: req.request_headers.clone(),
+                            post_data: req.post_data.clone(),
+                            ..NetworkDetail::default()
+                        },
+                    },
+                ));
+            }
         } else if self.early_rewrites.len() < EARLY_HEADERS_MAX {
             self.early_rewrites.insert(network_id, url.to_string());
         }
@@ -5214,9 +5230,15 @@ mod router_tests {
         assert_eq!(st.in_flight["N1"].rewritten_url.as_deref(), Some("http://x/rewritten"));
         assert_eq!(st.in_flight["N2"].rewritten_url, None);
         assert!(st.intercept_network_ids.is_empty(), "a settled intercept is forgotten");
+        match rx.try_recv() {
+            Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestStarted { url, .. })) => {
+                assert_eq!(url, "http://x/rewritten");
+            }
+            other => panic!("expected RequestStarted for rewritten URL, got {other:?}"),
+        }
         assert!(
             rx.try_recv().is_err(),
-            "settle_intercept must not emit a duplicate RequestStarted for an in-flight request"
+            "unchanged settle_intercept must not emit a duplicate RequestStarted"
         );
     }
 
