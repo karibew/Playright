@@ -229,6 +229,8 @@ impl PageTelemetryState {
     /// request is reported under that URL from now on, as in Playwright.
     /// Chrome may report the request (`requestWillBeSent`) only after the handler is done: the
     /// rewrite then waits for it. Bounded like `early_request_headers`.
+    /// When `requestWillBeSent` already ran with the pre-rewrite URL and the route changed it,
+    /// emit `RequestStarted` under the rewritten URL so `waitForRequest(rewrittenUrl)` resolves.
     fn settle_intercept(&mut self, intercept_id: &str, url: Option<&str>) {
         let network_id = self.intercept_network_ids.remove(intercept_id);
         let (Some(network_id), Some(url)) = (network_id, url) else { return };
@@ -2028,6 +2030,44 @@ impl EnginePage for ChromiumPage {
         let final_url = self.current_url().await.unwrap_or_else(|_| url.to_string());
         let title = self.current_title().await.unwrap_or_default();
         Ok(NavigationOutcome { final_url, title })
+    }
+
+    async fn set_content(
+        &self,
+        html: &str,
+        wait_until: &str,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
+        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
+        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
+        let outer_timeout = Duration::from_millis(effective_timeout.saturating_add(500));
+        let res = tokio::time::timeout(
+            outer_timeout,
+            self.eval_json_with_timeout(&script, true, effective_timeout),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => {
+                if err
+                    .to_string()
+                    .contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
+                {
+                    Err(EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("page.setContent timed out after {timeout_ms}ms"),
+                        true,
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_) => Err(EngineError::coded(
+                ErrorCode::NavigationTimeout,
+                format!("page.setContent timed out after {timeout_ms}ms"),
+                true,
+            )),
+        }
     }
 
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
@@ -5179,6 +5219,7 @@ mod router_tests {
     #[test]
     fn a_continue_to_another_url_is_kept_for_its_request_only() {
         let mut st = PageTelemetryState::new();
+        let mut rx = st.events_tx.subscribe();
         track(&mut st, "N1", "MAIN", "L1");
         track(&mut st, "N2", "MAIN", "L1");
         st.intercept_network_ids.insert("I1".into(), "N1".into());
@@ -5190,6 +5231,16 @@ mod router_tests {
         assert_eq!(st.in_flight["N1"].rewritten_url.as_deref(), Some("http://x/rewritten"));
         assert_eq!(st.in_flight["N2"].rewritten_url, None);
         assert!(st.intercept_network_ids.is_empty(), "a settled intercept is forgotten");
+        match rx.try_recv() {
+            Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestStarted { url, .. })) => {
+                assert_eq!(url, "http://x/rewritten");
+            }
+            other => panic!("expected RequestStarted for rewritten URL, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "unchanged settle_intercept must not emit a duplicate RequestStarted"
+        );
     }
 
     #[test]

@@ -7,7 +7,13 @@ import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
 import { FrameTree, type UrlMatcher } from './frame.ts';
-import { abortableDelay, DaemonSocketClient, onPageUrl, raceTestAbort } from './ipc.ts';
+import {
+  abortableDelay,
+  DaemonSocketClient,
+  isTestAbortedError,
+  onPageUrl,
+  raceTestAbort,
+} from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { FrameLocatorImpl, LocatorImpl } from './locator.ts';
 import type {
@@ -29,6 +35,7 @@ import type {
   EmulateMediaOptions,
   ForceTimeoutOptions,
   FrameLocator,
+  JSHandle,
   Keyboard,
   LoadState,
   Locator,
@@ -45,6 +52,7 @@ import type {
   StorageState,
   TimeoutOption,
   ViewportSize,
+  WaitForFunctionOptions,
 } from './types.ts';
 
 /** Header helpers shared by requests and responses (names are case-insensitive). */
@@ -255,6 +263,104 @@ async function resolveInitScriptSource<Arg = unknown>(
 }
 
 export const PAGE_BRAND = Symbol.for('playright.PageImpl');
+
+function isNavInterruptedError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message;
+  return (
+    msg.includes('Execution context was destroyed') ||
+    msg.includes('Cannot find context') ||
+    msg.includes('Inspected target navigated or closed') ||
+    msg.includes('navigation committed during JS evaluation') ||
+    msg.includes('WebContent process terminated')
+  );
+}
+
+export class JSHandleImpl<T = unknown> implements JSHandle<T> {
+  private readonly page: PageImpl;
+  private readonly value: T;
+  private readonly unserializable: boolean;
+  private disposed = false;
+
+  constructor(page: PageImpl, value: T, unserializable = false) {
+    this.page = page;
+    this.value = value;
+    this.unserializable = unserializable;
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw new Error('JSHandle is disposed!');
+    }
+  }
+
+  async jsonValue(): Promise<T> {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error('JSHandle.jsonValue: value is not JSON-serializable');
+    }
+    return this.value;
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+  }
+
+  async evaluate<R, Arg = unknown>(
+    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error('JSHandle.evaluate: value is not JSON-serializable');
+    }
+    const serializedArgs =
+      arg !== undefined
+        ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}`
+        : JSON.stringify(this.value);
+    const rawExpr =
+      typeof fn === 'function'
+        ? `(${normalizeFnSource(fn.toString())})(${serializedArgs})`
+        : `(${fn})(${serializedArgs})`;
+    return this.page.evaluate<R>(`() => (${rawExpr})`, 0);
+  }
+
+  async getProperty(propertyName: string): Promise<JSHandle<unknown>> {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error('JSHandle.getProperty: value is not JSON-serializable');
+    }
+    const propVal =
+      this.value !== null && this.value !== undefined
+        ? (this.value as Record<string, unknown>)[propertyName]
+        : undefined;
+    return new JSHandleImpl(this.page, propVal);
+  }
+
+  async getProperties(): Promise<Map<string, JSHandle<unknown>>> {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error('JSHandle.getProperties: value is not JSON-serializable');
+    }
+    const map = new Map<string, JSHandle<unknown>>();
+    if (this.value !== null && typeof this.value === 'object') {
+      for (const [k, v] of Object.entries(this.value as Record<string, unknown>)) {
+        map.set(k, new JSHandleImpl(this.page, v));
+      }
+    }
+    return map;
+  }
+
+  asElement(): null {
+    return null;
+  }
+
+  toString(): string {
+    if (this.disposed) return 'JSHandle@disposed';
+    if (this.unserializable) return 'JSHandle@object';
+    return `JSHandle@${String(this.value)}`;
+  }
+}
 
 export function isPageLike(val: unknown): val is PageImpl {
   return (
@@ -1237,6 +1343,23 @@ export class PageImpl implements Page {
     return String(resp.data?.payload ?? '');
   }
 
+  async setContent(
+    html: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    }
+  ): Promise<void> {
+    await this.waitDialogReady();
+    await this.syncTelemetryWatermark();
+    await this.client.send(this.sessionId, 'set_content', {
+      html,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(options?.waitUntil),
+    });
+    await this.refreshFramesAfterNavigation();
+  }
+
   async setViewportSize(size: { width: number; height: number }): Promise<void> {
     await this.client.send(this.sessionId, 'set_viewport', {
       width: size.width,
@@ -1286,6 +1409,120 @@ export class PageImpl implements Page {
       }
     }
     return rawPayload as R;
+  }
+
+  waitForFunction<R, Arg>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg: Arg,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>>;
+  waitForFunction<R = unknown>(
+    pageFunction: (() => R | Promise<R>) | string,
+    arg?: unknown,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>>;
+  async waitForFunction<R = unknown, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>> {
+    const polling = options?.polling ?? 'raf';
+    if (polling !== 'raf') {
+      if (typeof polling !== 'number' || !Number.isFinite(polling) || polling <= 0) {
+        throw new Error(
+          typeof polling === 'number'
+            ? `Cannot poll with non-positive interval: ${polling}`
+            : `Unknown polling option: ${String(polling)}`
+        );
+      }
+    }
+
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const hasTimeout = rawTimeout !== 0;
+    const timeoutLabel = Math.max(0, rawTimeout);
+    const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
+    const intervalMs = polling === 'raf' ? 16 : polling;
+
+    const rawExpr =
+      typeof pageFunction === 'function'
+        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        : arg !== undefined
+          ? `(${pageFunction})(${JSON.stringify(arg)})`
+          : pageFunction;
+
+    const expression = `(async () => {
+  const __v = await (
+${rawExpr}
+  );
+  if (!__v) return { __pr_done: false };
+  try {
+    const __s = JSON.stringify(__v);
+    if (__s === undefined) return { __pr_done: true, __pr_unserializable: true };
+    return { __pr_done: true, __pr_val: JSON.parse(__s) };
+  } catch {
+    return { __pr_done: true, __pr_unserializable: true };
+  }
+})()`;
+
+    await this.waitDialogReady();
+
+    while (true) {
+      if (this.closed) {
+        throw new Error('page.waitForFunction: Target page, context or browser has been closed');
+      }
+
+      const remaining = hasTimeout ? deadline - Date.now() : undefined;
+      if (remaining !== undefined && remaining <= 0) {
+        break;
+      }
+
+      try {
+        const resp = await this.client.send(this.sessionId, 'eval', {
+          expression,
+          ...(remaining !== undefined ? { timeout_ms: Math.max(1, Math.ceil(remaining)) } : {}),
+        });
+        const payload = resp.data?.payload as
+          | { __pr_done?: boolean; __pr_val?: Awaited<R>; __pr_unserializable?: boolean }
+          | null
+          | undefined;
+        if (payload && typeof payload === 'object' && payload.__pr_done) {
+          return new JSHandleImpl<Awaited<R>>(
+            this,
+            payload.__pr_val as Awaited<R>,
+            !!payload.__pr_unserializable
+          );
+        }
+      } catch (err) {
+        if (this.closed) {
+          throw new Error('page.waitForFunction: Target page, context or browser has been closed');
+        }
+        if (isTestAbortedError(err)) {
+          throw err;
+        }
+        if (
+          hasTimeout &&
+          (Date.now() >= deadline ||
+            (err instanceof Error && err.message.includes('evaluation did not finish within')))
+        ) {
+          break;
+        }
+        if (isNavInterruptedError(err)) {
+          const left = hasTimeout ? deadline - Date.now() : 25;
+          if (hasTimeout && left <= 0) break;
+          await abortableDelay(Math.min(25, Math.max(1, left)));
+          continue;
+        }
+        throw err;
+      }
+
+      const left = hasTimeout ? deadline - Date.now() : intervalMs;
+      if (hasTimeout && left <= 0) {
+        break;
+      }
+      await abortableDelay(hasTimeout ? Math.min(intervalMs, left) : intervalMs);
+    }
+
+    throw new Error(`page.waitForFunction: Timeout ${timeoutLabel}ms exceeded.`);
   }
 
   async addInitScript<Arg = unknown>(

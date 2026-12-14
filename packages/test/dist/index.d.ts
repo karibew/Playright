@@ -255,6 +255,34 @@ export interface LocatorWaitForOptions extends TimeoutOption {
   state?: 'attached' | 'detached' | 'visible' | 'hidden';
 }
 
+export interface WaitForFunctionOptions {
+  /**
+   * `'raf'` (default) polls on animation-frame cadence; a positive number polls every N ms.
+   */
+  polling?: 'raf' | number;
+  /** Maximum time in milliseconds (defaults to the page action timeout; `0` disables). */
+  timeout?: number;
+}
+
+/** A handle to a value resolved in the page (returned by `page.waitForFunction`). */
+export interface JSHandle<T = unknown> {
+  /** Returns a JSON representation of the resolved value. */
+  jsonValue(): Promise<T>;
+  /** Releases the handle. */
+  dispose(): Promise<void>;
+  /** Evaluates `fn(value, arg)` in the page with this handle's value as the first argument. */
+  evaluate<R, Arg = unknown>(
+    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  /** Returns a single property of the handled object as a new handle. */
+  getProperty(propertyName: string): Promise<JSHandle<unknown>>;
+  /** Returns a map of own enumerable properties of the handled object. */
+  getProperties(): Promise<Map<string, JSHandle<unknown>>>;
+  /** Always `null` (element handles are not exposed). */
+  asElement(): null;
+}
+
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
 export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
@@ -658,10 +686,28 @@ export interface Page {
   url(): string;
   title(): Promise<string>;
   content(): Promise<string>;
+  /** Replaces the page's HTML markup and waits for the requested load state (`waitUntil` as in `goto`). */
+  setContent(
+    html: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    }
+  ): Promise<void>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   /** The page's viewport size, or `null` when it has none. */
   viewportSize(): ViewportSize | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
+  waitForFunction<R, Arg>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg: Arg,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>>;
+  waitForFunction<R = unknown>(
+    pageFunction: (() => R | Promise<R>) | string,
+    arg?: unknown,
+    options?: WaitForFunctionOptions
+  ): Promise<JSHandle<Awaited<R>>>;
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
@@ -1098,6 +1144,10 @@ export interface ValueAssertions {
   toBeNull(): void;
   toBeUndefined(): void;
   toBeDefined(): void;
+  /** Passes when the received value is `NaN` (`Number.isNaN(received)`). */
+  toBeNaN(): void;
+  /** Passes when `received instanceof expected`. */
+  toBeInstanceOf(expected: unknown): void;
   toBeGreaterThan(n: number): void;
   toBeGreaterThanOrEqual(n: number): void;
   toBeLessThan(n: number): void;
@@ -1108,12 +1158,31 @@ export interface ValueAssertions {
    */
   toBeCloseTo(expected: number, numDigits?: number): void;
   toHaveLength(len: number): void;
+  /**
+   * Passes when the property at `keyPath` (dot/bracket path string or key segment array) exists
+   * on the received value, and — when `value` is provided — deeply equals (`toEqual`) `value`.
+   */
+  toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): void;
   /** Passes when every property of `expected` is found, recursively, in the actual value. */
   toMatchObject(expected: Record<string, unknown> | unknown[]): void;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
+  /** Alias for `toThrow`. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrowError(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): void;
   /** An item of the array (or any iterable) is deeply equal (`toEqual`) to `expected`. */
   toContainEqual(expected: unknown): void;
+  /**
+   * Compares a `string` or `Buffer`/`Uint8Array` against a snapshot file on disk.
+   * Creates the baseline on first run (failing unless `--update-snapshots` is active).
+   */
+  toMatchSnapshot(
+    name?: string | string[],
+    options?: { maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+  ): void;
+  toMatchSnapshot(
+    options: { name?: string | string[]; maxDiffPixels?: number; maxDiffPixelRatio?: number; threshold?: number }
+  ): void;
   /**
    * The response (`request.get()`, `page.goto()`…: anything with `ok()` and `status()`) has a
    * 2xx status. The failure lists the status and, for a text body, the start of the body.
@@ -1138,12 +1207,15 @@ export interface PollValueAssertions {
   toBeNull(): Promise<void>;
   toBeUndefined(): Promise<void>;
   toBeDefined(): Promise<void>;
+  toBeNaN(): Promise<void>;
+  toBeInstanceOf(expected: unknown): Promise<void>;
   toBeGreaterThan(n: number): Promise<void>;
   toBeGreaterThanOrEqual(n: number): Promise<void>;
   toBeLessThan(n: number): Promise<void>;
   toBeLessThanOrEqual(n: number): Promise<void>;
   toBeCloseTo(expected: number, numDigits?: number): Promise<void>;
   toHaveLength(len: number): Promise<void>;
+  toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
 }

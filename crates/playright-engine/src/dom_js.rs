@@ -152,6 +152,82 @@ pub fn build_wait_for_raf_js(count: u8) -> String {
     )
 }
 
+/// Marker error message returned by [`build_set_content_js`] when the requested lifecycle event
+/// (`DOMContentLoaded` or `load`) does not fire within `timeout_ms`.
+pub const SET_CONTENT_TIMEOUT_MARKER: &str = "__PR_SET_CONTENT_TIMEOUT__";
+
+/// Builds the page-world async script that implements Playwright's `page.setContent(html, opts)`.
+///
+/// Uses `window.stop(); document.open(); ... document.write(html); document.close()` (matching
+/// Playwright's own implementation): preserves the current page URL, executes scripts, loads
+/// stylesheets/images/iframes, and waits for `"commit"`, `"domcontentloaded"`, or `"load"`.
+pub fn build_set_content_js(html: &str, wait_until: &str, timeout_ms: u64) -> String {
+    let html_json = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_string());
+    let wait_json = serde_json::to_string(wait_until).unwrap_or_else(|_| "\"load\"".to_string());
+    let marker_json = serde_json::to_string(SET_CONTENT_TIMEOUT_MARKER)
+        .unwrap_or_else(|_| "\"__PR_SET_CONTENT_TIMEOUT__\"".to_string());
+    format!(
+        r#"(async () => {{
+  const html = {html_json};
+  const waitUntil = {wait_json};
+  const timeoutMs = {timeout_ms};
+  const nativeSetTimeout = (window.__pr_native && window.__pr_native.setTimeout) || setTimeout;
+  const nativeClearTimeout = (window.__pr_native && window.__pr_native.clearTimeout) || clearTimeout;
+  const nativeNow = (window.__pr_native && window.__pr_native.now) || (() => performance.now());
+  try {{ window.stop(); }} catch (_) {{}}
+  try {{
+    if (window.__pr_observer && typeof window.__pr_observer.disconnect === 'function') {{
+      window.__pr_observer.disconnect();
+    }}
+    window.__pr_observer = null;
+  }} catch (_) {{}}
+  document.open();
+  const loaded = new Promise((resolve, reject) => {{
+    if (waitUntil === 'commit') {{
+      resolve();
+      return;
+    }}
+    let done = false;
+    let timer = null;
+    const finish = () => {{
+      if (done) return;
+      done = true;
+      if (timer !== null) {{
+        try {{ nativeClearTimeout(timer); }} catch (_) {{}}
+      }}
+      resolve();
+    }};
+    if (timeoutMs > 0) {{
+      timer = nativeSetTimeout(() => {{
+        if (done) return;
+        done = true;
+        try {{ window.stop(); }} catch (_) {{}}
+        reject(new Error({marker_json}));
+      }}, timeoutMs);
+    }}
+    if (waitUntil === 'domcontentloaded') {{
+      document.addEventListener('DOMContentLoaded', finish, {{ once: true }});
+    }} else {{
+      window.addEventListener('load', finish, {{ once: true }});
+    }}
+  }});
+  document.write(html);
+  document.close();
+  try {{
+    const target = document.documentElement || document;
+    if (target && typeof MutationObserver === 'function') {{
+      const obs = new MutationObserver(() => {{ window.__pr_last_mutation = nativeNow(); }});
+      obs.observe(target, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+      window.__pr_observer = obs;
+      window.__pr_last_mutation = nativeNow();
+    }}
+  }} catch (_) {{}}
+  await loaded;
+  return true;
+}})()"#
+    )
+}
+
 /// Bounded pre-scroll for full-page captures: walks the page top to bottom so
 /// `IntersectionObserver` / lazy sections reveal themselves, then restores the scroll position.
 pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {

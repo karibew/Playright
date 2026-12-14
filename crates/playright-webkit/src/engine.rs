@@ -603,6 +603,7 @@ const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
     return splits;
   };
   const deepMemo = new WeakMap();
+  const deepAllMemo = new WeakMap();
   const treeMeta = new WeakMap();
   const getTreeMeta = (base) => {
     let m = treeMeta.get(base);
@@ -620,6 +621,44 @@ const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
     }
     return m;
   };
+  const deepQueryAllBranch = (branchSel, root) => {
+    let byRoot = deepAllMemo.get(root);
+    if (!byRoot) { byRoot = new Map(); deepAllMemo.set(root, byRoot); }
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    const out = [];
+    const seen = new Set();
+    const push = (el) => { if (el && !seen.has(el)) { seen.add(el); out.push(el); } };
+    byRoot.set(branchSel, out);
+    try {
+      const direct = root.querySelectorAll(branchSel);
+      for (let i = 0; i < direct.length; i++) push(direct[i]);
+    } catch (_) {}
+    const base = root === document ? document.documentElement : root;
+    if (!base) return out;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {
+        for (const hostHit of deepQueryAllBranch(hostPart, root)) {
+          if (hostHit && hostHit.shadowRoot) {
+            for (const innerHit of deepQueryAllBranch(innerPart, hostHit.shadowRoot)) {
+              push(innerHit);
+            }
+          }
+        }
+      }
+      for (const sr of meta.shadows) {
+        for (const found of deepQueryAllBranch(branchSel, sr)) push(found);
+      }
+    }
+    for (const fr of meta.frames) {
+      try {
+        if (fr.contentDocument) {
+          for (const found of deepQueryAllBranch(branchSel, fr.contentDocument)) push(found);
+        }
+      } catch (_) {}
+    }
+    return out;
+  };
   const deepQueryBranch = (branchSel, root) => {
     let byRoot = deepMemo.get(root);
     if (!byRoot) { byRoot = new Map(); deepMemo.set(root, byRoot); }
@@ -634,10 +673,11 @@ const WEBKIT_RESOLVE_TARGET_EL_JS: &str = r#"const splitCommaCss = (sel) => {
     const meta = getTreeMeta(base);
     if (meta.shadows.length > 0) {
       for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {
-        const hostHit = deepQueryBranch(hostPart, root);
-        if (hostHit && hostHit.shadowRoot) {
-          const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
-          if (innerHit) { byRoot.set(branchSel, innerHit); return innerHit; }
+        for (const hostHit of deepQueryAllBranch(hostPart, root)) {
+          if (hostHit && hostHit.shadowRoot) {
+            const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
+            if (innerHit) { byRoot.set(branchSel, innerHit); return innerHit; }
+          }
         }
       }
       for (const sr of meta.shadows) {
@@ -847,6 +887,45 @@ impl EnginePage for WebKitPage {
             final_url: res["final_url"].as_str().unwrap_or(url).to_string(),
             title: res["title"].as_str().unwrap_or("").to_string(),
         })
+    }
+
+    async fn set_content(
+        &self,
+        html: &str,
+        wait_until: &str,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
+        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
+        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
+        let eval_timeout = effective_timeout.saturating_add(500);
+        let outer_timeout = Duration::from_millis(eval_timeout);
+        let res = tokio::time::timeout(
+            outer_timeout,
+            self.eval_in_world_with_timeout("page", &script, true, eval_timeout),
+        )
+        .await;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                if msg.contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
+                    || msg.contains("JavaScript evaluation timed out")
+                {
+                    Err(EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("page.setContent timed out after {timeout_ms}ms"),
+                        true,
+                    ))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_) => Err(EngineError::coded(
+                ErrorCode::NavigationTimeout,
+                format!("page.setContent timed out after {timeout_ms}ms"),
+                true,
+            )),
+        }
     }
 
     async fn document_http_status(&self) -> Option<u16> {
@@ -2549,5 +2628,17 @@ mod settle_probe_tests {
         assert!(!reselect_done(Some(t0 + ms(100)), t0, 1, 1));
         assert!(!reselect_done(Some(t0), t0 + ms(100), 2, 1));
         assert!(reselect_done(Some(t0), t0 + ms(100), 1, 1));
+    }
+
+    #[test]
+    fn resolve_target_el_js_iterates_all_matching_shadow_hosts() {
+        assert!(
+            WEBKIT_RESOLVE_TARGET_EL_JS.contains("const deepQueryAllBranch = (branchSel, root) =>"),
+            "WEBKIT_RESOLVE_TARGET_EL_JS must define deepQueryAllBranch"
+        );
+        assert!(
+            WEBKIT_RESOLVE_TARGET_EL_JS.contains("for (const hostHit of deepQueryAllBranch(hostPart, root))"),
+            "deepQueryBranch must iterate all matching shadow hosts"
+        );
     }
 }

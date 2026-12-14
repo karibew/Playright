@@ -482,6 +482,10 @@ pub enum Command {
     /// `page.pdf(options)`: renders the current page as a PDF (Chromium only; WebKit rejects
     /// with `ErrorCode::UnsupportedByEngine`). Replies `{ "base64": … }`.
     PagePdf(PdfOpts),
+    /// `page.setContent(html, { timeout?, waitUntil? })`: replaces the current document's HTML
+    /// markup and waits for the requested load state (`"load"`, `"domcontentloaded"`, `"commit"`,
+    /// `"networkidle"`, or `"smart"`).
+    SetContent(SetContentOpts),
     ContextStorageState,
     ExportTest {
         #[serde(default)]
@@ -588,6 +592,17 @@ pub struct PdfOpts {
     pub outline: Option<bool>,
     #[serde(default)]
     pub tagged: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SetContentOpts {
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// `"load"`, `"domcontentloaded"`, `"commit"`, `"networkidle"`, or `"smart"`.
+    /// Absent: smart settle (the SDK sends `"load"` in navigation settle mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

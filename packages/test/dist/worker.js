@@ -1,7 +1,7 @@
 // src/worker.ts
 import { createHash, randomUUID } from "node:crypto";
 import fsSync from "node:fs";
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -436,6 +436,7 @@ function pendingApiCall() {
 
 // src/expect.ts
 import assert from "node:assert/strict";
+import fs4 from "node:fs";
 import { STATUS_CODES } from "node:http";
 import path4 from "node:path";
 
@@ -3156,6 +3157,79 @@ async function resolveInitScriptSource(script, arg) {
   throw new Error("addInitScript requires a function, string, or { path | content }");
 }
 var PAGE_BRAND = Symbol.for("playright.PageImpl");
+function isNavInterruptedError(err) {
+  if (!(err instanceof Error))
+    return false;
+  const msg = err.message;
+  return msg.includes("Execution context was destroyed") || msg.includes("Cannot find context") || msg.includes("Inspected target navigated or closed") || msg.includes("navigation committed during JS evaluation") || msg.includes("WebContent process terminated");
+}
+
+class JSHandleImpl {
+  page;
+  value;
+  unserializable;
+  disposed = false;
+  constructor(page, value, unserializable = false) {
+    this.page = page;
+    this.value = value;
+    this.unserializable = unserializable;
+  }
+  assertNotDisposed() {
+    if (this.disposed) {
+      throw new Error("JSHandle is disposed!");
+    }
+  }
+  async jsonValue() {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
+    }
+    return this.value;
+  }
+  async dispose() {
+    this.disposed = true;
+  }
+  async evaluate(fn, arg) {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
+    }
+    const serializedArgs = arg !== undefined ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}` : JSON.stringify(this.value);
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource(fn.toString())})(${serializedArgs})` : `(${fn})(${serializedArgs})`;
+    return this.page.evaluate(`() => (${rawExpr})`, 0);
+  }
+  async getProperty(propertyName) {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
+    }
+    const propVal = this.value !== null && this.value !== undefined ? this.value[propertyName] : undefined;
+    return new JSHandleImpl(this.page, propVal);
+  }
+  async getProperties() {
+    this.assertNotDisposed();
+    if (this.unserializable) {
+      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
+    }
+    const map = new Map;
+    if (this.value !== null && typeof this.value === "object") {
+      for (const [k, v] of Object.entries(this.value)) {
+        map.set(k, new JSHandleImpl(this.page, v));
+      }
+    }
+    return map;
+  }
+  asElement() {
+    return null;
+  }
+  toString() {
+    if (this.disposed)
+      return "JSHandle@disposed";
+    if (this.unserializable)
+      return "JSHandle@object";
+    return `JSHandle@${String(this.value)}`;
+  }
+}
 function isPageLike(val) {
   return val instanceof PageImpl || typeof val === "object" && val !== null && val[PAGE_BRAND] === true;
 }
@@ -3935,6 +4009,16 @@ class PageImpl {
     });
     return String(resp.data?.payload ?? "");
   }
+  async setContent(html, options) {
+    await this.waitDialogReady();
+    await this.syncTelemetryWatermark();
+    await this.client.send(this.sessionId, "set_content", {
+      html,
+      timeout_ms: this.resolveNavTimeout(options?.timeout),
+      ...this.navigationWaitUntil(options?.waitUntil)
+    });
+    await this.refreshFramesAfterNavigation();
+  }
   async setViewportSize(size) {
     await this.client.send(this.sessionId, "set_viewport", {
       width: size.width,
@@ -3969,6 +4053,77 @@ class PageImpl {
       }
     }
     return rawPayload;
+  }
+  async waitForFunction(pageFunction, arg, options) {
+    const polling = options?.polling ?? "raf";
+    if (polling !== "raf") {
+      if (typeof polling !== "number" || !Number.isFinite(polling) || polling <= 0) {
+        throw new Error(typeof polling === "number" ? `Cannot poll with non-positive interval: ${polling}` : `Unknown polling option: ${String(polling)}`);
+      }
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const hasTimeout = rawTimeout !== 0;
+    const timeoutLabel = Math.max(0, rawTimeout);
+    const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
+    const intervalMs = polling === "raf" ? 16 : polling;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const expression = `(async () => {
+  const __v = await (
+${rawExpr}
+  );
+  if (!__v) return { __pr_done: false };
+  try {
+    const __s = JSON.stringify(__v);
+    if (__s === undefined) return { __pr_done: true, __pr_unserializable: true };
+    return { __pr_done: true, __pr_val: JSON.parse(__s) };
+  } catch {
+    return { __pr_done: true, __pr_unserializable: true };
+  }
+})()`;
+    await this.waitDialogReady();
+    while (true) {
+      if (this.closed) {
+        throw new Error("page.waitForFunction: Target page, context or browser has been closed");
+      }
+      const remaining = hasTimeout ? deadline - Date.now() : undefined;
+      if (remaining !== undefined && remaining <= 0) {
+        break;
+      }
+      try {
+        const resp = await this.client.send(this.sessionId, "eval", {
+          expression,
+          ...remaining !== undefined ? { timeout_ms: Math.max(1, Math.ceil(remaining)) } : {}
+        });
+        const payload = resp.data?.payload;
+        if (payload && typeof payload === "object" && payload.__pr_done) {
+          return new JSHandleImpl(this, payload.__pr_val, !!payload.__pr_unserializable);
+        }
+      } catch (err) {
+        if (this.closed) {
+          throw new Error("page.waitForFunction: Target page, context or browser has been closed");
+        }
+        if (isTestAbortedError(err)) {
+          throw err;
+        }
+        if (hasTimeout && (Date.now() >= deadline || err instanceof Error && err.message.includes("evaluation did not finish within"))) {
+          break;
+        }
+        if (isNavInterruptedError(err)) {
+          const left2 = hasTimeout ? deadline - Date.now() : 25;
+          if (hasTimeout && left2 <= 0)
+            break;
+          await abortableDelay(Math.min(25, Math.max(1, left2)));
+          continue;
+        }
+        throw err;
+      }
+      const left = hasTimeout ? deadline - Date.now() : intervalMs;
+      if (hasTimeout && left <= 0) {
+        break;
+      }
+      await abortableDelay(hasTimeout ? Math.min(intervalMs, left) : intervalMs);
+    }
+    throw new Error(`page.waitForFunction: Timeout ${timeoutLabel}ms exceeded.`);
   }
   async addInitScript(script, arg) {
     const resolved = await resolveInitScriptSource(script, arg);
@@ -5487,6 +5642,72 @@ function hasProperty(obj, prop) {
     return true;
   return hasProperty(Object.getPrototypeOf(obj), prop);
 }
+function parsePropertyPath(propertyPath) {
+  if (Array.isArray(propertyPath)) {
+    return propertyPath.map((segment) => String(segment));
+  }
+  const parts = [];
+  let i = 0;
+  const len = propertyPath.length;
+  while (i < len) {
+    if (propertyPath[i] === ".") {
+      i++;
+      continue;
+    }
+    if (propertyPath[i] === "[") {
+      i++;
+      if (i < len && (propertyPath[i] === '"' || propertyPath[i] === "'")) {
+        const quote = propertyPath[i++];
+        let segment = "";
+        while (i < len && propertyPath[i] !== quote) {
+          if (propertyPath[i] === "\\" && i + 1 < len) {
+            i++;
+          }
+          segment += propertyPath[i++];
+        }
+        if (i < len && propertyPath[i] === quote)
+          i++;
+        if (i < len && propertyPath[i] === "]")
+          i++;
+        parts.push(segment);
+      } else {
+        let segment = "";
+        while (i < len && propertyPath[i] !== "]") {
+          segment += propertyPath[i++];
+        }
+        if (i < len && propertyPath[i] === "]")
+          i++;
+        parts.push(segment);
+      }
+    } else {
+      let segment = "";
+      while (i < len && propertyPath[i] !== "." && propertyPath[i] !== "[") {
+        segment += propertyPath[i++];
+      }
+      parts.push(segment);
+    }
+  }
+  return parts;
+}
+function getPropertyPath(obj, segments) {
+  if (segments.length === 0) {
+    return { hasEndProp: false, value: undefined, traversedPath: [] };
+  }
+  let cur = obj;
+  const traversedPath = [];
+  for (let i = 0;i < segments.length; i++) {
+    if (cur === null || cur === undefined) {
+      return { hasEndProp: false, value: undefined, traversedPath };
+    }
+    const seg = segments[i];
+    if (!hasProperty(cur, seg)) {
+      return { hasEndProp: false, value: undefined, traversedPath };
+    }
+    traversedPath.push(seg);
+    cur = cur[seg];
+  }
+  return { hasEndProp: true, value: cur, traversedPath };
+}
 
 class AsymmetricMatcher {
   $$typeof = ASYMMETRIC_MATCHER;
@@ -6069,6 +6290,50 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false, custo
 ` + `Received: ${fmtValue(actual)}`);
     handleSoftOrThrow(err, soft);
   };
+  const runToThrow = (matcher, expected) => {
+    if (!soft && !inPoll)
+      clearTransientErrorMeta(getActiveExpectContext());
+    if (typeof actual !== "function") {
+      handleSoftOrThrow(new Error(`expect(fn).${matcher}() requires a function`), soft);
+      return;
+    }
+    let threw = undefined;
+    let didThrow = false;
+    try {
+      actual();
+    } catch (e) {
+      didThrow = true;
+      threw = e;
+    }
+    const matchesExpected = (errVal) => {
+      if (expected === undefined)
+        return true;
+      const msg = errVal instanceof Error ? errVal.message : String(errVal);
+      if (expected instanceof RegExp) {
+        expected.lastIndex = 0;
+        return expected.test(msg);
+      }
+      if (typeof expected === "function") {
+        return errVal instanceof expected;
+      }
+      if (expected instanceof Error) {
+        return errVal instanceof expected.constructor && msg.includes(expected.message);
+      }
+      return msg.includes(String(expected));
+    };
+    if (!negate) {
+      if (!didThrow) {
+        handleSoftOrThrow(new Error("Expected function to throw, but it did not"), soft);
+        return;
+      }
+      if (!matchesExpected(threw)) {
+        const msg = threw instanceof Error ? threw.message : String(threw);
+        handleSoftOrThrow(new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`), soft);
+      }
+    } else if (didThrow && matchesExpected(threw)) {
+      handleSoftOrThrow(new Error(`Expected function not to throw matching ${expected ?? "any"}, but threw ${String(threw)}`), soft);
+    }
+  };
   return attachCustomMatchers({
     get not() {
       return makeValueAssertions(actual, !negate, soft, inPoll, customMatchers);
@@ -6114,6 +6379,58 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false, custo
     },
     toBeDefined() {
       check(actual !== undefined, "Expected value to be defined");
+    },
+    toBeNaN() {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(ctx);
+      const pass = Number.isNaN(actual);
+      if (pass !== negate)
+        return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = negate ? "not NaN" : "NaN";
+        ctx.lastActual = fmtValue(actual);
+      }
+      handleSoftOrThrow(new Error(`expect(received).${negate ? "not." : ""}toBeNaN()
+
+` + `Expected: ${negate ? "not " : ""}NaN
+` + `Received: ${fmtValue(actual)}`), soft);
+    },
+    toBeInstanceOf(expected) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(ctx);
+      const head = `expect(received).${negate ? "not." : ""}toBeInstanceOf(expected)`;
+      if (typeof expected !== "function") {
+        const type = expected === null ? "null" : Array.isArray(expected) ? "array" : typeof expected;
+        handleSoftOrThrow(new Error(`${head}
+
+Matcher error: expected value must be a prototype function
+
+` + (expected === null || expected === undefined ? "" : `Expected has type:  ${type}
+`) + `Expected has value: ${fmtValue(expected)}`), soft);
+        return;
+      }
+      let pass;
+      try {
+        pass = actual instanceof expected;
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+        return;
+      }
+      if (pass !== negate)
+        return;
+      const expectedName = expected.name || "Function";
+      const receivedCtorName = actual !== null && actual !== undefined && typeof actual.constructor === "function" ? actual.constructor.name || "Function" : undefined;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = `${negate ? "not " : ""}${expectedName}`;
+        ctx.lastActual = receivedCtorName ?? fmtValue(actual);
+      }
+      const receivedLine = receivedCtorName ? `Received constructor: ${receivedCtorName}` : `Received value: ${fmtValue(actual)}`;
+      handleSoftOrThrow(new Error(`${head}
+
+` + `Expected constructor: ${negate ? "not " : ""}${expectedName}
+` + (negate ? "" : `${receivedLine}`)), soft);
     },
     toBeGreaterThan(n) {
       check(Number(actual) > n, `Expected ${actual} > ${n}`);
@@ -6176,49 +6493,53 @@ ${body}`), soft);
       const actualLen = actual?.length;
       check(actualLen === len, `Expected length ${len}, got ${actualLen}`);
     },
-    toThrow(expected) {
+    toHaveProperty(keyPath, ...rest) {
+      const ctx = getActiveExpectContext();
       if (!soft && !inPoll)
-        clearTransientErrorMeta(getActiveExpectContext());
-      if (typeof actual !== "function") {
-        handleSoftOrThrow(new Error("expect(fn).toThrow() requires a function"), soft);
+        clearTransientErrorMeta(ctx);
+      const hasExpectedValue = rest.length > 0;
+      const expectedValue = rest[0];
+      const head = `expect(received).${negate ? "not." : ""}toHaveProperty(path` + `${hasExpectedValue ? ", value" : ""})`;
+      if (typeof keyPath !== "string" && !Array.isArray(keyPath)) {
+        const type = keyPath === null ? "null" : typeof keyPath;
+        handleSoftOrThrow(new Error(`${head}
+
+Matcher error: expected path must be a string or array
+
+` + (keyPath === null || keyPath === undefined ? "" : `Expected has type:  ${type}
+`) + `Expected has value: ${fmtValue(keyPath)}`), soft);
         return;
       }
-      let threw = undefined;
-      let didThrow = false;
-      try {
-        actual();
-      } catch (e) {
-        didThrow = true;
-        threw = e;
+      const segments = parsePropertyPath(keyPath);
+      const { hasEndProp, value: propValue } = getPropertyPath(actual, segments);
+      const pass = hasEndProp && (!hasExpectedValue || recursiveEquals(propValue, expectedValue));
+      if (pass !== negate)
+        return;
+      if (ctx && !inPoll) {
+        ctx.lastExpected = hasExpectedValue ? `${negate ? "not " : ""}${fmtValue(keyPath)} = ${fmtValue(expectedValue)}` : `${negate ? "not " : ""}${fmtValue(keyPath)}`;
+        ctx.lastActual = hasEndProp ? fmtValue(propValue) : fmtValue(actual);
       }
-      const matchesExpected = (errVal) => {
-        if (expected === undefined)
-          return true;
-        const msg = errVal instanceof Error ? errVal.message : String(errVal);
-        if (expected instanceof RegExp) {
-          expected.lastIndex = 0;
-          return expected.test(msg);
-        }
-        if (typeof expected === "function") {
-          return errVal instanceof expected;
-        }
-        if (expected instanceof Error) {
-          return errVal instanceof expected.constructor && msg.includes(expected.message);
-        }
-        return msg.includes(String(expected));
-      };
-      if (!negate) {
-        if (!didThrow) {
-          handleSoftOrThrow(new Error("Expected function to throw, but it did not"), soft);
-          return;
-        }
-        if (!matchesExpected(threw)) {
-          const msg = threw instanceof Error ? threw.message : String(threw);
-          handleSoftOrThrow(new Error(`Expected thrown error ${JSON.stringify(msg)} to match ${String(expected)}`), soft);
-        }
-      } else if (didThrow && matchesExpected(threw)) {
-        handleSoftOrThrow(new Error(`Expected function not to throw matching ${expected ?? "any"}, but threw ${String(threw)}`), soft);
+      const lines = [
+        head,
+        "",
+        `Expected path: ${negate ? "not " : ""}${fmtValue(keyPath)}`
+      ];
+      if (hasExpectedValue) {
+        lines.push(`Expected value: ${negate ? "not " : ""}${fmtValue(expectedValue)}`);
       }
+      if (hasEndProp) {
+        lines.push(`Received value: ${fmtValue(propValue)}`);
+      } else {
+        lines.push(`Received value: ${fmtValue(actual)}`);
+      }
+      handleSoftOrThrow(new Error(lines.join(`
+`)), soft);
+    },
+    toThrow(expected) {
+      runToThrow("toThrow", expected);
+    },
+    toThrowError(expected) {
+      runToThrow("toThrowError", expected);
     },
     toContainEqual(expected) {
       const ctx = getActiveExpectContext();
@@ -6250,6 +6571,97 @@ Received has value: ${fmtValue(actual)}`), soft);
 
 Expected value: ${negate ? "not " : ""}${fmtValue(expected)}
 ` + `Received array: ${negate ? "    " : ""}${fmtValue(actual instanceof Set ? [...actual] : actual)}`), soft);
+    },
+    toMatchSnapshot(nameOrOptions, _options) {
+      const ctx = getActiveExpectContext();
+      if (!soft && !inPoll)
+        clearTransientErrorMeta(ctx);
+      if (negate) {
+        handleSoftOrThrow(new Error("expect(received).not.toMatchSnapshot() cannot be used with .not"), soft);
+        return;
+      }
+      const isStr = typeof actual === "string";
+      const isBin = Buffer.isBuffer(actual) || actual instanceof Uint8Array;
+      if (!isStr && !isBin) {
+        const type = actual === null ? "null" : Array.isArray(actual) ? "array" : typeof actual;
+        handleSoftOrThrow(new Error(`expect(received).toMatchSnapshot()
+
+Matcher error: received value must be a string or Buffer
+
+` + (actual === null || actual === undefined ? "" : `Received has type:  ${type}
+`) + `Received has value: ${fmtValue(actual)}`), soft);
+        return;
+      }
+      let rawName;
+      if (typeof nameOrOptions === "string" || Array.isArray(nameOrOptions)) {
+        rawName = nameOrOptions;
+      } else if (nameOrOptions && typeof nameOrOptions === "object") {
+        rawName = nameOrOptions.name;
+      }
+      let segments;
+      if (typeof rawName === "string" && rawName.length > 0) {
+        segments = [rawName];
+      } else if (Array.isArray(rawName) && rawName.length > 0) {
+        segments = rawName;
+      } else {
+        const seq = ctx ? ctx.snapshotSeq = (ctx.snapshotSeq ?? 0) + 1 : 1;
+        const baseTitle = ctx?.testInfo.titlePath.join("-") || "snapshot";
+        const safeBase = baseTitle.replace(/[^a-zA-Z0-9._-]+/g, "-");
+        const ext = isStr ? ".txt" : ".dat";
+        segments = [`${safeBase}-${seq}${ext}`];
+      }
+      let snapshotPath;
+      if (typeof ctx?.testInfo.snapshotPath === "function") {
+        snapshotPath = ctx.testInfo.snapshotPath(...segments);
+      } else {
+        const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
+        const specDir = path4.dirname(specFile);
+        const specBase = path4.basename(specFile);
+        const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
+        snapshotPath = path4.join(specDir, snapshotDir, specBase, ...segments);
+      }
+      const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
+      if (!fs4.existsSync(snapshotPath)) {
+        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
+        fs4.writeFileSync(snapshotPath, actualBuf);
+        if (ctx?.updateSnapshots) {
+          return;
+        }
+        handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
+        return;
+      }
+      const expectedBuf = fs4.readFileSync(snapshotPath);
+      if (expectedBuf.equals(actualBuf)) {
+        return;
+      }
+      if (ctx?.updateSnapshots) {
+        fs4.writeFileSync(snapshotPath, actualBuf);
+        return;
+      }
+      if (isStr) {
+        const expectedStr = expectedBuf.toString("utf8");
+        if (ctx && !inPoll) {
+          ctx.lastExpected = fmtValue(expectedStr);
+          ctx.lastActual = fmtValue(actual);
+        }
+        handleSoftOrThrow(new Error(`expect(received).toMatchSnapshot(expected)
+
+` + `Snapshot comparison failed:
+` + `  Snapshot: ${snapshotPath}
+` + `Expected: ${fmtValue(expectedStr)}
+` + `Received: ${fmtValue(actual)}`), soft);
+      } else {
+        if (ctx && !inPoll) {
+          ctx.lastExpected = `Buffer(${expectedBuf.length} bytes)`;
+          ctx.lastActual = `Buffer(${actualBuf.length} bytes)`;
+        }
+        handleSoftOrThrow(new Error(`expect(received).toMatchSnapshot(expected)
+
+` + `Snapshot comparison failed:
+` + `  Snapshot: ${snapshotPath}
+` + `  Expected: ${expectedBuf.length} bytes
+` + `  Received: ${actualBuf.length} bytes`), soft);
+      }
     },
     async toBeOK() {
       const ctx = getActiveExpectContext();
@@ -6398,12 +6810,15 @@ function makePollAssertions(fn, negate, options, soft = false, customMatchers = 
     toBeNull: () => pollRun((v) => v.toBeNull()),
     toBeUndefined: () => pollRun((v) => v.toBeUndefined()),
     toBeDefined: () => pollRun((v) => v.toBeDefined()),
+    toBeNaN: () => pollRun((v) => v.toBeNaN()),
+    toBeInstanceOf: (expected) => pollRun((v) => v.toBeInstanceOf(expected)),
     toBeGreaterThan: (n) => pollRun((v) => v.toBeGreaterThan(n)),
     toBeGreaterThanOrEqual: (n) => pollRun((v) => v.toBeGreaterThanOrEqual(n)),
     toBeLessThan: (n) => pollRun((v) => v.toBeLessThan(n)),
     toBeLessThanOrEqual: (n) => pollRun((v) => v.toBeLessThanOrEqual(n)),
     toBeCloseTo: (expected, numDigits) => pollRun((v) => v.toBeCloseTo(expected, numDigits)),
     toHaveLength: (len) => pollRun((v) => v.toHaveLength(len)),
+    toHaveProperty: (...args) => pollRun((v) => v.toHaveProperty(...args)),
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
@@ -7039,7 +7454,7 @@ async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
   if (typeof state2 === "string") {
-    return JSON.parse(await fs4.readFile(path5.resolve(configDir, state2), "utf8"));
+    return JSON.parse(await fs5.readFile(path5.resolve(configDir, state2), "utf8"));
   }
   return state2;
 }
@@ -7153,24 +7568,24 @@ function slugify(parts) {
 }
 async function writeAttachment(job, target, body) {
   if (!job.retentionDir) {
-    await fs4.writeFile(target, body);
+    await fs5.writeFile(target, body);
     return target;
   }
-  const file = await fs4.open(target, "wx", 384).catch((error) => {
+  const file = await fs5.open(target, "wx", 384).catch((error) => {
     if (error.code !== "EEXIST")
       throw error;
     target += `-${randomUUID()}`;
-    return fs4.open(target, "wx", 384);
+    return fs5.open(target, "wx", 384);
   });
   try {
     await file.writeFile(body);
     const stat = await file.stat({ bigint: true });
-    const absolute = await fs4.realpath(target);
+    const absolute = await fs5.realpath(target);
     const key = createHash("sha256").update(absolute).digest("hex");
     const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
     const tmp = path5.join(job.retentionDir, `${key}.${randomUUID()}.new`);
-    await fs4.writeFile(tmp, record, { flag: "wx", mode: 384 });
-    await fs4.rename(tmp, path5.join(job.retentionDir, `${key}.json`));
+    await fs5.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs5.rename(tmp, path5.join(job.retentionDir, `${key}.json`));
     return target;
   } finally {
     await file.close();
@@ -7944,7 +8359,7 @@ async function main() {
                   return;
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
-                await fs4.mkdir(outputDir, { recursive: true });
+                await fs5.mkdir(outputDir, { recursive: true });
                 const target = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
                 const file2 = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file2, body });
@@ -8096,7 +8511,7 @@ ${softSummary}`);
             if (sessionId) {
               try {
                 if (failedErr && useOpts.screenshot !== "off") {
-                  await fs4.mkdir(outputDir, { recursive: true });
+                  await fs5.mkdir(outputDir, { recursive: true });
                   failureSomPath = path5.join(outputDir, "failure-som.webp");
                   const occupied = (p) => {
                     try {

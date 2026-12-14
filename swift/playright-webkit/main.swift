@@ -1028,7 +1028,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           // Kept bodies, oldest first. An entry holds either a promise (a body being read) or a
           // thunk (encoded on demand); `cancel` stops a read still going.
           const bodies = new MapC();
-          let bodySeq = 1, bodyBytes = 0;
+          let bodyBytes = 0;
           const dropBody = (id) => {
             const e = mapGet(bodies, id);
             if (!e) return;
@@ -1058,8 +1058,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             if (flag) o[flag] = true;
             return o;
           };
-          const keepBody = (entry) => {
-            const id = 'wk-' + docNonce + '-' + (bodySeq++);
+          const keepBody = (id, entry) => {
             mapSet(bodies, id, entry);
             bodyBytes += entry.size;
             evictBodies();
@@ -1084,22 +1083,22 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           // by size (MAX_BODY), by idleness and by total time; the reader is cancelled at each
           // bound, which also releases the tee'd stream. Event and live media streams of unknown
           // length are not kept at all.
-          const keepResponseBody = (resp) => {
+          const keepResponseBody = (id, resp) => {
             try {
               const hs = respHeaders(resp);
               const ct = Str(headerGet(hs, 'content-type') || '');
               if (sTest(/^(text\\/event-stream|multipart\\/x-mixed-replace)/i, ct)) return undefined;
               const lenHdr = headerGet(hs, 'content-length');
               const len = lenHdr == null ? NaN : Num(lenHdr);
-              if (len > MAX_BODY) return keepBody(mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
-              if (!respBody(resp)) return keepBody(mkEntry(promiseResolve(mkRes('', false))));
+              if (len > MAX_BODY) return keepBody(id, mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
+              if (!respBody(resp)) return keepBody(id, mkEntry(promiseResolve(mkRes('', false))));
               if (len !== len && isLiveStream(ct)) return undefined;
               const reader = rsGetReader(respBody(respClone(resp)));
               let stop = false, timer = 0, deadline = 0;
               const cancel = () => { stop = true; try { rdCancel(reader); } catch (_) {} };
               const rearm = () => { clearT(timer); timer = setT(cancel, CAPTURE_IDLE_MS); };
               const entry = mkEntry(undefined, undefined, 0, cancel);
-              const id = keepBody(entry);
+              keepBody(id, entry);
               let resolveP;
               entry.p = new PromiseC((res) => { resolveP = res; });
               let chunks = NP(), n = 0, total = 0, finished = false;
@@ -1140,9 +1139,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             } catch (_) { return undefined; }
           };
           // A body already in memory (XHR): checked against the cap now, encoded only on demand.
-          const keepLazyBody = (size, thunk) => {
-            if (size > MAX_BODY) return keepBody(mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
-            return keepBody(mkEntry(undefined, thunk, size * 2));
+          const keepLazyBody = (id, size, thunk) => {
+            if (size > MAX_BODY) return keepBody(id, mkEntry(promiseResolve(mkRes(null, false, 'tooLarge'))));
+            return keepBody(id, mkEntry(undefined, thunk, size * 2));
           };
           // The daemon asks for a body by message, not by awaiting a promise in the page's realm
           // (a page can patch what `await` consults): the answer comes back through the token'd
@@ -1197,27 +1196,27 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
             });
           };
-          const reportHttp = (method, url, status, statusText, reqHeaders, postData, respHdrs, bodyId, preview) => {
+          const reportHttp = (id, method, url, status, statusText, reqHeaders, postData, respHdrs, preview) => {
             const base = {
               method, url, status,
               status_text: Str(statusText || ''),
               request_headers: capObj(reqHeaders),
               response_headers: capObj(respHdrs),
               post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
-              request_id: bodyId || null,
+              request_id: id || null,
             };
             if (status >= 400) postTel({ type: 'http_failure', ...base, body_preview: preview == null ? null : preview });
             else postTel({ type: 'http_request', ...base });
           };
           // Not awaited by fetch(): the telemetry of a >= 400 response waits (bounded) for the
           // body preview, the others go out at once.
-          const reportFetchResponse = (method, url, resp, reqHeaders, postData, knownBytes) => {
+          const reportFetchResponse = (id, method, url, resp, reqHeaders, postData, knownBytes) => {
             try {
               const bodyId = knownBytes !== undefined
-                ? keepLazyBody(u8ByteLength(knownBytes), () => decodeBody(knownBytes))
-                : keepResponseBody(resp);
+                ? keepLazyBody(id, u8ByteLength(knownBytes), () => decodeBody(knownBytes))
+                : keepResponseBody(id, resp);
               const status = respStatus(resp), statusText = respStatusText(resp);
-              const send = (preview) => reportHttp(method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), bodyId, preview);
+              const send = (preview) => reportHttp(id, method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), preview);
               if (status < 400 || !bodyId) { send(null); return; }
               const e = mapGet(bodies, bodyId);
               if (e && !e.p && e.thunk) {
@@ -1399,13 +1398,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               let p;
               try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
               promiseThen(p, (resp) => {
-                reportFetchResponse(m, reportUrl, resp, reportHeaders, post);
+                reportFetchResponse(id, m, reportUrl, resp, reportHeaders, post);
                 resolve(resp);
                 // Settle after the page's microtasks (`await fetch(...)`) have had one macrotask
                 // to start a follow-up request, DOM mutation, or `location.assign(...)`.
                 setT(() => postTel({ type: 'fetch_end', id }), 25);
               }, (err) => {
-                postTel({ type: 'request_failed', method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
+                postTel({ type: 'request_failed', request_id: id, method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
                 reject(err);
                 setT(() => postTel({ type: 'fetch_end', id }), 25);
               });
@@ -1423,11 +1422,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 const bytes = rr.body_base64 ? b64ToBytes(rr.body_base64) : new U8(0);
                 const resp = new ResponseC(bytes, respInit(Num(rr.status || 200), new HeadersC(rr.headers || newMap())));
                 reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
-                reportFetchResponse(method, resolvedUrl, resp, hdrs, postData, bytes);
+                reportFetchResponse(id, method, resolvedUrl, resp, hdrs, postData, bytes);
                 resolve(resp);
               } else if (rr.resolution === 'abort') {
                 reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
-                postTel({ type: 'request_failed', method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted' });
+                postTel({ type: 'request_failed', request_id: id, method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted', request_headers: capObj(hdrs), post_data: postData });
                 reject(new TypeError(rr.error_reason || 'Aborted'));
               } else if (rr.resolution === 'continue') {
                 const nextUrl = rr.url || resolvedUrl;
@@ -1478,21 +1477,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               // dressed up (own `status`, `responseText` ...) does not decide what is reported.
               const status = xhrStatus(xhr);
               if (status > 0) {
-                let bodyId;
                 const text = snap && typeof snap.text === 'string' ? snap.text : null;
                 if (text !== null) {
-                  bodyId = keepLazyBody(text.length, () => mkRes(text, false));
+                  keepLazyBody(id, text.length, () => mkRes(text, false));
                 } else if (snap && typeof snap.json === 'string') {
                   const jtxt = snap.json;
-                  bodyId = keepLazyBody(jtxt.length, () => mkRes(jtxt, false));
+                  keepLazyBody(id, jtxt.length, () => mkRes(jtxt, false));
                 } else if (snap && snap.size !== undefined) {
                   const copy = snap.copy;
-                  bodyId = copy ? keepLazyBody(snap.size, () => mkRes(toB64(copy), true)) : keepLazyBody(snap.size, null);
+                  if (copy) keepLazyBody(id, snap.size, () => mkRes(toB64(copy), true));
+                  else keepLazyBody(id, snap.size, null);
                 }
                 const preview = status >= 400 && text !== null ? sSlice(text, 0, 512) : null;
-                reportHttp(method, url, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), bodyId, preview);
+                reportHttp(id, method, url, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), preview);
               } else {
-                postTel({ type: 'request_failed', method, url, error_text: 'XHR failed', request_headers: capObj(reqHeaders), post_data: postData });
+                postTel({ type: 'request_failed', request_id: id, method, url, error_text: 'XHR failed', request_headers: capObj(reqHeaders), post_data: postData });
               }
             };
             const opts = NP();
@@ -1579,8 +1578,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     return null;
                   };
                   reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
-                  reportHttp(method, url, status, '', reqHeaders, postData, hdrObj,
-                    keepLazyBody(u8ByteLength(bytes), () => mkRes(b64, true)), sSlice(txt, 0, 512));
+                  keepLazyBody(id, u8ByteLength(bytes), () => mkRes(b64, true));
+                  reportHttp(id, method, url, status, '', reqHeaders, postData, hdrObj, sSlice(txt, 0, 512));
                   emitEvt('readystatechange');
                   emitEvt('load');
                   emitEvt('loadend');
@@ -1588,7 +1587,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 }
                 if (rr.resolution === 'abort') {
                   reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
-                  postTel({ type: 'request_failed', method, url, error_text: rr.error_reason || 'Aborted' });
+                  postTel({ type: 'request_failed', request_id: id, method, url, error_text: rr.error_reason || 'Aborted', request_headers: capObj(reqHeaders), post_data: postData });
                   fail();
                   return;
                 }
@@ -2779,14 +2778,25 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func keyPress(_ chord: String) {
         window.makeFirstResponder(webView)
-        let parts = chord.split(separator: "+").map(String.init)
+        let modsRaw: Substring
+        let base: String
+        if chord == "+" {
+            modsRaw = ""
+            base = "+"
+        } else if chord.hasSuffix("++") {
+            modsRaw = chord.dropLast(2)
+            base = "+"
+        } else if let idx = chord.lastIndex(of: "+") {
+            modsRaw = chord[..<idx]
+            base = String(chord[chord.index(after: idx)...])
+        } else {
+            modsRaw = ""
+            base = chord
+        }
         var mods: NSEvent.ModifierFlags = heldModifiers
-        let base = parts.last ?? chord
-        if parts.count > 1 {
-            for mod in parts.dropLast() {
-                if let (flag, _) = modifierFlagForKey(mod) {
-                    mods.insert(flag)
-                }
+        for mod in modsRaw.split(separator: "+") {
+            if let (flag, _) = modifierFlagForKey(String(mod)) {
+                mods.insert(flag)
             }
         }
 
