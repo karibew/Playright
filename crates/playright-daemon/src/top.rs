@@ -184,6 +184,16 @@ impl Reporter {
         Self::start_with(async move { connect(&paths, std::process::id()).await })
     }
 
+    pub fn noop() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(Run {
+            phase: Phase::Setup,
+            slots: 0,
+            worker_pids: Default::default(),
+            reaper_pid: None,
+        });
+        Self(tx)
+    }
+
     fn start_with(
         connection: impl std::future::Future<Output = anyhow::Result<UnixStream>> + Send + 'static,
     ) -> Self {

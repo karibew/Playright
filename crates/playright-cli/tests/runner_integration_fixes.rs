@@ -338,6 +338,35 @@ test('bad', async () => {
     assert_eq!(code, Some(1), "{text}");
 }
 
+#[test]
+fn list_last_failed_without_projects_lists_only_the_failure() {
+    let env = RunnerEnv::new("list-lf");
+    env.write(
+        "tests/lf.spec.ts",
+        r#"import { test, expect } from '@crewkit/playright';
+
+test('good', async () => {
+  expect(1).toBe(1);
+});
+
+test('bad', async () => {
+  expect(1).toBe(2);
+});
+"#,
+    );
+    let (code, _, text) = env.test_json(&[]);
+    assert_eq!(code, Some(1), "{text}");
+    let out = env.run(&["test", "--list", "--last-failed", "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let listed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bad JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(listed["total"], 1, "{listed:#}");
+    let tests = listed["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 1, "{listed:#}");
+    assert_eq!(tests[0]["titlePath"], serde_json::json!(["bad"]), "{listed:#}");
+}
+
 /// R-63-2: `git ls-files --others` prints paths relative to the working directory, and they
 /// were joined to the repository root, so a new untracked spec was missed from a subdirectory.
 #[test]

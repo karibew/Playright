@@ -158,3 +158,69 @@ test('lease', async ({ page, context }) => {
         "first\nsecond\n"
     );
 }
+
+#[test]
+fn queued_runner_honors_global_timeout_while_waiting_for_slots() {
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut env = Fixture(PathBuf::from(format!("/tmp/pr-budget-gt-{id:x}")), vec![]);
+    fs::create_dir_all(env.0.join("tests")).unwrap();
+    fs::create_dir(env.0.join("rt")).unwrap();
+    fs::write(
+        env.0.join("global-teardown.ts"),
+        "import { writeFileSync } from 'node:fs';\nexport default async function () { if (process.env.RUN_NAME === 'second') writeFileSync('teardown.ran', '1'); }\n",
+    )
+    .unwrap();
+    fs::write(
+        env.0.join("playright.config.ts"),
+        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({ testDir: './tests', globalTeardown: './global-teardown.ts' });\n",
+    )
+    .unwrap();
+    fs::write(
+        env.0.join("tests/run.spec.ts"),
+        r#"import {test} from '@crewkit/playright';
+import {appendFileSync} from 'node:fs';
+test('hold', async () => {
+  appendFileSync('workers', process.env.RUN_NAME + '\n');
+  if (process.env.RUN_NAME === 'first') await new Promise(resolve => setTimeout(resolve, 20000));
+});
+"#,
+    )
+    .unwrap();
+    env.start("first");
+    env.wait_for(0, "workers", "first");
+
+    let started = Instant::now();
+    let out = env
+        .command()
+        .args(["test", "--workers=1", "--global-timeout=1500", "--output", "second-results"])
+        .env("RUN_NAME", "second")
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "expected exit 1:\n{stderr}");
+    assert!(
+        stderr.contains("Timed out waiting 1500ms for the entire test run"),
+        "missing global timeout message:\n{stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "second runner waited {elapsed:?} instead of timing out promptly"
+    );
+    assert!(
+        env.0.join("teardown.ran").exists(),
+        "globalTeardown did not run after global-timeout during budget::reserve"
+    );
+    let last_run: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(env.0.join("second-results/.last-run.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last_run["status"], "interrupted", "{last_run:#}");
+    assert_eq!(
+        fs::read_to_string(env.0.join("workers")).unwrap(),
+        "first\n"
+    );
+}
