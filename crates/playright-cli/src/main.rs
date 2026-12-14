@@ -2,6 +2,7 @@ mod blob_report;
 mod client;
 mod format;
 mod headful;
+mod html_reporter;
 mod init_cmd;
 mod mcp;
 use playright_daemon::reaper;
@@ -362,12 +363,26 @@ enum Subcommands {
         /// Configuration file for output reporters (only loaded when specified)
         #[arg(short = 'c', long)]
         config: Option<String>,
-        /// Reporter(s) to use, comma-separated (e.g. list, json, junit, github, terminal)
+        /// Reporter(s) to use, comma-separated (e.g. list, html, json, junit, github, terminal)
         #[arg(long)]
         reporter: Option<String>,
         /// Folder for output artifacts (overrides `outputDir` in config)
         #[arg(long, value_name = "DIR")]
         output: Option<String>,
+    },
+    /// Serve and open an HTML test report in the default browser
+    ShowReport {
+        /// Path to the HTML report directory (default: playwright-report or PLAYWRIGHT_HTML_REPORT)
+        report_dir: Option<std::path::PathBuf>,
+        /// Host to bind the local HTTP server to
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to bind the local HTTP server to (falls back to an ephemeral port if in use)
+        #[arg(long, default_value_t = 9323)]
+        port: u16,
+        /// Do not automatically open the report in the default browser
+        #[arg(long)]
+        no_open: bool,
     },
     /// Export recorded interactive session actions as a @crewkit/playright spec file
     ExportTest {
@@ -1027,6 +1042,22 @@ async fn real_main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Subcommands::ShowReport {
+        report_dir,
+        host,
+        port,
+        no_open,
+    } = cli.command
+    {
+        return html_reporter::run_show_report(html_reporter::ShowReportOpts {
+            report_dir,
+            host,
+            port,
+            no_open,
+        })
+        .await;
+    }
+
     let session_id = resolve_session_id(cli.session.as_deref())?;
     let timeout = cli.timeout;
     let strict_settle = cli.strict_settle;
@@ -1356,6 +1387,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Gc { .. }
         | Subcommands::Test { .. }
         | Subcommands::MergeReports { .. }
+        | Subcommands::ShowReport { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Init { .. }

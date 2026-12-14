@@ -1397,7 +1397,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             return Ok(0);
         }
         if opts.pass_with_no_tests {
-            if machine_stdout || reporters.iter().any(|r| r.name == "blob") {
+            if machine_stdout || reporters.iter().any(|r| r.name == "blob" || r.name == "html") {
                 for reporter_kind in &reporters {
                     render_report(
                         paths,
@@ -1895,6 +1895,28 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         || stop_reason.is_some()
         || (opts.fail_on_flaky_tests && flaky_count > 0)
         || all_results.iter().any(|r| r.status == "failed");
+
+    let html_has_failures = all_results
+        .iter()
+        .any(|r| r.status == "failed" || r.status == "interrupted");
+    if !machine_stdout && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        if let Some(html_opts) = reporters
+            .iter()
+            .find(|r| r.name == "html")
+            .and_then(|r| r.html_options.as_ref())
+        {
+            if html_opts.open.should_open(html_has_failures, is_ci_env()) {
+                let _ = crate::html_reporter::run_show_report(crate::html_reporter::ShowReportOpts {
+                    report_dir: Some(html_opts.output_folder.clone()),
+                    host: html_opts.host.clone(),
+                    port: html_opts.port,
+                    no_open: false,
+                })
+                .await;
+            }
+        }
+    }
+
     Ok(if any_failed { 1 } else { 0 })
 }
 
@@ -3718,7 +3740,7 @@ fn is_spec_file(name: &str) -> bool {
 fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         // Playwright reporters without an equivalent here fall back to the terminal reporter.
-        "html" | "line" | "dot" => "terminal".to_string(),
+        "line" | "dot" => "terminal".to_string(),
         other => other.to_string(),
     }
 }
@@ -3734,6 +3756,8 @@ struct Reporter {
     output_dir: Option<PathBuf>,
     /// File name inside `output_dir` for `blob` reports (`fileName` / `PLAYWRIGHT_BLOB_OUTPUT_NAME`).
     file_name: Option<String>,
+    /// Resolved options for the `html` reporter (`outputFolder`, `open`, `host`, `port`).
+    html_options: Option<crate::html_reporter::HtmlReporterOptions>,
 }
 
 impl Reporter {
@@ -3743,6 +3767,7 @@ impl Reporter {
             output_file: None,
             output_dir: None,
             file_name: None,
+            html_options: None,
         }
     }
 
@@ -3792,6 +3817,7 @@ fn choose_reporters(
         output_file: Option<String>,
         output_dir: Option<String>,
         file_name: Option<String>,
+        raw_opts: Option<serde_json::Value>,
     }
     let mut raw: Vec<RawReporter> = Vec::new();
     let non_empty_str = |v: Option<&serde_json::Value>, key: &str| -> Option<String> {
@@ -3807,6 +3833,7 @@ fn choose_reporters(
                 output_file: None,
                 output_dir: None,
                 file_name: None,
+                raw_opts: None,
             });
         }
     } else if let Some(v) = cfg_val {
@@ -3816,6 +3843,7 @@ fn choose_reporters(
                 output_file: None,
                 output_dir: None,
                 file_name: None,
+                raw_opts: None,
             });
         } else if let Some(arr) = v.as_array() {
             for x in arr {
@@ -3825,6 +3853,7 @@ fn choose_reporters(
                         output_file: None,
                         output_dir: None,
                         file_name: None,
+                        raw_opts: None,
                     });
                 } else if let Some(name) = x.as_array().and_then(|t| t.first()).and_then(|n| n.as_str()) {
                     let opts = x.get(1);
@@ -3833,6 +3862,7 @@ fn choose_reporters(
                         output_file: non_empty_str(opts, "outputFile"),
                         output_dir: non_empty_str(opts, "outputDir"),
                         file_name: non_empty_str(opts, "fileName"),
+                        raw_opts: opts.cloned(),
                     });
                 }
             }
@@ -3845,6 +3875,16 @@ fn choose_reporters(
         if list.iter().any(|r| r.name == name) {
             continue;
         }
+        let html_options = if name == "html" {
+            Some(crate::html_reporter::HtmlReporterOptions::resolve(
+                entry.raw_opts.as_ref(),
+                config_dir,
+                cwd,
+                &env,
+            ))
+        } else {
+            None
+        };
         let (output_file, output_dir, file_name) = if name == "blob" {
             let file = entry
                 .output_file
@@ -3880,6 +3920,7 @@ fn choose_reporters(
             output_file,
             output_dir,
             file_name,
+            html_options,
         });
     }
     // `github` only adds the workflow-command annotations; the terminal list is kept next to
@@ -4157,6 +4198,40 @@ fn render_report(
             let out_path = reporter.blob_output_path(cwd, shard);
             let meta = crate::blob_report::BlobMetadata::new(shard, elapsed_ms, total_rss_mb);
             crate::blob_report::write_blob_report(&out_path, &meta, results)?;
+        }
+        "html" => {
+            let html_opts = reporter
+                .html_options
+                .clone()
+                .unwrap_or_else(|| crate::html_reporter::HtmlReporterOptions::default_for_cwd(cwd));
+            crate::html_reporter::write_html_report(
+                &html_opts.output_folder,
+                results,
+                elapsed_ms,
+                total_rss_mb,
+                list_base,
+                metadata,
+            )?;
+            let display_dir = reporter_rel_path(
+                &html_opts.output_folder.to_string_lossy(),
+                cwd,
+            );
+            let has_failures = failed > 0 || interrupted > 0;
+            let will_auto_open = streamed_list
+                && !machine_stdout
+                && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                && html_opts.open.should_open(has_failures, is_ci_env());
+            if !will_auto_open {
+                let cmd_hint = if display_dir == crate::html_reporter::DEFAULT_REPORT_DIR {
+                    "playright show-report".to_string()
+                } else {
+                    format!("playright show-report {display_dir}")
+                };
+                forward_line(
+                    machine_stdout,
+                    &format!("\nTo open last HTML report run:\n\n  {cmd_hint}\n"),
+                );
+            }
         }
         "github" => {
             // GitHub resolves annotation paths against the repository checkout. Spec paths are
@@ -4967,6 +5042,45 @@ mod tests {
         };
         let chosen = choose_reporters(Some("blob"), None, cfg_dir, cwd, env_file);
         assert_eq!(chosen[0].blob_output_path(cwd, None), Path::new("/proj/env/full.zip"));
+    }
+
+    #[test]
+    fn html_reporter_is_selected_with_config_and_env_options() {
+        let cfg_dir = Path::new("/proj/conf");
+        let cwd = Path::new("/proj");
+        let no_env = |_: &str| None;
+
+        // `html` must no longer fall back to `terminal`.
+        let chosen = choose_reporters(Some("html"), None, cfg_dir, cwd, no_env);
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].name, "html");
+        assert!(!chosen[0].writes_to_stdout());
+        let opts = chosen[0].html_options.as_ref().unwrap();
+        assert_eq!(opts.output_folder, Path::new("/proj/playwright-report"));
+        assert_eq!(opts.open, crate::html_reporter::HtmlOpenMode::OnFailure);
+
+        // Tuple config with custom options.
+        let cfg = serde_json::json!([
+            ["list"],
+            ["html", { "outputFolder": "reports/e2e", "open": "never", "host": "127.0.0.1", "port": 9400 }]
+        ]);
+        let chosen = choose_reporters(None, Some(&cfg), cfg_dir, cwd, no_env);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].name, "list");
+        assert_eq!(chosen[1].name, "html");
+        let opts = chosen[1].html_options.as_ref().unwrap();
+        assert_eq!(opts.output_folder, Path::new("/proj/conf/reports/e2e"));
+        assert_eq!(opts.open, crate::html_reporter::HtmlOpenMode::Never);
+        assert_eq!(opts.port, 9400);
+
+        // PLAYWRIGHT_HTML_REPORT env var relative to cwd.
+        let env = |k: &str| match k {
+            "PLAYWRIGHT_HTML_REPORT" => Some("my-html-out".to_string()),
+            _ => None,
+        };
+        let chosen = choose_reporters(Some("html"), None, cfg_dir, cwd, env);
+        let opts = chosen[0].html_options.as_ref().unwrap();
+        assert_eq!(opts.output_folder, Path::new("/proj/my-html-out"));
     }
 
     #[test]
