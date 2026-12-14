@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **`page.setContent()`**: full Chromium and WebKit support with `waitUntil` (`commit`, `domcontentloaded`, `load`, `networkidle`, `smart`) and `timeout` options (#33).
-- **`page.waitForFunction()`**: full Chromium and WebKit support with `raf`, `mutation`, and interval polling modes, serializable argument passing, and `JSHandle`-compatible return value (#34).
+- **`page.waitForFunction()`**: full Chromium and WebKit support with `'raf'` and interval polling modes, serializable argument passing, and `JSHandle`-compatible return value (#34).
 - **Generic `expect` matchers**: added `toBeNaN()`, `toBeInstanceOf()`, `toHaveProperty()`, `toThrowError()`, and `toMatchSnapshot()` across `expect`, `.not`, `expect.soft`, and `expect.poll` (#59).
 - **Playwright compatibility matrix**: added the `#playwright-compatibility` reference table in `README.md` (#88).
 

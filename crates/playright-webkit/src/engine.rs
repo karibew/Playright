@@ -896,7 +896,8 @@ impl EnginePage for WebKitPage {
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
         let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
-        let eval_timeout = timeout_ms.saturating_add(500);
+        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
+        let eval_timeout = effective_timeout.saturating_add(500);
         let outer_timeout = Duration::from_millis(eval_timeout);
         let res = tokio::time::timeout(
             outer_timeout,

@@ -2039,10 +2039,11 @@ impl EnginePage for ChromiumPage {
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
         let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
-        let outer_timeout = Duration::from_millis(timeout_ms.saturating_add(500));
+        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
+        let outer_timeout = Duration::from_millis(effective_timeout.saturating_add(500));
         let res = tokio::time::timeout(
             outer_timeout,
-            self.eval_json_with_timeout(&script, true, timeout_ms),
+            self.eval_json_with_timeout(&script, true, effective_timeout),
         )
         .await;
         match res {
