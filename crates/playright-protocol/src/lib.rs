@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, GeolocationSpec, HttpCredentialsSpec, InterceptedDialogPayload,
-    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
-    LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, StringMatcher,
+    CookieInputSpec, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
+    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
+    LeaseContextOpts, LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind,
+    LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
+    SelectOptionSpec, StringMatcher, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -407,6 +408,28 @@ pub enum Command {
         accept: bool,
         #[serde(default)]
         prompt_text: Option<String>,
+    },
+    SetFileChooserInterception {
+        enabled: bool,
+    },
+    PollFileChooser {
+        timeout_ms: u64,
+    },
+    ResolveFileChooser {
+        chooser_id: String,
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        payloads: Vec<FileChooserPayloadFile>,
+    },
+    BringToFront,
+    ListWorkers,
+    ListServiceWorkers,
+    EvalInWorker {
+        worker_id: String,
+        expression: String,
+        #[serde(default)]
+        await_promise: bool,
     },
     ContextNewPage,
     WaitForPopup {

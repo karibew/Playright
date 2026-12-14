@@ -4182,6 +4182,234 @@ class DialogImpl {
     await p;
   }
 }
+function guessFileMimeType(name) {
+  const ext = path3.extname(name).toLowerCase();
+  switch (ext) {
+    case ".txt":
+      return "text/plain";
+    case ".html":
+    case ".htm":
+      return "text/html";
+    case ".css":
+      return "text/css";
+    case ".js":
+    case ".mjs":
+      return "application/javascript";
+    case ".json":
+      return "application/json";
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".gif":
+      return "image/gif";
+    case ".svg":
+      return "image/svg+xml";
+    case ".pdf":
+      return "application/pdf";
+    case ".csv":
+      return "text/csv";
+    case ".xml":
+      return "application/xml";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+class FileChooserImpl {
+  controlClient;
+  sessionId;
+  pageRef;
+  chooserId;
+  multiple;
+  selector;
+  constructor(controlClient, sessionId, pageRef, payload) {
+    this.controlClient = controlClient;
+    this.sessionId = sessionId;
+    this.pageRef = pageRef;
+    this.chooserId = payload.chooser_id;
+    this.multiple = !!payload.is_multiple;
+    this.selector = payload.selector ?? null;
+  }
+  page() {
+    return this.pageRef;
+  }
+  element() {
+    return this.selector ? this.pageRef.locator(this.selector) : this.pageRef.locator('input[type="file"]').first();
+  }
+  isMultiple() {
+    return this.multiple;
+  }
+  async setFiles(files, _options) {
+    const list = Array.isArray(files) ? files : [files];
+    if (!this.multiple && list.length > 1) {
+      throw new Error("Non-multiple file input can only accept single file");
+    }
+    const hasPaths = list.some((f) => typeof f === "string");
+    if (hasPaths && !list.every((f) => typeof f === "string")) {
+      throw new Error("File paths cannot be mixed with buffers");
+    }
+    if (!hasPaths && list.length > 0) {
+      const payloads = list.map((f) => {
+        if (!f || typeof f !== "object" || typeof f.name !== "string" || f.buffer === undefined) {
+          throw new Error("setFiles expects file paths or { name, mimeType, buffer } objects");
+        }
+        return {
+          name: f.name,
+          mime_type: f.mimeType || guessFileMimeType(f.name),
+          base64: Buffer.from(f.buffer).toString("base64")
+        };
+      });
+      await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
+        chooser_id: this.chooserId,
+        files: [],
+        payloads
+      });
+      return;
+    }
+    const resolvedPaths = list.map((f) => {
+      if (typeof f !== "string" || !f.trim()) {
+        throw new Error("setFiles requires non-empty file path string(s)");
+      }
+      return path3.resolve(f);
+    });
+    await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
+      chooser_id: this.chooserId,
+      files: resolvedPaths,
+      payloads: []
+    });
+  }
+}
+
+class WorkerImpl {
+  workerId;
+  workerUrl;
+  client;
+  sessionId;
+  defaultTimeout;
+  closed = false;
+  listeners = new Map;
+  onceListeners = new Map;
+  constructor(client, sessionId, workerId, url, defaultTimeout) {
+    this.client = client;
+    this.sessionId = sessionId;
+    this.workerId = workerId;
+    this.workerUrl = url;
+    this.defaultTimeout = defaultTimeout;
+  }
+  url() {
+    return this.workerUrl;
+  }
+  async evaluate(pageFunction, arg) {
+    if (this.closed) {
+      throw new Error("worker.evaluate: Worker has been closed");
+    }
+    const wrapBox = typeof pageFunction === "function";
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
+    const resp = await this.client.send(this.sessionId, "eval_in_worker", {
+      worker_id: this.workerId,
+      expression,
+      await_promise: true
+    });
+    const rawPayload = resp.data?.payload;
+    if (wrapBox && rawPayload && typeof rawPayload === "object") {
+      if ("__pr_undef" in rawPayload) {
+        return;
+      }
+      if ("__pr_val" in rawPayload) {
+        return rawPayload.__pr_val;
+      }
+    }
+    return rawPayload;
+  }
+  async evaluateHandle(pageFunction, arg) {
+    const val = await this.evaluate(pageFunction, arg);
+    return new JSHandleImpl(this, val);
+  }
+  on(event, listener) {
+    const list = this.listeners.get(event) ?? [];
+    list.push(listener);
+    this.listeners.set(event, list);
+    return this;
+  }
+  once(event, listener) {
+    const list = this.onceListeners.get(event) ?? [];
+    list.push(listener);
+    this.onceListeners.set(event, list);
+    return this;
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (list) {
+      this.listeners.set(event, list.filter((fn) => fn !== listener));
+    }
+    const onceList = this.onceListeners.get(event);
+    if (onceList) {
+      this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
+    }
+    return this;
+  }
+  async waitForEvent(event, optionsOrPredicate) {
+    if (event === "close" && this.closed) {
+      return this;
+    }
+    const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
+    const timeout = rawTimeout ?? this.defaultTimeout();
+    return await raceTestAbort(new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        resolve(val);
+      };
+      const fail = (err) => {
+        if (settled)
+          return;
+        settled = true;
+        if (timer)
+          clearTimeout(timer);
+        this.off(event, handler);
+        reject(err);
+      };
+      const handler = (...args) => {
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
+          return;
+        }
+        Promise.resolve(predicate(val)).then((matched) => {
+          if (matched)
+            finish(val);
+        }).catch((err) => fail(err));
+      };
+      const timer = timeout === 0 ? null : setTimeout(() => {
+        fail(new Error(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
+      }, timeout);
+      this.on(event, handler);
+    }));
+  }
+  markClosed() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    const onceFns = [...this.onceListeners.get("close") ?? []];
+    if (onceFns.length > 0)
+      this.onceListeners.delete("close");
+    const persistentFns = [...this.listeners.get("close") ?? []];
+    for (const fn of [...onceFns, ...persistentFns]) {
+      try {
+        fn(this);
+      } catch {}
+    }
+  }
+}
 function viewportOf(raw) {
   const vp = raw;
   return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
@@ -4227,6 +4455,16 @@ class PageImpl {
   dialogLoopActive = false;
   dialogEnablePromise = null;
   dialogWaiters = [];
+  fileChooserPollClient = null;
+  fileChooserControlClient = null;
+  fileChooserLoopActive = false;
+  fileChooserEnablePromise = null;
+  fileChooserWaiters = [];
+  workerClient = null;
+  knownWorkers = new Map;
+  workerTimer = null;
+  workerFlushing = false;
+  openerPage = null;
   popupClient = null;
   popupLoopActive = false;
   popupWaiters = [];
@@ -4257,6 +4495,7 @@ class PageImpl {
     this.settleMode = options.settleMode ?? "navigation";
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
     onPageUrl(sessionId, {
       listener: (url, seq) => {
@@ -4394,7 +4633,12 @@ class PageImpl {
   }
   async refreshFramesAfterNavigation() {
     const refresh = this.frameTreeOf().refresh().catch(() => {});
-    await Promise.race([refresh, new Promise((r) => setTimeout(r, 300))]);
+    const workers = this.syncWorkers().catch(() => {});
+    const sw = this.browserContext?.syncServiceWorkers().catch(() => {}) ?? Promise.resolve();
+    await Promise.race([
+      Promise.all([refresh, workers, sw]),
+      new Promise((r) => setTimeout(r, 300))
+    ]);
   }
   mainFrame() {
     return this.frameTreeOf().main;
@@ -4412,6 +4656,197 @@ class PageImpl {
     if (this.dialogEnablePromise) {
       await this.dialogEnablePromise;
     }
+    if (this.fileChooserEnablePromise) {
+      await this.fileChooserEnablePromise;
+    }
+  }
+  getOrCreateFileChooserControlClient() {
+    if (!this.fileChooserControlClient) {
+      this.fileChooserControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.fileChooserControlClient;
+  }
+  hasFileChooserConsumers() {
+    return (this.listeners.get("filechooser")?.length ?? 0) > 0 || (this.onceListeners.get("filechooser")?.length ?? 0) > 0 || this.fileChooserWaiters.length > 0;
+  }
+  ensureFileChooserLoop() {
+    const ctrl = this.getOrCreateFileChooserControlClient();
+    if (!this.fileChooserEnablePromise) {
+      this.fileChooserEnablePromise = ctrl.send(this.sessionId, "set_file_chooser_interception", { enabled: true }).then(() => {
+        return;
+      }).catch(() => {
+        return;
+      });
+    }
+    if (!this.fileChooserLoopActive && !this.closed) {
+      this.fileChooserLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.fileChooserPollClient = pollClient;
+      this.runFileChooserLoop(pollClient);
+    }
+    return this.fileChooserEnablePromise;
+  }
+  async runFileChooserLoop(pollClient) {
+    try {
+      await this.fileChooserEnablePromise;
+    } catch {
+      this.fileChooserLoopActive = false;
+      pollClient.close();
+      return;
+    }
+    while (this.fileChooserLoopActive && !this.closed && this.fileChooserPollClient === pollClient) {
+      try {
+        const resp = await pollClient.send(this.sessionId, "poll_file_chooser", {
+          timeout_ms: 400
+        });
+        if (!this.fileChooserLoopActive || this.closed || this.fileChooserPollClient !== pollClient) {
+          break;
+        }
+        const payload = resp.data?.payload;
+        if (!payload || !payload.chooser_id)
+          continue;
+        const fileChooser = new FileChooserImpl(this.getOrCreateFileChooserControlClient(), this.sessionId, this, payload);
+        const waiters = [...this.fileChooserWaiters];
+        this.fileChooserWaiters = [];
+        for (const waiter of waiters) {
+          waiter(fileChooser);
+        }
+        const onceFns = [...this.onceListeners.get("filechooser") ?? []];
+        if (onceFns.length > 0) {
+          this.onceListeners.delete("filechooser");
+        }
+        const persistentFns = [...this.listeners.get("filechooser") ?? []];
+        for (const fn of [...onceFns, ...persistentFns]) {
+          try {
+            await Promise.resolve(fn(fileChooser));
+          } catch {}
+        }
+        if (!this.hasFileChooserConsumers()) {
+          this.stopFileChooserLoop();
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+    if (this.fileChooserPollClient === pollClient) {
+      this.fileChooserLoopActive = false;
+      this.fileChooserPollClient = null;
+    }
+    pollClient.close();
+  }
+  stopFileChooserLoop() {
+    this.fileChooserLoopActive = false;
+    this.fileChooserEnablePromise = null;
+    const fcp = this.fileChooserPollClient;
+    this.fileChooserPollClient = null;
+    fcp?.close();
+    if (this.fileChooserControlClient) {
+      this.fileChooserControlClient.send(this.sessionId, "set_file_chooser_interception", { enabled: false }).catch(() => {
+        return;
+      });
+    }
+  }
+  hasWorkerListeners() {
+    return (this.listeners.get("worker")?.length ?? 0) > 0 || (this.onceListeners.get("worker")?.length ?? 0) > 0;
+  }
+  ensureWorkerFeed() {
+    if (this.workerClient || this.closed)
+      return;
+    this.workerClient = new DaemonSocketClient(this.socketPath);
+    this.syncSessionHook();
+    this.workerTimer = setInterval(() => {
+      if (!this.workerFlushing)
+        this.flushWorkers();
+    }, 100);
+    this.workerTimer.unref?.();
+    this.flushWorkers();
+  }
+  stopWorkerFeed() {
+    if (this.workerTimer) {
+      clearInterval(this.workerTimer);
+      this.workerTimer = null;
+    }
+    const c = this.workerClient;
+    this.workerClient = null;
+    c?.close();
+    this.syncSessionHook();
+  }
+  async syncWorkers() {
+    if (this.closed)
+      return;
+    const sock = this.workerClient ?? new DaemonSocketClient(this.socketPath);
+    const ephemeral = sock !== this.workerClient;
+    try {
+      const resp = await sock.send(this.sessionId, "list_workers");
+      this.reconcileWorkers(resp.data?.payload);
+    } catch {} finally {
+      if (ephemeral)
+        sock.close();
+    }
+  }
+  async flushWorkers() {
+    const feed = this.workerClient;
+    if (!feed || this.closed || this.workerFlushing)
+      return;
+    this.workerFlushing = true;
+    try {
+      const resp = await feed.send(this.sessionId, "list_workers");
+      this.reconcileWorkers(resp.data?.payload);
+    } catch {} finally {
+      this.workerFlushing = false;
+    }
+  }
+  reconcileWorkers(raw) {
+    if (!Array.isArray(raw))
+      return;
+    const liveIds = new Set;
+    const newlyAdded = [];
+    for (const item of raw) {
+      if (!item || typeof item.worker_id !== "string" || !item.worker_id)
+        continue;
+      liveIds.add(item.worker_id);
+      if (!this.knownWorkers.has(item.worker_id)) {
+        const w = new WorkerImpl(this.client, this.sessionId, item.worker_id, typeof item.url === "string" ? item.url : "", () => this.defaultTimeout);
+        this.knownWorkers.set(item.worker_id, w);
+        newlyAdded.push(w);
+      }
+    }
+    for (const [id, worker] of [...this.knownWorkers.entries()]) {
+      if (!liveIds.has(id)) {
+        this.knownWorkers.delete(id);
+        worker.markClosed();
+      }
+    }
+    for (const w of newlyAdded) {
+      this.emit("worker", w);
+    }
+  }
+  async bringToFront() {
+    if (this.closed) {
+      throw new Error("page.bringToFront: Target page, context or browser has been closed");
+    }
+    await this.client.send(this.sessionId, "bring_to_front");
+  }
+  async opener() {
+    if (this.closed || !this.openerPage || this.openerPage.isClosed()) {
+      return null;
+    }
+    try {
+      const hasOpener = await this.evaluate("Boolean(window.opener)");
+      if (!hasOpener)
+        return null;
+    } catch {
+      if (this.closed)
+        return null;
+    }
+    return this.openerPage.isClosed() ? null : this.openerPage;
+  }
+  workers() {
+    if (!this.closed) {
+      this.syncWorkers();
+    }
+    return [...this.knownWorkers.values()];
   }
   getOrCreateDialogControlClient() {
     if (!this.dialogControlClient) {
@@ -4445,7 +4880,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport));
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this);
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -4578,7 +5013,8 @@ class PageImpl {
   syncSessionHook() {
     const hasConsole = this.consoleClient !== null;
     const hasNetwork = this.networkClient !== null;
-    if (!hasConsole && !hasNetwork) {
+    const hasWorkers = this.workerClient !== null;
+    if (!hasConsole && !hasNetwork && !hasWorkers) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
@@ -4594,6 +5030,8 @@ class PageImpl {
           await this.flushConsole();
         if (this.networkClient)
           await this.flushNetwork();
+        if (this.workerClient)
+          await this.flushWorkers();
       }
     });
   }
@@ -5618,6 +6056,9 @@ ${rawExpr}
     this.popupLoopActive = false;
     this.dialogEnablePromise = null;
     this.dialogWaiters = [];
+    this.fileChooserLoopActive = false;
+    this.fileChooserEnablePromise = null;
+    this.fileChooserWaiters = [];
     this.popupWaiters = [];
     this.locatorHandlers = [];
     this.activeLocatorHandlerEntry = null;
@@ -5651,6 +6092,26 @@ ${rawExpr}
     const dp = this.dialogPollClient;
     this.dialogPollClient = null;
     dp?.close();
+    const fcc = this.fileChooserControlClient;
+    this.fileChooserControlClient = null;
+    if (fcc) {
+      try {
+        await Promise.race([
+          fcc.send(this.sessionId, "set_file_chooser_interception", { enabled: false }),
+          new Promise((resolve) => setTimeout(resolve, 500))
+        ]);
+      } catch {} finally {
+        fcc.close();
+      }
+    }
+    const fcp = this.fileChooserPollClient;
+    this.fileChooserPollClient = null;
+    fcp?.close();
+    this.stopWorkerFeed();
+    for (const w of this.knownWorkers.values()) {
+      w.markClosed();
+    }
+    this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
     this.stopDownloadFeed();
@@ -5666,6 +6127,12 @@ ${rawExpr}
       return;
     this.closed = true;
     onPageUrl(this.sessionId, null);
+    this.stopFileChooserLoop();
+    this.stopWorkerFeed();
+    for (const w of this.knownWorkers.values()) {
+      w.markClosed();
+    }
+    this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
     this.stopDownloadFeed();
@@ -5763,6 +6230,10 @@ ${rawExpr}
     this.listeners.set(event, list);
     if (event === "dialog") {
       this.ensureDialogLoop();
+    } else if (event === "filechooser") {
+      this.ensureFileChooserLoop();
+    } else if (event === "worker") {
+      this.ensureWorkerFeed();
     } else if (event === "popup") {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
@@ -5779,6 +6250,10 @@ ${rawExpr}
     this.onceListeners.set(event, list);
     if (event === "dialog") {
       this.ensureDialogLoop();
+    } else if (event === "filechooser") {
+      this.ensureFileChooserLoop();
+    } else if (event === "worker") {
+      this.ensureWorkerFeed();
     } else if (event === "popup") {
       this.ensurePopupLoop();
     } else if (event === "console" || event === "pageerror") {
@@ -5807,6 +6282,12 @@ ${rawExpr}
     if (event === "download" && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
     }
+    if (event === "worker" && !this.hasWorkerListeners()) {
+      this.stopWorkerFeed();
+    }
+    if (event === "filechooser" && !this.hasFileChooserConsumers()) {
+      this.stopFileChooserLoop();
+    }
     if (event === "dialog" && !this.hasDialogConsumers()) {
       this.dialogLoopActive = false;
       this.dialogEnablePromise = null;
@@ -5825,8 +6306,52 @@ ${rawExpr}
       pc?.close();
     }
   }
-  async waitForEvent(event, options) {
-    const timeout = this.resolveActionTimeout(options?.timeout);
+  async waitForEvent(event, optionsOrPredicate) {
+    const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
+    const timeout = this.resolveActionTimeout(rawTimeout);
+    if (event === "filechooser") {
+      await this.ensureFileChooserLoop();
+      return await raceTestAbort(new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fc) => {
+          if (settled)
+            return;
+          settled = true;
+          if (timer)
+            clearTimeout(timer);
+          this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
+          resolve(fc);
+        };
+        const fail = (err) => {
+          if (settled)
+            return;
+          settled = true;
+          if (timer)
+            clearTimeout(timer);
+          this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
+          reject(err);
+        };
+        const timer = timeout === 0 ? null : setTimeout(() => {
+          fail(new Error(`waitForEvent('filechooser') timed out after ${timeout}ms`));
+        }, timeout);
+        const waiter = (fc) => {
+          if (settled)
+            return;
+          if (!predicate) {
+            finish(fc);
+            return;
+          }
+          Promise.resolve(predicate(fc)).then((matched) => {
+            if (matched)
+              finish(fc);
+            else if (!settled)
+              this.fileChooserWaiters.push(waiter);
+          }).catch((err) => fail(err));
+        };
+        this.fileChooserWaiters.push(waiter);
+      }));
+    }
     if (event === "dialog") {
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise((resolve, reject) => {
@@ -5873,22 +6398,41 @@ ${rawExpr}
     }
     return await raceTestAbort(new Promise((resolve, reject) => {
       let settled = false;
-      const handler = (...args) => {
+      const finish = (val) => {
         if (settled)
           return;
         settled = true;
         if (timer)
           clearTimeout(timer);
-        resolve(args.length <= 1 ? args[0] : args);
+        this.off(event, handler);
+        resolve(val);
       };
-      const timer = timeout === 0 ? null : setTimeout(() => {
+      const fail = (err) => {
         if (settled)
           return;
         settled = true;
+        if (timer)
+          clearTimeout(timer);
         this.off(event, handler);
-        reject(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+        reject(err);
+      };
+      const handler = (...args) => {
+        if (settled)
+          return;
+        const val = args.length <= 1 ? args[0] : args;
+        if (!predicate) {
+          finish(val);
+          return;
+        }
+        Promise.resolve(predicate(val)).then((matched) => {
+          if (matched)
+            finish(val);
+        }).catch((err) => fail(err));
+      };
+      const timer = timeout === 0 ? null : setTimeout(() => {
+        fail(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
       }, timeout);
-      this.once(event, handler);
+      this.on(event, handler);
     }));
   }
   attachContextForwarder(event, listener, fromStart = false) {
@@ -6096,6 +6640,10 @@ class BrowserContextImpl {
   }
   closeHook = null;
   closed = false;
+  serviceWorkerClient = null;
+  knownServiceWorkers = new Map;
+  serviceWorkerTimer = null;
+  serviceWorkerFlushing = false;
   routeEntries() {
     return this.contextRoutes;
   }
@@ -6137,7 +6685,7 @@ class BrowserContextImpl {
     }
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId, viewport) {
+  async attachChildSession(sessionId, viewport, opener = null) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -6147,7 +6695,8 @@ class BrowserContextImpl {
       ...this.primaryPage.initOptions,
       ownsClient: true,
       isPrimary: false,
-      viewport
+      viewport,
+      opener
     });
     child.setBrowserContext(this);
     this.openPages.push(child);
@@ -6273,6 +6822,82 @@ class BrowserContextImpl {
   pages() {
     return this.activePages();
   }
+  serviceWorkers() {
+    if (!this.closed) {
+      this.syncServiceWorkers();
+    }
+    return [...this.knownServiceWorkers.values()];
+  }
+  ensureServiceWorkerFeed() {
+    if (this.serviceWorkerClient || this.closed)
+      return;
+    this.serviceWorkerClient = new DaemonSocketClient(this.primaryPage.socketPath);
+    this.serviceWorkerTimer = setInterval(() => {
+      if (!this.serviceWorkerFlushing)
+        this.flushServiceWorkers();
+    }, 100);
+    this.serviceWorkerTimer.unref?.();
+    this.flushServiceWorkers();
+  }
+  stopServiceWorkerFeed() {
+    if (this.serviceWorkerTimer) {
+      clearInterval(this.serviceWorkerTimer);
+      this.serviceWorkerTimer = null;
+    }
+    const c = this.serviceWorkerClient;
+    this.serviceWorkerClient = null;
+    c?.close();
+  }
+  async syncServiceWorkers() {
+    if (this.closed || this.primaryPage.isClosed())
+      return;
+    const sock = this.serviceWorkerClient ?? new DaemonSocketClient(this.primaryPage.socketPath);
+    const ephemeral = sock !== this.serviceWorkerClient;
+    try {
+      const resp = await sock.send(this.primaryPage.sessionId, "list_service_workers");
+      this.reconcileServiceWorkers(resp.data?.payload);
+    } catch {} finally {
+      if (ephemeral)
+        sock.close();
+    }
+  }
+  async flushServiceWorkers() {
+    const feed = this.serviceWorkerClient;
+    if (!feed || this.closed || this.primaryPage.isClosed() || this.serviceWorkerFlushing)
+      return;
+    this.serviceWorkerFlushing = true;
+    try {
+      const resp = await feed.send(this.primaryPage.sessionId, "list_service_workers");
+      this.reconcileServiceWorkers(resp.data?.payload);
+    } catch {} finally {
+      this.serviceWorkerFlushing = false;
+    }
+  }
+  reconcileServiceWorkers(raw) {
+    if (!Array.isArray(raw))
+      return;
+    const liveIds = new Set;
+    const newlyAdded = [];
+    for (const item of raw) {
+      if (!item || typeof item.worker_id !== "string" || !item.worker_id)
+        continue;
+      liveIds.add(item.worker_id);
+      if (!this.knownServiceWorkers.has(item.worker_id)) {
+        const w = new WorkerImpl(this.primaryPage.client, this.primaryPage.sessionId, item.worker_id, typeof item.url === "string" ? item.url : "", () => this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS);
+        this.knownServiceWorkers.set(item.worker_id, w);
+        newlyAdded.push(w);
+      }
+    }
+    for (const [id, worker] of [...this.knownServiceWorkers.entries()]) {
+      if (!liveIds.has(id)) {
+        this.knownServiceWorkers.delete(id);
+        worker.markClosed();
+      }
+    }
+    for (const w of newlyAdded) {
+      this.emit("serviceworker", w);
+    }
+  }
   on(event, listener) {
     const list = this.listeners.get(event) ?? [];
     list.push(listener);
@@ -6281,6 +6906,8 @@ class BrowserContextImpl {
       for (const p of this.activePages()) {
         p.ensurePopupLoop();
       }
+    } else if (event === "serviceworker") {
+      this.ensureServiceWorkerFeed();
     } else if (FORWARDED_PAGE_EVENTS.has(event)) {
       for (const p of this.activePages()) {
         this.attachForwarder(p, event, false);
@@ -6296,6 +6923,8 @@ class BrowserContextImpl {
       for (const p of this.activePages()) {
         p.ensurePopupLoop();
       }
+    } else if (event === "serviceworker") {
+      this.ensureServiceWorkerFeed();
     } else if (FORWARDED_PAGE_EVENTS.has(event)) {
       for (const p of this.activePages()) {
         this.attachForwarder(p, event, false);
@@ -6312,6 +6941,9 @@ class BrowserContextImpl {
     if (onceList) {
       this.onceListeners.set(event, onceList.filter((fn) => fn !== listener));
     }
+    if (event === "serviceworker" && !this.hasListeners("serviceworker")) {
+      this.stopServiceWorkerFeed();
+    }
     if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
       this.detachForwarderFromAllPages(event);
     }
@@ -6327,12 +6959,16 @@ class BrowserContextImpl {
     if (event === undefined) {
       this.listeners.clear();
       this.onceListeners.clear();
+      this.stopServiceWorkerFeed();
       for (const forwarded of FORWARDED_PAGE_EVENTS) {
         this.detachForwarderFromAllPages(forwarded);
       }
     } else {
       this.listeners.delete(event);
       this.onceListeners.delete(event);
+      if (event === "serviceworker") {
+        this.stopServiceWorkerFeed();
+      }
       if (FORWARDED_PAGE_EVENTS.has(event)) {
         this.detachForwarderFromAllPages(event);
       }
@@ -6479,6 +7115,11 @@ class BrowserContextImpl {
     if (this.closed)
       return;
     this.closed = true;
+    this.stopServiceWorkerFeed();
+    for (const sw of this.knownServiceWorkers.values()) {
+      sw.markClosed();
+    }
+    this.knownServiceWorkers.clear();
     for (const forwarded of FORWARDED_PAGE_EVENTS) {
       this.detachForwarderFromAllPages(forwarded);
     }
@@ -6846,6 +7487,10 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "runPopupLoop",
   "ensureDialogLoop",
   "runDialogLoop",
+  "ensureFileChooserLoop",
+  "runFileChooserLoop",
+  "syncWorkers",
+  "flushWorkers",
   "readConsole",
   "flushConsole",
   "deliverConsole",
@@ -6858,7 +7503,12 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "waitDialogReady",
   "cleanup"
 ]);
-instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, ["attachChildSession", "syncPageRoutes"]);
+instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
+  "attachChildSession",
+  "syncPageRoutes",
+  "syncServiceWorkers",
+  "flushServiceWorkers"
+]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
 // src/expect.ts

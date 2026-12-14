@@ -497,6 +497,29 @@ pub struct InterceptedDialogPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterceptedFileChooserPayload {
+    pub chooser_id: String,
+    pub is_multiple: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChooserPayloadFile {
+    pub name: String,
+    pub mime_type: String,
+    pub base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerTargetInfo {
+    pub worker_id: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CookieInputSpec {
     pub name: String,

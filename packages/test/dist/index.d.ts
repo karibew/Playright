@@ -573,6 +573,46 @@ export interface Dialog {
   dismiss(): Promise<void>;
 }
 
+/** A file chooser dialog opened by the page (`page.on('filechooser')` / `waitForEvent('filechooser')`). */
+export interface FileChooser {
+  /** Returns the page this file chooser belongs to. */
+  page(): Page;
+  /** Returns a locator for the `<input type="file">` element associated with this file chooser. */
+  element(): Locator;
+  /** Returns whether this file chooser accepts multiple files. */
+  isMultiple(): boolean;
+  /**
+   * Sets the value of the file input this chooser is associated with.
+   * Accepts file path(s) or in-memory `{ name, mimeType, buffer }` payloads (not mixed);
+   * pass `[]` to clear the selection.
+   */
+  setFiles(
+    files: string | FilePayload | Array<string | FilePayload>,
+    options?: TimeoutOption
+  ): Promise<void>;
+}
+
+/** A dedicated WebWorker (`page.workers()`) or service worker (`context.serviceWorkers()`). */
+export interface Worker {
+  url(): string;
+  evaluate<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
+  on(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<Worker>): Promise<Worker>;
+  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
+}
+
 /** A file the page downloaded; stored privately for the context and removed with it. */
 export interface Download {
   url(): string;
@@ -846,6 +886,8 @@ export interface Page {
    */
   pdf(options?: PdfOptions): Promise<BinaryBuffer>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  on(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  on(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
@@ -856,7 +898,10 @@ export interface Page {
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  once(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  once(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   once(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  once(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   once(event: 'request', listener: (request: Request) => void | Promise<void>): void;
@@ -865,7 +910,10 @@ export interface Page {
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  off(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  off(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
   off(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  off(event: 'download', listener: (download: Download) => void | Promise<void>): void;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
   off(event: 'request', listener: (request: Request) => void | Promise<void>): void;
@@ -876,11 +924,25 @@ export interface Page {
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
+  waitForEvent(
+    event: 'filechooser',
+    optionsOrPredicate?: WaitForEventOptions<FileChooser>
+  ): Promise<FileChooser>;
+  waitForEvent(
+    event: 'worker',
+    optionsOrPredicate?: WaitForEventOptions<Worker>
+  ): Promise<Worker>;
   waitForEvent(event: 'request', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
+  /** Brings page to front (activates tab). Chromium only. */
+  bringToFront(): Promise<void>;
+  /** Returns the opener for popup pages and `null` for others (or if the opener has been closed). */
+  opener(): Promise<Page | null>;
+  /** Returns all dedicated WebWorkers associated with this page. */
+  workers(): Worker[];
   /**
    * Registers a handler that runs when `locator` becomes visible and may block an action.
    * Actions with `force: true` and actions inside a handler do not trigger locator handlers.
@@ -942,7 +1004,10 @@ export interface BrowserContext {
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
   pages(): Page[];
+  /** Returns all existing service workers in this context (Chromium only; empty on WebKit). */
+  serviceWorkers(): Worker[];
   on(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  on(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
   on(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
   on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
   on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
@@ -953,6 +1018,7 @@ export interface BrowserContext {
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   on(event: string, listener: (...args: unknown[]) => void): this;
   once(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  once(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
   once(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
   once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
   once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
@@ -963,6 +1029,7 @@ export interface BrowserContext {
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   once(event: string, listener: (...args: unknown[]) => void): this;
   off(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  off(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
   off(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
   off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
   off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
@@ -973,6 +1040,7 @@ export interface BrowserContext {
   off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   off(event: string, listener: (...args: unknown[]) => void): this;
   addListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  addListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
   addListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
   addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
   addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
@@ -983,6 +1051,7 @@ export interface BrowserContext {
   addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   addListener(event: string, listener: (...args: unknown[]) => void): this;
   removeListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  removeListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
   removeListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
   removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
   removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
@@ -994,6 +1063,10 @@ export interface BrowserContext {
   removeListener(event: string, listener: (...args: unknown[]) => void): this;
   removeAllListeners(event?: string): this;
   waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
+  waitForEvent(
+    event: 'serviceworker',
+    optionsOrPredicate?: WaitForEventOptions<Worker>
+  ): Promise<Worker>;
   waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<BrowserContext>): Promise<BrowserContext>;
   waitForEvent(event: 'console', optionsOrPredicate?: WaitForEventOptions<ConsoleMessage>): Promise<ConsoleMessage>;
   waitForEvent(event: 'pageerror', optionsOrPredicate?: WaitForEventOptions<Error>): Promise<Error>;

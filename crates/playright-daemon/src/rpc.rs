@@ -3205,6 +3205,143 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::SetFileChooserInterception { enabled } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = if let Some(page) = page_opt {
+                page.set_file_chooser_interception(enabled)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: format!("filechooser interception set to {enabled}"),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                async {
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    let live = entry.live.as_ref().unwrap();
+                    live.page
+                        .set_file_chooser_interception(enabled)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: format!("filechooser interception set to {enabled}"),
+                        })
+                        .map_err(CodedAppError::from_engine)
+                }
+                .await
+            };
+            (res, None)
+        }
+        Command::PollFileChooser { timeout_ms } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .poll_file_chooser(timeout_ms)
+                    .await
+                    .map(|opt| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(opt).unwrap_or(serde_json::Value::Null),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
+            };
+            (res, None)
+        }
+        Command::ResolveFileChooser {
+            chooser_id,
+            files,
+            payloads,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => {
+                    let paths = files.into_iter().map(std::path::PathBuf::from).collect();
+                    page.resolve_file_chooser(&chooser_id, paths, payloads)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: "filechooser resolved".to_string(),
+                        })
+                        .map_err(CodedAppError::from_engine)
+                }
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session already closed",
+                )),
+            };
+            (res, None)
+        }
+        Command::BringToFront => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let res = async {
+                let page = {
+                    let mut entry = arc.lock().await;
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    Arc::clone(&entry.live.as_ref().unwrap().page)
+                };
+                page.bring_to_front()
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "page brought to front".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
+            (res, None)
+        }
+        Command::ListWorkers => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .list_workers()
+                    .await
+                    .map(|workers| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(workers)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::json!([]))),
+            };
+            (res, None)
+        }
+        Command::ListServiceWorkers => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .list_service_workers()
+                    .await
+                    .map(|workers| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(workers)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::json!([]))),
+            };
+            (res, None)
+        }
+        Command::EvalInWorker {
+            worker_id,
+            expression,
+            await_promise,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .eval_in_worker(&worker_id, &expression, await_promise)
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine),
+                None => Err(CodedAppError::simple(
+                    ErrorCode::SessionNotFound,
+                    "session is not hot for worker.evaluate()",
+                )),
+            };
+            (res, None)
+        }
         Command::ContextNewPage => {
             let arc = state.get_or_create_session(&session_id).await;
             let res = async {

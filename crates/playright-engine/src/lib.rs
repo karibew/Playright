@@ -865,6 +865,77 @@ pub trait EnginePage: Send + Sync {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> Result<(), EngineError>;
+
+    /// `page.on('filechooser')` / `waitForEvent('filechooser')`: enable or disable file chooser
+    /// dialog interception (Chromium only).
+    async fn set_file_chooser_interception(&self, _enabled: bool) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filechooser interception is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Wait up to `timeout_ms` for an intercepted file chooser event.
+    async fn poll_file_chooser(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<Option<playright_protocol::InterceptedFileChooserPayload>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filechooser interception is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Supply files (paths or in-memory payloads) to an intercepted file chooser.
+    async fn resolve_file_chooser(
+        &self,
+        _chooser_id: &str,
+        _files: Vec<PathBuf>,
+        _payloads: Vec<playright_protocol::FileChooserPayloadFile>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filechooser interception is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Brings the page to the front (activates the tab).
+    async fn bring_to_front(&self) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.bringToFront() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Dedicated WebWorkers currently attached to this page.
+    async fn list_workers(&self) -> Result<Vec<playright_protocol::WorkerTargetInfo>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Service workers currently active in this page's browser context.
+    async fn list_service_workers(
+        &self,
+    ) -> Result<Vec<playright_protocol::WorkerTargetInfo>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Evaluates a JavaScript expression inside a dedicated or service worker (`worker.evaluate`).
+    async fn eval_in_worker(
+        &self,
+        _worker_id: &str,
+        _expression: &str,
+        _await_promise: bool,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "worker.evaluate() is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
 }
 
 fn cdp_sessions_unsupported() -> EngineError {

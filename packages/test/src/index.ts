@@ -40,6 +40,7 @@ export type {
   Dialog,
   Download,
   DialogType,
+  FileChooser,
   Frame,
   FrameLocator,
   Geolocation,
@@ -70,6 +71,7 @@ export type {
   VisualDiffOptions,
   WaitForEventOptions,
   WaitForFunctionOptions,
+  Worker,
   WorkerInfo,
 } from './types.ts';
 
