@@ -528,6 +528,7 @@ impl BrowserEngine for ChromiumEngine {
             headless: self.launch_cfg.headless,
             binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            ignore_https_errors: opts.ignore_https_errors,
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
@@ -681,6 +682,7 @@ pub struct ChromiumContext {
     /// Permissions granted so far, by origin (`"*"` = every origin): a grant replaces what the
     /// browser holds for that origin, so each call re-sends the accumulated list, as Playwright does.
     permissions: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+    ignore_https_errors: bool,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -826,6 +828,16 @@ impl ChromiumContext {
                 )
                 .await;
         }
+        if self.ignore_https_errors {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Security.setIgnoreCertificateErrors",
+                    Some(json!({ "ignore": true })),
+                )
+                .await;
+        }
 
         let vp = self.viewport.lock().await.clone();
         let child = ChromiumContext {
@@ -847,6 +859,7 @@ impl ChromiumContext {
             headless: self.headless,
             binary_path: Arc::clone(&self.binary_path),
             permissions: Arc::clone(&self.permissions),
+            ignore_https_errors: self.ignore_https_errors,
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(Box::new(child))

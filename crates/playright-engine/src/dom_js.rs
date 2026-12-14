@@ -583,6 +583,7 @@ pub fn build_resolve_selector_js(
   }}
 
   const deepQueryMemo = new WeakMap();
+  const deepQueryAllMemo = new WeakMap();
   const deepTreeMeta = new WeakMap();
   function getTreeMeta(base) {{
     let m = deepTreeMeta.get(base);
@@ -604,6 +605,45 @@ pub fn build_resolve_selector_js(
     return m;
   }}
 
+  function deepQueryAllBranch(branchSel, root) {{
+    let byRoot = deepQueryAllMemo.get(root);
+    if (!byRoot) {{ byRoot = new Map(); deepQueryAllMemo.set(root, byRoot); }}
+    if (byRoot.has(branchSel)) return byRoot.get(branchSel);
+    const out = [];
+    const seen = new Set();
+    const push = (el) => {{ if (el && !seen.has(el)) {{ seen.add(el); out.push(el); }} }};
+    byRoot.set(branchSel, out);
+    try {{
+      const direct = root.querySelectorAll(branchSel);
+      for (let i = 0; i < direct.length; i++) push(direct[i]);
+    }} catch (_) {{}}
+    const base = root === document ? document.documentElement : root;
+    if (!base) return out;
+    const meta = getTreeMeta(base);
+    if (meta.shadows.length > 0) {{
+      for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {{
+        for (const hostHit of deepQueryAllBranch(hostPart, root)) {{
+          if (hostHit && hostHit.shadowRoot) {{
+            for (const innerHit of deepQueryAllBranch(innerPart, hostHit.shadowRoot)) {{
+              push(innerHit);
+            }}
+          }}
+        }}
+      }}
+      for (const sr of meta.shadows) {{
+        for (const found of deepQueryAllBranch(branchSel, sr)) push(found);
+      }}
+    }}
+    for (const fr of meta.frames) {{
+      try {{
+        if (fr.contentDocument) {{
+          for (const found of deepQueryAllBranch(branchSel, fr.contentDocument)) push(found);
+        }}
+      }} catch (_) {{}}
+    }}
+    return out;
+  }}
+
   function deepQueryBranch(branchSel, root) {{
     let byRoot = deepQueryMemo.get(root);
     if (!byRoot) {{ byRoot = new Map(); deepQueryMemo.set(root, byRoot); }}
@@ -618,10 +658,11 @@ pub fn build_resolve_selector_js(
     const meta = getTreeMeta(base);
     if (meta.shadows.length > 0) {{
       for (const [hostPart, innerPart] of splitDescendantCss(branchSel)) {{
-        const hostHit = deepQueryBranch(hostPart, root);
-        if (hostHit && hostHit.shadowRoot) {{
-          const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
-          if (innerHit) {{ byRoot.set(branchSel, innerHit); return innerHit; }}
+        for (const hostHit of deepQueryAllBranch(hostPart, root)) {{
+          if (hostHit && hostHit.shadowRoot) {{
+            const innerHit = deepQueryBranch(innerPart, hostHit.shadowRoot);
+            if (innerHit) {{ byRoot.set(branchSel, innerHit); return innerHit; }}
+          }}
         }}
       }}
       for (const sr of meta.shadows) {{
@@ -1529,4 +1570,138 @@ pub fn build_restore_drafts_js(scroll_x: f64, scroll_y: f64, drafts: &[FormField
   }}
 }})();"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_resolve_selector_js;
+    use std::process::Command;
+
+    #[test]
+    fn deep_query_branch_probes_all_matching_shadow_hosts() {
+        let resolve_js = build_resolve_selector_js(Some("x-card button.save"), None, None);
+        // Minimal DOM shim with two <x-card> shadow hosts where only the 2nd contains button.save.
+        let harness = format!(
+            r#"
+const NodeFilter = {{ SHOW_ELEMENT: 1 }};
+function makeNode(tag, classes, id) {{
+  const node = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    classes: new Set(classes || []),
+    id: id || '',
+    children: [],
+    shadowRoot: null,
+    ownerDocument: null,
+    matches(sel) {{
+      const s = sel.trim();
+      if (s === 'x-card') return this.tagName === 'X-CARD';
+      if (s === 'button.save') return this.tagName === 'BUTTON' && this.classes.has('save');
+      return false;
+    }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of n.children) {{
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+    querySelector(sel) {{
+      return this.querySelectorAll(sel)[0] || null;
+    }},
+  }};
+  return node;
+}}
+function makeShadowRoot(doc) {{
+  return {{
+    nodeType: 11,
+    children: [],
+    ownerDocument: doc,
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of n.children) {{
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+    querySelector(sel) {{
+      return this.querySelectorAll(sel)[0] || null;
+    }},
+  }};
+}}
+const html = makeNode('html');
+const body = makeNode('body');
+html.children.push(body);
+const card1 = makeNode('x-card', [], 'card1');
+const card2 = makeNode('x-card', [], 'card2');
+body.children.push(card1, card2);
+
+const document = {{
+  documentElement: html,
+  body,
+  querySelectorAll: (sel) => html.querySelectorAll(sel),
+  querySelector: (sel) => html.querySelector(sel),
+  createTreeWalker(root) {{
+    const list = [];
+    const visit = (n) => {{
+      list.push(n);
+      for (const c of n.children || []) visit(c);
+    }};
+    visit(root);
+    let idx = 0;
+    return {{
+      get currentNode() {{ return list[idx] || null; }},
+      nextNode() {{ idx += 1; return list[idx] || null; }},
+    }};
+  }},
+}};
+html.ownerDocument = document;
+body.ownerDocument = document;
+card1.ownerDocument = document;
+card2.ownerDocument = document;
+
+card1.shadowRoot = makeShadowRoot(document);
+const cancelBtn = makeNode('button', ['cancel'], 'cancel-btn');
+cancelBtn.ownerDocument = document;
+card1.shadowRoot.children.push(cancelBtn);
+
+card2.shadowRoot = makeShadowRoot(document);
+const saveBtn = makeNode('button', ['save'], 'save-btn');
+saveBtn.ownerDocument = document;
+card2.shadowRoot.children.push(saveBtn);
+
+globalThis.NodeFilter = NodeFilter;
+globalThis.document = document;
+globalThis.window = globalThis;
+
+const resolved = {resolve_js};
+if (!resolved || resolved.id !== 'save-btn') {{
+  console.error('Expected save-btn, got:', resolved && resolved.id);
+  process.exit(1);
+}}
+console.log(resolved.id);
+"#
+        );
+
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to run dom_js regression test");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "save-btn");
+    }
 }
