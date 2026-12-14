@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-14
+
+### Added
+- **`page.setContent()`**: full Chromium and WebKit support with `waitUntil` (`commit`, `domcontentloaded`, `load`, `networkidle`, `smart`) and `timeout` options (#33).
+- **`page.waitForFunction()`**: full Chromium and WebKit support with `raf`, `mutation`, and interval polling modes, serializable argument passing, and `JSHandle`-compatible return value (#34).
+- **Generic `expect` matchers**: added `toBeNaN()`, `toBeInstanceOf()`, `toHaveProperty()`, `toThrowError()`, and `toMatchSnapshot()` across `expect`, `.not`, `expect.soft`, and `expect.poll` (#59).
+- **Playwright compatibility matrix**: added the `#playwright-compatibility` reference table in `README.md` (#88).
+
+### Fixed
+- **WebKit**: probe all matching shadow hosts in `WEBKIT_RESOLVE_TARGET_EL_JS` (`deepQueryAllBranch`); handle `"+"` and `"++"` key chords cleanly in `WebKitPageHost.keyPress`; correlate `request_id` consistently across `request_started`, `http_request`, `http_failure`, `request_failed`, and stored response bodies.
+- **Chromium**: avoid duplicate `RequestStarted` emission in `settle_intercept` for already-in-flight requests.
+- **Test runner**: bound initial `lease_server` `read_frame` by `--global-timeout`, and scope project dependency closure per project when any project configures `grep` or `grepInvert`.
+
 ## [0.3.11] - 2026-12-14
 
 ### Added
@@ -116,7 +129,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial public release**: single-binary Rust daemon and CLI (`playright` / `playrightd`) with shared Chromium CDP (`--remote-debugging-pipe`), native macOS Swift 6 `WKWebView` helper over POSIX shared memory, Set-of-Mark WebP Context Capsules, 1-turn `playright do` batching, HMR-aware Smart Settle, `0600` Auth Vault, embedded 12-tool MCP stdio server, `playright watch` Mission Control, `playright export-test` / `record`, `playright diff-engines`, and the TypeScript E2E test SDK.
 
-[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.11...HEAD
+[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.12...HEAD
+[0.3.12]: https://github.com/karibew/Playright/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/karibew/Playright/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/karibew/Playright/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/karibew/Playright/compare/v0.3.8...v0.3.9
