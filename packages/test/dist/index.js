@@ -1328,11 +1328,56 @@ class LocatorImpl {
   async isVisible(options) {
     return this.runQuery({ query: "is_visible" }, options?.timeout);
   }
+  async isHidden(options) {
+    return !await this.runQuery({ query: "is_visible" }, options?.timeout);
+  }
   async isEnabled(options) {
     return this.runQuery({ query: "is_enabled" }, options?.timeout);
   }
+  async isDisabled(options) {
+    return !await this.runQuery({ query: "is_enabled" }, options?.timeout);
+  }
+  async isEditable(options) {
+    const res = await this.runQuery({ query: "is_editable" }, options?.timeout);
+    if (res && typeof res === "object" && typeof res.__pr_query_error === "string") {
+      throw new Error(`${this.describe()}.isEditable: ${res.__pr_query_error}`);
+    }
+    return Boolean(res);
+  }
   async isChecked(options) {
     return this.runQuery({ query: "is_checked" }, options?.timeout);
+  }
+  async waitFor(options) {
+    const state2 = options?.state ?? "visible";
+    let assertion;
+    switch (state2) {
+      case "visible":
+        assertion = { assert: "to_be_visible" };
+        break;
+      case "hidden":
+        assertion = { assert: "to_be_hidden" };
+        break;
+      case "attached":
+        assertion = { assert: "to_be_attached", attached: true };
+        break;
+      case "detached":
+        assertion = { assert: "to_be_attached", attached: false };
+        break;
+      default:
+        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+    }
+    const timeout = options?.timeout ?? this.defaultTimeout;
+    await this.client.send(this.sessionId, "assert_locator", {
+      locator: this.chain,
+      assertion,
+      negate: false,
+      timeout_ms: timeout
+    }).catch((err) => {
+      if (err instanceof PlayRightRpcError && err.code === "ASSERTION_FAILED") {
+        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state2}`;
+      }
+      return this.noteFailure(err);
+    });
   }
   async count() {
     return this.runQuery({ query: "count" });
@@ -3606,8 +3651,14 @@ class PageImpl {
     this.syncSessionHook();
     feed?.close();
   }
-  async readNetwork(feed) {
-    const resp = await feed.send(this.sessionId, "get_network", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
+  async readNetwork(feed, sinceSeq) {
+    const resp = await feed.send(this.sessionId, "get_network", {
+      errors_only: false,
+      clear: false,
+      limit: 1000,
+      since_seq: sinceSeq,
+      include_started: true
+    }, { privileged: true });
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
@@ -3616,7 +3667,7 @@ class PageImpl {
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed).then((list) => {
+    this.networkReady = this.readNetwork(feed, this.networkSeq).then((list) => {
       for (const ev of list)
         this.networkSeq = Math.max(this.networkSeq, ev.seq);
     }).catch(() => {
@@ -3648,7 +3699,7 @@ class PageImpl {
     return this.networkPump;
   }
   async deliverNetwork(feed) {
-    const list = await this.readNetwork(feed);
+    const list = await this.readNetwork(feed, this.networkSeq);
     for (const ev of list) {
       if (ev.seq <= this.networkSeq)
         continue;
@@ -3657,11 +3708,13 @@ class PageImpl {
       const reqUrl = String(k.url ?? "");
       if (!reqUrl)
         continue;
-      if (k.type === "http_request" || k.type === "http_failure") {
+      if (k.type === "request_started") {
+        const reqObj = this.makeStartedRequest(reqUrl, ev.seq, k);
+        this.emit("request", reqObj);
+      } else if (k.type === "http_request" || k.type === "http_failure") {
         const status = Number(k.status ?? 0);
         const resObj = this.makeNetworkResponse(reqUrl, status, k);
         const reqObj = resObj.request();
-        this.emit("request", reqObj);
         this.emit("response", resObj);
         this.emit("requestfinished", reqObj);
       } else if (k.type === "request_failed") {
@@ -3677,7 +3730,6 @@ class PageImpl {
           response: async () => null,
           failure: () => ({ errorText })
         });
-        this.emit("request", reqObj);
         this.emit("requestfailed", reqObj);
       }
     }
@@ -3919,6 +3971,59 @@ class PageImpl {
       forced_colors: wire(options.forcedColors)
     });
   }
+  makeStartedRequest(reqUrl, startedSeq, kind) {
+    const method = String(kind.method ?? "GET");
+    const reqHeaders = headerRecord(kind.request_headers);
+    const requestId = typeof kind.request_id === "string" ? kind.request_id : undefined;
+    const resourceType = typeof kind.resource_type === "string" && kind.resource_type ? kind.resource_type : "fetch";
+    let responsePromise = null;
+    const resolveResponse = () => {
+      responsePromise ??= this.waitForRequestOutcome(startedSeq, reqUrl, method, requestId);
+      return responsePromise;
+    };
+    return makeRequest({
+      url: () => reqUrl,
+      method: () => method,
+      headers: () => reqHeaders,
+      postData: () => typeof kind.post_data === "string" ? kind.post_data : null,
+      resourceType: () => resourceType,
+      response: resolveResponse,
+      failure: () => null
+    });
+  }
+  async waitForRequestOutcome(startedSeq, reqUrl, method, requestId) {
+    const deadline = Date.now() + this.defaultTimeout;
+    let cursor = startedSeq;
+    while (!this.closed && Date.now() < deadline) {
+      const resp = await this.client.send(this.sessionId, "get_network", {
+        errors_only: false,
+        clear: false,
+        limit: 200,
+        since_seq: cursor,
+        include_started: false
+      }, { privileged: true });
+      const list = resp.data?.payload ?? [];
+      for (const ev of list) {
+        const seq = typeof ev.seq === "number" ? ev.seq : 0;
+        if (seq > cursor)
+          cursor = seq;
+        const k = ev.kind;
+        const evReqId = typeof k.request_id === "string" ? k.request_id : undefined;
+        const idMatches = requestId !== undefined && evReqId !== undefined && evReqId === requestId;
+        const urlMethodMatches = String(k.url ?? "") === reqUrl && String(k.method ?? "GET") === method;
+        if (!idMatches && !urlMethodMatches)
+          continue;
+        if (k.type === "http_request" || k.type === "http_failure") {
+          return this.makeNetworkResponse(String(k.url ?? reqUrl), Number(k.status ?? 0), k);
+        }
+        if (k.type === "request_failed") {
+          return null;
+        }
+      }
+      await this.waitForTimeout(30);
+    }
+    return null;
+  }
   makeNetworkResponse(reqUrl, status, kind) {
     const requestId = typeof kind.request_id === "string" ? kind.request_id : undefined;
     const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
@@ -4008,7 +4113,9 @@ class PageImpl {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
-        limit: 200
+        limit: 200,
+        since_seq: startSeq,
+        include_started: false
       });
       const list = resp.data?.payload ?? [];
       for (let i = 0;i < list.length; i++) {
@@ -4045,7 +4152,9 @@ class PageImpl {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
-        limit: 200
+        limit: 200,
+        since_seq: startSeq,
+        include_started: true
       });
       const list = resp.data?.payload ?? [];
       for (let i = 0;i < list.length; i++) {
@@ -4054,23 +4163,12 @@ class PageImpl {
         if (seq <= startSeq || this.claimedRequestSeqs.has(seq))
           continue;
         const k = ev.kind;
-        if (k.type !== "http_request" && k.type !== "http_failure" && k.type !== "request_failed") {
+        if (k.type !== "request_started")
           continue;
-        }
         const reqUrl = String(k.url ?? "");
         if (!reqUrl)
           continue;
-        const method = String(k.method ?? "GET");
-        const reqHeaders = headerRecord(k.request_headers);
-        const reqObj = makeRequest({
-          url: () => reqUrl,
-          method: () => method,
-          headers: () => reqHeaders,
-          postData: () => typeof k.post_data === "string" ? k.post_data : null,
-          resourceType: () => "fetch",
-          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null,
-          failure: () => k.type === "request_failed" ? { errorText: String(k.error_text ?? "failed") } : null
-        });
+        const reqObj = this.makeStartedRequest(reqUrl, seq, k);
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {
           this.claimedRequestSeqs.add(seq);
@@ -4365,6 +4463,56 @@ class PageImpl {
       await fs3.writeFile(options.path, bytes);
     }
     return bytes;
+  }
+  async pdf(options) {
+    const dim = (v) => v === undefined ? undefined : typeof v === "number" ? `${v}px` : v;
+    const args = {};
+    if (options) {
+      if (options.scale !== undefined)
+        args.scale = options.scale;
+      if (options.displayHeaderFooter !== undefined) {
+        args.display_header_footer = options.displayHeaderFooter;
+      }
+      if (options.headerTemplate !== undefined)
+        args.header_template = options.headerTemplate;
+      if (options.footerTemplate !== undefined)
+        args.footer_template = options.footerTemplate;
+      if (options.printBackground !== undefined)
+        args.print_background = options.printBackground;
+      if (options.landscape !== undefined)
+        args.landscape = options.landscape;
+      if (options.pageRanges !== undefined)
+        args.page_ranges = options.pageRanges;
+      if (options.format !== undefined)
+        args.format = options.format;
+      if (options.width !== undefined)
+        args.width = dim(options.width);
+      if (options.height !== undefined)
+        args.height = dim(options.height);
+      if (options.margin !== undefined) {
+        args.margin = {
+          ...options.margin.top !== undefined ? { top: dim(options.margin.top) } : {},
+          ...options.margin.right !== undefined ? { right: dim(options.margin.right) } : {},
+          ...options.margin.bottom !== undefined ? { bottom: dim(options.margin.bottom) } : {},
+          ...options.margin.left !== undefined ? { left: dim(options.margin.left) } : {}
+        };
+      }
+      if (options.preferCSSPageSize !== undefined) {
+        args.prefer_css_page_size = options.preferCSSPageSize;
+      }
+      if (options.outline !== undefined)
+        args.outline = options.outline;
+      if (options.tagged !== undefined)
+        args.tagged = options.tagged;
+    }
+    const resp = await this.client.send(this.sessionId, "page_pdf", args);
+    const res = resp.data?.payload;
+    const buf = Buffer.from(res.base64, "base64");
+    if (options?.path) {
+      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, buf);
+    }
+    return buf;
   }
   on(event, listener) {
     const list = this.listeners.get(event) ?? [];
@@ -5509,7 +5657,7 @@ function ariaSnapshotAssertion(expected) {
   const source = unshiftAriaTemplate(expected);
   return { assert: "to_match_aria_snapshot", template: parseAriaTemplate(source), expected: source };
 }
-function makeLocatorAssertions(loc, negate, soft = false) {
+function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
     if (!soft) {
@@ -5572,9 +5720,9 @@ function makeLocatorAssertions(loc, negate, soft = false) {
     }
     handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms`), soft);
   };
-  return {
+  return attachCustomMatchers({
     get not() {
-      return makeLocatorAssertions(loc, !negate, soft);
+      return makeLocatorAssertions(loc, !negate, soft, customMatchers);
     },
     toBeInViewport: (opts) => {
       const ratio = opts?.ratio;
@@ -5660,9 +5808,9 @@ Error: ${detail}`);
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
-  };
+  }, loc, negate, soft, false, customMatchers);
 }
-function makePageAssertions(page, negate, soft = false) {
+function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
     if (!soft) {
@@ -5698,9 +5846,9 @@ function makePageAssertions(page, negate, soft = false) {
         throw err;
     }
   };
-  return {
+  return attachCustomMatchers({
     get not() {
-      return makePageAssertions(page, !negate, soft);
+      return makePageAssertions(page, !negate, soft, customMatchers);
     },
     toMatchAriaSnapshot: (expected, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expected, opts),
     toHaveURL: (urlOrRegExp, opts) => {
@@ -5758,7 +5906,7 @@ Received: ${last}`), soft);
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft)
-  };
+  }, page, negate, soft, false, customMatchers);
 }
 async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeOpts, negate = false, soft = false) {
   const ctx = getActiveExpectContext();
@@ -5815,7 +5963,7 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     }
   }
 }
-function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
+function makeValueAssertions(actual, negate, soft = false, inPoll = false, customMatchers = {}) {
   const check = (cond, message) => {
     const ctx = getActiveExpectContext();
     if (!soft && !inPoll) {
@@ -5862,9 +6010,9 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
 ` + `Received: ${fmtValue(actual)}`);
     handleSoftOrThrow(err, soft);
   };
-  return {
+  return attachCustomMatchers({
     get not() {
-      return makeValueAssertions(actual, !negate, soft, inPoll);
+      return makeValueAssertions(actual, !negate, soft, inPoll, customMatchers);
     },
     toBe(expected) {
       equality("toBe", expected, Object.is(actual, expected));
@@ -6127,13 +6275,13 @@ Call Log:
 - ${timeoutMessage}` : timeoutMessage;
       handleSoftOrThrow(new Error(message), soft);
     }
-  };
+  }, actual, negate, soft, inPoll, customMatchers);
 }
 var HTTP_STATUS_TEXT = STATUS_CODES;
 function isTextualMimeType(mimeType) {
   return /^(text\/.*?|application\/(json|(x-)?javascript|xml.*?|ecmascript|graphql|x-www-form-urlencoded)|image\/svg(\+xml)?|application\/.*?(\+json|\+xml))(;\s*charset=.*)?$/.test(mimeType);
 }
-function makePollAssertions(fn, negate, options, soft = false) {
+function makePollAssertions(fn, negate, options, soft = false, customMatchers = {}) {
   const pollRun = async (op) => {
     const ctx = getActiveExpectContext();
     if (!soft) {
@@ -6150,8 +6298,8 @@ function makePollAssertions(fn, negate, options, soft = false) {
         await refreshPageUrls();
         const val = await fn();
         lastVal = val;
-        const assertions = makeValueAssertions(val, negate, false, true);
-        op(assertions);
+        const assertions2 = makeValueAssertions(val, negate, false, true, customMatchers);
+        await op(assertions2);
         return;
       } catch (err) {
         if (isTestAbortedError(err))
@@ -6177,9 +6325,9 @@ function makePollAssertions(fn, negate, options, soft = false) {
       await abortableDelay(Math.min(waitMs, Math.max(1, deadline - Date.now())));
     }
   };
-  return {
+  const assertions = {
     get not() {
-      return makePollAssertions(fn, !negate, options, soft);
+      return makePollAssertions(fn, !negate, options, soft, customMatchers);
     },
     toBe: (expected) => pollRun((v) => v.toBe(expected)),
     toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
@@ -6200,6 +6348,107 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
+  const out = assertions;
+  for (const name of Object.keys(customMatchers)) {
+    if (name === "not" || typeof customMatchers[name] !== "function")
+      continue;
+    out[name] = (...args) => pollRun((v) => v[name](...args));
+  }
+  return assertions;
+}
+var CUSTOM_MATCHERS = Symbol.for("playright.customMatchers");
+var identityColor = (str) => str;
+function makeMatcherUtils() {
+  return {
+    matcherHint(matcherName, received = "received", expected = "expected", options) {
+      const clean = matcherName.startsWith(".") ? matcherName.slice(1) : matcherName;
+      let hint = `expect(${received})`;
+      if (options?.promise)
+        hint += `.${options.promise}`;
+      if (options?.isNot)
+        hint += ".not";
+      hint += `.${clean}(`;
+      if (expected) {
+        hint += expected;
+        if (options?.secondArgument)
+          hint += `, ${options.secondArgument}`;
+      }
+      hint += ")";
+      if (options?.comment)
+        hint += ` // ${options.comment}`;
+      return hint;
+    },
+    printReceived: (object) => fmtValue(object),
+    printExpected: (value) => fmtValue(value),
+    stringify: (object) => fmtValue(object),
+    printDiffOrStringify: (expected, received, expectedLabel = "Expected", receivedLabel = "Received") => `${expectedLabel}: ${fmtValue(expected)}
+${receivedLabel}: ${fmtValue(received)}`,
+    diff: (a, b) => `Expected: ${fmtValue(a)}
+Received: ${fmtValue(b)}`,
+    pluralize: (word, count) => `${count} ${word}${count === 1 ? "" : "s"}`,
+    EXPECTED_COLOR: identityColor,
+    RECEIVED_COLOR: identityColor,
+    DIM_COLOR: identityColor,
+    INVERTED_COLOR: identityColor,
+    BOLD_WEIGHT: identityColor
+  };
+}
+function makeMatcherState(negate) {
+  return {
+    isNot: negate,
+    promise: "",
+    timeout: getActiveExpectContext()?.defaultExpectTimeout ?? 5000,
+    expand: true,
+    equals: (a, b, _customTesters, strictCheck) => recursiveEquals(a, b, new Map, !!strictCheck),
+    utils: makeMatcherUtils()
+  };
+}
+function handleCustomMatcherResult(result, negate, soft, inPoll) {
+  const passed = negate ? !result.pass : result.pass;
+  if (passed)
+    return;
+  const ctx = getActiveExpectContext();
+  if (ctx && !inPoll) {
+    if (result.expected !== undefined)
+      ctx.lastExpected = fmtValue(result.expected);
+    if (result.actual !== undefined)
+      ctx.lastActual = fmtValue(result.actual);
+  }
+  const msg = typeof result.message === "function" ? result.message() : String(result.message ?? "Custom matcher failed");
+  handleSoftOrThrow(new Error(msg), soft);
+}
+function attachCustomMatchers(target, actual, negate, soft, inPoll, customMatchers) {
+  const keys = Object.keys(customMatchers);
+  if (keys.length === 0)
+    return target;
+  const out = target;
+  for (const name of keys) {
+    if (name === "not")
+      continue;
+    const matcher = customMatchers[name];
+    if (typeof matcher !== "function")
+      continue;
+    out[name] = (...args) => {
+      if (!soft && !inPoll) {
+        clearTransientErrorMeta(getActiveExpectContext());
+      }
+      const state2 = makeMatcherState(negate);
+      try {
+        const raw = matcher.call(state2, actual, ...args);
+        if (raw && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function") {
+          return Promise.resolve(raw).then((resolved) => {
+            handleCustomMatcherResult(resolved, negate, soft, inPoll);
+          }).catch((err) => {
+            handleSoftOrThrow(err, soft);
+          });
+        }
+        handleCustomMatcherResult(raw, negate, soft, inPoll);
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+      }
+    };
+  }
+  return target;
 }
 function trackAssertions(target, name, locator) {
   return new Proxy(target, {
@@ -6262,23 +6511,44 @@ ${err.message}`;
     }
   });
 }
-function expectImpl(actual, soft = false, message) {
+function expectImpl(actual, soft = false, message, customMatchers = {}) {
   if (isLocatorLike(actual)) {
-    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), "expect", actual), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft, customMatchers), "expect", actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), "expect"), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft, customMatchers), "expect"), message);
   }
-  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), "expect"), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft, false, customMatchers), "expect"), message);
 }
-var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
-  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true), "expect.poll")
-});
-var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
-  soft: softExpect,
-  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
-  ...asymmetricFactories
-});
+function createExpect(customMatchers) {
+  const softFn = Object.assign((actual, message) => expectImpl(actual, true, message, customMatchers), {
+    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, true, customMatchers), "expect.poll")
+  });
+  const fn = Object.assign((actual, message) => expectImpl(actual, false, message, customMatchers), {
+    soft: softFn,
+    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, false, customMatchers), "expect.poll"),
+    extend: (matchers) => createExpect({ ...customMatchers, ...matchers }),
+    ...asymmetricFactories
+  });
+  Object.defineProperty(fn, CUSTOM_MATCHERS, {
+    value: customMatchers,
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+  return fn;
+}
+function mergeExpects(...expects) {
+  const merged = {};
+  for (const exp of expects) {
+    const matchers = exp?.[CUSTOM_MATCHERS];
+    if (matchers) {
+      Object.assign(merged, matchers);
+    }
+  }
+  return createExpect(merged);
+}
+var expect = createExpect({});
 // src/runner.ts
 function fixtureParamNames(fn) {
   if (typeof fn !== "function")
@@ -6430,6 +6700,7 @@ function callerLine() {
   }
   return 1;
 }
+var CUSTOM_FIXTURES = Symbol.for("playright.customFixtures");
 function buildTestFn(customFixtures, mode = {}) {
   const register = (titleOrCond, fnOrReasonOrDetails, maybeFn) => {
     let details;
@@ -6601,19 +6872,32 @@ function buildTestFn(customFixtures, mode = {}) {
     for (const [name, raw] of Object.entries(fixtures)) {
       const [value, opts] = Array.isArray(raw) ? raw : [raw, undefined];
       if (opts?.option || typeof value !== "function") {
-        added[name] = { optionDefault: value, isOption: true, auto: false, deps: [] };
+        added[name] = {
+          optionDefault: value,
+          isOption: true,
+          auto: false,
+          deps: [],
+          parent: customFixtures[name]
+        };
       } else {
         added[name] = {
           fn: value,
           isOption: false,
           auto: !!opts?.auto,
           deps: fixtureParamNames(value),
-          parent: customFixtures[name] && !customFixtures[name].isOption ? customFixtures[name] : undefined
+          parent: customFixtures[name]
         };
       }
     }
     return buildTestFn({ ...customFixtures, ...added }, mode);
   };
+  fnObj.mergeTests = mergeTests;
+  Object.defineProperty(fnObj, CUSTOM_FIXTURES, {
+    value: customFixtures,
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
   if (!mode.skip) {
     fnObj.skip = buildTestFn(customFixtures, { ...mode, skip: true });
   }
@@ -6629,6 +6913,43 @@ function detailList(value) {
   if (value === undefined)
     return [];
   return Array.isArray(value) ? value : [value];
+}
+function fixtureChain(def) {
+  const chain = [];
+  for (let cur = def;cur; cur = cur.parent) {
+    chain.unshift(cur);
+  }
+  return chain;
+}
+function mergeFixtureLayers(existing, incoming) {
+  if (!existing) {
+    return incoming;
+  }
+  const seenOrigins = new Set;
+  for (const layer of fixtureChain(existing)) {
+    seenOrigins.add(layer.origin ?? layer);
+  }
+  let head = existing;
+  for (const layer of fixtureChain(incoming)) {
+    const orig = layer.origin ?? layer;
+    if (seenOrigins.has(orig))
+      continue;
+    seenOrigins.add(orig);
+    head = { ...layer, parent: head, origin: orig };
+  }
+  return head;
+}
+function mergeTests(...tests) {
+  const merged = {};
+  for (const t of tests) {
+    const fixtures = t?.[CUSTOM_FIXTURES];
+    if (!fixtures)
+      continue;
+    for (const [name, def] of Object.entries(fixtures)) {
+      merged[name] = mergeFixtureLayers(merged[name], def);
+    }
+  }
+  return buildTestFn(merged);
 }
 var test = buildTestFn({});
 
@@ -6666,6 +6987,8 @@ function defineConfig(config) {
 export {
   test,
   selectors,
+  mergeTests,
+  mergeExpects,
   expect,
   devices,
   defineConfig

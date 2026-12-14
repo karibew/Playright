@@ -161,6 +161,13 @@ export type ReporterDescription =
   | ReporterName
   | [ReporterName, Record<string, unknown>?];
 
+export interface ReportSlowTestsConfig {
+  /** Maximum number of slow tests to report (`0` reports all; default `5`). */
+  max?: number;
+  /** Duration in milliseconds above which a test is considered slow (default `300_000`). */
+  threshold?: number;
+}
+
 export interface PlayRightWebServer {
   command: string;
   /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
@@ -208,9 +215,16 @@ export interface PlayRightConfig {
   retries?: number;
   /** Runs each test this many times (default 1); `--repeat-each` overrides it. */
   repeatEach?: number;
+  /** Shard tests and execute only the selected shard (1-based, e.g. `{ current: 1, total: 3 }`); `--shard` overrides it. */
+  shard?: {
+    total: number;
+    current: number;
+  } | null;
   fullyParallel?: boolean;
   forbidOnly?: boolean;
   reporter?: ReporterName | ReporterDescription[];
+  /** Report tests slower than `threshold` ms (default `{ max: 5, threshold: 300_000 }`; `null` disables). */
+  reportSlowTests?: ReportSlowTestsConfig | null;
   webServer?: PlayRightWebServer | PlayRightWebServer[];
   use?: PlayRightUseOptions;
   projects?: PlayRightProject[];
@@ -237,6 +251,10 @@ export interface ForceTimeoutOptions extends TimeoutOption {
   force?: boolean;
 }
 
+export interface LocatorWaitForOptions extends TimeoutOption {
+  state?: 'attached' | 'detached' | 'visible' | 'hidden';
+}
+
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
 export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
@@ -260,6 +278,46 @@ export interface HoverOptions extends ForceTimeoutOptions {
 export interface ScreenshotOptions {
   fullPage?: boolean;
   path?: string;
+}
+
+export interface PdfMargin {
+  top?: string | number;
+  right?: string | number;
+  bottom?: string | number;
+  left?: string | number;
+}
+
+export interface PdfOptions {
+  /** Scale of the webpage rendering. Defaults to `1`. Must be between `0.1` and `2`. */
+  scale?: number;
+  /** Display header and footer. Defaults to `false`. */
+  displayHeaderFooter?: boolean;
+  /** HTML template for the print header. */
+  headerTemplate?: string;
+  /** HTML template for the print footer. */
+  footerTemplate?: string;
+  /** Print background graphics. Defaults to `false`. */
+  printBackground?: boolean;
+  /** Paper orientation. Defaults to `false`. */
+  landscape?: boolean;
+  /** Paper ranges to print, e.g., `'1-5, 8, 11-13'`. Defaults to all pages. */
+  pageRanges?: string;
+  /** Paper format (e.g. `'Letter'`, `'A4'`). Takes priority over `width` and `height`. */
+  format?: string;
+  /** Paper width, accepts values labeled with units (`px`, `in`, `cm`, `mm`). */
+  width?: string | number;
+  /** Paper height, accepts values labeled with units (`px`, `in`, `cm`, `mm`). */
+  height?: string | number;
+  /** Paper margins, defaults to none (`0`). */
+  margin?: PdfMargin;
+  /** Give any CSS `@page` size priority over `width`/`height`/`format`. Defaults to `false`. */
+  preferCSSPageSize?: boolean;
+  /** File path to save the PDF to. */
+  path?: string;
+  /** Embed the document outline into the PDF. Defaults to `false`. */
+  outline?: boolean;
+  /** Generate tagged (accessible) PDF. Defaults to `false`. */
+  tagged?: boolean;
 }
 
 export interface VisualDiffOptions {
@@ -340,8 +398,12 @@ export interface Locator {
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;
   isVisible(options?: TimeoutOption): Promise<boolean>;
+  isHidden(options?: TimeoutOption): Promise<boolean>;
   isEnabled(options?: TimeoutOption): Promise<boolean>;
+  isDisabled(options?: TimeoutOption): Promise<boolean>;
+  isEditable(options?: TimeoutOption): Promise<boolean>;
   isChecked(options?: TimeoutOption): Promise<boolean>;
+  waitFor(options?: LocatorWaitForOptions): Promise<void>;
   count(): Promise<number>;
   all(): Promise<Locator[]>;
   boundingBox(
@@ -626,6 +688,11 @@ export interface Page {
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  /**
+   * Generates a PDF of the page with `print` CSS media (Chromium only; WebKit rejects with
+   * `UnsupportedByEngine`).
+   */
+  pdf(options?: PdfOptions): Promise<BinaryBuffer>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;
@@ -1081,23 +1148,115 @@ export interface PollValueAssertions {
   toContainEqual(expected: unknown): Promise<void>;
 }
 
-export interface ExpectFn {
-  (actual: Locator, message?: ExpectMessage): LocatorAssertions;
-  (actual: Page, message?: ExpectMessage): PageAssertions;
-  (actual: unknown, message?: ExpectMessage): ValueAssertions;
+export interface MatcherReturnType {
+  message: () => string;
+  pass: boolean;
+  name?: string;
+  expected?: unknown;
+  actual?: unknown;
+  log?: string[];
+}
+
+export interface ExpectMatcherUtils {
+  matcherHint(
+    matcherName: string,
+    received?: string,
+    expected?: string,
+    options?: {
+      isNot?: boolean;
+      promise?: string;
+      secondArgument?: string;
+      comment?: string;
+    }
+  ): string;
+  printReceived(object: unknown): string;
+  printExpected(value: unknown): string;
+  stringify(object: unknown): string;
+  printDiffOrStringify(
+    expected: unknown,
+    received: unknown,
+    expectedLabel?: string,
+    receivedLabel?: string
+  ): string;
+  diff(a: unknown, b: unknown): string | null;
+  pluralize(word: string, count: number): string;
+  EXPECTED_COLOR: (str: string) => string;
+  RECEIVED_COLOR: (str: string) => string;
+  DIM_COLOR: (str: string) => string;
+  INVERTED_COLOR: (str: string) => string;
+  BOLD_WEIGHT: (str: string) => string;
+}
+
+export interface ExpectMatcherState {
+  isNot: boolean;
+  promise: string;
+  timeout: number;
+  expand?: boolean;
+  equals: (a: unknown, b: unknown, customTesters?: unknown[], strictCheck?: boolean) => boolean;
+  utils: ExpectMatcherUtils;
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export type CustomMatcher = (
+  this: ExpectMatcherState,
+  received: any,
+  ...args: any[]
+) => MatcherReturnType | Promise<MatcherReturnType>;
+
+export type CustomMatchers = Record<string, CustomMatcher>;
+
+export type BoundCustomMatchers<M extends CustomMatchers> = {
+  [K in keyof M]: M[K] extends (this: any, received: any, ...args: infer Args) => infer R
+    ? R extends PromiseLike<unknown>
+      ? (...args: Args) => Promise<void>
+      : (...args: Args) => void
+    : never;
+};
+
+export type PollBoundCustomMatchers<M extends CustomMatchers> = {
+  [K in keyof M]: M[K] extends (this: any, received: any, ...args: infer Args) => unknown
+    ? (...args: Args) => Promise<void>
+    : never;
+};
+
+export type ExtendedAssertions<Base, M extends CustomMatchers> = Omit<Base, 'not' | keyof M> &
+  BoundCustomMatchers<M> & {
+    readonly not: ExtendedAssertions<Base, M>;
+  };
+
+export type ExtendedPollAssertions<M extends CustomMatchers> = Omit<PollValueAssertions, 'not' | keyof M> &
+  PollBoundCustomMatchers<M> & {
+    readonly not: ExtendedPollAssertions<M>;
+  };
+
+export type ExpectMatchersOf<E> = E extends ExpectFn<infer M> ? M : Record<never, never>;
+
+export type MergeExpectMatchers<T extends readonly ExpectFn<any>[]> =
+  T extends readonly [infer Head, ...infer Tail extends readonly ExpectFn<any>[]]
+    ? Omit<ExpectMatchersOf<Head>, keyof MergeExpectMatchers<Tail>> & MergeExpectMatchers<Tail>
+    : Record<never, never>;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+export interface ExpectFn<M extends CustomMatchers = Record<never, never>> {
+  (actual: Locator, message?: ExpectMessage): ExtendedAssertions<LocatorAssertions, M>;
+  (actual: Page, message?: ExpectMessage): ExtendedAssertions<PageAssertions, M>;
+  (actual: unknown, message?: ExpectMessage): ExtendedAssertions<ValueAssertions, M>;
   soft: {
-    (actual: Locator, message?: ExpectMessage): LocatorAssertions;
-    (actual: Page, message?: ExpectMessage): PageAssertions;
-    (actual: unknown, message?: ExpectMessage): ValueAssertions;
+    (actual: Locator, message?: ExpectMessage): ExtendedAssertions<LocatorAssertions, M>;
+    (actual: Page, message?: ExpectMessage): ExtendedAssertions<PageAssertions, M>;
+    (actual: unknown, message?: ExpectMessage): ExtendedAssertions<ValueAssertions, M>;
     poll: <T>(
       fn: () => T | Promise<T>,
       options?: { timeout?: number; intervals?: number[]; message?: string }
-    ) => PollValueAssertions;
+    ) => ExtendedPollAssertions<M>;
   };
   poll: <T>(
     fn: () => T | Promise<T>,
     options?: { timeout?: number; intervals?: number[]; message?: string }
-  ) => PollValueAssertions;
+  ) => ExtendedPollAssertions<M>;
+  extend<Added extends CustomMatchers>(
+    matchers: Added & ThisType<ExpectMatcherState>
+  ): ExpectFn<Omit<M, keyof Added> & Added>;
   // Asymmetric matchers, usable in `toEqual`, `toStrictEqual`, `toMatchObject`, `toContainEqual`
   // (at any depth) or as the whole expected value. Typed `any` to fit any expected shape.
   /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -1212,10 +1371,28 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   extend<Custom extends Record<string, unknown>>(
     fixtures: FixtureDefinitions<Fixtures, Custom>
   ): TestType<Fixtures & Custom>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  mergeTests<T extends readonly TestType<any>[]>(...tests: T): TestType<MergedTestFixtures<T>>;
 }
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export type TestFixturesOf<T> = T extends TestType<infer F> ? F : Record<never, never>;
+
+type MergeTestFixturesInner<T extends readonly TestType<any>[]> =
+  T extends readonly [infer Head, ...infer Tail extends readonly TestType<any>[]]
+    ? Omit<TestFixturesOf<Head>, keyof MergeTestFixturesInner<Tail>> & MergeTestFixturesInner<Tail>
+    : Record<never, never>;
+
+export type MergedTestFixtures<T extends readonly TestType<any>[]> =
+  T extends readonly [] ? BuiltinFixtures : MergeTestFixturesInner<T>;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
 export declare const expect: ExpectFn;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export declare function mergeExpects<T extends readonly ExpectFn<any>[]>(...expects: T): ExpectFn<MergeExpectMatchers<T>>;
 export declare const test: TestType<BuiltinFixtures>;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export declare function mergeTests<T extends readonly TestType<any>[]>(...tests: T): TestType<MergedTestFixtures<T>>;
 export declare const devices: Record<string, PlayRightUseOptions>;
 export declare const selectors: Selectors;
 export declare function defineConfig(config: PlayRightConfig): PlayRightConfig;

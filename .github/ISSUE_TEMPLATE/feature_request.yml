@@ -1,0 +1,61 @@
+name: Feature or task
+description: Track a decided feature, Playwright parity item, or documentation task
+title: ""
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Unsettled ideas belong in [GitHub Discussions (Ideas)](https://github.com/karibew/Playright/discussions/categories/ideas) first. Once decided, open an issue here, link the discussion comment URL, apply the matching `area:*` label, and assign yourself before starting work.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the codebase will this touch? Apply the same label to the PR.
+      options:
+        - "area:cdp — Chromium engine (crates/playright-cdp)"
+        - "area:webkit — WebKit engine & Swift helper (crates/playright-webkit, swift/)"
+        - "area:runner — Test runner, reporters & CLI (crates/playright-cli)"
+        - "area:sdk — TypeScript SDK @crewkit/playright (packages/test)"
+        - "area:core — Shared engine, daemon, protocol, vision"
+        - "documentation — Docs, templates, or guides"
+    validations:
+      required: true
+
+  - type: input
+    id: discussion
+    attributes:
+      label: Discussion URL
+      description: Link to the settled Ideas discussion comment, if applicable.
+      placeholder: "https://github.com/karibew/Playright/discussions/..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & motivation
+      description: What problem does this solve, and why now?
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Proposed behavior & acceptance criteria
+      description: Concrete API, CLI behavior, edge cases, and tests needed to consider this done.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: size
+    attributes:
+      label: Estimated size
+      options:
+        - XS
+        - S
+        - M
+        - L
+    validations:
+      required: false

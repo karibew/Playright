@@ -739,6 +739,16 @@ pub trait EnginePage: Send + Sync {
         Err(cdp_sessions_unsupported())
     }
 
+    /// Render the page to a PDF document (`page.pdf()`). Chromium only; other engines reject
+    /// with `ErrorCode::UnsupportedByEngine`.
+    async fn print_to_pdf(&self, _opts: &playright_protocol::PdfOpts) -> Result<Vec<u8>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.pdf() is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
     // Phase 2 engine-side locator, assertion, visual prep, and interception APIs
     async fn apply_emulation(
         &self,

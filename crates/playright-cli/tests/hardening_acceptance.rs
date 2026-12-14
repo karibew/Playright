@@ -1200,3 +1200,144 @@ test('managed webServer serves page', async ({ page }) => {
 
     println!("[PASS H-6] Mid-run worker crash failed test runner + ManagedWebServer PGID grandchild {ws_pid} cleanly killed");
 }
+
+#[tokio::test]
+async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
+    let (base_url, _srv) = start_hardening_server().await;
+    let env = HardeningEnv::new("h7");
+
+    // Start daemon with a normal CLI session so socket exists.
+    env.run_ok(&[
+        "--session",
+        "cli-agent",
+        "open",
+        &format!("{base_url}/simple"),
+        "--no-snap",
+    ]);
+
+    let mut owner_stream = rpc_connect(&env.socket_path()).await;
+    let lease_resp = rpc_call(
+        &mut owner_stream,
+        1,
+        "default",
+        Command::LeaseTestContext(LeaseContextOpts {
+            engine: Some(EngineKind::Chromium),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(lease_resp.status, ResponseStatus::Ok, "{lease_resp:?}");
+    let leased_id = match lease_resp.data.unwrap() {
+        ResponsePayload::LeaseCreated { session_id, .. } => session_id,
+        other => panic!("unexpected lease payload: {other:?}"),
+    };
+
+    // 1. Lease ID must be test-<32 lowercase hex>, never sequential test-1.
+    let suffix = leased_id
+        .strip_prefix("test-")
+        .expect("leased session id must start with test-");
+    assert_eq!(suffix.len(), 32, "expected 32 hex chars, got {leased_id}");
+    assert!(
+        suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected lowercase hex suffix, got {leased_id}"
+    );
+
+    // 2. Owner can navigate and create a child page; child ID is also random hex.
+    let open_resp = rpc_call(
+        &mut owner_stream,
+        2,
+        &leased_id,
+        Command::Open(OpenOpts {
+            wait_until: None,
+            url: format!("{base_url}/simple"),
+            engine: Some(EngineKind::Chromium),
+            as_profile: None,
+            viewport: None,
+            snap: false,
+            strict_settle: false,
+            timeout_ms: Some(15000),
+        }),
+    )
+    .await;
+    assert_eq!(open_resp.status, ResponseStatus::Ok, "{open_resp:?}");
+
+    let child_resp = rpc_call(&mut owner_stream, 3, &leased_id, Command::ContextNewPage).await;
+    assert_eq!(child_resp.status, ResponseStatus::Ok, "{child_resp:?}");
+    let child_id = match child_resp.data.unwrap() {
+        ResponsePayload::LeaseCreated { session_id, .. } => session_id,
+        other => panic!("unexpected child payload: {other:?}"),
+    };
+    let child_suffix = child_id
+        .strip_prefix("test-")
+        .expect("child session id must start with test-");
+    assert_eq!(child_suffix.len(), 32, "expected 32 hex chars, got {child_id}");
+    assert_ne!(child_id, leased_id);
+
+    // 3. A second connection from the SAME owner process (as TS SDK auxiliary pollers use) is allowed.
+    let mut aux_stream = rpc_connect(&env.socket_path()).await;
+    let aux_resp = rpc_call(
+        &mut aux_stream,
+        1,
+        &leased_id,
+        Command::GetConsole {
+            errors_only: false,
+            clear: false,
+            limit: 10,
+        },
+    )
+    .await;
+    assert_eq!(aux_resp.status, ResponseStatus::Ok, "{aux_resp:?}");
+
+    // 4. Another process (CLI subprocess) is refused on both parent and child leased sessions,
+    //    and does not leak page_url.
+    for target in [&leased_id, &child_id] {
+        let out = env.run_in_project(&["--session", target, "--json", "eval", "1+1"]);
+        assert!(
+            !out.status.success(),
+            "CLI subprocess unexpectedly acted on leased session {target}: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("leased by another process"),
+            "expected ownership error for {target}, got:\n{combined}"
+        );
+        assert!(
+            !combined.contains(&format!("{base_url}/simple")),
+            "error response leaked leased page_url:\n{combined}"
+        );
+
+        let close_out = env.run_in_project(&["sessions", "close", target]);
+        assert!(
+            !close_out.status.success(),
+            "CLI subprocess unexpectedly closed leased session {target}"
+        );
+    }
+
+    // 5. Another process running `sessions close --all` closes cli-agent but preserves leased sessions.
+    env.run_ok(&["sessions", "close", "--all"]);
+    let list_after = env.run_ok(&["sessions", "list", "--json"]);
+    assert!(!list_after.contains("\"cli-agent\""), "cli-agent should be closed: {list_after}");
+    assert!(list_after.contains(&leased_id), "leased parent should survive close --all: {list_after}");
+    assert!(list_after.contains(&child_id), "leased child should survive close --all: {list_after}");
+
+    // 6. Owner cleanly releases the lease (which also cleans up the child).
+    let rel_resp = rpc_call(
+        &mut owner_stream,
+        4,
+        &leased_id,
+        Command::ReleaseTestContext {
+            capture_failure_snap: None,
+        },
+    )
+    .await;
+    assert_eq!(rel_resp.status, ResponseStatus::Ok, "{rel_resp:?}");
+
+    println!("[PASS H-7] Leased test sessions use 128-bit random hex IDs and enforce peer-PID ownership");
+}

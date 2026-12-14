@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -60,6 +59,11 @@ async fn send_rpc_decode_error(
 }
 
 pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
+    let peer_pid: Option<u32> = stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok());
     let (mut reader, mut writer) = stream.into_split();
     let fmt = match read_handshake(&mut reader).await {
         Ok(f) => f,
@@ -158,6 +162,42 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
 
         let is_shutdown = matches!(req.command, Command::Shutdown);
         let is_lease = matches!(req.command, Command::LeaseTestContext(_));
+        let target_for_access = match &req.command {
+            Command::Ping
+            | Command::Status
+            | Command::Shutdown
+            | Command::ListSessions
+            | Command::CloseSession { all: true, .. }
+            | Command::AuthList
+            | Command::AuthRemove { .. }
+            | Command::LeaseTestContext(_) => None,
+            Command::CloseSession {
+                target_session: Some(t),
+                all: false,
+            } => Some(t.as_str()),
+            _ => Some(session_id.as_str()),
+        };
+        if let Some(target_sid) = target_for_access {
+            if let Err(err) = state.check_lease_access(target_sid, peer_pid).await {
+                let resp = RpcResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: req_id,
+                    session_id,
+                    status: ResponseStatus::Error,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    data: None,
+                    telemetry_delta: None,
+                    error: Some(err.into_rpc()),
+                    telemetry_total_recorded: None,
+                    page_url: None,
+                };
+                if let Err(e) = write_frame(&mut writer, fmt, &resp).await {
+                    warn!("failed to write response frame: {e}");
+                    break;
+                }
+                continue;
+            }
+        }
         let closed_target = match &req.command {
             Command::ReleaseTestContext { .. } => Some(session_id.clone()),
             Command::CloseSession {
@@ -180,9 +220,10 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             }
             _ => None,
         };
-        let (result, telemetry_delta) = dispatch_command(&state, req, started).await;
-        // A released or closed session has no page left to report.
-        let page_url = if closed_target.is_none() && !is_shutdown {
+        let has_session_target = target_for_access.is_some();
+        let (result, telemetry_delta) = dispatch_command(&state, req, started, peer_pid).await;
+        // A released, closed, or session-less command has no page left to report.
+        let page_url = if has_session_target && closed_target.is_none() && !is_shutdown {
             session_page_url(&state, &session_id).await
         } else {
             None
@@ -494,6 +535,7 @@ async fn dispatch_command(
     state: &DaemonState,
     req: RpcRequest,
     started: Instant,
+    peer_pid: Option<u32>,
 ) -> (Result<ResponsePayload, CodedAppError>, Option<TelemetryDelta>) {
     let session_id = req.session_id.clone();
     let requires_valid_sid = !matches!(
@@ -551,7 +593,7 @@ async fn dispatch_command(
             all,
         } => {
             if all {
-                let n = state.close_all_sessions().await;
+                let n = state.close_all_sessions(peer_pid).await;
                 return (
                     Ok(ResponsePayload::Ack {
                         message: format!("closed {n} session(s)"),
@@ -644,6 +686,8 @@ async fn dispatch_command(
             errors_only,
             clear,
             limit,
+            since_seq,
+            include_started,
         } => {
             let Some(fast) = state.get_fast_session(&session_id).await else {
                 return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
@@ -652,11 +696,17 @@ async fn dispatch_command(
             let mut list: Vec<_> = tel
                 .events
                 .iter()
-                .filter(|ev| match &ev.kind {
-                    TelemetryEventKind::HttpFailure { .. }
-                    | TelemetryEventKind::RequestFailed { .. } => true,
-                    TelemetryEventKind::HttpRequest { .. } => !errors_only,
-                    _ => false,
+                .filter(|ev| {
+                    ev.seq > since_seq
+                        && match &ev.kind {
+                            TelemetryEventKind::HttpFailure { .. }
+                            | TelemetryEventKind::RequestFailed { .. } => true,
+                            TelemetryEventKind::HttpRequest { .. } => !errors_only,
+                            TelemetryEventKind::RequestStarted { .. } => {
+                                include_started && !errors_only
+                            }
+                            _ => false,
+                        }
                 })
                 .cloned()
                 .collect();
@@ -670,6 +720,7 @@ async fn dispatch_command(
                         TelemetryEventKind::HttpFailure { .. }
                             | TelemetryEventKind::RequestFailed { .. }
                             | TelemetryEventKind::HttpRequest { .. }
+                            | TelemetryEventKind::RequestStarted { .. }
                     )
                 });
             }
@@ -956,6 +1007,27 @@ async fn dispatch_command(
                 Ok(ResponsePayload::Ack {
                     message: "media emulation applied".to_string(),
                 })
+            }
+            .await;
+            drop(entry);
+            (res, None)
+        }
+        Command::PagePdf(opts) => {
+            let arc = state.get_or_create_session(&session_id).await;
+            let mut entry = arc.lock().await;
+            let res = async {
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                let bytes = live
+                    .page
+                    .print_to_pdf(&opts)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "base64": b64,
+                })))
             }
             .await;
             drop(entry);
@@ -1873,8 +1945,10 @@ async fn dispatch_command(
             (res, None)
         }
         Command::LeaseTestContext(opts) => {
-            let lease_num = state.next_lease_id.fetch_add(1, Ordering::Relaxed);
-            let test_sid = format!("test-{lease_num}");
+            let test_sid = match state.allocate_lease_session_id().await {
+                Ok(id) => id,
+                Err(e) => return (Err(e), None),
+            };
             let arc = match state.get_or_create_session_checked(&test_sid).await {
                 Ok(a) => a,
                 Err(e) => return (Err(e), None),
@@ -1883,6 +1957,7 @@ async fn dispatch_command(
             if let Ok(mut meta) = entry.meta.write() {
                 meta.worker_pid = req.client_pid;
             }
+            entry.lease_owner_pid = peer_pid;
             entry.pinned = true;
             entry.allow_popups = true;
             entry.ignore_https_errors = opts.ignore_https_errors;

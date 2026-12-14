@@ -1083,6 +1083,8 @@ async fn handle_http(
                     errors_only: false,
                     clear: false,
                     limit: 40,
+                    since_seq: 0,
+                    include_started: false,
                 },
                 true,
             )

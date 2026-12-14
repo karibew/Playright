@@ -1,7 +1,16 @@
 import type { PlayRightConfig, PlayRightUseOptions } from './types.ts';
 
-export { expect } from './expect.ts';
-export { test } from './runner.ts';
+export { expect, mergeExpects } from './expect.ts';
+export type {
+  CustomMatcher,
+  CustomMatchers,
+  ExpectFn,
+  ExpectMatcherState,
+  ExpectMatcherUtils,
+  MatcherReturnType,
+} from './expect.ts';
+export { test, mergeTests } from './runner.ts';
+export type { TestType } from './runner.ts';
 export { selectors } from './selectors.ts';
 export type { Selectors } from './selectors.ts';
 export type {
@@ -28,8 +37,11 @@ export type {
   Frame,
   FrameLocator,
   Locator,
+  LocatorWaitForOptions,
   NewContextOptions,
   Page,
+  PdfMargin,
+  PdfOptions,
   PlaywrightFixture,
   PlayRightConfig,
   PlayRightProject,
@@ -37,6 +49,7 @@ export type {
   PlayRightWebServer,
   ReporterDescription,
   ReporterName,
+  ReportSlowTestsConfig,
   Request,
   Response,
   Route,

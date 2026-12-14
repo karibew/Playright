@@ -203,6 +203,13 @@ export type ReporterDescription =
   | ReporterName
   | [ReporterName, Record<string, unknown>?];
 
+export interface ReportSlowTestsConfig {
+  /** Maximum number of slow tests to report (`0` reports all; default `5`). */
+  max?: number;
+  /** Duration in milliseconds above which a test is considered slow (default `300_000`). */
+  threshold?: number;
+}
+
 export interface PlayRightWebServer {
   command: string;
   /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
@@ -250,9 +257,16 @@ export interface PlayRightConfig {
   retries?: number;
   /** Runs each test this many times (default 1); `--repeat-each` overrides it. */
   repeatEach?: number;
+  /** Shard tests and execute only the selected shard (1-based, e.g. `{ current: 1, total: 3 }`); `--shard` overrides it. */
+  shard?: {
+    total: number;
+    current: number;
+  } | null;
   fullyParallel?: boolean;
   forbidOnly?: boolean;
   reporter?: ReporterName | ReporterDescription[];
+  /** Report tests slower than `threshold` ms (default `{ max: 5, threshold: 300_000 }`; `null` disables). */
+  reportSlowTests?: ReportSlowTestsConfig | null;
   webServer?: PlayRightWebServer | PlayRightWebServer[];
   use?: PlayRightUseOptions;
   projects?: PlayRightProject[];
@@ -279,6 +293,10 @@ export interface ForceTimeoutOptions extends TimeoutOption {
   force?: boolean;
 }
 
+export interface LocatorWaitForOptions extends TimeoutOption {
+  state?: 'attached' | 'detached' | 'visible' | 'hidden';
+}
+
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
 export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
@@ -302,6 +320,46 @@ export interface HoverOptions extends ForceTimeoutOptions {
 export interface ScreenshotOptions {
   fullPage?: boolean;
   path?: string;
+}
+
+export interface PdfMargin {
+  top?: string | number;
+  right?: string | number;
+  bottom?: string | number;
+  left?: string | number;
+}
+
+export interface PdfOptions {
+  /** Scale of the webpage rendering. Defaults to `1`. Must be between `0.1` and `2`. */
+  scale?: number;
+  /** Display header and footer. Defaults to `false`. */
+  displayHeaderFooter?: boolean;
+  /** HTML template for the print header. */
+  headerTemplate?: string;
+  /** HTML template for the print footer. */
+  footerTemplate?: string;
+  /** Print background graphics. Defaults to `false`. */
+  printBackground?: boolean;
+  /** Paper orientation. Defaults to `false`. */
+  landscape?: boolean;
+  /** Paper ranges to print, e.g., `'1-5, 8, 11-13'`. Defaults to all pages. */
+  pageRanges?: string;
+  /** Paper format (e.g. `'Letter'`, `'A4'`). Takes priority over `width` and `height`. */
+  format?: string;
+  /** Paper width, accepts values labeled with units (`px`, `in`, `cm`, `mm`). */
+  width?: string | number;
+  /** Paper height, accepts values labeled with units (`px`, `in`, `cm`, `mm`). */
+  height?: string | number;
+  /** Paper margins, defaults to none (`0`). */
+  margin?: PdfMargin;
+  /** Give any CSS `@page` size priority over `width`/`height`/`format`. Defaults to `false`. */
+  preferCSSPageSize?: boolean;
+  /** File path to save the PDF to. */
+  path?: string;
+  /** Embed the document outline into the PDF. Defaults to `false`. */
+  outline?: boolean;
+  /** Generate tagged (accessible) PDF. Defaults to `false`. */
+  tagged?: boolean;
 }
 
 export interface VisualDiffOptions {
@@ -382,8 +440,12 @@ export interface Locator {
   inputValue(options?: TimeoutOption): Promise<string>;
   getAttribute(name: string, options?: TimeoutOption): Promise<string | null>;
   isVisible(options?: TimeoutOption): Promise<boolean>;
+  isHidden(options?: TimeoutOption): Promise<boolean>;
   isEnabled(options?: TimeoutOption): Promise<boolean>;
+  isDisabled(options?: TimeoutOption): Promise<boolean>;
+  isEditable(options?: TimeoutOption): Promise<boolean>;
   isChecked(options?: TimeoutOption): Promise<boolean>;
+  waitFor(options?: LocatorWaitForOptions): Promise<void>;
   count(): Promise<number>;
   all(): Promise<Locator[]>;
   boundingBox(
@@ -668,6 +730,11 @@ export interface Page {
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  /**
+   * Generates a PDF of the page with `print` CSS media (Chromium only; WebKit rejects with
+   * `UnsupportedByEngine`).
+   */
+  pdf(options?: PdfOptions): Promise<BinaryBuffer>;
   on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   on(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
   on(event: 'download', listener: (download: Download) => void | Promise<void>): void;

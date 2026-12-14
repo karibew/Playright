@@ -1,0 +1,131 @@
+# Changelog
+
+All notable changes to PlayRight are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and PlayRight adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.3.11] - 2026-12-14
+
+### Added
+- **Test sharding (`--shard=<x/y>`)**: balanced spec-file partitioning via CLI `--shard` and `shard` config, with dependency project closure, `--list` support, and empty-shard handling (#61).
+- **Streaming `list` & enhanced `github` reporters**: real-time streaming `list` reporter (#68) plus GitHub Actions `::warning` (flaky) and `::notice` (slow, via `reportSlowTests`) annotations alongside `::error` (#70).
+- **Composable test & matcher APIs**: `expect.extend()`, `mergeExpects()`, and `mergeTests()` / `test.mergeTests()` with diamond fixture deduplication and mixed option/fn override support (#58).
+- **Locator waits & state checks**: `locator.waitFor({ state, timeout })` (#28) plus `locator.isHidden()`, `locator.isDisabled()`, and `locator.isEditable()` (#29).
+- **PDF generation (`page.pdf()`)**: Chromium `Page.printToPDF` support with paper format, unit, margin, scale, header/footer, and `path` options; WebKit rejects explicitly with `UnsupportedByEngine` (#50).
+- **Open-source community documentation**: added `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `.github/` issue & PR templates (#87).
+
+### Fixed
+- **Request-start network events**: `page.on("request")` now fires immediately when requests start on both Chromium and WebKit via incremental `since_seq` telemetry polling and lazy `request.response()` resolution (#113).
+
+### Security
+- **Unguessable leased test session IDs & peer-PID isolation**: leased test sessions now use 128-bit CSPRNG `test-<32 hex>` IDs and enforce kernel `peer_cred().pid()` ownership across commands, child popups, and `close --all` (#112).
+
+## [0.3.10] - 2026-12-14
+
+### Added
+- **Live resource monitor (`playright top`)**: terminal and JSON (`--once`, `--json`, `--json --watch`) views of daemon, browser, runner, worker, session, and web-server CPU/RSS usage (#95).
+- **Disk retention & garbage collection (`playright gc`)**: bounded disk usage for recorded artifacts and `--dry-run` / `--json` reclamation (#93).
+- **Shared daemon worker budget**: daemon-wide worker cap (`[daemon] max_workers` / `PLAYRIGHT_MAX_WORKERS`) with arrival-order queuing across concurrent test runs (#94).
+- **Daemon-managed shared web servers**: port-`0` dynamic allocation, per-worktree sharing, idle warm retention (`max_web_servers`, `web_server_idle_secs`), and arrival-order queueing (#96).
+- **Test runner CLI flags**: `--timeout`, `--output`, `--headed` (#64), `--max-failures` / `-x`, `--global-timeout` (#62), and `--grep-invert`, `--list`, `--pass-with-no-tests`, `--fail-on-flaky-tests`, `--last-failed`, `--only-changed` (#63).
+- **Playwright API additions**: `use.ignoreHTTPSErrors` across Chromium, WebKit, and `request` (#39); `use.testIdAttribute` and `selectors.setTestIdAttribute` (#40); `keyboard.down()`, `keyboard.up()`, and `keyboard.insertText()` (#41); `mouse.dblclick()` (#42); `page.on("request" | "response" | "requestfinished" | "requestfailed")` (#43).
+
+### Fixed
+- **Process reaper**: detached reaper cleans up browser and helper child processes if a runner or daemon is forcefully killed (#92).
+- **Synchronous loop watchdog**: test timeouts now terminate synchronous infinite loops in worker code (#72).
+- **Chromium**: keep Chromium off the OS keychain and password store (#110); derive vendor brand and `platformVersion` accurately in client hints (#84); share held modifier state across keyboard and mouse (#41); eliminate cold-launch and popup lease hangs (#107).
+- **WebKit**: return full failed (`>= 400`) response bodies and enforce in-flight body memory budgets (#80); harden smart settle around pending input, follow-up navigations, and closed pages (#99); retry `check`/`uncheck` across re-renders (#104); stabilize `setInputFiles` file-panel replacement and clearing (#109).
+- **Daemon & security**: transparent engine crash recovery guarded by monotonic epochs (#105); refuse stale pre-batch refs after post-open redirects (#83); redact Shadow DOM secrets and refine URL credential extraction in exported tests (#82).
+
+## [0.3.9] - 2026-12-11
+
+### Changed
+- **Headless Chromium defaults to `chrome-headless-shell`** (#102, #103): headless daemons download and verify the release-pinned `chrome-headless-shell` build (`160.0.8195.19`) once into `~/.playright/browsers` with per-platform SHA-256 verification. Set `PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1` to keep using a system Chrome/Chromium install.
+- **Parallel-agents benchmark harness**: added reproducible multi-agent benchmark harness (`bench/parallel-agents/`) and field-run fixes (#91, #100, #101).
+
+### Security
+- **Isolated archive extraction**: `playright install chromium` and `playright upgrade` run Python in isolated mode (`python3 -I`) from the extraction directory to prevent local `zipfile.py`/`tarfile.py` shadowing.
+
+## [0.3.8] - 2026-12-11
+
+### Added
+- **Test repetition (`--repeat-each`)**: added `playright test --repeat-each <N>` and `repeatEach` config (top-level and per-project), with per-repetition output directories (`-repeatN`), `testInfo.repeatEachIndex`, and reporter support across list, agent, JSON, JUnit, and GitHub reporters (#25, #26).
+
+### Fixed
+- **Dependency project filtering**: `--grep` and `file:line` filters now only run dependency projects for projects that actually have selected tests, matching Playwright (#24, #26).
+
+## [0.3.7] - 2026-12-11
+
+### Fixed
+- **Chromium keyboard context menu**: `keyboard.press('Shift+F10')` and `press('ContextMenu')` now fire `contextmenu`, with US-layout virtual key codes for `F1`–`F24` and `ContextMenu` (#21, #23).
+- **Chromium `route.continue({ url })`**: `request.url()`, `response.url()`, and `waitForRequest`/`waitForResponse` now report the rewritten URL, including error responses and failed requests (#22, #23).
+- **Click layout-shift retry**: clicks split by a layout shift between `mousedown` and `mouseup` are retried once at the element's new coordinates (#23).
+- **WebKit `setInputFiles`**: increased wait timeout from ~0.5 s to 5 s before failing with `SettleTimeout` (#23).
+
+## [0.3.6] - 2026-12-10
+
+### Changed
+- **Headless Chromium software rendering by default**: drops the ~250 MB GPU process in headless mode (15 sessions: 550 MB → 348.3 MB RSS). Re-enable with `PLAYRIGHT_CHROME_GPU=1` or `[engines.chromium] gpu = true`; headed browsers always keep the GPU (#20).
+- **Playwright-compatible navigation waits**: test runner `goto`, `reload`, and history navigations now wait for `load`, and clicks wait only for the navigation they initiate. Opt back into smart settle per test/config with `use: { settleMode: 'smart' }` (#20).
+- **Claude skill sync**: mirrors `SKILL.md` into `$CLAUDE_CONFIG_DIR/skills/playright` when `CLAUDE_CONFIG_DIR` is set (#20).
+
+### Fixed
+- **WebKit 204/205 navigation handling**: links returning HTTP 204 or 205 stay on the current page instead of triggering an empty download (#19).
+- **Engine, runner, and SDK fixes**: resolved issues #4–#17 across Chromium, WebKit, and `@crewkit/playright` (#19, #20).
+
+## [0.3.5] - 2026-12-09
+
+### Added
+- **Realistic suite Playwright parity**: expanded `page.route` / `unrouteAll`, `page.clock`, `context.grantPermissions`, and additional `expect` matchers validated against a realistic multi-file Playwright suite (#3).
+
+### Fixed
+- **SDK packaging & Node fallback**: ensured `dist/index.d.ts` has no `@types/node` dependency and verified Node-only `stripTypeScriptTypes` SDK builds (#3).
+- **WebKit macOS 15 compatibility**: fixed `eval` results, plain mouse moves, and `check()`/`uncheck()` state waits on macOS 15 WebKit (#3).
+
+## [0.3.4] - 2026-12-09
+
+### Added
+- **TodoMVC Playwright parity**: added `toMatchAriaSnapshot` and resolved Playwright parity gaps uncovered by migrating Playwright's 24-test TodoMVC suite (#2).
+
+## [0.3.3] - 2026-12-09
+
+### Added
+- **Agent UX field hardening**: raw frame twins (`snap --raw`), improved stale-ref diagnostics, `wait <ms>`, secret redaction in CLI output and exported tests, Claude Code skill sync, and SDK parity updates (#1).
+
+## [0.3.2] - 2026-12-08
+
+### Added
+- **`@crewkit/playright` npm package & codemod**: migrated package scope to `@crewkit/playright` with `playright codemod` (`playwright-to-playright`) for specs, configs, `package.json`, CI workflows, and `.gitignore`.
+- **Self-update (`playright upgrade`)**: SHA-256 verified upgrades for the CLI binary, WebKit helper, SDK, and skill.
+
+### Fixed
+- **Beton Phase 6.5 hardening**: pre-release reliability fixes across Chromium cold-launch disconnects, Linux sandbox detection, daemon handshake, and `@crewkit/playright`.
+
+## [0.3.1] - 2026-12-08
+
+### Added
+- **Native npm distribution & full E2E CI**: packaged `@playright/test` (later `@crewkit/playright`) with platform binary resolution and end-to-end Linux + macOS CI workflows.
+
+### Fixed
+- **Multi-tab & installer hardening**: hardened multi-tab lease management, iframe handling, cookies, macOS 15 WebKit popup navigation across process swaps, and Rust 1.100 clippy/build compatibility.
+
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Initial public release**: single-binary Rust daemon and CLI (`playright` / `playrightd`) with shared Chromium CDP (`--remote-debugging-pipe`), native macOS Swift 6 `WKWebView` helper over POSIX shared memory, Set-of-Mark WebP Context Capsules, 1-turn `playright do` batching, HMR-aware Smart Settle, `0600` Auth Vault, embedded 12-tool MCP stdio server, `playright watch` Mission Control, `playright export-test` / `record`, `playright diff-engines`, and the TypeScript E2E test SDK.
+
+[Unreleased]: https://github.com/karibew/Playright/compare/v0.3.11...HEAD
+[0.3.11]: https://github.com/karibew/Playright/compare/v0.3.10...v0.3.11
+[0.3.10]: https://github.com/karibew/Playright/compare/v0.3.9...v0.3.10
+[0.3.9]: https://github.com/karibew/Playright/compare/v0.3.8...v0.3.9
+[0.3.8]: https://github.com/karibew/Playright/compare/v0.3.7...v0.3.8
+[0.3.7]: https://github.com/karibew/Playright/compare/v0.3.6...v0.3.7
+[0.3.6]: https://github.com/karibew/Playright/compare/v0.3.5...v0.3.6
+[0.3.5]: https://github.com/karibew/Playright/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/karibew/Playright/compare/v0.3.3...v0.3.4
+[0.3.3]: https://github.com/karibew/Playright/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/karibew/Playright/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/karibew/Playright/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/karibew/Playright/releases/tag/v0.3.0

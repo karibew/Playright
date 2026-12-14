@@ -245,6 +245,8 @@ async fn handle_tool_call(
             errors_only: args["errors"].as_bool().unwrap_or(false),
             clear: args["clear"].as_bool().unwrap_or(false),
             limit: args["limit"].as_u64().unwrap_or(50) as usize,
+            since_seq: 0,
+            include_started: false,
         },
         "playright_export_test" => Command::ExportTest {
             output_path: resolve_mcp_path(args["output"].as_str())?,

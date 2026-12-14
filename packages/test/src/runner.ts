@@ -54,6 +54,8 @@ export interface RegisteredFixture {
   deps: string[] | null;
   /** The definition this one overrides (an earlier `extend` of the same name), if any. */
   parent?: RegisteredFixture;
+  /** Original fixture object when cloned during `mergeTests`, for diamond deduplication. */
+  origin?: RegisteredFixture;
 }
 
 /**
@@ -333,7 +335,23 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   extend<Custom extends Record<string, unknown>>(
     fixtures: FixtureDefinitions<Fixtures, Custom>
   ): TestType<Fixtures & Custom>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  mergeTests<T extends readonly TestType<any>[]>(...tests: T): TestType<MergedTestFixtures<T>>;
 }
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export type TestFixturesOf<T> = T extends TestType<infer F> ? F : Record<never, never>;
+
+type MergeTestFixturesInner<T extends readonly TestType<any>[]> =
+  T extends readonly [infer Head, ...infer Tail extends readonly TestType<any>[]]
+    ? Omit<TestFixturesOf<Head>, keyof MergeTestFixturesInner<Tail>> & MergeTestFixturesInner<Tail>
+    : Record<never, never>;
+
+export type MergedTestFixtures<T extends readonly TestType<any>[]> =
+  T extends readonly [] ? BuiltinFixtures : MergeTestFixturesInner<T>;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+const CUSTOM_FIXTURES = Symbol.for('playright.customFixtures');
 
 function buildTestFn<Fixtures>(
   customFixtures: Record<string, RegisteredFixture>,
@@ -554,7 +572,13 @@ function buildTestFn<Fixtures>(
         ? (raw as [unknown, FixtureOptions | undefined])
         : [raw, undefined];
       if (opts?.option || typeof value !== 'function') {
-        added[name] = { optionDefault: value, isOption: true, auto: false, deps: [] };
+        added[name] = {
+          optionDefault: value,
+          isOption: true,
+          auto: false,
+          deps: [],
+          parent: customFixtures[name],
+        };
       } else {
         added[name] = {
           fn: value as FixtureDef<Record<string, unknown>, unknown>,
@@ -562,12 +586,21 @@ function buildTestFn<Fixtures>(
           auto: !!opts?.auto,
           deps: fixtureParamNames(value),
           // Overriding an earlier override chains to it: `{ page }` is what that one provides.
-          parent: customFixtures[name] && !customFixtures[name].isOption ? customFixtures[name] : undefined,
+          parent: customFixtures[name],
         };
       }
     }
     return buildTestFn<Fixtures & Custom>({ ...customFixtures, ...added }, mode);
   };
+
+  fnObj.mergeTests = mergeTests;
+
+  Object.defineProperty(fnObj, CUSTOM_FIXTURES, {
+    value: customFixtures,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
 
   if (!mode.skip) {
     fnObj.skip = buildTestFn<Fixtures>(customFixtures, { ...mode, skip: true }) as TestType<Fixtures> & ((condition?: boolean, reason?: string) => void);
@@ -585,6 +618,52 @@ function buildTestFn<Fixtures>(
 function detailList<T>(value: T | T[] | undefined): T[] {
   if (value === undefined) return [];
   return Array.isArray(value) ? value : [value];
+}
+
+function fixtureChain(def: RegisteredFixture): RegisteredFixture[] {
+  const chain: RegisteredFixture[] = [];
+  for (let cur: RegisteredFixture | undefined = def; cur; cur = cur.parent) {
+    chain.unshift(cur);
+  }
+  return chain;
+}
+
+function mergeFixtureLayers(
+  existing: RegisteredFixture | undefined,
+  incoming: RegisteredFixture
+): RegisteredFixture {
+  if (!existing) {
+    return incoming;
+  }
+  const seenOrigins = new Set<RegisteredFixture>();
+  for (const layer of fixtureChain(existing)) {
+    seenOrigins.add(layer.origin ?? layer);
+  }
+  let head = existing;
+  for (const layer of fixtureChain(incoming)) {
+    const orig = layer.origin ?? layer;
+    if (seenOrigins.has(orig)) continue;
+    seenOrigins.add(orig);
+    head = { ...layer, parent: head, origin: orig };
+  }
+  return head;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function mergeTests<T extends readonly TestType<any>[]>(
+  ...tests: T
+): TestType<MergedTestFixtures<T>> {
+  const merged: Record<string, RegisteredFixture> = {};
+  for (const t of tests) {
+    const fixtures = (t as unknown as Record<symbol, Record<string, RegisteredFixture> | undefined>)?.[
+      CUSTOM_FIXTURES
+    ];
+    if (!fixtures) continue;
+    for (const [name, def] of Object.entries(fixtures)) {
+      merged[name] = mergeFixtureLayers(merged[name], def);
+    }
+  }
+  return buildTestFn<MergedTestFixtures<T>>(merged);
 }
 
 export const test: TestType<BuiltinFixtures> = buildTestFn<BuiltinFixtures>({});

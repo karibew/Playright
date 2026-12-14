@@ -247,6 +247,12 @@ pub enum Command {
         errors_only: bool,
         clear: bool,
         limit: usize,
+        /// Return only events recorded strictly after this sequence number (0 = all).
+        #[serde(default)]
+        since_seq: u64,
+        /// Include `RequestStarted` events (for SDK `page.on('request')` / `waitForRequest`).
+        #[serde(default)]
+        include_started: bool,
     },
     /// Download lifecycle events (`TelemetryEventKind::Download`) of this session recorded after
     /// `since_seq`; they are not removed.
@@ -473,6 +479,9 @@ pub enum Command {
     CdpSessionDetach {
         cdp_session_id: String,
     },
+    /// `page.pdf(options)`: renders the current page as a PDF (Chromium only; WebKit rejects
+    /// with `ErrorCode::UnsupportedByEngine`). Replies `{ "base64": … }`.
+    PagePdf(PdfOpts),
     ContextStorageState,
     ExportTest {
         #[serde(default)]
@@ -535,6 +544,50 @@ pub struct OpenOpts {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PdfMargin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PdfOpts {
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub display_header_footer: Option<bool>,
+    #[serde(default)]
+    pub header_template: Option<String>,
+    #[serde(default)]
+    pub footer_template: Option<String>,
+    #[serde(default)]
+    pub print_background: Option<bool>,
+    #[serde(default)]
+    pub landscape: Option<bool>,
+    #[serde(default)]
+    pub page_ranges: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub width: Option<String>,
+    #[serde(default)]
+    pub height: Option<String>,
+    #[serde(default)]
+    pub margin: Option<PdfMargin>,
+    #[serde(default)]
+    pub prefer_css_page_size: Option<bool>,
+    #[serde(default)]
+    pub outline: Option<bool>,
+    #[serde(default)]
+    pub tagged: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -841,6 +894,7 @@ impl TelemetryEvent {
         match &mut self.kind {
             TelemetryEventKind::HttpFailure { detail, .. }
             | TelemetryEventKind::HttpRequest { detail, .. }
+            | TelemetryEventKind::RequestStarted { detail, .. }
             | TelemetryEventKind::RequestFailed { detail, .. } => {
                 detail.request_headers.clear();
                 detail.response_headers.clear();
@@ -918,10 +972,23 @@ pub enum TelemetryEventKind {
         #[serde(flatten, default)]
         detail: NetworkDetail,
     },
+    /// Emitted when a request is issued, before any response arrives.
+    RequestStarted {
+        method: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource_type: Option<String>,
+        #[serde(flatten, default)]
+        detail: NetworkDetail,
+    },
     RequestFailed {
         method: String,
         url: String,
         error_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         #[serde(flatten, default)]
         detail: NetworkDetail,
     },
@@ -1115,5 +1182,60 @@ mod frame_origin_tests {
         }))
         .unwrap();
         assert_eq!(route.frame_origin.as_deref(), Some("http://other.test:81"));
+    }
+
+    #[test]
+    fn request_started_roundtrip_and_redaction() {
+        let ev: TelemetryEvent = TelemetryEvent {
+            seq: 7,
+            timestamp_ms: 123,
+            kind: serde_json::from_value(serde_json::json!({
+                "type": "request_started",
+                "method": "POST",
+                "url": "http://x/api",
+                "request_id": "r-1",
+                "resource_type": "fetch",
+                "request_headers": { "authorization": "Bearer secret" },
+                "post_data": "secret-body",
+                "frame_origin": "http://sub.test"
+            }))
+            .unwrap(),
+        };
+        let stripped = ev.without_network_detail();
+        match stripped.kind {
+            TelemetryEventKind::RequestStarted {
+                method,
+                url,
+                request_id,
+                resource_type,
+                detail,
+            } => {
+                assert_eq!(method, "POST");
+                assert_eq!(url, "http://x/api");
+                assert_eq!(request_id.as_deref(), Some("r-1"));
+                assert_eq!(resource_type.as_deref(), Some("fetch"));
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.post_data.is_none());
+                assert_eq!(detail.frame_origin.as_deref(), Some("http://sub.test"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cmd: Command = serde_json::from_value(serde_json::json!({
+            "type": "get_network",
+            "args": {
+                "errors_only": false,
+                "clear": false,
+                "limit": 50
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            Command::GetNetwork {
+                since_seq: 0,
+                include_started: false,
+                ..
+            }
+        ));
     }
 }

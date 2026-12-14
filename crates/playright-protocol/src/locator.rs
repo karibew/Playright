@@ -285,6 +285,7 @@ pub enum LocatorQueryKind {
     },
     IsVisible,
     IsEnabled,
+    IsEditable,
     IsChecked,
     Count,
     BoundingBox,
