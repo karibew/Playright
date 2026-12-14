@@ -212,6 +212,8 @@ export interface PlayRightProject {
   snapshotDir?: string;
   /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored (overrides `config.snapshotPathTemplate`). */
   snapshotPathTemplate?: string;
+  /** Run tests in files in parallel across workers (overrides `config.fullyParallel`). */
+  fullyParallel?: boolean;
   use?: PlayRightUseOptions;
 }
 

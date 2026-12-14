@@ -115,6 +115,8 @@ struct CaptureGitInfoConfig {
 struct LoadedConfigMeta {
     test_dir: Option<String>,
     workers: Option<usize>,
+    #[serde(default)]
+    fully_parallel: Option<bool>,
     retries: Option<usize>,
     repeat_each: Option<usize>,
     reporter: Option<serde_json::Value>,
@@ -175,6 +177,8 @@ struct LoadedProjectMeta {
     dependencies: Vec<String>,
     #[serde(rename = "repeatEach", default)]
     repeat_each: Option<usize>,
+    #[serde(rename = "fullyParallel", default)]
+    fully_parallel: Option<bool>,
 }
 
 struct ProjectRun {
@@ -186,6 +190,8 @@ struct ProjectRun {
     all_files: Vec<String>,
     /// Runs as a dependency: file targets, line filters and `--grep` do not apply.
     unfiltered: bool,
+    /// Run tests within a spec file concurrently across available workers.
+    fully_parallel: bool,
 }
 
 /// 1-based shard selector (`current` in `1..=total`).
@@ -432,6 +438,12 @@ struct WorkerJobPayload {
     /// When true together with `collect_only`, also emit full test descriptors for `--list`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     list_only: bool,
+    /// When true together with `collect_only`, emit per-file execution units for parallel scheduling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collect_units: bool,
+    /// When non-empty, only run tests whose registration `id` is in this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    only_test_ids: Vec<usize>,
     /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
     #[serde(default)]
     repeat_each_index: usize,
@@ -1329,6 +1341,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             files: default_files,
             all_files: Vec::new(),
             unfiltered: false,
+            fully_parallel: cfg_meta.fully_parallel.unwrap_or(false),
         }]
     } else {
         ordered_projects
@@ -1346,6 +1359,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
                 r#use: Some(p.r#use),
                 dependencies: p.dependencies,
                 unfiltered: false,
+                fully_parallel: p.fully_parallel.or(cfg_meta.fully_parallel).unwrap_or(false),
             })
             .collect()
     };
@@ -1491,22 +1505,31 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         resume_attempts: Vec::new(),
         collect_only: false,
         list_only: false,
+        collect_units: false,
+        only_test_ids: Vec::new(),
         repeat_each_index: 0,
         timeout_ms: opts.timeout_ms,
         metadata: (!resolved_metadata.is_empty()).then(|| resolved_metadata.clone()),
     };
 
+    let has_text_or_line_filter = opts.grep.is_some()
+        || opts.grep_invert.is_some()
+        || !line_filters.is_empty();
+
     if opts.list {
-        if shard.is_some() && has_dependencies {
-            let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
-                Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
-            }));
-            for run in &mut project_runs {
-                if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
-                    run.files = std::mem::take(&mut run.all_files);
-                    run.unfiltered = true;
-                }
-            }
+        if narrowed && has_dependencies {
+            resolve_dependency_closure(
+                &launcher,
+                &worker_script,
+                &job_template,
+                &mut project_runs,
+                &mut emptied_by_filters,
+                &last_failed_by_project,
+                cfg_meta.has_project_grep,
+                has_text_or_line_filter,
+                opts.last_failed,
+            )
+            .await;
         }
         let mut listed_all: Vec<ListedTest> = Vec::new();
         let mut unique_files: HashSet<String> = HashSet::new();
@@ -1606,73 +1629,23 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut run_whole: Option<HashSet<String>> = None;
     if narrowed && has_dependencies {
         // As in Playwright, a project brings in its dependencies only when the filters leave
-        // it a test to run. Files alone tell that for file targets; `--grep`, `file:line`, and
-        // project-level `grep`/`grepInvert` need the files loaded (after globalSetup, whose env
-        // they may read at import).
-        let selected_files = if cfg_meta.has_project_grep {
-            let mut per_project = HashMap::new();
-            for p in &project_runs {
-                if p.dependencies.is_empty() {
-                    continue;
-                }
-                let Some(name) = p.name.as_ref() else { continue };
-                let collected = if p.files.is_empty() {
-                    Some(HashSet::new())
-                } else {
-                    let job = WorkerJobPayload {
-                        spec_files: p.files.clone(),
-                        project_name: Some(name.clone()),
-                        collect_only: true,
-                        ..job_template.clone()
-                    };
-                    collect_selected_files(&launcher, &worker_script, &job).await
-                };
-                per_project.insert(name.clone(), collected);
-            }
-            SelectedFiles::PerProject(per_project)
-        } else if opts.grep.is_some()
-            || opts.grep_invert.is_some()
-            || !line_filters.is_empty()
-        {
-            let files: Vec<String> = project_runs
-                .iter()
-                .filter(|p| !p.dependencies.is_empty())
-                .flat_map(|p| p.files.iter().cloned())
-                .collect::<HashSet<String>>()
-                .into_iter()
-                .collect();
-            let job = WorkerJobPayload { spec_files: files, collect_only: true, ..job_template.clone() };
-            SelectedFiles::Shared(collect_selected_files(&launcher, &worker_script, &job).await)
-        } else {
-            SelectedFiles::None
-        };
-        let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
-            let name = p.name.as_deref()?;
-            let selects = match selected_files.for_project(Some(name)) {
-                Some(selected) => p.files.iter().any(|f| selected.contains(f)),
-                None => !p.files.is_empty(),
-            };
-            Some((name, p.dependencies.as_slice(), selects))
-        }));
-        for run in &mut project_runs {
-            if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
-                run.files = std::mem::take(&mut run.all_files);
-                run.unfiltered = true;
-            } else if !run.dependencies.is_empty() {
-                if let Some(selected) = selected_files.for_project(run.name.as_deref()) {
-                    // The collect pass loaded these files: a file the filters leave no test in
-                    // would only start workers (once per repetition) that run nothing.
-                    let before = run.files.len();
-                    run.files.retain(|f| selected.contains(f));
-                    if before > 0 && run.files.is_empty() {
-                        if let Some(name) = &run.name {
-                            emptied_by_filters.insert(name.clone());
-                        }
-                    }
-                }
-            }
-        }
-        run_whole = Some(needed);
+        // it a test to run. Files alone tell that for file targets; `--grep`, `--grep-invert`,
+        // `file:line`, and project-level `grep`/`grepInvert` need the files loaded (after
+        // globalSetup, whose env they may read at import).
+        run_whole = Some(
+            resolve_dependency_closure(
+                &launcher,
+                &worker_script,
+                &job_template,
+                &mut project_runs,
+                &mut emptied_by_filters,
+                &last_failed_by_project,
+                cfg_meta.has_project_grep,
+                has_text_or_line_filter,
+                opts.last_failed,
+            )
+            .await,
+        );
     }
 
     // How many times each project runs its tests: its `repeatEach`, else the config's, else 1.
@@ -1697,10 +1670,21 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let project_repeats: Vec<usize> = project_runs.iter().map(|p| repeat_each_of(p.name.as_deref())).collect();
     let max_repeat = project_repeats.iter().copied().max().unwrap_or(1);
 
+    let any_parallel = cfg_meta.fully_parallel.unwrap_or(false)
+        || project_runs.iter().any(|p| p.fully_parallel)
+        || spec_files
+            .iter()
+            .any(|f| file_may_have_parallel_describe(&f.to_string_lossy()));
     let worker_count = opts
         .workers
         .or(cfg_meta.workers)
-        .unwrap_or_else(|| (spec_files.len() * max_repeat).clamp(1, 4));
+        .unwrap_or_else(|| {
+            if any_parallel {
+                4
+            } else {
+                (spec_files.len() * max_repeat).clamp(1, 4)
+            }
+        });
 
 
     let max_failures = opts.max_failures.or(cfg_meta.max_failures).filter(|&n| n > 0);
@@ -1741,42 +1725,121 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
             failed_projects.insert(name);
             continue;
         }
-        let chunk_count = worker_count.min(run.files.len()).max(1);
-        let mut chunks: Vec<Vec<String>> = vec![Vec::new(); chunk_count];
-        for (idx, file) in run.files.iter().enumerate() {
-            chunks[idx % chunk_count].push(file.clone());
+        let parallel_candidates: Vec<String> = if worker_count > 1 {
+            if run.fully_parallel {
+                run.files.clone()
+            } else {
+                run.files
+                    .iter()
+                    .filter(|f| file_may_have_parallel_describe(f))
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let collected_units = if !parallel_candidates.is_empty() {
+            let mut collect_job = WorkerJobPayload {
+                spec_files: parallel_candidates.clone(),
+                project_name: run.name.clone(),
+                project_use: run.r#use.clone(),
+                include_tests: if run.unfiltered {
+                    Vec::new()
+                } else {
+                    last_failed_for(&last_failed_by_project, run.name.as_deref())
+                },
+                collect_only: true,
+                collect_units: true,
+                ..job_template.clone()
+            };
+            if run.unfiltered {
+                collect_job.grep = None;
+                collect_job.grep_invert = None;
+                collect_job.line_filter = None;
+                collect_job.line_filters = HashMap::new();
+            }
+            collect_execution_units(&launcher, &worker_script, &collect_job).await
+        } else {
+            None
+        };
+
+        let mut jobs = Vec::new();
+        if let Some(raw_units) = collected_units {
+            let collected_set: HashSet<&str> =
+                parallel_candidates.iter().map(String::as_str).collect();
+            let units = merge_execution_units(&run.files, &collected_set, raw_units);
+            for repeat_each_index in 0..repeat_each {
+                for unit in &units {
+                    let single_line = if line_filters.len() == 1 {
+                        line_filters.get(&unit.file).copied()
+                    } else {
+                        None
+                    };
+                    let mut job = WorkerJobPayload {
+                        spec_files: vec![unit.file.clone()],
+                        line_filter: single_line,
+                        project_name: run.name.clone(),
+                        project_use: run.r#use.clone(),
+                        include_tests: if run.unfiltered {
+                            Vec::new()
+                        } else {
+                            last_failed_for(&last_failed_by_project, run.name.as_deref())
+                        },
+                        only_test_ids: unit.test_ids.clone(),
+                        repeat_each_index,
+                        ..job_template.clone()
+                    };
+                    if run.unfiltered {
+                        job.grep = None;
+                        job.grep_invert = None;
+                        job.line_filter = None;
+                        job.line_filters = HashMap::new();
+                    }
+                    jobs.push(job);
+                }
+            }
+        } else {
+            let chunk_count = worker_count.min(run.files.len()).max(1);
+            let mut chunks: Vec<Vec<String>> = vec![Vec::new(); chunk_count];
+            for (idx, file) in run.files.iter().enumerate() {
+                chunks[idx % chunk_count].push(file.clone());
+            }
+
+            // One job per chunk and repetition: as in Playwright, a worker runs one repetition.
+            for repeat_each_index in 0..repeat_each {
+                for chunk in chunks.iter().filter(|c| !c.is_empty()) {
+                    let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
+                        line_filters.get(&chunk[0]).copied()
+                    } else {
+                        None
+                    };
+                    let mut job = WorkerJobPayload {
+                        spec_files: chunk.clone(),
+                        line_filter: single_line,
+                        project_name: run.name.clone(),
+                        project_use: run.r#use.clone(),
+                        include_tests: if run.unfiltered {
+                            Vec::new()
+                        } else {
+                            last_failed_for(&last_failed_by_project, run.name.as_deref())
+                        },
+                        repeat_each_index,
+                        ..job_template.clone()
+                    };
+                    if run.unfiltered {
+                        job.grep = None;
+                        job.grep_invert = None;
+                        job.line_filter = None;
+                        job.line_filters = HashMap::new();
+                    }
+                    jobs.push(job);
+                }
+            }
         }
 
-        // One job per chunk and repetition: as in Playwright, a worker runs one repetition.
-        let mut jobs = Vec::new();
-        for repeat_each_index in 0..repeat_each {
-            for chunk in chunks.iter().filter(|c| !c.is_empty()) {
-                let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
-                    line_filters.get(&chunk[0]).copied()
-                } else {
-                    None
-                };
-                let mut job = WorkerJobPayload {
-                    spec_files: chunk.clone(),
-                    line_filter: single_line,
-                    project_name: run.name.clone(),
-                    project_use: run.r#use.clone(),
-                    include_tests: if run.unfiltered {
-                        Vec::new()
-                    } else {
-                        last_failed_for(&last_failed_by_project, run.name.as_deref())
-                    },
-                    repeat_each_index,
-                    ..job_template.clone()
-                };
-                if run.unfiltered {
-                    job.grep = None;
-                    job.grep_invert = None;
-                    job.line_filter = None;
-                    job.line_filters = HashMap::new();
-                }
-                jobs.push(job);
-            }
+        if jobs.is_empty() {
+            continue;
         }
 
         // Never bail out here: globalTeardown still has to run.
@@ -2377,6 +2440,165 @@ impl SelectedFiles {
             Self::PerProject(map) => name.and_then(|n| map.get(n)).and_then(|s| s.as_ref()),
         }
     }
+}
+
+/// Resolves which dependency projects must run whole (unfiltered) because at least one
+/// dependent project has selected tests under the active filters, and prunes dependent
+/// project files that hold no selected tests. Shared by `--list` and the actual run so they
+/// always agree (#117).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_dependency_closure(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job_template: &WorkerJobPayload,
+    project_runs: &mut [ProjectRun],
+    emptied_by_filters: &mut HashSet<String>,
+    last_failed_by_project: &HashMap<String, Vec<IncludeTestKey>>,
+    has_project_grep: bool,
+    has_text_or_line_filter: bool,
+    last_failed: bool,
+) -> HashSet<String> {
+    let selected_files = if has_project_grep || (last_failed && has_text_or_line_filter) {
+        let mut per_project = HashMap::new();
+        for p in project_runs.iter() {
+            if p.dependencies.is_empty() {
+                continue;
+            }
+            let Some(name) = p.name.as_ref() else { continue };
+            let collected = if p.files.is_empty() {
+                Some(HashSet::new())
+            } else {
+                let job = WorkerJobPayload {
+                    spec_files: p.files.clone(),
+                    project_name: Some(name.clone()),
+                    include_tests: last_failed_for(last_failed_by_project, Some(name)),
+                    collect_only: true,
+                    ..job_template.clone()
+                };
+                collect_selected_files(launcher, worker_script, &job).await
+            };
+            per_project.insert(name.clone(), collected);
+        }
+        SelectedFiles::PerProject(per_project)
+    } else if has_text_or_line_filter {
+        let files: Vec<String> = project_runs
+            .iter()
+            .filter(|p| !p.dependencies.is_empty())
+            .flat_map(|p| p.files.iter().cloned())
+            .collect::<HashSet<String>>()
+            .into_iter()
+            .collect();
+        let job = WorkerJobPayload {
+            spec_files: files,
+            collect_only: true,
+            ..job_template.clone()
+        };
+        SelectedFiles::Shared(collect_selected_files(launcher, worker_script, &job).await)
+    } else {
+        SelectedFiles::None
+    };
+
+    let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+        let name = p.name.as_deref()?;
+        let selects = match selected_files.for_project(Some(name)) {
+            Some(selected) => p.files.iter().any(|f| selected.contains(f)),
+            None => !p.files.is_empty(),
+        };
+        Some((name, p.dependencies.as_slice(), selects))
+    }));
+
+    for run in project_runs.iter_mut() {
+        if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
+            run.files = std::mem::take(&mut run.all_files);
+            run.unfiltered = true;
+        } else if !run.dependencies.is_empty() {
+            if let Some(selected) = selected_files.for_project(run.name.as_deref()) {
+                // The collect pass loaded these files: a file the filters leave no test in
+                // would only start workers (once per repetition) that run nothing.
+                let before = run.files.len();
+                run.files.retain(|f| selected.contains(f));
+                if before > 0 && run.files.is_empty() {
+                    if let Some(name) = &run.name {
+                        emptied_by_filters.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    needed
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionUnit {
+    file: String,
+    #[serde(default)]
+    test_ids: Vec<usize>,
+}
+
+/// Fast text check so non-`fullyParallel` runs only spawn a unit-collection pass for files
+/// that might declare `describe.parallel` or `describe.configure({ mode: 'parallel' })`.
+fn file_may_have_parallel_describe(path: &str) -> bool {
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    src.contains("describe.parallel")
+        || (src.contains("describe.configure") && src.contains("parallel"))
+}
+
+/// Merges collected per-test/per-group execution units back into `files` order, keeping
+/// non-collected files as whole-file units and dropping collected files with zero selected tests.
+fn merge_execution_units(
+    files: &[String],
+    collected_files: &HashSet<&str>,
+    collected_units: Vec<ExecutionUnit>,
+) -> Vec<ExecutionUnit> {
+    let mut by_file: HashMap<String, Vec<ExecutionUnit>> = HashMap::new();
+    for unit in collected_units {
+        by_file.entry(unit.file.clone()).or_default().push(unit);
+    }
+    let mut ordered = Vec::new();
+    for file in files {
+        if collected_files.contains(file.as_str()) {
+            if let Some(units) = by_file.remove(file) {
+                ordered.extend(units);
+            }
+        } else {
+            ordered.push(ExecutionUnit {
+                file: file.clone(),
+                test_ids: Vec::new(),
+            });
+        }
+    }
+    ordered
+}
+
+/// Loads `job.spec_files` in a collect-only worker to split parallel tests into independent
+/// execution units while keeping `describe.serial` and default-mode groups atomic (#116).
+async fn collect_execution_units(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+) -> Option<Vec<ExecutionUnit>> {
+    if job.spec_files.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut cmd = launcher.command();
+    cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job).ok()?);
+    cmd.arg(worker_script);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(COLLECT_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("__PR_COLLECT_UNITS__:"))
+        .and_then(|json| serde_json::from_str::<Vec<ExecutionUnit>>(json).ok())
 }
 
 /// The spec files of `job` holding at least one test its filters (`.only`, `--grep`,
@@ -4589,6 +4811,7 @@ mod tests {
             r#use: serde_json::Value::Null,
             dependencies: deps.iter().map(|d| d.to_string()).collect(),
             repeat_each: None,
+            fully_parallel: None,
         }
     }
 
@@ -5059,6 +5282,7 @@ mod tests {
             files: files.iter().map(|s| s.to_string()).collect(),
             all_files: files.iter().map(|s| s.to_string()).collect(),
             unfiltered: false,
+            fully_parallel: false,
         };
 
         // Two independent projects with 1 file each across 2 shards: each shard gets 1 project.
@@ -5175,5 +5399,45 @@ mod tests {
         let with_grep: LoadedConfigMeta =
             serde_json::from_str(r#"{"__hasProjectGrep": true}"#).unwrap();
         assert!(with_grep.has_project_grep);
+    }
+
+    #[test]
+    fn fully_parallel_config_and_execution_unit_merging() {
+        let meta: LoadedConfigMeta = serde_json::from_str(
+            r#"{
+                "fullyParallel": true,
+                "projects": [
+                    { "name": "inherit" },
+                    { "name": "serial", "fullyParallel": false }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(meta.fully_parallel, Some(true));
+        let projects = meta.projects.as_ref().unwrap();
+        assert_eq!(projects[0].fully_parallel, None);
+        assert_eq!(projects[1].fully_parallel, Some(false));
+
+        let files = vec![
+            "a.spec.ts".to_string(),
+            "empty.spec.ts".to_string(),
+            "serial.spec.ts".to_string(),
+        ];
+        let collected_set = HashSet::from(["a.spec.ts", "empty.spec.ts"]);
+        let collected = vec![
+            ExecutionUnit { file: "a.spec.ts".to_string(), test_ids: vec![1] },
+            ExecutionUnit { file: "a.spec.ts".to_string(), test_ids: vec![2, 3] },
+            ExecutionUnit { file: "a.spec.ts".to_string(), test_ids: vec![4] },
+        ];
+        let merged = merge_execution_units(&files, &collected_set, collected);
+        assert_eq!(
+            merged,
+            vec![
+                ExecutionUnit { file: "a.spec.ts".to_string(), test_ids: vec![1] },
+                ExecutionUnit { file: "a.spec.ts".to_string(), test_ids: vec![2, 3] },
+                ExecutionUnit { file: "a.spec.ts".to_string(), test_ids: vec![4] },
+                ExecutionUnit { file: "serial.spec.ts".to_string(), test_ids: vec![] },
+            ]
+        );
     }
 }

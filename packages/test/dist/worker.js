@@ -9616,6 +9616,8 @@ function buildTestFn(customFixtures, mode = {}) {
     if (mode.only || scopeOnly) {
       reg.hasOnly = true;
     }
+    const serialScope = reg.scopeStack.find((s) => s.serial);
+    const modeScope = serialScope ? serialScope : [...reg.scopeStack].reverse().find((s) => s.mode !== undefined);
     reg.tests.push({
       id: reg.nextId++,
       title: titleOrCond,
@@ -9635,7 +9637,9 @@ function buildTestFn(customFixtures, mode = {}) {
       afterAllHooks: allAfterAll,
       scopes,
       fn: fnOrReason,
-      serialScopeId: reg.scopeStack.find((s) => s.serial)?.scopeId,
+      serialScopeId: serialScope?.scopeId,
+      mode: serialScope ? "serial" : modeScope?.mode,
+      modeScopeId: modeScope?.scopeId ?? reg.scopeStack[0].scopeId,
       retries: [...reg.scopeStack].reverse().find((s) => s.retries !== undefined)?.retries,
       tags: [
         ...reg.scopeStack.flatMap((s) => s.tags ?? []),
@@ -9667,6 +9671,7 @@ function buildTestFn(customFixtures, mode = {}) {
       only: !!mode.only || !!dMode.only,
       fixme: !!mode.fixme || !!dMode.fixme,
       serial: !!dMode.serial,
+      mode: dMode.mode,
       tags: [...detailList(details?.tag), ...title.match(/@[\w-]+/g) ?? []],
       annotations: detailList(details?.annotation)
     });
@@ -9684,12 +9689,18 @@ function buildTestFn(customFixtures, mode = {}) {
     return pushDescribe(a, c, dMode, b);
   };
   const describeFn = describeWith({});
-  describeFn.serial = describeWith({ serial: true });
-  describeFn.parallel = describeWith({});
+  describeFn.serial = describeWith({ serial: true, mode: "serial" });
+  describeFn.parallel = describeWith({ mode: "parallel" });
   describeFn.configure = (options) => {
     const scope = topScope();
-    if (options?.mode === "serial")
+    if (options?.mode === "serial") {
       scope.serial = true;
+      scope.mode = "serial";
+    } else if (options?.mode === "parallel") {
+      scope.mode = "parallel";
+    } else if (options?.mode === "default") {
+      scope.mode = "default";
+    }
     if (options?.retries !== undefined)
       scope.retries = options.retries;
     if (options?.timeout !== undefined)
@@ -10377,8 +10388,11 @@ function selectTests(job, config, reg, absFile, rawFile) {
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
   const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
+  const onlyIds = job.onlyTestIds && job.onlyTestIds.length > 0 ? new Set(job.onlyTestIds) : null;
   return reg.tests.filter((t) => {
     if (hasOnly && !t.only)
+      return false;
+    if (onlyIds && !onlyIds.has(t.id))
       return false;
     if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
@@ -10401,6 +10415,9 @@ async function collectTests(job, config) {
   process.on("unhandledRejection", () => {});
   const counts = {};
   const listed = [];
+  const units = [];
+  const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+  const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
     const absFile = path5.resolve(file);
     const reg = resetRegistry(absFile);
@@ -10419,13 +10436,43 @@ async function collectTests(job, config) {
           });
         }
       }
+      if (job.collectUnits) {
+        if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
+          units.push({ file, testIds: [] });
+        } else if (selected.length > 0) {
+          const groupByScope = new Map;
+          for (const t of selected) {
+            const isParallel = t.serialScopeId === undefined && (t.mode === "parallel" || t.mode === undefined && fullyParallel);
+            if (isParallel) {
+              units.push({ file, testIds: [t.id] });
+            } else {
+              const scopeKey = t.serialScopeId ?? t.modeScopeId ?? 1;
+              let group = groupByScope.get(scopeKey);
+              if (!group) {
+                group = { file, testIds: [] };
+                groupByScope.set(scopeKey, group);
+                units.push(group);
+              }
+              group.testIds.push(t.id);
+            }
+          }
+        }
+      }
     } catch {
       counts[file] = 1;
+      if (job.collectUnits) {
+        units.push({ file, testIds: [] });
+      }
     }
   }
   if (job.listOnly) {
     process.stdout.write(`
 __PR_COLLECT_TESTS__:${JSON.stringify(listed)}
+`);
+  }
+  if (job.collectUnits) {
+    process.stdout.write(`
+__PR_COLLECT_UNITS__:${JSON.stringify(units)}
 `);
   }
   process.stdout.write(`

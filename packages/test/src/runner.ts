@@ -145,6 +145,10 @@ export interface RegisteredTest {
   fn: (fixtures: Record<string, unknown>, testInfo: TestInfo) => Promise<void> | void;
   /** Innermost `describe.configure({ mode: 'serial' })` scope: a failure skips the rest. */
   serialScopeId?: number;
+  /** Effective execution mode from enclosing `describe.parallel` / `describe.serial` / `describe.configure({ mode })`. */
+  mode?: 'default' | 'parallel' | 'serial';
+  /** Scope ID that groups this test when it is not parallel. */
+  modeScopeId?: number;
   /** `describe.configure({ retries })` of the nearest scope that sets it. */
   retries?: number;
   tags: string[];
@@ -166,6 +170,7 @@ interface DescribeScope {
   fixme?: boolean;
   timeoutMs?: number;
   serial?: boolean;
+  mode?: 'default' | 'parallel' | 'serial';
   retries?: number;
   tags?: string[];
   annotations?: TestAnnotation[];
@@ -287,7 +292,7 @@ export interface DescribeFn {
   fixme(title: string, fn: () => void): void;
   /** Tests of the group run in order; after a failure the rest of the group is skipped. */
   serial: DescribeFn;
-  /** Accepted for compatibility: tests of a file always run in order here. */
+  /** Tests of the group may run in parallel across workers. */
   parallel: DescribeFn;
   configure(options: { mode?: 'default' | 'parallel' | 'serial'; retries?: number; timeout?: number }): void;
 }
@@ -407,6 +412,10 @@ function buildTestFn<Fixtures>(
     if (mode.only || scopeOnly) {
       reg.hasOnly = true;
     }
+    const serialScope = reg.scopeStack.find((s) => s.serial);
+    const modeScope = serialScope
+      ? serialScope
+      : [...reg.scopeStack].reverse().find((s) => s.mode !== undefined);
     reg.tests.push({
       id: reg.nextId++,
       title: titleOrCond,
@@ -427,7 +436,9 @@ function buildTestFn<Fixtures>(
       scopes,
       fn: fnOrReason as RegisteredTest['fn'],
       // The outermost serial group: a failure inside skips the rest of all of it, as Playwright does.
-      serialScopeId: reg.scopeStack.find((s) => s.serial)?.scopeId,
+      serialScopeId: serialScope?.scopeId,
+      mode: serialScope ? 'serial' : modeScope?.mode,
+      modeScopeId: modeScope?.scopeId ?? reg.scopeStack[0].scopeId,
       retries: [...reg.scopeStack].reverse().find((s) => s.retries !== undefined)?.retries,
       tags: [
         ...reg.scopeStack.flatMap((s) => s.tags ?? []),
@@ -446,7 +457,7 @@ function buildTestFn<Fixtures>(
   const pushDescribe = (
     title: string,
     body: () => void,
-    dMode: { skip?: boolean; only?: boolean; fixme?: boolean; serial?: boolean },
+    dMode: { skip?: boolean; only?: boolean; fixme?: boolean; serial?: boolean; mode?: 'default' | 'parallel' | 'serial' },
     details?: TestDetails
   ) => {
     const reg = getRegistry();
@@ -466,6 +477,7 @@ function buildTestFn<Fixtures>(
       only: !!mode.only || !!dMode.only,
       fixme: !!mode.fixme || !!dMode.fixme,
       serial: !!dMode.serial,
+      mode: dMode.mode,
       tags: [...detailList(details?.tag), ...(title.match(/@[\w-]+/g) ?? [])],
       annotations: detailList(details?.annotation),
     });
@@ -478,18 +490,25 @@ function buildTestFn<Fixtures>(
 
   // `describe(title, body)`, `describe(title, details, body)` or an anonymous `describe(body)`.
   const describeWith =
-    (dMode: { skip?: boolean; only?: boolean; fixme?: boolean; serial?: boolean }) =>
+    (dMode: { skip?: boolean; only?: boolean; fixme?: boolean; serial?: boolean; mode?: 'default' | 'parallel' | 'serial' }) =>
     (a: string | (() => void), b?: TestDetails | (() => void), c?: () => void) => {
       if (typeof a === 'function') return pushDescribe('', a, dMode);
       if (typeof b === 'function') return pushDescribe(a, b, dMode);
       return pushDescribe(a, c as () => void, dMode, b);
     };
   const describeFn = describeWith({}) as unknown as DescribeFn;
-  describeFn.serial = describeWith({ serial: true }) as unknown as DescribeFn;
-  describeFn.parallel = describeWith({}) as unknown as DescribeFn;
+  describeFn.serial = describeWith({ serial: true, mode: 'serial' }) as unknown as DescribeFn;
+  describeFn.parallel = describeWith({ mode: 'parallel' }) as unknown as DescribeFn;
   describeFn.configure = (options) => {
     const scope = topScope();
-    if (options?.mode === 'serial') scope.serial = true;
+    if (options?.mode === 'serial') {
+      scope.serial = true;
+      scope.mode = 'serial';
+    } else if (options?.mode === 'parallel') {
+      scope.mode = 'parallel';
+    } else if (options?.mode === 'default') {
+      scope.mode = 'default';
+    }
     if (options?.retries !== undefined) scope.retries = options.retries;
     if (options?.timeout !== undefined) scope.timeoutMs = options.timeout;
   };
