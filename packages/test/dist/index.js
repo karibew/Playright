@@ -5479,7 +5479,7 @@ function ariaSnapshotAssertion(expected) {
   const source = unshiftAriaTemplate(expected);
   return { assert: "to_match_aria_snapshot", template: parseAriaTemplate(source), expected: source };
 }
-function makeLocatorAssertions(loc, negate, soft = false) {
+function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
     if (!soft) {
@@ -5542,9 +5542,9 @@ function makeLocatorAssertions(loc, negate, soft = false) {
     }
     handleSoftOrThrow(new Error(`expect(locator).${negate ? "not." : ""}${label} failed after ${budget}ms`), soft);
   };
-  return {
+  return attachCustomMatchers({
     get not() {
-      return makeLocatorAssertions(loc, !negate, soft);
+      return makeLocatorAssertions(loc, !negate, soft, customMatchers);
     },
     toBeInViewport: (opts) => {
       const ratio = opts?.ratio;
@@ -5630,9 +5630,9 @@ Error: ${detail}`);
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
-  };
+  }, loc, negate, soft, false, customMatchers);
 }
-function makePageAssertions(page, negate, soft = false) {
+function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   const runAssert = async (assertion, timeout) => {
     if (!soft) {
@@ -5668,9 +5668,9 @@ function makePageAssertions(page, negate, soft = false) {
         throw err;
     }
   };
-  return {
+  return attachCustomMatchers({
     get not() {
-      return makePageAssertions(page, !negate, soft);
+      return makePageAssertions(page, !negate, soft, customMatchers);
     },
     toMatchAriaSnapshot: (expected, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expected, opts),
     toHaveURL: (urlOrRegExp, opts) => {
@@ -5728,7 +5728,7 @@ Received: ${last}`), soft);
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft)
-  };
+  }, page, negate, soft, false, customMatchers);
 }
 async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeOpts, negate = false, soft = false) {
   const ctx = getActiveExpectContext();
@@ -5785,7 +5785,7 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     }
   }
 }
-function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
+function makeValueAssertions(actual, negate, soft = false, inPoll = false, customMatchers = {}) {
   const check = (cond, message) => {
     const ctx = getActiveExpectContext();
     if (!soft && !inPoll) {
@@ -5832,9 +5832,9 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false) {
 ` + `Received: ${fmtValue(actual)}`);
     handleSoftOrThrow(err, soft);
   };
-  return {
+  return attachCustomMatchers({
     get not() {
-      return makeValueAssertions(actual, !negate, soft, inPoll);
+      return makeValueAssertions(actual, !negate, soft, inPoll, customMatchers);
     },
     toBe(expected) {
       equality("toBe", expected, Object.is(actual, expected));
@@ -6097,13 +6097,13 @@ Call Log:
 - ${timeoutMessage}` : timeoutMessage;
       handleSoftOrThrow(new Error(message), soft);
     }
-  };
+  }, actual, negate, soft, inPoll, customMatchers);
 }
 var HTTP_STATUS_TEXT = STATUS_CODES;
 function isTextualMimeType(mimeType) {
   return /^(text\/.*?|application\/(json|(x-)?javascript|xml.*?|ecmascript|graphql|x-www-form-urlencoded)|image\/svg(\+xml)?|application\/.*?(\+json|\+xml))(;\s*charset=.*)?$/.test(mimeType);
 }
-function makePollAssertions(fn, negate, options, soft = false) {
+function makePollAssertions(fn, negate, options, soft = false, customMatchers = {}) {
   const pollRun = async (op) => {
     const ctx = getActiveExpectContext();
     if (!soft) {
@@ -6120,8 +6120,8 @@ function makePollAssertions(fn, negate, options, soft = false) {
         await refreshPageUrls();
         const val = await fn();
         lastVal = val;
-        const assertions = makeValueAssertions(val, negate, false, true);
-        op(assertions);
+        const assertions2 = makeValueAssertions(val, negate, false, true, customMatchers);
+        await op(assertions2);
         return;
       } catch (err) {
         if (isTestAbortedError(err))
@@ -6147,9 +6147,9 @@ function makePollAssertions(fn, negate, options, soft = false) {
       await abortableDelay(Math.min(waitMs, Math.max(1, deadline - Date.now())));
     }
   };
-  return {
+  const assertions = {
     get not() {
-      return makePollAssertions(fn, !negate, options, soft);
+      return makePollAssertions(fn, !negate, options, soft, customMatchers);
     },
     toBe: (expected) => pollRun((v) => v.toBe(expected)),
     toEqual: (expected) => pollRun((v) => v.toEqual(expected)),
@@ -6170,6 +6170,107 @@ function makePollAssertions(fn, negate, options, soft = false) {
     toMatchObject: (expected) => pollRun((v) => v.toMatchObject(expected)),
     toContainEqual: (expected) => pollRun((v) => v.toContainEqual(expected))
   };
+  const out = assertions;
+  for (const name of Object.keys(customMatchers)) {
+    if (typeof customMatchers[name] !== "function")
+      continue;
+    out[name] = (...args) => pollRun((v) => v[name](...args));
+  }
+  return assertions;
+}
+var CUSTOM_MATCHERS = Symbol.for("playright.customMatchers");
+var identityColor = (str) => str;
+function makeMatcherUtils() {
+  return {
+    matcherHint(matcherName, received = "received", expected = "expected", options) {
+      const clean = matcherName.startsWith(".") ? matcherName.slice(1) : matcherName;
+      let hint = `expect(${received})`;
+      if (options?.promise)
+        hint += `.${options.promise}`;
+      if (options?.isNot)
+        hint += ".not";
+      hint += `.${clean}(`;
+      if (expected) {
+        hint += expected;
+        if (options?.secondArgument)
+          hint += `, ${options.secondArgument}`;
+      }
+      hint += ")";
+      if (options?.comment)
+        hint += ` // ${options.comment}`;
+      return hint;
+    },
+    printReceived: (object) => fmtValue(object),
+    printExpected: (value) => fmtValue(value),
+    stringify: (object) => fmtValue(object),
+    printDiffOrStringify: (expected, received, expectedLabel = "Expected", receivedLabel = "Received") => `${expectedLabel}: ${fmtValue(expected)}
+${receivedLabel}: ${fmtValue(received)}`,
+    diff: (a, b) => `Expected: ${fmtValue(a)}
+Received: ${fmtValue(b)}`,
+    pluralize: (word, count) => `${count} ${word}${count === 1 ? "" : "s"}`,
+    EXPECTED_COLOR: identityColor,
+    RECEIVED_COLOR: identityColor,
+    DIM_COLOR: identityColor,
+    INVERTED_COLOR: identityColor,
+    BOLD_WEIGHT: identityColor
+  };
+}
+function makeMatcherState(negate) {
+  return {
+    isNot: negate,
+    promise: "",
+    timeout: getActiveExpectContext()?.defaultExpectTimeout ?? 5000,
+    expand: true,
+    equals: (a, b, _customTesters, strictCheck) => recursiveEquals(a, b, new Map, !!strictCheck),
+    utils: makeMatcherUtils()
+  };
+}
+function handleCustomMatcherResult(result, negate, soft, inPoll) {
+  const passed = negate ? !result.pass : result.pass;
+  if (passed)
+    return;
+  const ctx = getActiveExpectContext();
+  if (ctx && !inPoll) {
+    if (result.expected !== undefined)
+      ctx.lastExpected = fmtValue(result.expected);
+    if (result.actual !== undefined)
+      ctx.lastActual = fmtValue(result.actual);
+  }
+  const msg = typeof result.message === "function" ? result.message() : String(result.message ?? "Custom matcher failed");
+  handleSoftOrThrow(new Error(msg), soft);
+}
+function attachCustomMatchers(target, actual, negate, soft, inPoll, customMatchers) {
+  const keys = Object.keys(customMatchers);
+  if (keys.length === 0)
+    return target;
+  const out = target;
+  for (const name of keys) {
+    const matcher = customMatchers[name];
+    if (typeof matcher !== "function")
+      continue;
+    out[name] = (...args) => {
+      if (!soft && !inPoll) {
+        clearTransientErrorMeta(getActiveExpectContext());
+      }
+      const state2 = makeMatcherState(negate);
+      let raw;
+      try {
+        raw = matcher.call(state2, actual, ...args);
+      } catch (err) {
+        handleSoftOrThrow(err, soft);
+        return;
+      }
+      if (raw && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function") {
+        return raw.then((resolved) => {
+          handleCustomMatcherResult(resolved, negate, soft, inPoll);
+        }, (err) => {
+          handleSoftOrThrow(err, soft);
+        });
+      }
+      handleCustomMatcherResult(raw, negate, soft, inPoll);
+    };
+  }
+  return target;
 }
 function trackAssertions(target, name, locator) {
   return new Proxy(target, {
@@ -6232,23 +6333,44 @@ ${err.message}`;
     }
   });
 }
-function expectImpl(actual, soft = false, message) {
+function expectImpl(actual, soft = false, message, customMatchers = {}) {
   if (isLocatorLike(actual)) {
-    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft), "expect", actual), message);
+    return withMessage(trackAssertions(makeLocatorAssertions(actual, false, soft, customMatchers), "expect", actual), message);
   }
   if (isPageLike(actual)) {
-    return withMessage(trackAssertions(makePageAssertions(actual, false, soft), "expect"), message);
+    return withMessage(trackAssertions(makePageAssertions(actual, false, soft, customMatchers), "expect"), message);
   }
-  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft), "expect"), message);
+  return withMessage(trackAssertions(makeValueAssertions(actual, false, soft, false, customMatchers), "expect"), message);
 }
-var softExpect = Object.assign((actual, message) => expectImpl(actual, true, message), {
-  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true), "expect.poll")
-});
-var expect = Object.assign((actual, message) => expectImpl(actual, false, message), {
-  soft: softExpect,
-  poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options), "expect.poll"),
-  ...asymmetricFactories
-});
+function createExpect(customMatchers) {
+  const softFn = Object.assign((actual, message) => expectImpl(actual, true, message, customMatchers), {
+    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, true, customMatchers), "expect.poll")
+  });
+  const fn = Object.assign((actual, message) => expectImpl(actual, false, message, customMatchers), {
+    soft: softFn,
+    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, false, customMatchers), "expect.poll"),
+    extend: (matchers) => createExpect({ ...customMatchers, ...matchers }),
+    ...asymmetricFactories
+  });
+  Object.defineProperty(fn, CUSTOM_MATCHERS, {
+    value: customMatchers,
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+  return fn;
+}
+function mergeExpects(...expects) {
+  const merged = {};
+  for (const exp of expects) {
+    const matchers = exp?.[CUSTOM_MATCHERS];
+    if (matchers) {
+      Object.assign(merged, matchers);
+    }
+  }
+  return createExpect(merged);
+}
+var expect = createExpect({});
 // src/runner.ts
 function fixtureParamNames(fn) {
   if (typeof fn !== "function")
@@ -6400,6 +6522,7 @@ function callerLine() {
   }
   return 1;
 }
+var CUSTOM_FIXTURES = Symbol.for("playright.customFixtures");
 function buildTestFn(customFixtures, mode = {}) {
   const register = (titleOrCond, fnOrReasonOrDetails, maybeFn) => {
     let details;
@@ -6584,6 +6707,13 @@ function buildTestFn(customFixtures, mode = {}) {
     }
     return buildTestFn({ ...customFixtures, ...added }, mode);
   };
+  fnObj.mergeTests = mergeTests;
+  Object.defineProperty(fnObj, CUSTOM_FIXTURES, {
+    value: customFixtures,
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
   if (!mode.skip) {
     fnObj.skip = buildTestFn(customFixtures, { ...mode, skip: true });
   }
@@ -6599,6 +6729,43 @@ function detailList(value) {
   if (value === undefined)
     return [];
   return Array.isArray(value) ? value : [value];
+}
+function fixtureChain(def) {
+  const chain = [];
+  for (let cur = def;cur; cur = cur.parent) {
+    chain.unshift(cur);
+  }
+  return chain;
+}
+function mergeFixtureLayers(existing, incoming) {
+  if (!existing || existing.isOption || incoming.isOption) {
+    return incoming;
+  }
+  const seenOrigins = new Set;
+  for (const layer of fixtureChain(existing)) {
+    seenOrigins.add(layer.origin ?? layer);
+  }
+  let head = existing;
+  for (const layer of fixtureChain(incoming)) {
+    const orig = layer.origin ?? layer;
+    if (seenOrigins.has(orig))
+      continue;
+    seenOrigins.add(orig);
+    head = { ...layer, parent: head, origin: orig };
+  }
+  return head;
+}
+function mergeTests(...tests) {
+  const merged = {};
+  for (const t of tests) {
+    const fixtures = t?.[CUSTOM_FIXTURES];
+    if (!fixtures)
+      continue;
+    for (const [name, def] of Object.entries(fixtures)) {
+      merged[name] = mergeFixtureLayers(merged[name], def);
+    }
+  }
+  return buildTestFn(merged);
 }
 var test = buildTestFn({});
 
@@ -6636,6 +6803,8 @@ function defineConfig(config) {
 export {
   test,
   selectors,
+  mergeTests,
+  mergeExpects,
   expect,
   devices,
   defineConfig
