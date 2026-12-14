@@ -289,6 +289,11 @@ export interface TimeoutOption {
   timeout?: number;
 }
 
+export interface AriaSnapshotOptions extends TimeoutOption {
+  /** Snapshot filename (e.g. `'menu.aria.yml'`). Omit to auto-generate `<test>-<n>.aria.yml`. */
+  name?: string;
+}
+
 export interface ForceTimeoutOptions extends TimeoutOption {
   force?: boolean;
 }

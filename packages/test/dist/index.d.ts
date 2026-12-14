@@ -247,6 +247,11 @@ export interface TimeoutOption {
   timeout?: number;
 }
 
+export interface AriaSnapshotOptions extends TimeoutOption {
+  /** Snapshot filename (e.g. `'menu.aria.yml'`). Omit to auto-generate `<test>-<n>.aria.yml`. */
+  name?: string;
+}
+
 export interface ForceTimeoutOptions extends TimeoutOption {
   force?: boolean;
 }
@@ -1145,10 +1150,11 @@ export interface LocatorAssertions {
   /** Compares a JavaScript property (`el[name]`) of the element using deep equality. */
   toHaveJSProperty(name: string, value: unknown, options?: TimeoutOption): Promise<void>;
   /**
-   * Matches the element's accessibility tree against a YAML template, partially as in
-   * Playwright: unlisted nodes, names and attributes are ignored. Inline templates only.
+   * Matches the element's accessibility tree against an inline YAML template or a `.aria.yml`
+   * snapshot file (auto-created on first run, updated with `--update-snapshots`).
    */
   toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
+  toMatchAriaSnapshot(options?: AriaSnapshotOptions): Promise<void>;
   /** Passes when at least `ratio` (default: any part) of the element intersects the viewport. */
   toBeInViewport(options?: { ratio?: number; timeout?: number }): Promise<void>;
   /** Compares a computed CSS property (`getComputedStyle`) of the element. */
@@ -1170,8 +1176,9 @@ export interface PageAssertions {
     options?: TimeoutOption
   ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
-  /** `toMatchAriaSnapshot` on the page's `<body>`. */
+  /** `toMatchAriaSnapshot` on the page's `<body>` (inline YAML template or `.aria.yml` snapshot file). */
   toMatchAriaSnapshot(expected: string, options?: TimeoutOption): Promise<void>;
+  toMatchAriaSnapshot(options?: AriaSnapshotOptions): Promise<void>;
   toMatchScreenshot(
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions

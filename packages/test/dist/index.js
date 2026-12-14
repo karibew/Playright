@@ -386,17 +386,27 @@ function instrumentApi(proto, prefix, describe, skip = []) {
 
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
-  const lines = snapshot.split(`
-`);
-  let prefix = 100;
-  for (const line of lines) {
+  const lines = snapshot.split(/\r\n|\n|\r/);
+  let start = 0;
+  while (start < lines.length && !lines[start].trim())
+    start++;
+  let end = lines.length;
+  while (end > start && !lines[end - 1].trim())
+    end--;
+  const trimmed = lines.slice(start, end);
+  if (!trimmed.length)
+    return "";
+  let prefix = Infinity;
+  for (const line of trimmed) {
     if (!line.trim())
       continue;
     const m = line.match(/^(\s*)/);
     if (m && m[1].length < prefix)
       prefix = m[1].length;
   }
-  return lines.filter((t) => t.trim()).map((line) => line.substring(prefix)).join(`
+  if (!Number.isFinite(prefix))
+    prefix = 0;
+  return trimmed.map((line) => line.trim() ? line.substring(prefix) : "").join(`
 `);
 }
 function normalizeWhitespace(text) {
@@ -429,6 +439,21 @@ function resolvePlain(raw) {
     return NaN;
   return raw;
 }
+function applyTagToPlain(raw, tag) {
+  if (tag === "!!str" || tag === "!" || tag === "tag:yaml.org,2002:str" || tag === "!<tag:yaml.org,2002:str>") {
+    return raw;
+  }
+  if (tag === "!!null" || tag === "tag:yaml.org,2002:null" || tag === "!<tag:yaml.org,2002:null>") {
+    return null;
+  }
+  if (tag === "!!bool" || tag === "tag:yaml.org,2002:bool" || tag === "!<tag:yaml.org,2002:bool>") {
+    if (/^(true|True|TRUE)$/.test(raw))
+      return true;
+    if (/^(false|False|FALSE)$/.test(raw))
+      return false;
+  }
+  return resolvePlain(raw);
+}
 var DQ_ESCAPES = {
   "0": "\x00",
   a: "\x07",
@@ -450,80 +475,6 @@ var DQ_ESCAPES = {
   L: "\u2028",
   P: "\u2029"
 };
-function readScalar(text, pos, lineNo, asKey) {
-  const ch = text[pos];
-  if (ch === '"') {
-    let out = "";
-    let i2 = pos + 1;
-    for (;; ) {
-      if (i2 >= text.length)
-        throw new YamlError(`Missing closing "quote at line ${lineNo}`);
-      const c = text[i2];
-      if (c === '"') {
-        i2++;
-        break;
-      }
-      if (c === "\\") {
-        const n = text[i2 + 1];
-        if (n === "x" || n === "u" || n === "U") {
-          const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-          const hex = text.slice(i2 + 2, i2 + 2 + len);
-          if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
-            throw new YamlError(`Invalid escape sequence at line ${lineNo}`);
-          out += String.fromCodePoint(parseInt(hex, 16));
-          i2 += 2 + len;
-          continue;
-        }
-        if (n === undefined || !(n in DQ_ESCAPES))
-          throw new YamlError(`Invalid escape sequence \\${n ?? ""} at line ${lineNo}`);
-        out += DQ_ESCAPES[n];
-        i2 += 2;
-        continue;
-      }
-      out += c;
-      i2++;
-    }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
-  }
-  if (ch === "'") {
-    let out = "";
-    let i2 = pos + 1;
-    for (;; ) {
-      if (i2 >= text.length)
-        throw new YamlError(`Missing closing 'quote at line ${lineNo}`);
-      if (text[i2] === "'") {
-        if (text[i2 + 1] === "'") {
-          out += "'";
-          i2 += 2;
-          continue;
-        }
-        i2++;
-        break;
-      }
-      out += text[i2++];
-    }
-    return { value: { kind: "scalar", value: out, line: lineNo }, end: i2 };
-  }
-  if (ch === "[" || ch === "{")
-    throw new YamlError(`Flow collections are not supported in aria templates (line ${lineNo})`);
-  if (ch === "|" || ch === ">")
-    throw new YamlError(`Block scalars are not supported in aria templates (line ${lineNo})`);
-  if (ch === "&" || ch === "*" || ch === "!")
-    throw new YamlError(`Anchors, aliases and tags are not supported in aria templates (line ${lineNo})`);
-  let i = pos;
-  while (i < text.length) {
-    if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
-      break;
-    if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
-      if (asKey)
-        break;
-      throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
-    }
-    i++;
-  }
-  const raw = text.slice(pos, i).trimEnd();
-  return { value: { kind: "scalar", value: resolvePlain(raw), line: lineNo }, end: pos + raw.length };
-}
 function skipSpaces(text, pos) {
   while (pos < text.length && (text[pos] === " " || text[pos] === "\t"))
     pos++;
@@ -533,41 +484,257 @@ function atLineEnd(text, pos) {
   const p = skipSpaces(text, pos);
   return p >= text.length || text[p] === "#";
 }
+function isSeqLine(text) {
+  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
+}
+function isDocStart(raw) {
+  return raw === "---" || /^---[\s\t]/.test(raw);
+}
+function isDocEnd(raw) {
+  return raw === "..." || /^\.\.\.[\s\t]/.test(raw);
+}
+function leadingSpaces(raw) {
+  let n = 0;
+  while (n < raw.length && raw[n] === " ")
+    n++;
+  return n;
+}
+function readProps(text, pos, lineNo) {
+  let anchor;
+  let tag;
+  let p = skipSpaces(text, pos);
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === "&") {
+      if (anchor !== undefined)
+        throw new YamlError(`Duplicate anchor at line ${lineNo}`);
+      const start = p + 1;
+      let end = start;
+      while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+        end++;
+      if (end === start)
+        throw new YamlError(`Empty anchor name at line ${lineNo}`);
+      anchor = text.slice(start, end);
+      p = skipSpaces(text, end);
+      continue;
+    }
+    if (ch === "!") {
+      if (tag !== undefined)
+        throw new YamlError(`Duplicate tag at line ${lineNo}`);
+      let end = p + 1;
+      if (text[end] === "<") {
+        end++;
+        while (end < text.length && text[end] !== ">")
+          end++;
+        if (end >= text.length)
+          throw new YamlError(`Unterminated verbatim tag at line ${lineNo}`);
+        end++;
+      } else {
+        while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+          end++;
+      }
+      tag = text.slice(p, end);
+      p = skipSpaces(text, end);
+      continue;
+    }
+    break;
+  }
+  return { anchor, tag, pos: p };
+}
+function readAliasName(text, pos, lineNo) {
+  const start = pos + 1;
+  let end = start;
+  while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+    end++;
+  if (end === start)
+    throw new YamlError(`Empty alias name at line ${lineNo}`);
+  return { name: text.slice(start, end), end };
+}
+function finalizeMapEntries(rawEntries, lineNo) {
+  const hasMerge = rawEntries.some((e) => !e.key.quoted && e.key.value === "<<");
+  if (!hasMerge)
+    return rawEntries;
+  const explicitKeys = new Set;
+  for (const e of rawEntries) {
+    if (!e.key.quoted && e.key.value === "<<")
+      continue;
+    explicitKeys.add(String(e.key.value));
+  }
+  const out = [];
+  const mergedKeys = new Set;
+  const addFromMap = (m) => {
+    for (const entry of m.entries) {
+      const k = String(entry.key.value);
+      if (!explicitKeys.has(k) && !mergedKeys.has(k)) {
+        mergedKeys.add(k);
+        out.push(entry);
+      }
+    }
+  };
+  for (const e of rawEntries) {
+    if (!e.key.quoted && e.key.value === "<<") {
+      if (e.value.kind === "map") {
+        addFromMap(e.value);
+      } else if (e.value.kind === "seq") {
+        for (const item of e.value.items) {
+          if (item.kind !== "map") {
+            throw new YamlError(`Merge key "<<" sequence must contain only mappings (line ${lineNo})`);
+          }
+          addFromMap(item);
+        }
+      } else {
+        throw new YamlError(`Merge key "<<" value must be a mapping or sequence of mappings (line ${lineNo})`);
+      }
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+function lineHasMappingColon(trimmed) {
+  if (!trimmed || trimmed.startsWith("#") || isSeqLine(trimmed))
+    return false;
+  let i = 0;
+  const ch = trimmed[0];
+  if (ch === '"') {
+    i++;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    i = skipSpaces(trimmed, i);
+    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
+  }
+  if (ch === "'") {
+    i++;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        i++;
+        break;
+      }
+      i++;
+    }
+    i = skipSpaces(trimmed, i);
+    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
+  }
+  while (i < trimmed.length) {
+    if (trimmed[i] === "#" && i > 0 && /\s/.test(trimmed[i - 1]))
+      return false;
+    if (trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1])))
+      return true;
+    i++;
+  }
+  return false;
+}
 
 class YamlReader {
-  lines;
-  i = 0;
+  rawLines;
+  lineIdx = 0;
+  overlay = null;
+  anchors = new Map;
   constructor(source) {
-    this.lines = [];
-    source.split(/\r\n|\n|\r/).forEach((raw, idx) => {
-      if (/\t/.test(raw.match(/^\s*/)[0]))
-        throw new YamlError(`Tabs are not allowed as indentation (line ${idx + 1})`);
-      const text = raw.trimEnd();
-      const trimmed = text.trimStart();
-      if (!trimmed || trimmed.startsWith("#"))
-        return;
-      this.lines.push({ indent: text.length - trimmed.length, text: trimmed, no: idx + 1 });
-    });
+    this.rawLines = source.split(/\r\n|\n|\r/);
+  }
+  advanceLine(toIdx) {
+    this.lineIdx = toIdx ?? this.lineIdx + 1;
+    this.overlay = null;
+  }
+  skipBlankAndComments() {
+    if (this.overlay && this.overlay.lineIdx === this.lineIdx)
+      return;
+    while (this.lineIdx < this.rawLines.length) {
+      const raw = this.rawLines[this.lineIdx];
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) {
+        this.lineIdx++;
+        continue;
+      }
+      break;
+    }
+  }
+  peekLine() {
+    if (this.overlay && this.overlay.lineIdx === this.lineIdx) {
+      return {
+        indent: this.overlay.indent,
+        text: this.overlay.text,
+        no: this.lineIdx + 1,
+        rawCol: this.overlay.rawCol
+      };
+    }
+    this.skipBlankAndComments();
+    if (this.lineIdx >= this.rawLines.length)
+      return null;
+    const raw = this.rawLines[this.lineIdx];
+    const leadMatch = raw.match(/^\s*/);
+    if (/\t/.test(leadMatch[0])) {
+      throw new YamlError(`Tabs are not allowed as indentation (line ${this.lineIdx + 1})`);
+    }
+    const text = raw.trimEnd();
+    const trimmed = text.trimStart();
+    const indent = text.length - trimmed.length;
+    return { indent, text: trimmed, no: this.lineIdx + 1, rawCol: indent };
+  }
+  resolveAlias(name, lineNo) {
+    const target = this.anchors.get(name);
+    if (!target)
+      throw new YamlError(`Undefined alias *${name} at line ${lineNo}`);
+    return target;
+  }
+  registerAnchor(anchor, node) {
+    if (anchor !== undefined)
+      this.anchors.set(anchor, node);
+    return node;
   }
   parseDocument() {
-    if (!this.lines.length)
+    this.skipBlankAndComments();
+    if (this.lineIdx >= this.rawLines.length)
       return null;
-    const first = this.lines[0];
-    let node;
-    if (isSeqLine(first.text))
-      node = this.parseSeq(first.indent);
-    else
-      node = this.parseMapOrScalar(first.indent);
-    if (this.i < this.lines.length) {
-      const l = this.lines[this.i];
-      throw new YamlError(`Unexpected content at line ${l.no}: ${l.text}`);
+    const firstRaw = this.rawLines[this.lineIdx];
+    if (isDocStart(firstRaw)) {
+      const rest = firstRaw.slice(3).trim();
+      if (!rest || rest.startsWith("#")) {
+        this.advanceLine();
+        this.skipBlankAndComments();
+        if (this.lineIdx >= this.rawLines.length)
+          return null;
+      } else {
+        const startCol = firstRaw.indexOf(rest, 3);
+        this.overlay = { lineIdx: this.lineIdx, indent: 0, text: rest, rawCol: startCol };
+      }
+    }
+    const first = this.peekLine();
+    if (!first || first.indent === 0 && isDocEnd(first.text))
+      return null;
+    const node = this.parseBlockNodeAt(first, -1);
+    const trailing = this.peekLine();
+    if (trailing && trailing.indent === 0 && isDocEnd(trailing.text)) {
+      return node;
+    }
+    if (trailing) {
+      throw new YamlError(`Unexpected content at line ${trailing.no}: ${trailing.text}`);
     }
     return node;
   }
   parseSeq(indent) {
-    const seq = { kind: "seq", items: [], line: this.lines[this.i].no };
-    while (this.i < this.lines.length) {
-      const l = this.lines[this.i];
+    const startLine = this.peekLine();
+    const seq = { kind: "seq", items: [], line: startLine.no };
+    for (;; ) {
+      const l = this.peekLine();
+      if (!l)
+        break;
+      if (l.indent === 0 && (isDocStart(l.text) || isDocEnd(l.text)))
+        break;
       if (l.indent < indent)
         break;
       if (l.indent > indent)
@@ -578,75 +745,777 @@ class YamlReader {
       const contentOffset = rest.length - rest.trimStart().length + 1;
       const content = l.text.slice(contentOffset);
       const itemCol = indent + contentOffset;
-      if (!content) {
-        this.i++;
-        const next = this.lines[this.i];
-        if (next && next.indent > indent) {
-          seq.items.push(isSeqLine(next.text) ? this.parseSeq(next.indent) : this.parseMapOrScalar(next.indent));
+      const itemRawCol = l.rawCol + contentOffset;
+      if (!content || content.startsWith("#")) {
+        this.advanceLine();
+        const next = this.peekLine();
+        if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+          seq.items.push(this.parseBlockNodeAt(next, indent));
         } else {
           seq.items.push({ kind: "scalar", value: null, line: l.no });
         }
         continue;
       }
-      if (isSeqLine(content))
-        throw new YamlError(`Nested sequences on one line are not supported in aria templates (line ${l.no})`);
-      this.lines[this.i] = { indent: itemCol, text: content, no: l.no };
-      seq.items.push(this.parseMapOrScalar(itemCol));
+      if (isSeqLine(content)) {
+        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
+        seq.items.push(this.parseSeq(itemCol));
+        continue;
+      }
+      if (content[0] === "&" || content[0] === "!") {
+        const props = readProps(content, 0, l.no);
+        if (atLineEnd(content, props.pos)) {
+          this.advanceLine();
+          const next = this.peekLine();
+          let itemNode;
+          if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+            itemNode = this.parseBlockNodeAt(next, indent, props.tag);
+          } else {
+            itemNode = { kind: "scalar", value: applyTagToPlain("", props.tag), line: l.no };
+          }
+          seq.items.push(this.registerAnchor(props.anchor, itemNode));
+          continue;
+        }
+        const afterProps = content.slice(props.pos);
+        const afterRawCol = itemRawCol + props.pos;
+        if (afterProps[0] === "[" || afterProps[0] === "{") {
+          const flowNode = this.parseFlowFrom(this.lineIdx, afterRawCol);
+          seq.items.push(this.registerAnchor(props.anchor, flowNode));
+          continue;
+        }
+        if (afterProps[0] === "|" || afterProps[0] === ">") {
+          const blockNode = this.parseBlockScalar(afterProps, 0, indent, l.no);
+          seq.items.push(this.registerAnchor(props.anchor, blockNode));
+          continue;
+        }
+        if (afterProps[0] === "*") {
+          const { name, end } = readAliasName(afterProps, 0, l.no);
+          if (!atLineEnd(afterProps, end))
+            throw new YamlError(`Unexpected content after alias at line ${l.no}`);
+          this.advanceLine();
+          seq.items.push(this.registerAnchor(props.anchor, this.resolveAlias(name, l.no)));
+          continue;
+        }
+        if (isSeqLine(afterProps)) {
+          this.overlay = { lineIdx: this.lineIdx, indent: itemCol + props.pos, text: afterProps, rawCol: afterRawCol };
+          seq.items.push(this.registerAnchor(props.anchor, this.parseSeq(itemCol + props.pos)));
+          continue;
+        }
+        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: afterProps, rawCol: afterRawCol };
+        const node = this.parseMapOrScalar(itemCol, indent, props.tag);
+        seq.items.push(this.registerAnchor(props.anchor, node));
+        continue;
+      }
+      if (content[0] === "*") {
+        const { name, end } = readAliasName(content, 0, l.no);
+        if (!atLineEnd(content, end)) {
+          throw new YamlError(`Unexpected content after alias at line ${l.no}`);
+        }
+        this.advanceLine();
+        seq.items.push(this.resolveAlias(name, l.no));
+        continue;
+      }
+      if (content[0] === "[" || content[0] === "{") {
+        seq.items.push(this.parseFlowFrom(this.lineIdx, itemRawCol));
+        continue;
+      }
+      if (content[0] === "|" || content[0] === ">") {
+        seq.items.push(this.parseBlockScalar(content, 0, indent, l.no));
+        continue;
+      }
+      this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
+      seq.items.push(this.parseMapOrScalar(itemCol, indent));
     }
     return seq;
   }
-  parseMapOrScalar(indent) {
-    const l = this.lines[this.i];
-    const { value: first, end } = readScalar(l.text, 0, l.no, true);
-    const afterKey = skipSpaces(l.text, end);
-    if (l.text[afterKey] !== ":") {
-      if (!atLineEnd(l.text, end))
-        throw new YamlError(`Unexpected content at line ${l.no}: ${l.text}`);
-      this.i++;
-      const next = this.lines[this.i];
-      if (next && next.indent > indent)
-        throw new YamlError(`Multi-line scalars are not supported in aria templates (line ${next.no})`);
-      return first;
-    }
-    const map = { kind: "map", entries: [], line: l.no };
-    for (;; ) {
-      const cur = this.lines[this.i];
-      const { value: key, end: keyEnd } = readScalar(cur.text, 0, cur.no, true);
-      const colon = skipSpaces(cur.text, keyEnd);
-      if (cur.text[colon] !== ":")
-        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
-      const valueStart = skipSpaces(cur.text, colon + 1);
-      this.i++;
-      let value;
-      if (valueStart < cur.text.length && cur.text[valueStart] !== "#") {
-        const read = readScalar(cur.text, valueStart, cur.no, false);
-        if (!atLineEnd(cur.text, read.end))
-          throw new YamlError(`Unexpected content at line ${cur.no}: ${cur.text}`);
-        value = read.value;
-        const next = this.lines[this.i];
-        if (next && next.indent > indent)
-          throw new YamlError(`Multi-line scalars are not supported in aria templates (line ${next.no})`);
-      } else {
-        const next = this.lines[this.i];
-        if (next && isSeqLine(next.text) && next.indent >= indent)
-          value = this.parseSeq(next.indent);
-        else if (next && next.indent > indent)
-          value = this.parseMapOrScalar(next.indent);
-        else
-          value = { kind: "scalar", value: null, line: cur.no };
+  parseBlockNodeAt(next, parentIndent, tag) {
+    if (isSeqLine(next.text))
+      return this.parseSeq(next.indent);
+    if (next.text[0] === "[" || next.text[0] === "{")
+      return this.parseFlowFrom(this.lineIdx, next.rawCol);
+    if (next.text[0] === "|" || next.text[0] === ">")
+      return this.parseBlockScalar(next.text, 0, parentIndent, next.no);
+    if (next.text[0] === "&" || next.text[0] === "!") {
+      const props = readProps(next.text, 0, next.no);
+      const effTag = props.tag ?? tag;
+      if (atLineEnd(next.text, props.pos)) {
+        this.advanceLine();
+        const deeper = this.peekLine();
+        const inner = deeper && deeper.indent > parentIndent ? this.parseBlockNodeAt(deeper, parentIndent, effTag) : { kind: "scalar", value: applyTagToPlain("", effTag), line: next.no };
+        return this.registerAnchor(props.anchor, inner);
       }
-      map.entries.push({ key, value });
-      const after = this.lines[this.i];
-      if (!after || after.indent !== indent || isSeqLine(after.text))
-        break;
+      const after = next.text.slice(props.pos);
+      const afterRawCol = next.rawCol + props.pos;
+      if (after[0] === "[" || after[0] === "{") {
+        return this.registerAnchor(props.anchor, this.parseFlowFrom(this.lineIdx, afterRawCol));
+      }
+      if (after[0] === "|" || after[0] === ">") {
+        return this.registerAnchor(props.anchor, this.parseBlockScalar(after, 0, parentIndent, next.no));
+      }
+      if (after[0] === "*") {
+        const { name, end } = readAliasName(after, 0, next.no);
+        if (!atLineEnd(after, end))
+          throw new YamlError(`Unexpected content after alias at line ${next.no}`);
+        this.advanceLine();
+        return this.registerAnchor(props.anchor, this.resolveAlias(name, next.no));
+      }
+      this.overlay = { lineIdx: this.lineIdx, indent: next.indent, text: after, rawCol: afterRawCol };
+      return this.registerAnchor(props.anchor, this.parseMapOrScalar(next.indent, parentIndent, effTag));
     }
-    return map;
+    if (next.text[0] === "*") {
+      const { name, end } = readAliasName(next.text, 0, next.no);
+      if (!atLineEnd(next.text, end))
+        throw new YamlError(`Unexpected content after alias at line ${next.no}`);
+      this.advanceLine();
+      return this.resolveAlias(name, next.no);
+    }
+    return this.parseMapOrScalar(next.indent, parentIndent, tag);
+  }
+  readQuotedScalar(startLineIdx, startCol, quote) {
+    const startLineNo = startLineIdx + 1;
+    let out = "";
+    let li = startLineIdx;
+    let col = startCol + 1;
+    const isDouble = quote === '"';
+    for (;; ) {
+      if (li >= this.rawLines.length) {
+        throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
+      }
+      const line = this.rawLines[li];
+      if (col >= line.length) {
+        out = out.replace(/[ \t]+$/, "");
+        let emptyCount = 0;
+        li++;
+        while (li < this.rawLines.length && this.rawLines[li].trim() === "") {
+          emptyCount++;
+          li++;
+        }
+        if (li >= this.rawLines.length) {
+          throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
+        }
+        out += emptyCount === 0 ? " " : `
+`.repeat(emptyCount);
+        col = skipSpaces(this.rawLines[li], 0);
+        continue;
+      }
+      const ch = line[col];
+      if (isDouble) {
+        if (ch === '"') {
+          return {
+            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
+            endLineIdx: li,
+            endCol: col + 1
+          };
+        }
+        if (ch === "\\") {
+          const n = line[col + 1];
+          if (n === undefined) {
+            li++;
+            if (li >= this.rawLines.length) {
+              throw new YamlError(`Missing closing "quote at line ${startLineNo}`);
+            }
+            col = skipSpaces(this.rawLines[li], 0);
+            continue;
+          }
+          if (n === "x" || n === "u" || n === "U") {
+            const len = n === "x" ? 2 : n === "u" ? 4 : 8;
+            const hex = line.slice(col + 2, col + 2 + len);
+            if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len) {
+              throw new YamlError(`Invalid escape sequence at line ${li + 1}`);
+            }
+            out += String.fromCodePoint(parseInt(hex, 16));
+            col += 2 + len;
+            continue;
+          }
+          if (!(n in DQ_ESCAPES)) {
+            throw new YamlError(`Invalid escape sequence \\${n} at line ${li + 1}`);
+          }
+          out += DQ_ESCAPES[n];
+          col += 2;
+          continue;
+        }
+        out += ch;
+        col++;
+      } else {
+        if (ch === "'") {
+          if (line[col + 1] === "'") {
+            out += "'";
+            col += 2;
+            continue;
+          }
+          return {
+            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
+            endLineIdx: li,
+            endCol: col + 1
+          };
+        }
+        out += ch;
+        col++;
+      }
+    }
+  }
+  readPlainSegment(text, pos, lineNo, asKey) {
+    let i = pos;
+    while (i < text.length) {
+      if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
+        break;
+      if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+        if (asKey)
+          break;
+        throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
+      }
+      i++;
+    }
+    const raw = text.slice(pos, i).trimEnd();
+    return { raw, end: pos + raw.length };
+  }
+  readPlainContinuations(firstRaw, minIndent, tag) {
+    let acc = firstRaw;
+    for (;; ) {
+      let scan = this.lineIdx;
+      let emptyCount = 0;
+      while (scan < this.rawLines.length && this.rawLines[scan].trim() === "") {
+        emptyCount++;
+        scan++;
+      }
+      if (scan >= this.rawLines.length)
+        break;
+      const raw = this.rawLines[scan];
+      const lead = raw.match(/^\s*/)[0];
+      if (/\t/.test(lead))
+        break;
+      const trimmed = raw.trimEnd().trimStart();
+      if (!trimmed || trimmed.startsWith("#"))
+        break;
+      const ind = raw.trimEnd().length - trimmed.length;
+      if (ind < minIndent)
+        break;
+      if (ind === 0 && (isDocStart(trimmed) || isDocEnd(trimmed)))
+        break;
+      if (isSeqLine(trimmed) || lineHasMappingColon(trimmed))
+        break;
+      let end = trimmed.length;
+      for (let i = 1;i < trimmed.length; i++) {
+        if (trimmed[i] === "#" && /\s/.test(trimmed[i - 1])) {
+          end = i;
+          break;
+        }
+      }
+      const part = trimmed.slice(0, end).trimEnd();
+      acc += (emptyCount === 0 ? " " : `
+`.repeat(emptyCount)) + part;
+      this.advanceLine(scan + 1);
+    }
+    return applyTagToPlain(acc, tag);
+  }
+  parseBlockScalar(headerLine, pos, parentIndent, lineNo) {
+    const style = headerLine[pos];
+    let p = pos + 1;
+    let chomp = "clip";
+    let explicitIndent = 0;
+    while (p < headerLine.length && headerLine[p] !== " " && headerLine[p] !== "\t" && headerLine[p] !== "#") {
+      const ch = headerLine[p];
+      if (ch === "-" && chomp === "clip") {
+        chomp = "strip";
+        p++;
+      } else if (ch === "+" && chomp === "clip") {
+        chomp = "keep";
+        p++;
+      } else if (ch >= "1" && ch <= "9" && explicitIndent === 0) {
+        explicitIndent = Number(ch);
+        p++;
+      } else {
+        throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
+      }
+    }
+    if (!atLineEnd(headerLine, p)) {
+      throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
+    }
+    this.advanceLine();
+    let contentIndent;
+    if (explicitIndent > 0) {
+      contentIndent = (parentIndent < 0 ? 0 : parentIndent) + explicitIndent;
+    } else {
+      let scan = this.lineIdx;
+      let maxEmptySpaces = 0;
+      contentIndent = -1;
+      while (scan < this.rawLines.length) {
+        const raw = this.rawLines[scan];
+        if (raw.trim() === "") {
+          const sp = leadingSpaces(raw);
+          if (sp > maxEmptySpaces)
+            maxEmptySpaces = sp;
+          scan++;
+          continue;
+        }
+        const ind = leadingSpaces(raw);
+        if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
+          break;
+        if (ind > parentIndent) {
+          contentIndent = ind;
+        }
+        break;
+      }
+      if (contentIndent === -1) {
+        contentIndent = Math.max(parentIndent + 1, maxEmptySpaces);
+      }
+    }
+    const collected = [];
+    while (this.lineIdx < this.rawLines.length) {
+      const raw = this.rawLines[this.lineIdx];
+      if (raw.trim() === "") {
+        collected.push({ empty: true, text: raw.length > contentIndent ? raw.slice(contentIndent) : "" });
+        this.lineIdx++;
+        continue;
+      }
+      const ind = leadingSpaces(raw);
+      if (ind < contentIndent)
+        break;
+      if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
+        break;
+      collected.push({ empty: false, text: raw.slice(contentIndent) });
+      this.lineIdx++;
+    }
+    this.overlay = null;
+    const endedAtEofTrailingEmpty = this.lineIdx === this.rawLines.length && this.rawLines.length > 0 && this.rawLines[this.rawLines.length - 1] === "";
+    let trailingEmpty = 0;
+    while (collected.length > 0 && collected[collected.length - 1].empty) {
+      collected.pop();
+      trailingEmpty++;
+    }
+    if (endedAtEofTrailingEmpty && trailingEmpty > 0) {
+      trailingEmpty--;
+    }
+    if (collected.length === 0) {
+      const val = chomp === "keep" ? `
+`.repeat(trailingEmpty) : "";
+      return { kind: "scalar", value: val, line: lineNo, quoted: true };
+    }
+    let body = "";
+    if (style === "|") {
+      body = collected.map((c) => c.empty ? c.text : c.text).join(`
+`);
+    } else {
+      let idx = 0;
+      let prevMoreIndented = false;
+      let hadContent = false;
+      while (idx < collected.length) {
+        if (collected[idx].empty) {
+          let emptyRun = 0;
+          while (idx < collected.length && collected[idx].empty) {
+            emptyRun++;
+            idx++;
+          }
+          if (!hadContent) {
+            body += `
+`.repeat(emptyRun);
+          } else if (idx < collected.length) {
+            const nextMore = collected[idx].text.startsWith(" ") || collected[idx].text.startsWith("\t");
+            body += `
+`.repeat(prevMoreIndented || nextMore ? emptyRun + 1 : emptyRun);
+          }
+          continue;
+        }
+        const curText = collected[idx].text;
+        const curMore = curText.startsWith(" ") || curText.startsWith("\t");
+        if (hadContent && !collected[idx - 1].empty) {
+          body += prevMoreIndented || curMore ? `
+` : " ";
+        }
+        body += curText;
+        hadContent = true;
+        prevMoreIndented = curMore;
+        idx++;
+      }
+    }
+    if (chomp === "clip")
+      body += `
+`;
+    else if (chomp === "keep")
+      body += `
+`.repeat(1 + trailingEmpty);
+    return { kind: "scalar", value: body, line: lineNo, quoted: true };
+  }
+  parseFlowFrom(startLineIdx, startCol) {
+    const cursor = { line: startLineIdx, col: startCol };
+    const peek = () => {
+      if (cursor.line >= this.rawLines.length)
+        return "";
+      const ln = this.rawLines[cursor.line];
+      return cursor.col < ln.length ? ln[cursor.col] : `
+`;
+    };
+    const advance = () => {
+      if (cursor.line >= this.rawLines.length)
+        return;
+      const ln = this.rawLines[cursor.line];
+      if (cursor.col < ln.length) {
+        cursor.col++;
+      } else {
+        cursor.line++;
+        cursor.col = 0;
+      }
+    };
+    const skipWsAndComments = () => {
+      while (cursor.line < this.rawLines.length) {
+        const ln = this.rawLines[cursor.line];
+        if (cursor.col >= ln.length) {
+          cursor.line++;
+          cursor.col = 0;
+          continue;
+        }
+        const ch = ln[cursor.col];
+        if (ch === " " || ch === "\t") {
+          cursor.col++;
+          continue;
+        }
+        if (ch === "#") {
+          cursor.line++;
+          cursor.col = 0;
+          continue;
+        }
+        break;
+      }
+    };
+    const isFlowIndicator = (ch) => ch === "," || ch === "[" || ch === "]" || ch === "{" || ch === "}";
+    const readFlowQuoted = (quote) => {
+      const res = this.readQuotedScalar(cursor.line, cursor.col, quote);
+      cursor.line = res.endLineIdx;
+      cursor.col = res.endCol;
+      return res.value;
+    };
+    const readFlowPlain = (tag) => {
+      const startLineNo = cursor.line + 1;
+      let acc = "";
+      let firstSegment = true;
+      for (;; ) {
+        const ln = this.rawLines[cursor.line];
+        let segStart = cursor.col;
+        let i = segStart;
+        let hitStop = false;
+        while (i < ln.length) {
+          const ch = ln[i];
+          if (isFlowIndicator(ch)) {
+            hitStop = true;
+            break;
+          }
+          if (ch === "#" && i > segStart && /\s/.test(ln[i - 1])) {
+            hitStop = true;
+            break;
+          }
+          if (ch === ":") {
+            const next = ln[i + 1];
+            if (next === undefined || /\s/.test(next) || isFlowIndicator(next)) {
+              hitStop = true;
+              break;
+            }
+          }
+          i++;
+        }
+        const seg = ln.slice(segStart, i).trimEnd();
+        if (firstSegment) {
+          acc = seg;
+          firstSegment = false;
+        } else {
+          acc += seg;
+        }
+        cursor.col = i;
+        if (hitStop || cursor.col < ln.length)
+          break;
+        let scanLine = cursor.line + 1;
+        let emptyCount = 0;
+        while (scanLine < this.rawLines.length && this.rawLines[scanLine].trim() === "") {
+          emptyCount++;
+          scanLine++;
+        }
+        if (scanLine >= this.rawLines.length)
+          break;
+        const nextLn = this.rawLines[scanLine];
+        const nextCol = skipSpaces(nextLn, 0);
+        const nextCh = nextLn[nextCol];
+        if (!nextCh || nextCh === "#" || isFlowIndicator(nextCh))
+          break;
+        if (nextCh === ":" && (nextCol + 1 >= nextLn.length || /\s/.test(nextLn[nextCol + 1]) || isFlowIndicator(nextLn[nextCol + 1])))
+          break;
+        acc += emptyCount === 0 ? " " : `
+`.repeat(emptyCount);
+        cursor.line = scanLine;
+        cursor.col = nextCol;
+      }
+      return { kind: "scalar", value: applyTagToPlain(acc, tag), line: startLineNo };
+    };
+    const readFlowNode = () => {
+      skipWsAndComments();
+      const lineNo = cursor.line + 1;
+      let anchor;
+      let tag;
+      while (cursor.line < this.rawLines.length) {
+        const ch2 = peek();
+        if (ch2 === "&") {
+          const ln = this.rawLines[cursor.line];
+          const p = readProps(ln, cursor.col, lineNo);
+          if (p.anchor !== undefined)
+            anchor = p.anchor;
+          if (p.tag !== undefined)
+            tag = p.tag;
+          cursor.col = p.pos;
+          skipWsAndComments();
+          continue;
+        }
+        if (ch2 === "!") {
+          const ln = this.rawLines[cursor.line];
+          const p = readProps(ln, cursor.col, lineNo);
+          if (p.anchor !== undefined)
+            anchor = p.anchor;
+          if (p.tag !== undefined)
+            tag = p.tag;
+          cursor.col = p.pos;
+          skipWsAndComments();
+          continue;
+        }
+        break;
+      }
+      const ch = peek();
+      if (ch === "*") {
+        const ln = this.rawLines[cursor.line];
+        const { name, end } = readAliasName(ln, cursor.col, cursor.line + 1);
+        cursor.col = end;
+        return this.registerAnchor(anchor, this.resolveAlias(name, cursor.line + 1));
+      }
+      if (ch === "[") {
+        return this.registerAnchor(anchor, readFlowSeq());
+      }
+      if (ch === "{") {
+        return this.registerAnchor(anchor, readFlowMap());
+      }
+      if (ch === '"' || ch === "'") {
+        return this.registerAnchor(anchor, readFlowQuoted(ch));
+      }
+      return this.registerAnchor(anchor, readFlowPlain(tag));
+    };
+    const readFlowSeq = () => {
+      const seqLine = cursor.line + 1;
+      advance();
+      const items = [];
+      for (;; ) {
+        skipWsAndComments();
+        if (cursor.line >= this.rawLines.length) {
+          throw new YamlError(`Unterminated flow sequence starting at line ${seqLine}`);
+        }
+        if (peek() === "]") {
+          advance();
+          break;
+        }
+        const itemLine = cursor.line + 1;
+        const node = readFlowNode();
+        skipWsAndComments();
+        if (peek() === ":") {
+          const ln = this.rawLines[cursor.line];
+          const nextCh = ln[cursor.col + 1];
+          if (nextCh === undefined || /\s/.test(nextCh) || isFlowIndicator(nextCh)) {
+            if (node.kind !== "scalar") {
+              throw new YamlError(`Complex flow mapping keys are not supported (line ${itemLine})`);
+            }
+            advance();
+            skipWsAndComments();
+            let val;
+            if (peek() === "," || peek() === "]") {
+              val = { kind: "scalar", value: null, line: cursor.line + 1 };
+            } else {
+              val = readFlowNode();
+            }
+            items.push({ kind: "map", entries: [{ key: node, value: val }], line: itemLine });
+          } else {
+            items.push(node);
+          }
+        } else {
+          items.push(node);
+        }
+        skipWsAndComments();
+        const sep = peek();
+        if (sep === ",") {
+          advance();
+          continue;
+        }
+        if (sep === "]") {
+          advance();
+          break;
+        }
+        throw new YamlError(`Expected "," or "]" in flow sequence at line ${cursor.line + 1}`);
+      }
+      return { kind: "seq", items, line: seqLine };
+    };
+    const readFlowMap = () => {
+      const mapLine = cursor.line + 1;
+      advance();
+      const rawEntries = [];
+      for (;; ) {
+        skipWsAndComments();
+        if (cursor.line >= this.rawLines.length) {
+          throw new YamlError(`Unterminated flow mapping starting at line ${mapLine}`);
+        }
+        if (peek() === "}") {
+          advance();
+          break;
+        }
+        const entryLine = cursor.line + 1;
+        const keyNode = readFlowNode();
+        if (keyNode.kind !== "scalar") {
+          throw new YamlError(`Complex flow mapping keys are not supported (line ${entryLine})`);
+        }
+        skipWsAndComments();
+        let value;
+        if (peek() === ":") {
+          advance();
+          skipWsAndComments();
+          if (peek() === "," || peek() === "}") {
+            value = { kind: "scalar", value: null, line: cursor.line + 1 };
+          } else {
+            value = readFlowNode();
+          }
+        } else if (peek() === "," || peek() === "}") {
+          value = { kind: "scalar", value: null, line: entryLine };
+        } else {
+          throw new YamlError(`Expected ":" in flow mapping at line ${cursor.line + 1}`);
+        }
+        rawEntries.push({ key: keyNode, value });
+        skipWsAndComments();
+        const sep = peek();
+        if (sep === ",") {
+          advance();
+          continue;
+        }
+        if (sep === "}") {
+          advance();
+          break;
+        }
+        throw new YamlError(`Expected "," or "}" in flow mapping at line ${cursor.line + 1}`);
+      }
+      return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
+    };
+    const result = readFlowNode();
+    if (cursor.line < this.rawLines.length) {
+      if (!atLineEnd(this.rawLines[cursor.line], cursor.col)) {
+        throw new YamlError(`Unexpected content after flow collection at line ${cursor.line + 1}`);
+      }
+      this.advanceLine(cursor.line + 1);
+    } else {
+      this.advanceLine(cursor.line);
+    }
+    return result;
+  }
+  readLineLeadingScalar(l, asKey, tag) {
+    const ch = l.text[0];
+    if (ch === '"' || ch === "'") {
+      const res = this.readQuotedScalar(this.lineIdx, l.rawCol, ch);
+      return { value: res.value, endLineIdx: res.endLineIdx, endCol: res.endCol, isQuoted: true };
+    }
+    const seg = this.readPlainSegment(l.text, 0, l.no, asKey);
+    return {
+      value: { kind: "scalar", value: applyTagToPlain(seg.raw, tag), line: l.no },
+      endLineIdx: this.lineIdx,
+      endCol: l.rawCol + seg.end,
+      isQuoted: false
+    };
+  }
+  parseMapOrScalar(indent, parentIndent, tag) {
+    const l = this.peekLine();
+    const firstRead = this.readLineLeadingScalar(l, true, tag);
+    const endRawLine = this.rawLines[firstRead.endLineIdx];
+    const afterKey = skipSpaces(endRawLine, firstRead.endCol);
+    const hasColon = endRawLine[afterKey] === ":" && (afterKey + 1 === endRawLine.length || /\s/.test(endRawLine[afterKey + 1]));
+    if (!hasColon) {
+      if (!atLineEnd(endRawLine, firstRead.endCol)) {
+        throw new YamlError(`Unexpected content at line ${firstRead.endLineIdx + 1}: ${l.text}`);
+      }
+      this.advanceLine(firstRead.endLineIdx + 1);
+      if (!firstRead.isQuoted) {
+        const rawFirst = this.readPlainSegment(l.text, 0, l.no, true).raw;
+        const minContIndent = parentIndent < 0 ? indent + 1 : Math.min(indent, parentIndent + 1);
+        const combined = this.readPlainContinuations(rawFirst, minContIndent, tag);
+        return { kind: "scalar", value: combined, line: l.no };
+      }
+      return firstRead.value;
+    }
+    const mapLine = l.no;
+    const rawEntries = [];
+    for (;; ) {
+      const cur = this.peekLine();
+      const keyRead = this.readLineLeadingScalar(cur, true);
+      const keyEndRaw = this.rawLines[keyRead.endLineIdx];
+      const colon = skipSpaces(keyEndRaw, keyRead.endCol);
+      if (keyEndRaw[colon] !== ":") {
+        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
+      }
+      const valueStart = skipSpaces(keyEndRaw, colon + 1);
+      const valueLineIdx = keyRead.endLineIdx;
+      const valueLineNo = valueLineIdx + 1;
+      let value;
+      if (valueStart < keyEndRaw.length && keyEndRaw[valueStart] !== "#") {
+        const props = readProps(keyEndRaw, valueStart, valueLineNo);
+        if (atLineEnd(keyEndRaw, props.pos)) {
+          this.advanceLine(valueLineIdx + 1);
+          const next = this.peekLine();
+          let blockVal;
+          if (next && isSeqLine(next.text) && next.indent >= indent) {
+            blockVal = this.parseSeq(next.indent);
+          } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+            blockVal = this.parseBlockNodeAt(next, indent, props.tag);
+          } else {
+            blockVal = { kind: "scalar", value: applyTagToPlain("", props.tag), line: valueLineNo };
+          }
+          value = this.registerAnchor(props.anchor, blockVal);
+        } else {
+          const valCh = keyEndRaw[props.pos];
+          if (valCh === "[" || valCh === "{") {
+            value = this.registerAnchor(props.anchor, this.parseFlowFrom(valueLineIdx, props.pos));
+          } else if (valCh === "|" || valCh === ">") {
+            this.lineIdx = valueLineIdx;
+            this.overlay = null;
+            value = this.registerAnchor(props.anchor, this.parseBlockScalar(keyEndRaw, props.pos, indent, valueLineNo));
+          } else if (valCh === "*") {
+            const { name, end } = readAliasName(keyEndRaw, props.pos, valueLineNo);
+            if (!atLineEnd(keyEndRaw, end)) {
+              throw new YamlError(`Unexpected content after alias at line ${valueLineNo}`);
+            }
+            this.advanceLine(valueLineIdx + 1);
+            value = this.registerAnchor(props.anchor, this.resolveAlias(name, valueLineNo));
+          } else if (valCh === '"' || valCh === "'") {
+            const q = this.readQuotedScalar(valueLineIdx, props.pos, valCh);
+            if (!atLineEnd(this.rawLines[q.endLineIdx], q.endCol)) {
+              throw new YamlError(`Unexpected content at line ${q.endLineIdx + 1}`);
+            }
+            this.advanceLine(q.endLineIdx + 1);
+            value = this.registerAnchor(props.anchor, q.value);
+          } else {
+            const seg = this.readPlainSegment(keyEndRaw, props.pos, valueLineNo, false);
+            if (!atLineEnd(keyEndRaw, seg.end)) {
+              throw new YamlError(`Unexpected content at line ${valueLineNo}: ${cur.text}`);
+            }
+            this.advanceLine(valueLineIdx + 1);
+            const combined = this.readPlainContinuations(seg.raw, indent + 1, props.tag);
+            value = this.registerAnchor(props.anchor, { kind: "scalar", value: combined, line: valueLineNo });
+          }
+        }
+      } else {
+        this.advanceLine(valueLineIdx + 1);
+        const next = this.peekLine();
+        if (next && isSeqLine(next.text) && next.indent >= indent) {
+          value = this.parseSeq(next.indent);
+        } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+          value = this.parseBlockNodeAt(next, indent);
+        } else {
+          value = { kind: "scalar", value: null, line: cur.no };
+        }
+      }
+      rawEntries.push({ key: keyRead.value, value });
+      const after = this.peekLine();
+      if (!after || after.indent !== indent || isSeqLine(after.text) || after.indent === 0 && (isDocStart(after.text) || isDocEnd(after.text))) {
+        break;
+      }
+    }
+    return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
   }
 }
-function isSeqLine(text) {
-  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
-}
-
 class ParserError extends Error {
   pos;
   constructor(message, pos) {
@@ -6056,11 +6925,38 @@ function describeAsymmetric(v) {
   return typeof d === "function" ? d.call(v) : v.toString();
 }
 function ariaSnapshotAssertion(expected) {
-  if (typeof expected !== "string") {
-    throw new Error("toMatchAriaSnapshot() needs an inline template string: snapshot files (.aria.yml) are not supported yet");
-  }
   const source = unshiftAriaTemplate(expected);
   return { assert: "to_match_aria_snapshot", template: parseAriaTemplate(source), expected: source };
+}
+function resolveAriaSnapshotPath(name, ctx) {
+  let segments;
+  if (name !== undefined) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
+    }
+    const rawSegments = name.split(/[\\/]+/).filter(Boolean);
+    if (rawSegments.length === 0) {
+      throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
+    }
+    const last = rawSegments[rawSegments.length - 1];
+    if (!path4.extname(last)) {
+      rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
+    }
+    segments = rawSegments;
+  } else {
+    const seq = ctx ? ctx.ariaSnapshotSeq = (ctx.ariaSnapshotSeq ?? 0) + 1 : 1;
+    const baseTitle = ctx?.testInfo.titlePath.join("-") || "snapshot";
+    const safeBase = baseTitle.replace(/[^a-zA-Z0-9._-]+/g, "-");
+    segments = [`${safeBase}-${seq}.aria.yml`];
+  }
+  if (typeof ctx?.testInfo.snapshotPath === "function") {
+    return ctx.testInfo.snapshotPath(...segments);
+  }
+  const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
+  const specDir = path4.dirname(specFile);
+  const specBase = path4.basename(specFile);
+  const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
+  return path4.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -6224,15 +7120,57 @@ Received: ${received}`), soft);
       }
       return res;
     }, (seen) => recursiveEquals(seen, value), opts?.timeout),
-    toMatchAriaSnapshot: async (expected, opts) => {
-      let assertion;
+    toMatchAriaSnapshot: async (expectedOrOpts, opts) => {
+      const ctx = getActiveExpectContext();
+      if (typeof expectedOrOpts === "string") {
+        let assertion2;
+        try {
+          assertion2 = ariaSnapshotAssertion(expectedOrOpts);
+        } catch (err) {
+          if (!soft)
+            clearTransientErrorMeta(ctx);
+          const detail = err instanceof Error ? err.message : String(err);
+          const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot(expected) failed
+
+Error: ${detail}`);
+          try {
+            recordErrorMeta(wrapped, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+          }
+          return;
+        }
+        return runAssert(assertion2, opts?.timeout);
+      }
+      if (expectedOrOpts !== undefined && (typeof expectedOrOpts !== "object" || expectedOrOpts === null || Array.isArray(expectedOrOpts))) {
+        if (!soft)
+          clearTransientErrorMeta(ctx);
+        const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot() failed
+
+Error: expected argument must be a YAML template string or an options object { name?, timeout? }`);
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+      if (negate) {
+        if (!soft)
+          clearTransientErrorMeta(ctx);
+        handleSoftOrThrow(new Error("expect(locator).not.toMatchAriaSnapshot() cannot be used with snapshot files (.aria.yml)"), soft);
+        return;
+      }
+      const fileOpts = expectedOrOpts;
+      const timeout = fileOpts?.timeout ?? opts?.timeout ?? defaultTimeout;
+      let snapshotPath;
       try {
-        assertion = ariaSnapshotAssertion(expected);
+        snapshotPath = resolveAriaSnapshotPath(fileOpts?.name, ctx);
       } catch (err) {
         if (!soft)
-          clearTransientErrorMeta(getActiveExpectContext());
+          clearTransientErrorMeta(ctx);
         const detail = err instanceof Error ? err.message : String(err);
-        const wrapped = new Error(`expect(locator).${negate ? "not." : ""}toMatchAriaSnapshot(expected) failed
+        const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed
 
 Error: ${detail}`);
         try {
@@ -6242,7 +7180,107 @@ Error: ${detail}`);
         }
         return;
       }
-      return runAssert(assertion, opts?.timeout);
+      if (!soft)
+        clearTransientErrorMeta(ctx);
+      const writeActualSnapshot = async () => {
+        const actual = await loc.ariaSnapshot({ timeout });
+        const normalized = actual.endsWith(`
+`) ? actual : `${actual}
+`;
+        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
+        fs4.writeFileSync(snapshotPath, normalized, "utf8");
+      };
+      if (!fs4.existsSync(snapshotPath)) {
+        try {
+          await writeActualSnapshot();
+        } catch (err) {
+          if (isTestAbortedError(err))
+            throw err;
+          try {
+            recordErrorMeta(err, loc.describe());
+          } catch (recorded) {
+            handleSoftOrThrow(recorded, soft);
+          }
+          return;
+        }
+        if (ctx?.updateSnapshots) {
+          return;
+        }
+        handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
+        return;
+      }
+      const fileContent = fs4.readFileSync(snapshotPath, "utf8");
+      let assertion;
+      try {
+        const trimmed = fileContent.trimEnd();
+        assertion = {
+          assert: "to_match_aria_snapshot",
+          template: parseAriaTemplate(trimmed),
+          expected: trimmed
+        };
+      } catch (err) {
+        if (ctx?.updateSnapshots) {
+          try {
+            await writeActualSnapshot();
+          } catch (writeErr) {
+            if (isTestAbortedError(writeErr))
+              throw writeErr;
+            try {
+              recordErrorMeta(writeErr, loc.describe());
+            } catch (recorded) {
+              handleSoftOrThrow(recorded, soft);
+            }
+          }
+          return;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed
+
+Snapshot: ${snapshotPath}
+Error: ${detail}`);
+        try {
+          recordErrorMeta(wrapped, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+        return;
+      }
+      try {
+        await loc.client.send(loc.sessionId, "assert_locator", {
+          locator: loc.chain,
+          assertion,
+          negate: false,
+          timeout_ms: timeout
+        });
+        return;
+      } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
+        if (ctx?.updateSnapshots) {
+          try {
+            await writeActualSnapshot();
+          } catch (writeErr) {
+            if (isTestAbortedError(writeErr))
+              throw writeErr;
+            try {
+              recordErrorMeta(writeErr, loc.describe());
+            } catch (recorded) {
+              handleSoftOrThrow(recorded, soft);
+            }
+          }
+          return;
+        }
+        if (err instanceof Error && !err.message.includes(snapshotPath)) {
+          err.message = `${err.message}
+
+Snapshot: ${snapshotPath}`;
+        }
+        try {
+          recordErrorMeta(err, loc.describe());
+        } catch (recorded) {
+          handleSoftOrThrow(recorded, soft);
+        }
+      }
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
     toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
@@ -6288,7 +7326,7 @@ function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
     get not() {
       return makePageAssertions(page, !negate, soft, customMatchers);
     },
-    toMatchAriaSnapshot: (expected, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expected, opts),
+    toMatchAriaSnapshot: (expectedOrOpts, opts) => makeLocatorAssertions(page.locator("body"), negate, soft).toMatchAriaSnapshot(expectedOrOpts, opts),
     toHaveURL: (urlOrRegExp, opts) => {
       if (typeof urlOrRegExp === "function") {
         const predicate = urlOrRegExp;
