@@ -3661,8 +3661,14 @@ class PageImpl {
     this.syncSessionHook();
     feed?.close();
   }
-  async readNetwork(feed) {
-    const resp = await feed.send(this.sessionId, "get_network", { errors_only: false, clear: false, limit: 1000 }, { privileged: true });
+  async readNetwork(feed, sinceSeq) {
+    const resp = await feed.send(this.sessionId, "get_network", {
+      errors_only: false,
+      clear: false,
+      limit: 1000,
+      since_seq: sinceSeq,
+      include_started: true
+    }, { privileged: true });
     const list = resp.data?.payload ?? [];
     return [...list].sort((a, b) => a.seq - b.seq);
   }
@@ -3671,7 +3677,7 @@ class PageImpl {
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.networkClient = feed;
-    this.networkReady = this.readNetwork(feed).then((list) => {
+    this.networkReady = this.readNetwork(feed, this.networkSeq).then((list) => {
       for (const ev of list)
         this.networkSeq = Math.max(this.networkSeq, ev.seq);
     }).catch(() => {
@@ -3703,7 +3709,7 @@ class PageImpl {
     return this.networkPump;
   }
   async deliverNetwork(feed) {
-    const list = await this.readNetwork(feed);
+    const list = await this.readNetwork(feed, this.networkSeq);
     for (const ev of list) {
       if (ev.seq <= this.networkSeq)
         continue;
@@ -3712,11 +3718,13 @@ class PageImpl {
       const reqUrl = String(k.url ?? "");
       if (!reqUrl)
         continue;
-      if (k.type === "http_request" || k.type === "http_failure") {
+      if (k.type === "request_started") {
+        const reqObj = this.makeStartedRequest(reqUrl, ev.seq, k);
+        this.emit("request", reqObj);
+      } else if (k.type === "http_request" || k.type === "http_failure") {
         const status = Number(k.status ?? 0);
         const resObj = this.makeNetworkResponse(reqUrl, status, k);
         const reqObj = resObj.request();
-        this.emit("request", reqObj);
         this.emit("response", resObj);
         this.emit("requestfinished", reqObj);
       } else if (k.type === "request_failed") {
@@ -3732,7 +3740,6 @@ class PageImpl {
           response: async () => null,
           failure: () => ({ errorText })
         });
-        this.emit("request", reqObj);
         this.emit("requestfailed", reqObj);
       }
     }
@@ -3974,6 +3981,59 @@ class PageImpl {
       forced_colors: wire(options.forcedColors)
     });
   }
+  makeStartedRequest(reqUrl, startedSeq, kind) {
+    const method = String(kind.method ?? "GET");
+    const reqHeaders = headerRecord(kind.request_headers);
+    const requestId = typeof kind.request_id === "string" ? kind.request_id : undefined;
+    const resourceType = typeof kind.resource_type === "string" && kind.resource_type ? kind.resource_type : "fetch";
+    let responsePromise = null;
+    const resolveResponse = () => {
+      responsePromise ??= this.waitForRequestOutcome(startedSeq, reqUrl, method, requestId);
+      return responsePromise;
+    };
+    return makeRequest({
+      url: () => reqUrl,
+      method: () => method,
+      headers: () => reqHeaders,
+      postData: () => typeof kind.post_data === "string" ? kind.post_data : null,
+      resourceType: () => resourceType,
+      response: resolveResponse,
+      failure: () => null
+    });
+  }
+  async waitForRequestOutcome(startedSeq, reqUrl, method, requestId) {
+    const deadline = Date.now() + this.defaultTimeout;
+    let cursor = startedSeq;
+    while (!this.closed && Date.now() < deadline) {
+      const resp = await this.client.send(this.sessionId, "get_network", {
+        errors_only: false,
+        clear: false,
+        limit: 200,
+        since_seq: cursor,
+        include_started: false
+      }, { privileged: true });
+      const list = resp.data?.payload ?? [];
+      for (const ev of list) {
+        const seq = typeof ev.seq === "number" ? ev.seq : 0;
+        if (seq > cursor)
+          cursor = seq;
+        const k = ev.kind;
+        const evReqId = typeof k.request_id === "string" ? k.request_id : undefined;
+        const idMatches = requestId !== undefined && evReqId !== undefined && evReqId === requestId;
+        const urlMethodMatches = String(k.url ?? "") === reqUrl && String(k.method ?? "GET") === method;
+        if (!idMatches && !urlMethodMatches)
+          continue;
+        if (k.type === "http_request" || k.type === "http_failure") {
+          return this.makeNetworkResponse(String(k.url ?? reqUrl), Number(k.status ?? 0), k);
+        }
+        if (k.type === "request_failed") {
+          return null;
+        }
+      }
+      await this.waitForTimeout(30);
+    }
+    return null;
+  }
   makeNetworkResponse(reqUrl, status, kind) {
     const requestId = typeof kind.request_id === "string" ? kind.request_id : undefined;
     const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
@@ -4063,7 +4123,9 @@ class PageImpl {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
-        limit: 200
+        limit: 200,
+        since_seq: startSeq,
+        include_started: false
       });
       const list = resp.data?.payload ?? [];
       for (let i = 0;i < list.length; i++) {
@@ -4100,7 +4162,9 @@ class PageImpl {
       const resp = await this.client.send(this.sessionId, "get_network", {
         errors_only: false,
         clear: false,
-        limit: 200
+        limit: 200,
+        since_seq: startSeq,
+        include_started: true
       });
       const list = resp.data?.payload ?? [];
       for (let i = 0;i < list.length; i++) {
@@ -4109,23 +4173,12 @@ class PageImpl {
         if (seq <= startSeq || this.claimedRequestSeqs.has(seq))
           continue;
         const k = ev.kind;
-        if (k.type !== "http_request" && k.type !== "http_failure" && k.type !== "request_failed") {
+        if (k.type !== "request_started")
           continue;
-        }
         const reqUrl = String(k.url ?? "");
         if (!reqUrl)
           continue;
-        const method = String(k.method ?? "GET");
-        const reqHeaders = headerRecord(k.request_headers);
-        const reqObj = makeRequest({
-          url: () => reqUrl,
-          method: () => method,
-          headers: () => reqHeaders,
-          postData: () => typeof k.post_data === "string" ? k.post_data : null,
-          resourceType: () => "fetch",
-          response: async () => (k.type === "http_request" || k.type === "http_failure") && k.status != null ? this.makeNetworkResponse(reqUrl, Number(k.status), k) : null,
-          failure: () => k.type === "request_failed" ? { errorText: String(k.error_text ?? "failed") } : null
-        });
+        const reqObj = this.makeStartedRequest(reqUrl, seq, k);
         const matched = typeof predicate === "function" ? await predicate(reqObj) : matchesUrlPattern(reqUrl, predicate);
         if (matched && !this.claimedRequestSeqs.has(seq)) {
           this.claimedRequestSeqs.add(seq);
