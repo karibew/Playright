@@ -1648,7 +1648,10 @@ impl DaemonState {
             let live = entry.live.as_ref().unwrap();
             let raw_frame = live
                 .page
-                .capture_frame(CaptureOptions { full_page })
+                .capture_frame(CaptureOptions {
+                    full_page,
+                    ..Default::default()
+                })
                 .await
                 .map_err(CodedAppError::from_engine)?;
             // Default frames get an unannotated `NNNN.raw.webp` companion from the same capture,
@@ -1744,7 +1747,7 @@ impl DaemonState {
         let live = entry.live.as_ref()?;
         let frame = tokio::time::timeout(
             Duration::from_secs(3),
-            live.page.capture_frame(CaptureOptions { full_page: false }),
+            live.page.capture_frame(CaptureOptions::default()),
         )
         .await
         .ok()?
@@ -3632,7 +3635,7 @@ async fn capture_engine_for_diff(
             .await
             .map_err(CodedAppError::from_engine)?;
         let raw_frame = page
-            .capture_frame(CaptureOptions { full_page: false })
+            .capture_frame(CaptureOptions::default())
             .await
             .map_err(CodedAppError::from_engine)?;
         let encoded =

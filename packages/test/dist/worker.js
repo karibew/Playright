@@ -1862,6 +1862,65 @@ var selectors = {
 };
 
 // src/locator.ts
+function buildScreenshotQuery(options) {
+  let type = options?.type ?? "png";
+  if (!options?.type && options?.path) {
+    const ext = path.extname(options.path).toLowerCase();
+    if (ext === ".jpg" || ext === ".jpeg") {
+      type = "jpeg";
+    }
+  }
+  if (options?.quality !== undefined) {
+    if (type !== "jpeg") {
+      throw new Error("quality is unsupported for the png screenshots");
+    }
+    if (typeof options.quality !== "number" || !Number.isFinite(options.quality) || options.quality < 0 || options.quality > 100) {
+      throw new Error("quality must be between 0 and 100");
+    }
+  }
+  if (options?.clip !== undefined) {
+    const { x, y, width, height } = options.clip;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      throw new Error("Clipped area is either empty or outside the resulting image");
+    }
+  }
+  const maskChains = (options?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
+  const query = {
+    query: "screenshot",
+    full_page: !!options?.fullPage,
+    type
+  };
+  if (options?.clip !== undefined) {
+    query.clip = {
+      x: options.clip.x,
+      y: options.clip.y,
+      width: options.clip.width,
+      height: options.clip.height
+    };
+  }
+  if (options?.quality !== undefined) {
+    query.quality = Math.round(options.quality);
+  }
+  if (options?.omitBackground !== undefined) {
+    query.omit_background = !!options.omitBackground;
+  }
+  if (maskChains.length > 0) {
+    query.mask = maskChains;
+  }
+  if (options?.maskColor !== undefined) {
+    query.mask_color = options.maskColor;
+  }
+  if (options?.animations !== undefined) {
+    query.animations = options.animations;
+  }
+  if (options?.caret !== undefined) {
+    query.caret = options.caret;
+  }
+  if (options?.scale !== undefined) {
+    query.scale = options.scale;
+  }
+  return query;
+}
 function toStringMatcher(input, exact) {
   if (input instanceof RegExp) {
     return {
@@ -2406,10 +2465,7 @@ class LocatorImpl {
     return this.runQuery({ query: "bounding_box" }, options?.timeout);
   }
   async screenshot(options) {
-    const res = await this.runQuery({
-      query: "screenshot",
-      full_page: !!options?.fullPage
-    });
+    const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
@@ -5769,11 +5825,13 @@ ${rawExpr}
     this.emit("close");
   }
   async screenshot(options) {
+    const query = buildScreenshotQuery(options);
     const resp = await this.client.send(this.sessionId, "locator_query", {
-      query: { query: "screenshot", full_page: !!options?.fullPage }
+      query,
+      ...options?.timeout !== undefined ? { timeout_ms: options.timeout } : {}
     });
     const res = resp.data?.payload;
-    const bytes = new Uint8Array(Buffer.from(res.base64, "base64"));
+    const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
       await fs3.writeFile(options.path, bytes);

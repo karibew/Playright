@@ -1760,6 +1760,7 @@ impl EnginePage for WebKitPage {
                 json!({
                     "page_id": self.page_id,
                     "full_page": opts.full_page,
+                    "omit_background": opts.omit_background,
                     "slot": slot_idx,
                 }),
             )

@@ -24,6 +24,8 @@ pub enum VisionError {
     },
     #[error("image dimensions {width}x{height} exceed WebP limit (16383x16383)")]
     DimensionsExceedWebpLimit { width: u32, height: u32 },
+    #[error("invalid CSS color: {0}")]
+    InvalidColor(String),
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +34,22 @@ pub struct AnnotatedFrame {
     pub width: u32,
     pub height: u32,
 }
+
+#[derive(Debug, Clone)]
+pub struct EncodedScreenshot {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotEncoding {
+    Png,
+    Jpeg { quality: u8 },
+}
+
+/// Default Playwright screenshot mask overlay color (`#FF00FF`).
+pub const DEFAULT_MASK_COLOR: Rgba<u8> = Rgba([255, 0, 255, 255]);
 
 #[derive(Debug, Clone)]
 pub struct VisualDiffReport {
@@ -616,6 +634,242 @@ fn prepare_rgba_screenshot_webp(
     })
 }
 
+/// Parses a CSS color string (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`,
+/// or common CSS named colors) into an `Rgba<u8>`.
+pub fn parse_css_color(input: &str) -> Result<Rgba<u8>, VisionError> {
+    let s = input.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return Err(VisionError::InvalidColor(input.to_string()));
+        }
+        let parse_hex = |part: &str| u8::from_str_radix(part, 16).ok();
+        let rgba = match hex.len() {
+            3 => {
+                let r = parse_hex(&hex[0..1]).map(|v| v * 17);
+                let g = parse_hex(&hex[1..2]).map(|v| v * 17);
+                let b = parse_hex(&hex[2..3]).map(|v| v * 17);
+                match (r, g, b) {
+                    (Some(r), Some(g), Some(b)) => Some(Rgba([r, g, b, 255])),
+                    _ => None,
+                }
+            }
+            4 => {
+                let r = parse_hex(&hex[0..1]).map(|v| v * 17);
+                let g = parse_hex(&hex[1..2]).map(|v| v * 17);
+                let b = parse_hex(&hex[2..3]).map(|v| v * 17);
+                let a = parse_hex(&hex[3..4]).map(|v| v * 17);
+                match (r, g, b, a) {
+                    (Some(r), Some(g), Some(b), Some(a)) => Some(Rgba([r, g, b, a])),
+                    _ => None,
+                }
+            }
+            6 => match (parse_hex(&hex[0..2]), parse_hex(&hex[2..4]), parse_hex(&hex[4..6])) {
+                (Some(r), Some(g), Some(b)) => Some(Rgba([r, g, b, 255])),
+                _ => None,
+            },
+            8 => match (
+                parse_hex(&hex[0..2]),
+                parse_hex(&hex[2..4]),
+                parse_hex(&hex[4..6]),
+                parse_hex(&hex[6..8]),
+            ) {
+                (Some(r), Some(g), Some(b), Some(a)) => Some(Rgba([r, g, b, a])),
+                _ => None,
+            },
+            _ => None,
+        };
+        return rgba.ok_or_else(|| VisionError::InvalidColor(input.to_string()));
+    }
+
+    let lower = s.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let normalized = inner.replace(['/', ','], " ");
+        let parts: Vec<&str> = normalized.split_whitespace().collect();
+        if parts.len() == 3 || parts.len() == 4 {
+            let parse_channel = |tok: &str| -> Option<u8> {
+                if let Some(pct) = tok.strip_suffix('%') {
+                    let v = pct.parse::<f64>().ok()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    Some(((v / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8)
+                } else {
+                    let v = tok.parse::<f64>().ok()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    Some(v.round().clamp(0.0, 255.0) as u8)
+                }
+            };
+            let parse_alpha = |tok: &str| -> Option<u8> {
+                if let Some(pct) = tok.strip_suffix('%') {
+                    let v = pct.parse::<f64>().ok()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    Some(((v / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8)
+                } else {
+                    let v = tok.parse::<f64>().ok()?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    Some((v * 255.0).round().clamp(0.0, 255.0) as u8)
+                }
+            };
+            if let (Some(r), Some(g), Some(b)) = (
+                parse_channel(parts[0]),
+                parse_channel(parts[1]),
+                parse_channel(parts[2]),
+            ) {
+                let a = if parts.len() == 4 {
+                    parse_alpha(parts[3]).ok_or_else(|| VisionError::InvalidColor(input.to_string()))?
+                } else {
+                    255
+                };
+                return Ok(Rgba([r, g, b, a]));
+            }
+        }
+        return Err(VisionError::InvalidColor(input.to_string()));
+    }
+
+    match lower.as_str() {
+        "black" => Ok(Rgba([0, 0, 0, 255])),
+        "white" => Ok(Rgba([255, 255, 255, 255])),
+        "red" => Ok(Rgba([255, 0, 0, 255])),
+        "lime" => Ok(Rgba([0, 255, 0, 255])),
+        "green" => Ok(Rgba([0, 128, 0, 255])),
+        "blue" => Ok(Rgba([0, 0, 255, 255])),
+        "yellow" => Ok(Rgba([255, 255, 0, 255])),
+        "cyan" | "aqua" => Ok(Rgba([0, 255, 255, 255])),
+        "magenta" | "fuchsia" => Ok(Rgba([255, 0, 255, 255])),
+        "pink" => Ok(Rgba([255, 192, 203, 255])),
+        "purple" => Ok(Rgba([128, 0, 128, 255])),
+        "orange" => Ok(Rgba([255, 165, 0, 255])),
+        "gray" | "grey" => Ok(Rgba([128, 128, 128, 255])),
+        "silver" => Ok(Rgba([192, 192, 192, 255])),
+        "maroon" => Ok(Rgba([128, 0, 0, 255])),
+        "olive" => Ok(Rgba([128, 128, 0, 255])),
+        "navy" => Ok(Rgba([0, 0, 128, 255])),
+        "teal" => Ok(Rgba([0, 128, 128, 255])),
+        "transparent" => Ok(Rgba([0, 0, 0, 0])),
+        _ => Err(VisionError::InvalidColor(input.to_string())),
+    }
+}
+
+/// Crops, masks, optionally scales to CSS pixel resolution, and encodes a `CapturedFrame`
+/// as PNG or JPEG for `page.screenshot()` / `locator.screenshot()`.
+pub fn prepare_screenshot_frame(
+    frame: &CapturedFrame,
+    crop: Option<CropRect>,
+    masks: &[CropRect],
+    mask_color: Rgba<u8>,
+    css_scale: bool,
+    encoding: ScreenshotEncoding,
+) -> Result<EncodedScreenshot, VisionError> {
+    let (mut img, css_w, css_h) = decode_captured_frame(frame)?;
+    let scale_x = img.width() as f64 / css_w.max(1) as f64;
+    let scale_y = img.height() as f64 / css_h.max(1) as f64;
+
+    if mask_color[3] > 0 {
+        for m in masks {
+            let x0 = ((m.x * scale_x).floor() as i32).max(0) as u32;
+            let y0 = ((m.y * scale_y).floor() as i32).max(0) as u32;
+            let x1 = (((m.x + m.width) * scale_x).ceil() as i32).max(0) as u32;
+            let y1 = (((m.y + m.height) * scale_y).ceil() as i32).max(0) as u32;
+            for py in y0..y1.min(img.height()) {
+                for px in x0..x1.min(img.width()) {
+                    if mask_color[3] == 255 {
+                        img.put_pixel(px, py, mask_color);
+                    } else {
+                        let dst = img.get_pixel(px, py);
+                        let sa = mask_color[3] as u32;
+                        let inv_sa = 255 - sa;
+                        let r = ((mask_color[0] as u32 * sa + dst[0] as u32 * inv_sa + 127) / 255) as u8;
+                        let g = ((mask_color[1] as u32 * sa + dst[1] as u32 * inv_sa + 127) / 255) as u8;
+                        let b = ((mask_color[2] as u32 * sa + dst[2] as u32 * inv_sa + 127) / 255) as u8;
+                        let a = (sa + (dst[3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                        img.put_pixel(px, py, Rgba([r, g, b, a]));
+                    }
+                }
+            }
+        }
+    }
+
+    let (mut final_img, target_css_w, target_css_h) = if let Some(c) = crop {
+        let r = enclosing_int_rect(c);
+        let x = ((r.x * scale_x).round() as i64).max(0) as u32;
+        let y = ((r.y * scale_y).round() as i64).max(0) as u32;
+        let w = ((r.width * scale_x).round() as u32)
+            .max(1)
+            .min(img.width().saturating_sub(x).max(1));
+        let h = ((r.height * scale_y).round() as u32)
+            .max(1)
+            .min(img.height().saturating_sub(y).max(1));
+        let cropped = image::imageops::crop_imm(
+            &img,
+            x.min(img.width().saturating_sub(1)),
+            y.min(img.height().saturating_sub(1)),
+            w,
+            h,
+        )
+        .to_image();
+        let cw = (r.width.round() as u32).max(1).min(css_w.max(1));
+        let ch = (r.height.round() as u32).max(1).min(css_h.max(1));
+        (cropped, cw, ch)
+    } else {
+        (img, css_w.max(1), css_h.max(1))
+    };
+
+    if css_scale && (final_img.width() != target_css_w || final_img.height() != target_css_h) {
+        final_img = image::imageops::resize(
+            &final_img,
+            target_css_w,
+            target_css_h,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+
+    let (width, height) = final_img.dimensions();
+    let bytes = match encoding {
+        ScreenshotEncoding::Png => {
+            let mut buf = Cursor::new(Vec::new());
+            image::codecs::png::PngEncoder::new(&mut buf).write_image(
+                final_img.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgba8,
+            )?;
+            buf.into_inner()
+        }
+        ScreenshotEncoding::Jpeg { quality } => {
+            let mut rgb = image::RgbImage::new(width, height);
+            for (x, y, px) in final_img.enumerate_pixels() {
+                let a = px[3] as u32;
+                let inv_a = 255 - a;
+                let r = ((px[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+                let g = ((px[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+                let b = ((px[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+            let mut buf = Vec::new();
+            let mut encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+            encoder.encode_image(&rgb)?;
+            buf
+        }
+    };
+
+    Ok(EncodedScreenshot {
+        bytes,
+        width,
+        height,
+    })
+}
+
 /// Cross-engine visual diff that normalizes `actual` onto `expected` dimensions if needed.
 pub fn diff_webp_images_normalized(
     expected_webp: &[u8],
@@ -1074,5 +1328,89 @@ mod enclosing_rect_tests {
         // Float noise on an integral box adds nothing.
         let r = enclosing_int_rect(CropRect { x: 3.0000001, y: 7.0, width: 27.9999999, height: 28.0 });
         assert_eq!((r.x, r.y, r.width, r.height), (3.0, 7.0, 28.0, 28.0));
+    }
+
+    #[test]
+    fn parses_css_colors_for_screenshot_masks() {
+        assert_eq!(parse_css_color("#f0f").unwrap(), Rgba([255, 0, 255, 255]));
+        assert_eq!(parse_css_color("#0f08").unwrap(), Rgba([0, 255, 0, 136]));
+        assert_eq!(parse_css_color("#123456").unwrap(), Rgba([0x12, 0x34, 0x56, 255]));
+        assert_eq!(parse_css_color("#12345680").unwrap(), Rgba([0x12, 0x34, 0x56, 0x80]));
+        assert_eq!(parse_css_color("rgb(10, 20, 30)").unwrap(), Rgba([10, 20, 30, 255]));
+        assert_eq!(parse_css_color("rgba(10, 20, 30, 0.5)").unwrap(), Rgba([10, 20, 30, 128]));
+        assert_eq!(parse_css_color("rgb(10 20 30 / 50%)").unwrap(), Rgba([10, 20, 30, 128]));
+        assert_eq!(parse_css_color("red").unwrap(), Rgba([255, 0, 0, 255]));
+        assert_eq!(parse_css_color("transparent").unwrap(), Rgba([0, 0, 0, 0]));
+        assert!(parse_css_color("not-a-color").is_err());
+        assert!(parse_css_color("#ééé").is_err());
+    }
+
+    #[test]
+    fn prepares_png_jpeg_clip_mask_and_css_scale() {
+        // 2x Retina frame: 200x100 device pixels for 100x50 CSS pixels.
+        let mut img = RgbaImage::from_pixel(200, 100, Rgba([10, 20, 30, 255]));
+        for y in 0..100 {
+            for x in 0..200 {
+                if (x + y) % 3 == 0 {
+                    img.put_pixel(x, y, Rgba([200, 150, 100, 255]));
+                }
+            }
+        }
+        let frame = CapturedFrame::Rgba8 {
+            pixels: img.into_raw(),
+            width: 200,
+            height: 100,
+            css_width: 100,
+            css_height: 50,
+        };
+
+        let png = prepare_screenshot_frame(
+            &frame,
+            Some(CropRect { x: 10.0, y: 10.0, width: 40.0, height: 20.0 }),
+            &[CropRect { x: 10.0, y: 10.0, width: 20.0, height: 20.0 }],
+            Rgba([0, 255, 0, 255]),
+            false,
+            ScreenshotEncoding::Png,
+        )
+        .unwrap();
+        assert_eq!((png.width, png.height), (80, 40));
+        assert!(png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory_with_format(&png.bytes, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(*decoded.get_pixel(5, 5), Rgba([0, 255, 0, 255]));
+
+        let css_png = prepare_screenshot_frame(
+            &frame,
+            None,
+            &[],
+            DEFAULT_MASK_COLOR,
+            true,
+            ScreenshotEncoding::Png,
+        )
+        .unwrap();
+        assert_eq!((css_png.width, css_png.height), (100, 50));
+
+        let jpeg_high = prepare_screenshot_frame(
+            &frame,
+            None,
+            &[],
+            DEFAULT_MASK_COLOR,
+            false,
+            ScreenshotEncoding::Jpeg { quality: 95 },
+        )
+        .unwrap();
+        let jpeg_low = prepare_screenshot_frame(
+            &frame,
+            None,
+            &[],
+            DEFAULT_MASK_COLOR,
+            false,
+            ScreenshotEncoding::Jpeg { quality: 10 },
+        )
+        .unwrap();
+        assert!(jpeg_high.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(jpeg_low.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(jpeg_low.bytes.len() < jpeg_high.bytes.len());
     }
 }

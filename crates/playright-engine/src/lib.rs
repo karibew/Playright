@@ -177,9 +177,12 @@ pub enum ActionPointResult {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureOptions {
+    #[serde(default)]
     pub full_page: bool,
+    #[serde(default)]
+    pub omit_background: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -832,6 +835,21 @@ pub trait EnginePage: Send + Sync {
         &self,
         chains: &[LocatorChain],
     ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError>;
+
+    /// Returns bounding boxes for every visible element matching any chain in `chains`.
+    async fn locator_all_bounding_boxes(
+        &self,
+        chains: &[LocatorChain],
+        full_page: bool,
+    ) -> Result<Vec<ElementBoundingBox>, EngineError> {
+        if chains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let script = locator_js::build_all_bounding_boxes_js(chains, full_page);
+        let val = self.eval_internal_json(&script, false).await?;
+        let boxes: Vec<ElementBoundingBox> = serde_json::from_value(val).unwrap_or_default();
+        Ok(boxes)
+    }
 
     async fn extract_resilient_ts_locator(
         &self,

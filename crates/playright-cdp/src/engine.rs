@@ -3334,10 +3334,31 @@ impl EnginePage for ChromiumPage {
         if opts.full_page {
             params["captureBeyondViewport"] = json!(true);
         }
-        let res = self
+        if opts.omit_background {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    Some(json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })),
+                )
+                .await;
+        }
+        let capture_res = self
             .conn
             .call(Some(&self.cdp_session_id), "Page.captureScreenshot", Some(params))
-            .await?;
+            .await;
+        if opts.omit_background {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    Some(json!({})),
+                )
+                .await;
+        }
+        let res = capture_res?;
         let b64 = res["data"]
             .as_str()
             .ok_or_else(|| EngineError::Internal("missing screenshot base64 payload".into()))?;

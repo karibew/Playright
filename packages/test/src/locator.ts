@@ -23,6 +23,81 @@ import type {
   TimeoutOption,
 } from './types.ts';
 
+export function buildScreenshotQuery(options?: ScreenshotOptions): Record<string, unknown> {
+  let type: 'png' | 'jpeg' = options?.type ?? 'png';
+  if (!options?.type && options?.path) {
+    const ext = path.extname(options.path).toLowerCase();
+    if (ext === '.jpg' || ext === '.jpeg') {
+      type = 'jpeg';
+    }
+  }
+  if (options?.quality !== undefined) {
+    if (type !== 'jpeg') {
+      throw new Error('quality is unsupported for the png screenshots');
+    }
+    if (
+      typeof options.quality !== 'number' ||
+      !Number.isFinite(options.quality) ||
+      options.quality < 0 ||
+      options.quality > 100
+    ) {
+      throw new Error('quality must be between 0 and 100');
+    }
+  }
+  if (options?.clip !== undefined) {
+    const { x, y, width, height } = options.clip;
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      throw new Error('Clipped area is either empty or outside the resulting image');
+    }
+  }
+  const maskChains = (options?.mask ?? [])
+    .filter((m): m is LocatorImpl => isLocatorLike(m))
+    .map((m) => m.chain);
+
+  const query: Record<string, unknown> = {
+    query: 'screenshot',
+    full_page: !!options?.fullPage,
+    type,
+  };
+  if (options?.clip !== undefined) {
+    query.clip = {
+      x: options.clip.x,
+      y: options.clip.y,
+      width: options.clip.width,
+      height: options.clip.height,
+    };
+  }
+  if (options?.quality !== undefined) {
+    query.quality = Math.round(options.quality);
+  }
+  if (options?.omitBackground !== undefined) {
+    query.omit_background = !!options.omitBackground;
+  }
+  if (maskChains.length > 0) {
+    query.mask = maskChains;
+  }
+  if (options?.maskColor !== undefined) {
+    query.mask_color = options.maskColor;
+  }
+  if (options?.animations !== undefined) {
+    query.animations = options.animations;
+  }
+  if (options?.caret !== undefined) {
+    query.caret = options.caret;
+  }
+  if (options?.scale !== undefined) {
+    query.scale = options.scale;
+  }
+  return query;
+}
+
 export function toStringMatcher(
   input: string | RegExp,
   exact: boolean
@@ -797,10 +872,10 @@ export class LocatorImpl implements Locator {
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
-    const res = await this.runQuery<{ base64: string }>({
-      query: 'screenshot',
-      full_page: !!options?.fullPage,
-    });
+    const res = await this.runQuery<{ base64: string }>(
+      buildScreenshotQuery(options),
+      options?.timeout
+    );
     const buf = Buffer.from(res.base64, 'base64');
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
