@@ -543,19 +543,96 @@ pub enum RouteResolution {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OriginStorageEntrySpec {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbIndexSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path_array: Option<Vec<String>>,
+    #[serde(default)]
+    pub multi_entry: bool,
+    #[serde(default)]
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbRecordSpec {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_encoded: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value: Option<serde_json::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub value_encoded: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbStoreSpec {
+    pub name: String,
+    #[serde(default)]
+    pub auto_increment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path_array: Option<Vec<String>>,
+    #[serde(default)]
+    pub records: Vec<IndexedDbRecordSpec>,
+    #[serde(default)]
+    pub indexes: Vec<IndexedDbIndexSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedDbDatabaseSpec {
+    pub name: String,
+    pub version: u64,
+    #[serde(default)]
+    pub stores: Vec<IndexedDbStoreSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OriginStorageSeedSpec {
     pub origin: String,
     #[serde(default)]
     pub local_storage: Vec<OriginStorageEntrySpec>,
+    #[serde(default, rename = "indexedDB", skip_serializing_if = "Vec::is_empty")]
+    pub indexed_db: Vec<IndexedDbDatabaseSpec>,
 }
 
 #[cfg(test)]
@@ -602,5 +679,37 @@ mod tests {
                 ignore_case: false,
             }
         );
+    }
+
+    #[test]
+    fn origin_storage_seed_indexeddb_serde_roundtrip() {
+        let raw = serde_json::json!({
+            "origin": "https://app.example.com",
+            "localStorage": [{ "name": "theme", "value": "dark" }],
+            "indexedDB": [{
+                "name": "firebaseLocalStorageDb",
+                "version": 1,
+                "stores": [{
+                    "name": "firebaseLocalStorage",
+                    "autoIncrement": false,
+                    "keyPath": "fbase_key",
+                    "records": [
+                        { "value": { "fbase_key": "user", "token": "abc" } },
+                        { "key": "null-entry", "value": null }
+                    ],
+                    "indexes": [{
+                        "name": "by_email",
+                        "keyPathArray": ["tenant", "email"],
+                        "multiEntry": false,
+                        "unique": true
+                    }]
+                }]
+            }]
+        });
+        let spec: OriginStorageSeedSpec = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(spec.indexed_db.len(), 1);
+        assert_eq!(spec.indexed_db[0].stores[0].records[1].value, Some(serde_json::Value::Null));
+        let back = serde_json::to_value(&spec).unwrap();
+        assert_eq!(back, raw);
     }
 }

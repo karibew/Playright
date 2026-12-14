@@ -5558,7 +5558,7 @@ ${rawExpr}
                 store: async (url, setCookies) => {
                   contextStore.store(url, setCookies).catch(() => {});
                 },
-                storageState: () => contextStore.storageState()
+                storageState: (opts2) => contextStore.storageState(opts2)
               }
             });
             return fetcher.fetch(opts?.url ?? reqObj.url(), {
@@ -6506,7 +6506,7 @@ class BrowserContextImpl {
     });
   }
   async storageState(options) {
-    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state");
+    const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state", { indexed_db: !!options?.indexedDB });
     const raw = resp.data?.payload ?? {};
     const state2 = {
       cookies: this.normalizeCookies(raw.cookies),
@@ -6514,7 +6514,10 @@ class BrowserContextImpl {
     };
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      try {
+        await fs3.chmod(options.path, 384);
+      } catch {}
     }
     return state2;
   }
@@ -6594,7 +6597,7 @@ function contextCookieStore(context) {
       if (parsed.length)
         await context.addCookies(parsed);
     },
-    storageState: () => context.storageState()
+    storageState: (opts) => context.storageState(opts)
   };
 }
 
@@ -6632,10 +6635,13 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
-    const state2 = await this.cookieStore.storageState();
+    const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
       await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2));
+      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      try {
+        await fs3.chmod(options.path, 384);
+      } catch {}
     }
     return state2;
   }
@@ -9200,7 +9206,17 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
       await context.addCookies(rawState.cookies);
     }
     if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-      const origins = rawState.origins.filter((o) => o && typeof o.origin === "string" && Array.isArray(o.localStorage) && o.localStorage.length > 0);
+      const origins = rawState.origins.filter((o) => {
+        if (!o || typeof o.origin !== "string")
+          return false;
+        const hasLs = Array.isArray(o.localStorage) && o.localStorage.length > 0;
+        const hasIdb = Array.isArray(o.indexedDB) && o.indexedDB.length > 0;
+        return hasLs || hasIdb;
+      }).map((o) => ({
+        origin: o.origin,
+        localStorage: Array.isArray(o.localStorage) ? o.localStorage : [],
+        ...Array.isArray(o.indexedDB) && o.indexedDB.length > 0 ? { indexedDB: o.indexedDB } : {}
+      }));
       if (origins.length > 0) {
         await client.send(sessionId, "context_seed_storage_origins", { origins });
       }

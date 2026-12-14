@@ -45,7 +45,7 @@ fn is_idempotent_for_replay(cmd: &Command) -> bool {
             | Command::GetNetwork { clear: false, .. }
             | Command::GetDownloads { .. }
             | Command::ContextGetCookies { .. }
-            | Command::ContextStorageState
+            | Command::ContextStorageState { .. }
             | Command::LocatorQuery { .. }
             | Command::AssertPage { .. }
             | Command::AssertLocator { .. }

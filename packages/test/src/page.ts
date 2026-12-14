@@ -54,6 +54,7 @@ import type {
   ScreenshotOptions,
   BinaryBuffer,
   StorageState,
+  StorageStateOptions,
   TimeoutOption,
   ViewportSize,
   WaitForEventOptions,
@@ -2179,7 +2180,7 @@ ${rawExpr}
                 store: async (url, setCookies) => {
                   void contextStore.store(url, setCookies).catch(() => {});
                 },
-                storageState: () => contextStore.storageState(),
+                storageState: (opts) => contextStore.storageState(opts),
               },
             });
             return fetcher.fetch(opts?.url ?? reqObj.url(), {
@@ -3414,10 +3415,11 @@ export class BrowserContextImpl implements BrowserContext {
     );
   }
 
-  async storageState(options?: { path?: string }): Promise<StorageState> {
+  async storageState(options?: StorageStateOptions): Promise<StorageState> {
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
-      'context_storage_state'
+      'context_storage_state',
+      { indexed_db: !!options?.indexedDB }
     );
     const raw = (resp.data?.payload ?? {}) as {
       cookies?: unknown;
@@ -3429,7 +3431,12 @@ export class BrowserContextImpl implements BrowserContext {
     };
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 0o600 });
+      try {
+        await fs.chmod(options.path, 0o600);
+      } catch {
+        // Best-effort on platforms/filesystems without POSIX chmod.
+      }
     }
     return state;
   }
@@ -3497,7 +3504,7 @@ function setCookieValues(headers: Headers): string[] {
 export interface RequestCookieStore {
   headerFor(url: string): Promise<string | undefined>;
   store(url: string, setCookies: string[]): Promise<void>;
-  storageState(): Promise<StorageState>;
+  storageState(options?: { indexedDB?: boolean }): Promise<StorageState>;
 }
 
 /** A standalone jar (`request` fixture, `playwright.request.newContext`). */
@@ -3522,7 +3529,7 @@ export function contextCookieStore(context: BrowserContextImpl): RequestCookieSt
       const parsed = CookieJar.parseSetCookies(url, setCookies);
       if (parsed.length) await context.addCookies(parsed as AddCookieInput[]);
     },
-    storageState: () => context.storageState(),
+    storageState: (opts) => context.storageState(opts),
   };
 }
 
@@ -3580,11 +3587,18 @@ export class APIRequestContextImpl implements APIRequestContext {
     return this.fetch(url, { ...options, method: 'DELETE' });
   }
 
-  async storageState(options?: { path?: string }): Promise<StorageState> {
-    const state = await this.cookieStore.storageState();
+  async storageState(options?: StorageStateOptions): Promise<StorageState> {
+    const state = await this.cookieStore.storageState(
+      options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined
+    );
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, JSON.stringify(state, null, 2));
+      await fs.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 0o600 });
+      try {
+        await fs.chmod(options.path, 0o600);
+      } catch {
+        // Best-effort on platforms/filesystems without POSIX chmod.
+      }
     }
     return state;
   }

@@ -653,9 +653,45 @@ export interface AddCookieInput {
   sameSite?: 'Strict' | 'Lax' | 'None';
 }
 
+export interface StorageStateOptions {
+  path?: string;
+  indexedDB?: boolean;
+}
+
+export interface StorageStateIndexedDBIndex {
+  name: string;
+  keyPath?: string;
+  keyPathArray?: string[];
+  multiEntry: boolean;
+  unique: boolean;
+}
+
+export interface StorageStateIndexedDBRecord {
+  key?: unknown;
+  keyEncoded?: unknown;
+  value?: unknown;
+  valueEncoded?: unknown;
+}
+
+export interface StorageStateIndexedDBStore {
+  name: string;
+  autoIncrement: boolean;
+  keyPath?: string;
+  keyPathArray?: string[];
+  records: StorageStateIndexedDBRecord[];
+  indexes: StorageStateIndexedDBIndex[];
+}
+
+export interface StorageStateIndexedDB {
+  name: string;
+  version: number;
+  stores: StorageStateIndexedDBStore[];
+}
+
 export interface StorageStateOrigin {
   origin: string;
   localStorage: Array<{ name: string; value: string }>;
+  indexedDB?: StorageStateIndexedDB[];
 }
 
 export interface StorageState {
@@ -1068,7 +1104,7 @@ export interface BrowserContext {
   setDefaultTimeout(timeout: number): void;
   /** Changes the default navigation timeout (ms) for this context and its pages (`0` disables). */
   setDefaultNavigationTimeout(timeout: number): void;
-  storageState(options?: { path?: string }): Promise<StorageState>;
+  storageState(options?: StorageStateOptions): Promise<StorageState>;
   /**
    * A raw Chrome DevTools Protocol session attached to `page`'s target. Chromium only: on WebKit
    * this rejects with `UnsupportedByEngine`.
@@ -1146,7 +1182,7 @@ export interface APIRequestContext {
     options?: APIRequestOptions & { method?: string }
   ): Promise<APIResponse>;
   /** Cookies this context holds (for a page's or context's `request`, the browser context's). */
-  storageState(options?: { path?: string }): Promise<StorageState>;
+  storageState(options?: StorageStateOptions): Promise<StorageState>;
   /** Later calls fail; responses already read stay usable. */
   dispose(options?: { reason?: string }): Promise<void>;
 }
