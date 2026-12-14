@@ -274,6 +274,46 @@ fn default_one() -> u8 {
     1
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotImageType {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ScreenshotClip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotAnimations {
+    #[default]
+    Allow,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotCaret {
+    #[default]
+    Hide,
+    Initial,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotScale {
+    #[default]
+    Device,
+    Css,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "query", rename_all = "snake_case")]
 pub enum LocatorQueryKind {
@@ -295,6 +335,24 @@ pub enum LocatorQueryKind {
     Screenshot {
         #[serde(default)]
         full_page: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<ScreenshotClip>,
+        #[serde(default, rename = "type")]
+        image_type: ScreenshotImageType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default)]
+        omit_background: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mask: Vec<LocatorChain>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_color: Option<String>,
+        #[serde(default)]
+        animations: ScreenshotAnimations,
+        #[serde(default)]
+        caret: ScreenshotCaret,
+        #[serde(default)]
+        scale: ScreenshotScale,
     },
     /// The single match's aria tree as YAML, as Playwright's `locator.ariaSnapshot()` prints it.
     AriaSnapshot,

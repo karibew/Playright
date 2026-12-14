@@ -14,7 +14,10 @@ use playright_protocol::{
     MouseButton, PageUrlStamp, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
     TabLifecycleState, TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
 };
-use playright_vision::{diff_webp_images, prepare_screenshot_webp_frame, CropRect};
+use playright_vision::{
+    diff_webp_images, parse_css_color, prepare_screenshot_frame, prepare_screenshot_webp_frame,
+    CropRect, ScreenshotEncoding, DEFAULT_MASK_COLOR,
+};
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
 
@@ -2637,46 +2640,214 @@ async fn dispatch_command(
             }
             let res = tokio::time::timeout(hard_stop, async {
                 let live = entry.live.as_ref().unwrap();
-                if let playright_protocol::LocatorQueryKind::Screenshot { full_page } = query {
-                    let crop = if let Some(ref loc) = locator {
-                        let boxes = live
-                            .page
-                            .locator_bounding_boxes(std::slice::from_ref(loc))
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                        let b = boxes
-                            .into_iter()
-                            .next()
-                            .flatten()
-                            .ok_or_else(|| {
-                                CodedAppError::simple(
-                                    ErrorCode::ElementNotFound,
-                                    "screenshot target not visible",
-                                    true,
-                                )
-                            })?;
-                        Some(CropRect {
-                            x: b.x,
-                            y: b.y,
-                            width: b.width,
-                            height: b.height,
-                        })
-                    } else {
-                        None
+                if let playright_protocol::LocatorQueryKind::Screenshot {
+                    full_page,
+                    clip,
+                    image_type,
+                    quality,
+                    omit_background,
+                    mask,
+                    mask_color,
+                    animations,
+                    caret,
+                    scale,
+                } = query
+                {
+                    if quality.is_some()
+                        && image_type == playright_protocol::ScreenshotImageType::Png
+                    {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            "quality is unsupported for the png screenshots",
+                            false,
+                        ));
+                    }
+                    if quality.is_some_and(|q| q > 100) {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            "quality must be between 0 and 100",
+                            false,
+                        ));
+                    }
+                    if clip.is_some_and(|c| {
+                        !c.x.is_finite()
+                            || !c.y.is_finite()
+                            || !c.width.is_finite()
+                            || !c.height.is_finite()
+                            || c.width <= 0.0
+                            || c.height <= 0.0
+                    }) {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            "Clipped area is either empty or outside the resulting image",
+                            false,
+                        ));
+                    }
+                    let parsed_mask_color = match mask_color.as_deref() {
+                        Some(color) => parse_css_color(color).map_err(|e| {
+                            CodedAppError::simple(ErrorCode::InvalidRequest, e.to_string(), false)
+                        })?,
+                        None => DEFAULT_MASK_COLOR,
                     };
-                    let raw_frame = live
-                        .page
-                        .capture_frame(CaptureOptions { full_page })
-                        .await
-                        .map_err(CodedAppError::from_engine)?;
-                    let webp = prepare_screenshot_webp_frame(&raw_frame, crop, &[])
-                        .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
+
+                    let disable_animations =
+                        animations == playright_protocol::ScreenshotAnimations::Disabled;
+                    let hide_caret = caret == playright_protocol::ScreenshotCaret::Hide;
+
+                    if disable_animations {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  if (!document.getElementById('__pr_freeze_anim')) {
+                                    const s = document.createElement('style');
+                                    s.id = '__pr_freeze_anim';
+                                    s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }';
+                                    (document.head || document.documentElement).appendChild(s);
+                                  }
+                                  window.__pr_paused_anims = [];
+                                  if (typeof document.getAnimations === 'function') {
+                                    for (const a of document.getAnimations()) {
+                                      if (a.playState === 'running') {
+                                        try { a.pause(); window.__pr_paused_anims.push(a); } catch (_) {}
+                                      }
+                                    }
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                    }
+                    if hide_caret {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  if (!document.getElementById('__pr_hide_caret')) {
+                                    const s = document.createElement('style');
+                                    s.id = '__pr_hide_caret';
+                                    s.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
+                                    (document.head || document.documentElement).appendChild(s);
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                    }
+
+                    let capture_result: Result<(Option<CropRect>, Vec<CropRect>, _), CodedAppError> =
+                        async {
+                            let crop = if let Some(ref loc) = locator {
+                                let boxes = live
+                                    .page
+                                    .locator_bounding_boxes(std::slice::from_ref(loc))
+                                    .await
+                                    .map_err(CodedAppError::from_engine)?;
+                                let b = boxes.into_iter().next().flatten().ok_or_else(|| {
+                                    CodedAppError::simple(
+                                        ErrorCode::ElementNotFound,
+                                        "screenshot target not visible",
+                                        true,
+                                    )
+                                })?;
+                                Some(CropRect {
+                                    x: b.x,
+                                    y: b.y,
+                                    width: b.width,
+                                    height: b.height,
+                                })
+                            } else {
+                                clip.map(|c| CropRect {
+                                    x: c.x,
+                                    y: c.y,
+                                    width: c.width,
+                                    height: c.height,
+                                })
+                            };
+
+                            let masks: Vec<CropRect> = if mask.is_empty() {
+                                Vec::new()
+                            } else {
+                                live.page
+                                    .locator_all_bounding_boxes(&mask, full_page)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|b| CropRect {
+                                        x: b.x,
+                                        y: b.y,
+                                        width: b.width,
+                                        height: b.height,
+                                    })
+                                    .collect()
+                            };
+
+                            let raw_frame = live
+                                .page
+                                .capture_frame(CaptureOptions {
+                                    full_page,
+                                    omit_background: omit_background
+                                        && image_type
+                                            == playright_protocol::ScreenshotImageType::Png,
+                                })
+                                .await
+                                .map_err(CodedAppError::from_engine)?;
+
+                            Ok((crop, masks, raw_frame))
+                        }
+                        .await;
+
+                    if hide_caret {
+                        let _ = live
+                            .page
+                            .eval_json("document.getElementById('__pr_hide_caret')?.remove()", false)
+                            .await;
+                    }
+                    if disable_animations {
+                        let _ = live
+                            .page
+                            .eval_json(
+                                r#"(() => {
+                                  document.getElementById('__pr_freeze_anim')?.remove();
+                                  if (Array.isArray(window.__pr_paused_anims)) {
+                                    for (const a of window.__pr_paused_anims) {
+                                      try { a.play(); } catch (_) {}
+                                    }
+                                    delete window.__pr_paused_anims;
+                                  }
+                                })()"#,
+                                false,
+                            )
+                            .await;
+                    }
+
+                    let (crop, masks, raw_frame) = capture_result?;
+                    let encoding = match image_type {
+                        playright_protocol::ScreenshotImageType::Png => ScreenshotEncoding::Png,
+                        playright_protocol::ScreenshotImageType::Jpeg => {
+                            ScreenshotEncoding::Jpeg {
+                                quality: quality.unwrap_or(80),
+                            }
+                        }
+                    };
+                    let css_scale = scale == playright_protocol::ScreenshotScale::Css;
+                    let shot = prepare_screenshot_frame(
+                        &raw_frame,
+                        crop,
+                        &masks,
+                        parsed_mask_color,
+                        css_scale,
+                        encoding,
+                    )
+                    .map_err(|e| {
+                        CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+                    })?;
                     use base64::Engine as _;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&webp.webp_bytes);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
                     return Ok(ResponsePayload::QueryResult(serde_json::json!({
                         "base64": b64,
-                        "width": webp.width,
-                        "height": webp.height
+                        "width": shot.width,
+                        "height": shot.height
                     })));
                 }
                 let val = live
@@ -2860,7 +3031,10 @@ async fn dispatch_command(
 
                 let raw_frame = live
                     .page
-                    .capture_frame(CaptureOptions { full_page })
+                    .capture_frame(CaptureOptions {
+                        full_page,
+                        ..Default::default()
+                    })
                     .await
                     .map_err(CodedAppError::from_engine)?;
 

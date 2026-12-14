@@ -2606,6 +2606,33 @@ pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
     )
 }
 
+/// Returns bounding boxes for every visible element matching any chain in `chains`.
+/// When `full_page` is true, boxes are shifted by `(window.scrollX, window.scrollY)`
+/// so they align with a full-document capture.
+pub fn build_all_bounding_boxes_js(chains: &[LocatorChain], full_page: bool) -> String {
+    let chains_json = json!(chains);
+    let full_page_js = if full_page { "true" } else { "false" };
+    format!(
+        r#"(() => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAINS = {chains_json};
+  const sx = {full_page_js} ? (window.scrollX || 0) : 0;
+  const sy = {full_page_js} ? (window.scrollY || 0) : 0;
+  const out = [];
+  for (const c of CHAINS) {{
+    const matched = __prEvalChain([document.documentElement], c);
+    for (const el of matched) {{
+      if (!__prIsVisible(el)) continue;
+      const r = __prTopViewportRect(el);
+      if (r.width <= 0 || r.height <= 0) continue;
+      out.push({{ x: r.left + sx, y: r.top + sy, width: r.width, height: r.height }});
+    }}
+  }}
+  return out;
+}})()"#
+    )
+}
+
 /// `function(fallbackCss)` called with `this` = the element: the Playwright locator a spec export
 /// writes for it. Candidates are built from the same role, name and label model the locator
 /// engine uses, and a candidate is kept only when replaying it through the engine yields exactly

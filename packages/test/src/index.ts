@@ -63,6 +63,8 @@ export type {
   Request,
   Response,
   Route,
+  ScreenshotClip,
+  ScreenshotOptions,
   StorageState,
   StorageStateOrigin,
   TestInfo,

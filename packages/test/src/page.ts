@@ -15,7 +15,13 @@ import {
   raceTestAbort,
 } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
-import { FrameLocatorImpl, isLocatorLike, LocatorImpl, type LocatorHandlerHooks } from './locator.ts';
+import {
+  buildScreenshotQuery,
+  FrameLocatorImpl,
+  isLocatorLike,
+  LocatorImpl,
+  type LocatorHandlerHooks,
+} from './locator.ts';
 import type {
   AddCookieInput,
   AddLocatorHandlerOptions,
@@ -2394,11 +2400,13 @@ ${rawExpr}
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
+    const query = buildScreenshotQuery(options);
     const resp = await this.client.send(this.sessionId, 'locator_query', {
-      query: { query: 'screenshot', full_page: !!options?.fullPage },
+      query,
+      ...(options?.timeout !== undefined ? { timeout_ms: options.timeout } : {}),
     });
     const res = resp.data?.payload as { base64: string };
-    const bytes = new Uint8Array(Buffer.from(res.base64, 'base64'));
+    const bytes = Buffer.from(res.base64, 'base64');
     if (options?.path) {
       await fs.mkdir(path.dirname(options.path), { recursive: true });
       await fs.writeFile(options.path, bytes);

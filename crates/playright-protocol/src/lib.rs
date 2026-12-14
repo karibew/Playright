@@ -9,7 +9,8 @@ pub use locator::{
     CookieInputSpec, GeolocationSpec, HttpCredentialsSpec, InterceptedDialogPayload,
     InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
     LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, StringMatcher,
+    PageAssertionKind, RouteResolution, ScreenshotAnimations, ScreenshotCaret, ScreenshotClip,
+    ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;

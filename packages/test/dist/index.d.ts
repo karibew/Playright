@@ -358,9 +358,42 @@ export interface HoverOptions extends ForceTimeoutOptions {
   modifiers?: KeyModifier[];
 }
 
+export interface ScreenshotClip {
+  /** x-coordinate of top-left corner of clip area (CSS pixels). */
+  x: number;
+  /** y-coordinate of top-left corner of clip area (CSS pixels). */
+  y: number;
+  /** width of clipping area (CSS pixels). */
+  width: number;
+  /** height of clipping area (CSS pixels). */
+  height: number;
+}
+
 export interface ScreenshotOptions {
-  fullPage?: boolean;
+  /** File path to save the image to. Type is inferred from extension (`.jpg`/`.jpeg` -> `'jpeg'`, otherwise `'png'`) unless `type` is set. */
   path?: string;
+  /** Specify screenshot type, defaults to `'png'`. */
+  type?: 'png' | 'jpeg';
+  /** The quality of the image, between 0-100. Not applicable to `'png'` images. */
+  quality?: number;
+  /** When true, takes a screenshot of the full scrollable page instead of the currently visible viewport. Defaults to `false`. */
+  fullPage?: boolean;
+  /** An object which specifies clipping of the resulting image. */
+  clip?: ScreenshotClip;
+  /** Hides default white background and allows capturing screenshots with transparency. Not applicable to `'jpeg'` images. Defaults to `false`. */
+  omitBackground?: boolean;
+  /** Specify locators that should be masked when the screenshot is taken. */
+  mask?: Locator[];
+  /** Specify the color of the overlay box for masked elements, in CSS color format. Defaults to `'#FF00FF'`. */
+  maskColor?: string;
+  /** When set to `'disabled'`, stops CSS animations, CSS transitions and Web Animations. Defaults to `'allow'`. */
+  animations?: 'disabled' | 'allow';
+  /** When set to `'hide'`, screenshot will hide text caret. Defaults to `'hide'`. */
+  caret?: 'hide' | 'initial';
+  /** When set to `'css'`, screenshot has a single pixel per CSS pixel. Defaults to `'device'`. */
+  scale?: 'css' | 'device';
+  /** Maximum time in milliseconds. */
+  timeout?: number;
 }
 
 export interface PdfMargin {
