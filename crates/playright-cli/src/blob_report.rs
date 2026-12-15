@@ -491,11 +491,13 @@ mod tests {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 

@@ -1,10 +1,12 @@
 mod blob_report;
 mod client;
+mod fix_cmd;
+mod flake_diagnosis;
 mod format;
 mod headful;
 mod html_reporter;
 mod init_cmd;
-mod mcp;
+mod mcp_server;
 mod migrate_report;
 use playright_daemon::reaper;
 mod session_id;
@@ -485,6 +487,20 @@ enum Subcommands {
         #[arg(long)]
         dir: Option<String>,
     },
+    /// Preview or apply self-healing locator fixes from the last test run
+    Fix {
+        /// Path to a heal report JSON file, test-results directory, or spec file to filter (default: test-results/.playright-heal.json)
+        path: Option<String>,
+        /// Apply proposed locator replacements directly to spec files
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Preview proposed locator replacements without modifying files (default)
+        #[arg(long)]
+        dry_run: bool,
+        /// Minimum confidence score (0.0..=1.0) required to include a suggestion
+        #[arg(long, default_value_t = fix_cmd::DEFAULT_MIN_CONFIDENCE, value_name = "SCORE")]
+        min_confidence: f64,
+    },
     /// Run automated Playwright -> @crewkit/playright codemods (e.g. `npx @crewkit/playright codemod .`)
     Codemod {
         /// Transform (`playwright-to-playright`, `imports`, `config`, `package-json`, `ci`) or target directory
@@ -859,6 +875,7 @@ async fn real_main() -> anyhow::Result<()> {
     let uses_daemon = !matches!(
         cli.command,
         Subcommands::Init { .. }
+            | Subcommands::Fix { .. }
             | Subcommands::Codemod { .. }
             | Subcommands::Migrate { .. }
             | Subcommands::Install { .. }
@@ -906,7 +923,26 @@ async fn real_main() -> anyhow::Result<()> {
                 cli.json,
                 cli.quiet,
             ),
-            None => mcp::run_mcp_stdio(paths).await,
+            None => {
+                let default_engine = match cli.engine {
+                    Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+                    Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+                    Some(EngineArg::Both) => {
+                        anyhow::bail!(
+                            "--engine both is not supported for `playright mcp`; use chromium or webkit"
+                        );
+                    }
+                    None => None,
+                };
+                mcp_server::run_mcp_stdio(
+                    paths,
+                    mcp_server::McpServerConfig {
+                        default_engine,
+                        headed: effective_headed,
+                    },
+                )
+                .await
+            }
         };
     }
 
@@ -956,6 +992,22 @@ async fn real_main() -> anyhow::Result<()> {
 
     if let Subcommands::Init { yes, dir } = cli.command {
         return init_cmd::run_init(&paths, yes, dir.as_deref(), cli.json);
+    }
+
+    if let Subcommands::Fix {
+        path,
+        apply,
+        dry_run,
+        min_confidence,
+    } = cli.command
+    {
+        return fix_cmd::run_fix_command(fix_cmd::FixCmdOpts {
+            path,
+            apply,
+            dry_run,
+            min_confidence,
+            json: cli.json,
+        });
     }
 
     if let Subcommands::Codemod {
@@ -1552,6 +1604,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Record { .. }
         | Subcommands::Codegen { .. }
         | Subcommands::Init { .. }
+        | Subcommands::Fix { .. }
         | Subcommands::Codemod { .. }
         | Subcommands::Migrate { .. } => {
             unreachable!()
@@ -1890,6 +1943,51 @@ mod tests {
                 assert!(keep_playwright);
             }
             _ => panic!("expected Subcommands::Migrate"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_fix_flags() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "fix",
+            "test-results/.playright-heal.json",
+            "--apply",
+            "--min-confidence",
+            "0.85",
+            "--json",
+        ])
+        .expect("parse fix --apply --min-confidence 0.85 --json");
+        assert!(parsed.json);
+        match parsed.command {
+            Subcommands::Fix {
+                path,
+                apply,
+                dry_run,
+                min_confidence,
+            } => {
+                assert_eq!(path.as_deref(), Some("test-results/.playright-heal.json"));
+                assert!(apply);
+                assert!(!dry_run);
+                assert!((min_confidence - 0.85).abs() < f64::EPSILON);
+            }
+            _ => panic!("expected Subcommands::Fix"),
+        }
+
+        let defaults = Cli::try_parse_from(["playright", "fix"]).expect("parse fix defaults");
+        match defaults.command {
+            Subcommands::Fix {
+                path,
+                apply,
+                dry_run,
+                min_confidence,
+            } => {
+                assert!(path.is_none());
+                assert!(!apply);
+                assert!(!dry_run);
+                assert!((min_confidence - fix_cmd::DEFAULT_MIN_CONFIDENCE).abs() < f64::EPSILON);
+            }
+            _ => panic!("expected Subcommands::Fix"),
         }
     }
 }

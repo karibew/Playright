@@ -127,7 +127,13 @@ interface TestResultEvent {
   locator?: string;
   expected?: string;
   actual?: string;
-  nearMatches?: Array<{ ref_id: number; role: string; name: string }>;
+  nearMatches?: Array<{
+    ref_id: number;
+    role: string;
+    name: string;
+    test_id?: string;
+    placeholder?: string;
+  }>;
   failureSomPath?: string;
   diffPaths?: { expected: string; actual: string; diff?: string };
   telemetryEvents: Array<Record<string, unknown>>;
@@ -1713,7 +1719,15 @@ async function main(): Promise<void> {
               lastExpected: undefined as string | undefined,
               lastActual: undefined as string | undefined,
               lastDiffPaths: undefined as { expected: string; actual: string; diff?: string } | undefined,
-              lastNearMatches: undefined as Array<{ ref_id: number; role: string; name: string }> | undefined,
+              lastNearMatches: undefined as
+                | Array<{
+                    ref_id: number;
+                    role: string;
+                    name: string;
+                    test_id?: string;
+                    placeholder?: string;
+                  }>
+                | undefined,
               softErrors: [] as Error[],
               screenshotSeq: 0,
             };

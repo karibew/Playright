@@ -35,7 +35,13 @@ export interface ActiveExpectContext {
   lastExpected?: string;
   lastActual?: string;
   lastDiffPaths?: { expected: string; actual: string; diff?: string };
-  lastNearMatches?: Array<{ ref_id: number; role: string; name: string }>;
+  lastNearMatches?: Array<{
+    ref_id: number;
+    role: string;
+    name: string;
+    test_id?: string;
+    placeholder?: string;
+  }>;
   softErrors?: Error[];
   screenshotSeq?: number;
   snapshotSeq?: number;

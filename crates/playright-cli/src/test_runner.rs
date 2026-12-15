@@ -1237,6 +1237,8 @@ pub(crate) struct TestResultEvent {
     pub(crate) expected: Option<String>,
     pub(crate) actual: Option<String>,
     pub(crate) near_matches: Option<Vec<NearMatchMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) heal_suggestions: Vec<crate::fix_cmd::HealSuggestion>,
     pub(crate) failure_som_path: Option<String>,
     pub(crate) diff_paths: Option<DiffPathsMeta>,
     #[serde(default)]
@@ -1247,6 +1249,9 @@ pub(crate) struct TestResultEvent {
     /// Playwright's reports.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) repeat_each_index: usize,
+    /// Structured flake/failure diagnosis derived from the failure capsule (#130).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) diagnosis: Option<crate::flake_diagnosis::FlakeDiagnosis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1286,11 +1291,13 @@ impl TestResultEvent {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 }
@@ -1349,11 +1356,13 @@ impl TestBegin {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 }
@@ -1363,6 +1372,10 @@ pub(crate) struct NearMatchMeta {
     pub(crate) ref_id: u32,
     pub(crate) role: String,
     pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2242,7 +2255,15 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         Err(_) => None,
     };
 
+    for r in &mut all_results {
+        if r.diagnosis.is_none() {
+            r.diagnosis = crate::flake_diagnosis::diagnose(r);
+        }
+    }
+
+    crate::fix_cmd::enrich_test_results(&mut all_results);
     save_last_run(&results_dir, &all_results, stop.is_stopped());
+    crate::fix_cmd::save_heal_report(&results_dir, &all_results);
 
     for reporter_kind in &reporters {
         render_report(
@@ -2338,7 +2359,15 @@ pub async fn run_merge_reports_command(
         cwd.join(&opts.blob_dir)
     };
 
-    let merged = crate::blob_report::load_and_merge_blobs(&blob_dir)?;
+    let mut merged = crate::blob_report::load_and_merge_blobs(&blob_dir)?;
+    for r in &mut merged.results {
+        if r.diagnosis.is_none() {
+            r.diagnosis = crate::flake_diagnosis::diagnose(r);
+        }
+        if r.heal_suggestions.is_empty() {
+            crate::fix_cmd::enrich_test_results(std::slice::from_mut(r));
+        }
+    }
 
     // As in Playwright, `merge-reports` only loads a config when `-c` / `--config` is given,
     // so a repo config with `reporter: 'blob'` does not accidentally hijack merging.
@@ -3651,6 +3680,9 @@ async fn run_single_worker(
                         active_timeout_ms = 0;
                         watchdog_deadline = None;
                         ev.repeat_each_index = job.repeat_each_index;
+                        if ev.diagnosis.is_none() {
+                            ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
+                        }
                         if let Some(ll) = live_list {
                             ll.on_result(&ev);
                         }
@@ -4914,6 +4946,16 @@ fn render_report(
                             .collect();
                         forward_line(machine_stdout, &format!("        Near matches: {}", listed.join(", ")));
                     }
+                    if let Some(top) = r.heal_suggestions.first() {
+                        forward_line(
+                            machine_stdout,
+                            &format!(
+                                "        Heal suggestion ({:.0}%): {} — run `playright fix` to apply",
+                                top.confidence * 100.0,
+                                top.locator_expr
+                            ),
+                        );
+                    }
                     if let Some(ref dp) = r.diff_paths {
                         forward_line(machine_stdout, &format!("        expected: {}", dp.expected));
                         forward_line(machine_stdout, &format!("        actual:   {}", dp.actual));
@@ -4923,6 +4965,9 @@ fn render_report(
                     }
                     if let Some(ref som) = r.failure_som_path {
                         forward_line(machine_stdout, &format!("        frame: {som}"));
+                    }
+                    if let Some(ref diag) = r.diagnosis {
+                        forward_line(machine_stdout, &format!("        {}", diag.compact_line()));
                     }
                 }
             }
@@ -4942,6 +4987,9 @@ fn render_report(
                 forward_line(machine_stdout, &format!("  {} flaky", flaky_results.len()));
                 for r in &flaky_results {
                     forward_line(machine_stdout, &format!("    {}", format_test_title(r, list_base)));
+                    if let Some(ref diag) = r.diagnosis {
+                        forward_line(machine_stdout, &format!("      {}", diag.compact_line()));
+                    }
                 }
             }
             if interrupted > 0 {
@@ -5033,14 +5081,23 @@ fn render_report(
             for r in results {
                 if r.status == "passed" {
                     println!(
-                        "PASS  {}:{} > {}{} [{}] ({}ms)",
+                        "PASS  {}:{} > {}{} [{}] ({}ms){}",
                         r.file,
                         r.line,
                         r.titlePath_str(),
                         r.repeat_suffix(),
                         r.project_name,
-                        r.duration_ms
+                        r.duration_ms,
+                        if r.retry > 0 {
+                            format!(" [flaky, retry #{}]", r.retry)
+                        } else {
+                            String::new()
+                        }
                     );
+                    if let Some(ref diag) = r.diagnosis {
+                        println!("  {}", diag.compact_line());
+                        println!("    Suggestion: {}", diag.suggestion);
+                    }
                 } else if r.status == "skipped" {
                     println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else if r.status == "interrupted" {
@@ -5077,6 +5134,13 @@ fn render_report(
                                 println!("    {}. [role={}] {:?}", i + 1, m.role, m.name);
                             }
                         }
+                    }
+                    if let Some(top) = r.heal_suggestions.first() {
+                        println!(
+                            "  Heal suggestion ({:.0}%): {} — run `playright fix` to apply",
+                            top.confidence * 100.0,
+                            top.locator_expr
+                        );
                     }
                     if r.failure_som_path.is_some() || r.diff_paths.is_some() {
                         println!("\n  Visual Evidence:");
@@ -5116,6 +5180,13 @@ fn render_report(
                                 }
                             }
                         }
+                    }
+                    if let Some(ref diag) = r.diagnosis {
+                        println!("\n  {}", diag.compact_line());
+                        for ev_line in &diag.evidence {
+                            println!("    - {ev_line}");
+                        }
+                        println!("    Suggestion: {}", diag.suggestion);
                     }
                     println!("\n  Re-run single test:\n    playright test {}:{}\n", r.file, r.line);
                 }
@@ -5169,6 +5240,13 @@ fn render_report(
                             .collect();
                         println!("        Near matches: {}", listed.join(", "));
                     }
+                    if let Some(top) = r.heal_suggestions.first() {
+                        println!(
+                            "        Heal suggestion ({:.0}%): {} — run `playright fix` to apply",
+                            top.confidence * 100.0,
+                            top.locator_expr
+                        );
+                    }
                     if let Some(ref dp) = r.diff_paths {
                         println!("        expected: {}", dp.expected);
                         println!("        actual:   {}", dp.actual);
@@ -5179,6 +5257,11 @@ fn render_report(
                     if let Some(ref som) = r.failure_som_path {
                         println!("        frame: {som}");
                     }
+                    if let Some(ref diag) = r.diagnosis {
+                        println!("        {}", diag.compact_line());
+                    }
+                } else if let Some(ref diag) = r.diagnosis {
+                    println!("        {}", diag.compact_line());
                 }
             }
             let ram_note = total_rss_mb
@@ -5339,11 +5422,13 @@ mod tests {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 
