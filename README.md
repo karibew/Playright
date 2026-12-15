@@ -185,7 +185,7 @@ Before any click or fill fires, PlayRight enforces **Pre-Action Actionability** 
 `@crewkit/playright` ([`packages/test`](packages/test)) ships a full drop-in TypeScript testing framework backed by `playrightd` over Unix domain sockets—with **Bun** primary execution and zero-config **Node.js (>=22.18.0)** native TypeScript fallback:
 
 - **In-Daemon Locator AST & `MutationObserver` Assertions**: Chained locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `.filter({ has, hasNot, hasText })`, `.and()`, `.or()`, `.nth()`), nested `frameLocator()` / `.contentFrame()`, and `locator.dragTo()` / `page.dragAndDrop()` evaluate inside Chromium CDP and native macOS `WKWebView` without Node polling storms.
-- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `expect.extend()` / `mergeExpects()` / `mergeTests()`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `locator.waitFor()` / `isHidden()` / `isDisabled()` / `isEditable()`, `selectOption({ label | value | index })`, `selectors.setTestIdAttribute()`, `page.pdf()`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard.type` / `keyboard.down` / `keyboard.up` / `keyboard.insertText` / `mouse.move` / `mouse.click` / `mouse.dblclick` / `mouse.wheel` / `setViewportSize`, `page.on('request' | 'response' | 'requestfailed' | 'requestfinished')`, `page.waitForRequest` + async `page.waitForResponse`, `page.route()` glob/regex/URL-predicate interception on **both `fetch` and `XMLHttpRequest`**, `describe.{skip,only,fixme}`, `test.setTimeout()`, `--shard <x/y>`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 6 reporters (`terminal`, `list`, `agent`, `json`, `junit`, `github`).
+- **Complete Modern Playwright API**: `expect.soft` multi-error accumulation, `expect.poll`, `expect.extend()` / `mergeExpects()` / `mergeTests()`, `toHaveText([...])` / `toContainText([...])` multi-element array matchers, `locator.waitFor()` / `isHidden()` / `isDisabled()` / `isEditable()`, `selectOption({ label | value | index })`, `selectors.setTestIdAttribute()`, `JSHandle` / `ElementHandle`, `page.pdf()`, interactive `page.on('dialog')` / `waitForEvent('dialog')`, multi-tab `context.newPage()` / `waitForEvent('popup')` / `context.waitForEvent('page')`, context cookie & `storageState()` management (`cookies`, `addCookies`, `clearCookies`, `storageState`), real RPC-backed `keyboard` / `mouse` / `setViewportSize`, `page.route()` / `context.route()` / `routeWebSocket()` / `routeFromHAR()` + `recordHar`, `use.video` & `use.trace` (Trace Viewer v7 + `playright show-trace`), `page.pause()` / `--debug` / `--ui` / `codegen`, `describe.{skip,only,fixme}`, `test.setTimeout()`, `--shard <x/y>`, post-`use()` fixture teardown guaranteed even when assertions fail, process-group (`-pgid`) `webServer` supervision, and 9 reporters (`terminal`, `list`, `agent`, `json`, `junit`, `github`, `blob`, `html`, `null`) with `playright show-report` and `playright merge-reports`.
 
 ### Live resource usage
 
@@ -292,6 +292,100 @@ playright review --json          # machine-readable manifest for AI agents
 
 ---
 
+<a id="visual-review"></a>
+
+## Visual Review UI (`playright review`)
+
+<p align="center">
+  <img src="./docs/assets/visual-review-ui.svg" alt="PlayRight Visual Review UI showing 4 comparison modes (Side-by-Side, Swipe, Onion Skin, Diff), keyboard shortcuts (a/r/u), atomic backups, and --json agent mode." width="100%" />
+</p>
+
+Review, approve, reject, or undo visual regression diffs from `toMatchScreenshot()` / `toHaveScreenshot()` in a zero-dependency local web studio — no Percy, Chromatic, or external SaaS upload required:
+
+- **4 Inspection Modes**: Switch instantly with `1` **Side-by-Side**, `2` **Swipe** (interactive divider handle), `3` **Onion Skin** (opacity slider), and `4` **Diff** (perceptual YIQ pixel delta highlight).
+- **Keyboard-First Triage & Safe Undo**: Press `a` to **Accept** (atomically promotes the actual capture over the baseline after saving a backup), `r` to **Reject** (keeps baseline untouched), `u` to **Undo** any decision instantaneously, and `j` / `k` to step through diffs.
+- **Workspace-Confined & Agent-Ready**: Loopback-only HTTP server with CSRF token protection and strict workspace path confinement; pass `--json` to emit a machine-readable diff manifest for AI agents and CI checks.
+
+```bash
+playright review                     # launch local UI and open browser
+playright review test-results --no-open --port 4173
+playright review --json              # machine-readable manifest of pending/resolved diffs
+```
+
+---
+
+<a id="ai-native-loop"></a>
+
+## Self-Healing Locators (`playright fix`) & Flake Diagnosis
+
+<p align="center">
+  <img src="./docs/assets/agent-native-loop.svg" alt="PlayRight AI-native testing loop showing 8-category Flake Diagnosis, playright fix ARIA near-match self-healing with unified diff preview, and the built-in 17-tool multi-session MCP server." width="100%" />
+</p>
+
+- **Automatic 8-Category Flake Diagnosis**: Every failing test is automatically classified (`locator-not-found`, `timing-race`, `network-error`, `assertion-mismatch`, `console-exception`, `navigation-failed`, `strict-mode-violation`, `timeout`) with evidence drawn from buffered console logs, failed network requests, and DOM snapshots across `terminal`, `agent`, `json`, `html`, and `junit` reporters.
+- **Self-Healing Locators (`playright fix`)**: When a UI label, test ID, or button copy changes, PlayRight ranks live ARIA/DOM near-matches from the failure capsule, renders a unified diff, and patches your spec atomically inside the workspace:
+
+```bash
+playright fix --dry-run                       # inspect ranked locator suggestions & unified diff
+playright fix --apply --min-confidence 0.80   # apply high-confidence heals atomically
+playright fix --json                          # structured suggestions for coding agents
+```
+
+---
+
+<a id="remote-and-ios"></a>
+
+## Remote Daemon (TCP / SSH) & macOS iOS Simulator Safari
+
+<p align="center">
+  <img src="./docs/assets/remote-and-ios.svg" alt="PlayRight Remote TCP/SSH Daemon offloading browsers to a remote host and macOS Xcode iOS Simulator Safari control via playright ios and --engine ios-safari." width="100%" />
+</p>
+
+- **Remote Daemon Offload (`--listen` / `--remote` / `daemon connect ssh://...`)**: Run the browser fleet on a headless Linux box or CI runner while keeping your laptop completely silent. Protected by a `0600` shared token with constant-time verification and automatic SSH tunnel management:
+
+```bash
+# On the remote host (loopback by default; add --allow-remote-bind for LAN/VPC)
+playright daemon start --listen 127.0.0.1:9229
+
+# On your local machine — open an SSH tunnel or target a remote daemon directly
+playright daemon connect ssh://user@build-box:9229
+PLAYRIGHT_REMOTE=tcp://127.0.0.1:9229 playright test
+```
+
+- **Native macOS iOS Simulator Safari (`playright ios` & `--engine ios-safari`)**: Drive real Xcode iOS Simulators and Mobile Safari via `xcrun simctl` with mobile viewport, touch events, and iOS user-agent — zero Appium required (Linux returns a clean `UnsupportedByEngine` error):
+
+```bash
+playright ios list                                        # list simulators (booted first)
+playright ios boot "iPhone 16 Pro"                        # boot and wait until ready
+playright ios open http://localhost:3000                  # open URL in Mobile Safari
+playright ios screenshot ./ios-home.png                   # capture Simulator screen
+playright open http://localhost:3000 --engine ios-safari  # or set engine: 'ios-safari' in config
+```
+
+---
+
+<a id="migration-ci-docs"></a>
+
+## Drop-in Migration, GitHub Actions & Documentation
+
+- **Read-Only Compatibility Audit (`playright migrate --report`)**: Score any existing Playwright repository before changing a single line — detects supported APIs, flags unsupported features (e.g. Firefox or Component Testing), and outputs Markdown or `--json`.
+- **Official Composite GitHub Action ([`action.yml`](action.yml))**: SHA-256 verified install, automatic `~/.playright/browsers` caching, and one-line test execution (full guide in [`docs/ci-github-actions.md`](docs/ci-github-actions.md)):
+
+```yaml
+- uses: karibew/Playright@v0.5.1
+  with:
+    cache-browsers: "true"
+    run: "--reporter=github --shard=1/4"
+```
+
+- **Built-in Viewers, Docs Site & Reproducible Benchmarks**:
+  - `playright show-report` — serve self-contained HTML test reports locally
+  - `playright show-trace <trace.zip>` — inspect Playwright Trace Viewer v7 archives locally
+  - `playright test --ui` / `--debug` / `playright codegen` — interactive UI Mode, step debugger (`page.pause()`), and code generator
+  - Static documentation site (`docs/site/`, built via `node scripts/build-docs.mjs`) and reproducible release benchmarks (`scripts/benchmark-release.mjs` → `docs/benchmarks/`)
+
+---
+
 <a id="dual-engine"></a>
 
 ## Zero-Download Dual-Engine: Chromium + Native macOS `WKWebView`
@@ -394,13 +488,17 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `status` | `[--json]` | Inspect `playrightd` PID, uptime, Chromium/WebKit PIDs, RSS & tab counts |
 | `top` | `[--once] [--watch] [--json]` | Live resource monitor for daemon, browsers, web servers, sessions & test workers |
 | `daemon` | `start [--listen <host:port>] [--allow-remote-bind] \| connect <ssh://...> \| stop \| restart \| logs` | Local or remote TCP/SSH daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
-| `ios` | `list \| boot \| shutdown \| open \| status` | Manage macOS Xcode iOS Simulator devices and Mobile Safari (`--engine ios-safari`) |
+| `ios` | `list \| boot \| shutdown \| open \| screenshot` | Manage macOS Xcode iOS Simulator devices, Mobile Safari, and captures (`--engine ios-safari`) |
 | `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@crewkit/playright` workspace link |
 | `fix` | `[path] [--apply \| --dry-run] [--min-confidence <f>] [--json]` | Preview or apply self-healing locator fixes from the last test run |
 | `codemod` | `[transform] [path] [--dir <path>] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
 | `migrate` | `[path] [--dir <path>] [--report] [--dry-run] [--keep-playwright] [--json]` | Migrate Playwright repo to `@crewkit/playright`, or run read-only compatibility audit with `--report` |
 | `test` | `[paths...] [--workers <n>] [--grep <re>] [--grep-invert <re>] [--reporter <mode>] [--repeat-each <n>] [--last-failed] [--only-changed [ref]] [--list] [--fail-on-flaky-tests] [--pass-with-no-tests] [-x \| --max-failures <n>] [--global-timeout <ms>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
 | `review` | `[path] [--host <host>] [--port <port>] [--no-open] [--json]` | Open local Visual Review UI (Side-by-Side, Swipe, Onion Skin, Diff; shortcuts `a`/`r`/`u`; atomic backups + undo; `--json` agent mode) |
+| `show-report` | `[report-dir] [--host <host>] [--port <port>]` | Serve a self-contained HTML test report generated by `--reporter=html` |
+| `show-trace` | `<trace.zip> [--host <host>] [--port <port>]` | Open a local viewer for Playwright Trace Viewer v7 `.zip` archives |
+| `merge-reports` | `<blob-dir> [--reporter <mode>]` | Merge sharded `blob` reporter archives into unified terminal/HTML/JUnit/JSON reports |
+| `codegen` | `[url] [-o <out.spec.ts>] [--as <profile>]` | Interactive headful code generator producing clean `@crewkit/playright` specs |
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
@@ -420,7 +518,7 @@ Every terminal, IDE agent, or subagent receives strict cookie/storage/`@ref` iso
 
 <a id="mcp-skill"></a>
 
-## Built-in MCP Server (`12` Tools) & Agent Skill
+## Built-in MCP Server (`17` Multi-Session Tools) & Agent Skill
 
 Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playright` binary automatically with `playright mcp install` (or `--config-path <file>` / `--print`)—no separate Node wrapper package required:
 
@@ -435,8 +533,10 @@ Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playrigh
 }
 ```
 
-**Exposed Async MCP Tool Surface**:
-`playright_open` · `playright_snap` · `playright_do` · `playright_click` · `playright_fill` · `playright_eval` · `playright_auth` · `playright_sessions` · `playright_console` · `playright_network` · `playright_export_test` · `playright_diff_engines`
+**Exposed Async MCP Tool Surface (`17` tools, multi-session & multi-tab)**:
+- **Sessions (3)**: `browser_session_create` · `browser_session_list` · `browser_session_close`
+- **Tabs (4)**: `browser_tab_new` · `browser_tab_list` · `browser_tab_select` · `browser_tab_close`
+- **Navigation, Actions, Vision & Telemetry (10)**: `browser_navigate` · `browser_snapshot` · `browser_click` · `browser_fill` · `browser_type` · `browser_press` · `browser_evaluate` · `browser_screenshot` · `browser_console` · `browser_network`
 
 For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`skills/playright/SKILL.md`](skills/playright/SKILL.md) to enforce the 1-turn batch + Auth Vault + Telemetry Delta + `.webp` inspection workflow.
 
@@ -481,7 +581,7 @@ Per-API parity of `@crewkit/playright` (v0.5.1, cross-checked against [`packages
 | **Video** | `use.video`, `browser.newContext({ recordVideo })`, `page.video()` (`path`, `saveAs`, `delete`) | **Supported** | Dual-engine `.webm` recording (`off`, `on`, `retain-on-failure`, `on-first-retry`, `on-all-retries`, `size`) via CDP screencast on Chromium and periodic snapshot capture on WebKit; uses `ffmpeg` (VP8) when available with a pure-Rust EBML/WebM fallback, and attaches retained videos to `testInfo` / HTML reports. |
 | **Traces** | `use.trace`, `context.tracing` (`start`, `startChunk`, `stopChunk`, `stop`, `group`, `groupEnd`), `playright show-trace` | **Supported** | Writes Playwright Trace Viewer v7 `.zip` archives (`on`, `retain-on-failure`, `on-first-retry`, `on-all-retries`, `retain-on-first-failure`) across Chromium and WebKit, with built-in local `playright show-trace` viewer. |
 | **Tooling & Debugging** | `playright test --ui`, `playright test --debug`, `playright codegen`, `page.pause()`, component testing (`experimental-ct`) | **Partial** | Local UI Mode (`--ui`), `--debug`, `codegen`, and interactive `page.pause()` supported; component testing ([#75](https://github.com/karibew/Playright/issues/75)) is missing. |
-| **Engines & Platforms** | Chromium (macOS & Linux), WebKit (macOS `WKWebView`), Firefox, Windows | **Partial** | Chromium is supported on macOS & Linux; WebKit is macOS-only (with native per-context HTTP proxy on macOS 14+); Firefox ([#86](https://github.com/karibew/Playright/issues/86), `Desktop Firefox` preset runs on Chromium) and Windows ([#85](https://github.com/karibew/Playright/issues/85)) are missing. |
+| **Engines & Platforms** | Chromium (macOS & Linux), WebKit (macOS `WKWebView`), iOS Simulator Safari (macOS `ios-safari`), Firefox, Windows | **Partial** | Chromium is supported on macOS & Linux; WebKit and iOS Simulator Safari (`ios-safari`) are macOS-only (with native per-context HTTP proxy on macOS 14+); Firefox ([#86](https://github.com/karibew/Playright/issues/86), `Desktop Firefox` preset runs on Chromium) and Windows ([#85](https://github.com/karibew/Playright/issues/85)) are in the backlog. |
 
 ---
 
@@ -524,6 +624,7 @@ The benchmark figures above were measured on Apple Silicon. Platform, engine, an
 ```text
 PlayRight/
 ├── Cargo.toml                          # Rust workspace manifest
+├── action.yml                          # Official composite GitHub Action (SHA-256 install + cache)
 ├── Formula/                            # Homebrew multi-arch formula (playright.rb)
 ├── ARCHITECTURE.md                     # Wire protocol, isolation & Hot/Frozen/Cold contracts
 ├── crates/
@@ -531,25 +632,25 @@ PlayRight/
 │   ├── playright-engine/               # Async BrowserEngine trait, Shadow DOM & locator JS AST
 │   ├── playright-cdp/                  # Zero-port FD 3/4 CDP pipe transport & Chromium supervisor
 │   ├── playright-vision/               # Set-of-Mark compositor, WebP encoding, YIQ perceptual diff
-│   ├── playright-daemon/               # playrightd: LRU pool, smart settle, recorder, auth vault
-│   ├── playright-webkit/               # macOS WebKit engine: Swift helper supervisor, JSON IPC, SHM frames
-│   └── playright-cli/                  # Single binary (CLI, Mission Control, init/codemod, MCP, runner)
-│       └── tests/                      # phase1..phase6, hardening & versioned (v033_*..v036_*) regression suites
+│   ├── playright-daemon/               # playrightd: LRU pool, smart settle, recorder, auth vault, TCP/SSH
+│   ├── playright-webkit/               # macOS WebKit & iOS Simulator Safari engine: Swift helper, SHM frames
+│   └── playright-cli/                  # Single binary (CLI, Mission Control, Visual Review UI, fix, migrate, 17-tool MCP, runner)
+│       └── tests/                      # phase1..phase6, hardening, visual_review & versioned regression suites
 ├── swift/
 │   └── playright-webkit/               # Swift 6 macOS WKWebView helper (JSON over UDS + POSIX SHM frames)
 ├── packages/
-│   └── test/                           # @crewkit/playright SDK (locators, expect, fixtures, runner, bin)
+│   └── test/                           # @crewkit/playright SDK (locators, expect, fixtures, 9 reporters, runner, bin)
+├── scripts/                            # Release benchmark harness, docs builder & GitHub Action installer
+├── trials/
+│   └── realistic-suite/                # Full Playwright parity dogfooding suite (171+ dual-engine tests)
 ├── skills/
 │   └── playright/                      # SKILL.md agent operating manual
 └── docs/
     ├── assets/                         # Bespoke dark-mode SVG visuals rendered in README.md
-    └── specs/
-        ├── phase-1-core-daemon-and-agent-cli.md
-        ├── phase-2-e2e-test-runner-and-recorder.md
-        ├── phase-3-webkit-native-dual-engine.md
-        ├── v0.3.3-agent-ux-field-hardening.md
-        ├── v0.3.4-playwright-parity.md
-        └── v0.3.5-playwright-parity-realistic-suite.md
+    ├── benchmarks/                     # Reproducible release benchmark reports
+    ├── site/                           # Static documentation site source
+    ├── ci-github-actions.md            # GitHub Actions CI & sharding guide
+    └── specs/                          # Historical phase & parity specifications
 ```
 
 The phase specs are the original design plans, kept as history: where they differ from the code (for example the WebKit helper's IPC), [ARCHITECTURE.md](ARCHITECTURE.md) and the acceptance tests describe what ships.
@@ -567,6 +668,10 @@ The phase specs are the original design plans, kept as history: where they diffe
 | **v0.3.3 — Agent UX Field Hardening** | Raw frame twins, ref diagnostics, `wait <ms>`, secret redaction, Claude skill sync | [v0.3.3-agent-ux-field-hardening.md](docs/specs/v0.3.3-agent-ux-field-hardening.md) |
 | **v0.3.4 — Playwright Parity** | Parity defects found by migrating Playwright's TodoMVC suite (24 / 24), `toMatchAriaSnapshot` | [v0.3.4-playwright-parity.md](docs/specs/v0.3.4-playwright-parity.md) |
 | **v0.3.5 — Realistic Suite Parity** | `page.route` / `unrouteAll`, `page.clock`, `grantPermissions`, new matchers, measured against a realistic Playwright suite | [v0.3.5-playwright-parity-realistic-suite.md](docs/specs/v0.3.5-playwright-parity-realistic-suite.md) |
+| **v0.3.14–v0.3.17 — Full Playwright Parity** | Native macOS 14+ WebKit proxy, `routeWebSocket`, HAR replay/recording, `use.video`, `use.trace` + `show-trace`, `JSHandle`/`ElementHandle`, `--ui`/`--debug`/`codegen`/`page.pause()`, `html`/`blob` reporters, 171/171 dual-engine suite | [CHANGELOG.md](CHANGELOG.md) |
+| **v0.4.0 — AI-Native & Ecosystem** | Self-healing `playright fix`, 8-category flake diagnosis, 17-tool multi-session/multi-tab MCP server, `playright migrate --report`, official `action.yml`, static docs site & reproducible benchmarks | [CHANGELOG.md](CHANGELOG.md) |
+| **v0.5.0 — Remote & Mobile Safari** | Authenticated remote TCP/SSH daemon (`--listen` / `--remote` / `daemon connect ssh://...`) and native macOS Xcode iOS Simulator Safari (`playright ios`, `--engine ios-safari`) | [CHANGELOG.md](CHANGELOG.md) |
+| **v0.5.1 — Visual Review UI** | Local 4-mode visual snapshot approval studio (`playright review`: Side-by-Side, Swipe, Onion Skin, Diff, keyboard shortcuts `a`/`r`/`u`, atomic backups + undo, `--json` agent mode) | [CHANGELOG.md](CHANGELOG.md) |
 
 ---
 

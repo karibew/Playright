@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="vr-title vr-desc">
+  <title id="vr-title">PlayRight Visual Review UI — Local Snapshot Diff &amp; Approval Studio</title>
+  <desc id="vr-desc">Interactive Visual Review UI launched by playright review showing 4 comparison modes (Side-by-Side, Swipe, Onion Skin, Diff), keyboard triage shortcuts (a Accept, r Reject, u Undo, j/k Navigate), atomic backups, and a --json manifest for AI agents.</desc>
+  <defs>
+    <clipPath id="vr-clip">
+      <rect x="0" y="0" width="1200" height="440" rx="16"/>
+    </clipPath>
+    <radialGradient id="vr-glow-l" cx="18%" cy="35%" r="48%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#060911" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vr-glow-r" cx="85%" cy="60%" r="45%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#060911" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#vr-clip)">
+    <rect x="0" y="0" width="1200" height="440" fill="#060911"/>
+    <rect x="0" y="0" width="1200" height="440" fill="url(#vr-glow-l)"/>
+    <rect x="0" y="0" width="1200" height="440" fill="url(#vr-glow-r)"/>
+
+    <!-- Header Strip -->
+    <text x="28" y="32" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#10B981" letter-spacing="1.1">VISUAL REVIEW UI · ZERO-DEPENDENCY LOCAL SNAPSHOT STUDIO</text>
+    <g transform="translate(860, 13)">
+      <rect x="0" y="0" width="312" height="28" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+      <text x="16" y="18" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#E2E8F0"><tspan fill="#10B981">$</tspan> playright review <tspan fill="#64748B">[--json | --no-open]</tspan></text>
+    </g>
+
+    <!-- MAIN BROWSER WINDOW SHELL (x=28, y=54, w=824, h=360) -->
+    <g transform="translate(28, 54)">
+      <rect x="0" y="0" width="824" height="360" rx="12" fill="#0B1120" stroke="#1E293B" stroke-width="1.5"/>
+
+      <!-- Window Top Bar -->
+      <rect x="0" y="0" width="824" height="42" rx="12" fill="#0F172A"/>
+      <rect x="0" y="28" width="824" height="14" fill="#0F172A"/>
+      <line x1="0" y1="42" x2="824" y2="42" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="18" cy="21" r="4.5" fill="#EF4444" fill-opacity="0.8"/>
+      <circle cx="34" cy="21" r="4.5" fill="#F59E0B" fill-opacity="0.8"/>
+      <circle cx="50" cy="21" r="4.5" fill="#10B981" fill-opacity="0.8"/>
+      <text x="70" y="25" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#F8FAFC">PlayRight Visual Review</text>
+      <text x="242" y="25" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#64748B">127.0.0.1:4173</text>
+
+      <!-- Status Pills -->
+      <rect x="498" y="10" width="94" height="22" rx="11" fill="#451A03" stroke="#F59E0B" stroke-width="1"/>
+      <text x="545" y="24.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FBBF24">1 PENDING</text>
+
+      <rect x="600" y="10" width="102" height="22" rx="11" fill="#06281E" stroke="#10B981" stroke-width="1"/>
+      <text x="651" y="24.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#34D399">2 ACCEPTED</text>
+
+      <rect x="710" y="10" width="100" height="22" rx="11" fill="#450A0A" stroke="#EF4444" stroke-width="1"/>
+      <text x="760" y="24.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FCA5A5">1 REJECTED</text>
+
+      <!-- Left Sidebar: Snapshot List (x=0, y=42, w=216, h=318) -->
+      <line x1="216" y1="42" x2="216" y2="360" stroke="#1E293B" stroke-width="1"/>
+      <text x="14" y="64" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#64748B" letter-spacing="0.8">DIFFS (4)</text>
+
+      <!-- Active Item 1 -->
+      <rect x="10" y="74" width="196" height="54" rx="8" fill="#132238" stroke="#3B82F6" stroke-width="1.25"/>
+      <circle cx="24" cy="93" r="4" fill="#F59E0B"/>
+      <text x="35" y="96" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#F8FAFC">checkout-hero.png</text>
+      <text x="35" y="114" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#93C5FD">chromium · 0.84% drift</text>
+
+      <!-- Item 2 Accepted -->
+      <rect x="10" y="136" width="196" height="46" rx="8" fill="#060911" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="24" cy="155" r="4" fill="#10B981"/>
+      <text x="35" y="158" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">pricing-grid.png</text>
+      <text x="35" y="173" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#34D399">accepted · backup saved</text>
+
+      <!-- Item 3 Accepted -->
+      <rect x="10" y="190" width="196" height="46" rx="8" fill="#060911" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="24" cy="209" r="4" fill="#10B981"/>
+      <text x="35" y="212" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">nav-drawer-wk.png</text>
+      <text x="35" y="227" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#34D399">accepted · webkit</text>
+
+      <!-- Item 4 Rejected -->
+      <rect x="10" y="244" width="196" height="46" rx="8" fill="#060911" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="24" cy="263" r="4" fill="#EF4444"/>
+      <text x="35" y="266" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">footer-mobile.png</text>
+      <text x="35" y="281" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#FCA5A5">rejected · baseline kept</text>
+
+      <!-- Sidebar Footer -->
+      <text x="14" y="344" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#64748B">j / k navigate · esc close</text>
+
+      <!-- Mode Tabs Toolbar (x=216..824, y=42..80) -->
+      <line x1="216" y1="80" x2="824" y2="80" stroke="#1E293B" stroke-width="1"/>
+      <g transform="translate(230, 50)">
+        <rect x="0" y="0" width="112" height="22" rx="6" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+        <text x="56" y="14.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">1 Side-by-Side</text>
+
+        <rect x="120" y="0" width="84" height="22" rx="6" fill="#1E3A5F" stroke="#3B82F6" stroke-width="1.2"/>
+        <text x="162" y="14.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#93C5FD">2 Swipe</text>
+
+        <rect x="212" y="0" width="104" height="22" rx="6" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+        <text x="264" y="14.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">3 Onion Skin</text>
+
+        <rect x="324" y="0" width="70" height="22" rx="6" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+        <text x="359" y="14.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#94A3B8">4 Diff</text>
+
+        <text x="580" y="14.5" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">1280×720 · YIQ diff</text>
+      </g>
+
+      <!-- Swipe Canvas Area (x=232, y=94, w=576, h=204) -->
+      <g transform="translate(232, 94)">
+        <rect x="0" y="0" width="576" height="204" rx="10" fill="#060911" stroke="#1E293B" stroke-width="1.25"/>
+
+        <!-- Left Half: Expected Baseline -->
+        <rect x="14" y="14" width="88" height="20" rx="4" fill="#0F172A" stroke="#334155" stroke-width="1"/>
+        <text x="58" y="27.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#94A3B8">EXPECTED</text>
+        <rect x="36" y="54" width="210" height="16" rx="4" fill="#1E293B"/>
+        <rect x="36" y="82" width="170" height="10" rx="3" fill="#1E293B" fill-opacity="0.7"/>
+        <rect x="36" y="114" width="160" height="36" rx="7" fill="#2563EB"/>
+        <text x="116" y="137" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" font-weight="700" fill="#FFFFFF">Complete Order</text>
+        <text x="36" y="176" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">baseline: #2563EB · y=114</text>
+
+        <!-- Right Half: Actual Render with Subtle Highlight -->
+        <rect x="288" y="1" width="287" height="202" rx="0" fill="#0D1526" fill-opacity="0.55"/>
+        <rect x="476" y="14" width="86" height="20" rx="4" fill="#06281E" stroke="#10B981" stroke-width="1"/>
+        <text x="519" y="27.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" font-weight="700" fill="#34D399">ACTUAL</text>
+        <rect x="318" y="54" width="210" height="16" rx="4" fill="#1E293B"/>
+        <rect x="318" y="82" width="170" height="10" rx="3" fill="#1E293B" fill-opacity="0.7"/>
+        <rect x="318" y="114" width="178" height="36" rx="7" fill="#10B981" stroke="#34D399" stroke-width="1.25"/>
+        <text x="407" y="137" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" font-weight="700" fill="#04120E">Complete Order →</text>
+        <text x="318" y="176" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#34D399">actual: #10B981 · +18px width</text>
+
+        <!-- Swipe Divider Handle -->
+        <line x1="288" y1="0" x2="288" y2="204" stroke="#3B82F6" stroke-width="2"/>
+        <circle cx="288" cy="102" r="14" fill="#0F172A" stroke="#3B82F6" stroke-width="2"/>
+        <text x="288" y="106" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="800" fill="#93C5FD">◀▶</text>
+      </g>
+
+      <!-- Action Footer Bar (x=216..824, y=310..360) -->
+      <line x1="216" y1="310" x2="824" y2="310" stroke="#1E293B" stroke-width="1"/>
+      <g transform="translate(232, 321)">
+        <rect x="0" y="0" width="128" height="28" rx="6" fill="#06281E" stroke="#10B981" stroke-width="1.2"/>
+        <text x="64" y="18" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#34D399">[a] Accept</text>
+
+        <rect x="138" y="0" width="128" height="28" rx="6" fill="#450A0A" stroke="#EF4444" stroke-width="1.2"/>
+        <text x="202" y="18" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#FCA5A5">[r] Reject</text>
+
+        <rect x="276" y="0" width="110" height="28" rx="6" fill="#0F172A" stroke="#475569" stroke-width="1"/>
+        <text x="331" y="18" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#CBD5E1">[u] Undo</text>
+
+        <text x="576" y="18" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">Atomic backup + SHA-256 safe write</text>
+      </g>
+    </g>
+
+    <!-- RIGHT COLUMN: AGENT JSON & SAFETY PANEL (x=870, y=54, w=302, h=360) -->
+    <g transform="translate(870, 54)">
+      <rect x="0" y="0" width="302" height="214" rx="12" fill="#05080F" stroke="#1E293B" stroke-width="1.5"/>
+      <rect x="0" y="0" width="302" height="34" rx="12" fill="#0F172A"/>
+      <rect x="0" y="22" width="302" height="12" fill="#0F172A"/>
+      <line x1="0" y1="34" x2="302" y2="34" stroke="#1E293B" stroke-width="1"/>
+      <circle cx="16" cy="17" r="4" fill="#10B981"/>
+      <text x="28" y="21" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#34D399">Agent Mode (--json)</text>
+
+      <text x="14" y="56" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#94A3B8">{</text>
+      <text x="24" y="74" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#93C5FD">"total"<tspan fill="#64748B">: </tspan><tspan fill="#F8FAFC">4,</tspan></text>
+      <text x="24" y="92" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#93C5FD">"pending"<tspan fill="#64748B">: </tspan><tspan fill="#FBBF24">1,</tspan></text>
+      <text x="24" y="110" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#93C5FD">"diffs"<tspan fill="#64748B">: [{</tspan></text>
+      <text x="36" y="128" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">"id": "checkout-hero",</text>
+      <text x="36" y="146" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">"expected": "…/base.png",</text>
+      <text x="36" y="164" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#CBD5E1">"actual": "…/actual.png",</text>
+      <text x="36" y="182" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#34D399">"diff": "…/diff.png"</text>
+      <text x="24" y="200" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#64748B">}] }</text>
+
+      <!-- Security & Guarantees Card -->
+      <rect x="0" y="228" width="302" height="132" rx="12" fill="#0B1120" stroke="#1E293B" stroke-width="1.25"/>
+      <text x="16" y="252" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#F8FAFC">BUILT-IN GUARANTEES</text>
+      <text x="16" y="276" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1"><tspan fill="#10B981">●</tspan>  Zero external SaaS — 100% local</text>
+      <text x="16" y="298" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1"><tspan fill="#3B82F6">●</tspan>  Workspace-confined &amp; CSRF token</text>
+      <text x="16" y="320" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1"><tspan fill="#F59E0B">●</tspan>  Atomic temp+rename + instant Undo</text>
+      <text x="16" y="342" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1"><tspan fill="#8B5CF6">●</tspan>  Works with toMatch/toHaveScreenshot</text>
+    </g>
+  </g>
+</svg>

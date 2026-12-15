@@ -31,14 +31,14 @@
       <!-- Client 2: MCP -->
       <rect x="389" y="0" width="366" height="72" rx="10" fill="#0B1120" stroke="#1E293B" stroke-width="1.25"/>
       <rect x="403" y="0" width="44" height="3" rx="1.5" fill="#F59E0B"/>
-      <text x="405" y="26" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">playright mcp <tspan fill="#FBBF24">(12 built-in tools)</tspan></text>
+      <text x="405" y="26" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">playright mcp <tspan fill="#FBBF24">(17 multi-session tools)</tspan></text>
       <text x="405" y="48" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" fill="#94A3B8">Async stdio JSON-RPC inside the exact same binary</text>
 
       <!-- Client 3: @crewkit/playright -->
       <rect x="778" y="0" width="366" height="72" rx="10" fill="#0B1120" stroke="#1E293B" stroke-width="1.25"/>
       <rect x="792" y="0" width="44" height="3" rx="1.5" fill="#3B82F6"/>
       <text x="794" y="26" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F8FAFC">@crewkit/playright <tspan fill="#93C5FD">(Bun &amp; Node 22.18+)</tspan></text>
-      <text x="794" y="48" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" fill="#94A3B8">Parallel workers · multiplexed JSON IPC · 5 reporters</text>
+      <text x="794" y="48" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="12" fill="#94A3B8">Parallel workers · multiplexed IPC · 9 reporters</text>
     </g>
 
     <!-- IPC Wire Strip (y=128..154) -->
@@ -47,7 +47,7 @@
       <line x1="572" y1="0" x2="572" y2="26" stroke="#F59E0B" stroke-width="1.5"/>
       <line x1="961" y1="0" x2="961" y2="26" stroke="#3B82F6" stroke-width="1.5"/>
       <rect x="292" y="2" width="560" height="22" rx="11" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
-      <text x="572" y="16.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#CBD5E1">~/.playright/playrightd.sock (0600, umask 077) · Auto-Reaping Leases on Disconnect</text>
+      <text x="572" y="16.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#CBD5E1">~/.playright/playrightd.sock (0600) or Authenticated TCP/SSH · Auto-Reaping Leases</text>
     </g>
 
     <!-- TIER 2: PLAYRIGHTD DAEMON CONTROL PLANE (y=160..324) -->
