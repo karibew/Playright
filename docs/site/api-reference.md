@@ -1,10 +1,10 @@
 ---
 title: SDK API Reference
-description: Complete @crewkit/playright SDK guide for v0.3.17 covering Locators, Assertions, Frames, Network/HAR, WebSockets, Handles, Bindings, Tracing, Video, and Browser Launch APIs.
+description: Complete @crewkit/playright SDK guide covering Locators, Assertions, Quality Gates, Matrix, Mock Vault, Frames, Network/HAR, WebSockets, Handles, Bindings, Tracing, Video, and Browser Launch APIs.
 navOrder: 5
 ---
 
-# SDK API Reference (`@crewkit/playright` v0.3.17)
+# SDK API Reference (`@crewkit/playright`)
 
 `@crewkit/playright` exports `test`, `expect`, `defineConfig`, `devices`, `mergeTests`, `mergeExpects`, and `secret`, backed by `playrightd` over length-prefixed JSON on a local Unix socket.
 
@@ -71,7 +71,49 @@ await expect(page).toHaveScreenshot('checkout.png', {
 });
 ```
 
-On the first run with no baseline, PlayRight writes the baseline image and fails the test (matching Playwright); pass `-u` / `--update-snapshots` to accept baselines.
+On the first run with no baseline, PlayRight writes the baseline image and fails the test (matching Playwright); pass `-u` / `--update-snapshots` to accept baselines, or run `playright review` to inspect, accept, reject, or undo visual diffs interactively.
+
+### Built-In Quality Gates (`toPassAccessibilityAudit`, `toMeetPerformanceBudget`, `toPassSecurityAudit`)
+
+Zero-dependency, dual-engine (Chromium + macOS WebKit) production quality assertions:
+
+```ts
+// 16 deterministic WCAG 2.1 rules (pierces open Shadow DOM, strict-CSP safe)
+await expect(page).toPassAccessibilityAudit({ standard: 'wcag21aa', maxViolations: 0 });
+await expect(page.getByRole('main')).toPassAccessibilityAudit({ disableRules: ['color-contrast'] });
+
+// Navigation/Paint Timing, buffered LCP, Core Web Vitals CLS, transfer/script budgets
+await expect(page).toMeetPerformanceBudget({
+  lcpMs: 2500,
+  cls: 0.1,
+  ttfbMs: 800,
+  totalTransferBytes: 1_500_000,
+});
+
+// 8 passive security & privacy checks (storage/URL secrets, mixed content, cookies, etc.)
+await expect(page).toPassSecurityAudit({ allowThirdParty: ['cdn.acme.dev'] });
+```
+
+You can also enable automatic post-test audits across a suite via `playright test --audit=all` or `use: { audit: { gates: ['a11y', 'perf', 'security'], mode: 'fail' } }` in `playright.config.ts`.
+
+### Cross-Viewport & Theme Matrix (`testInfo.matrixCell`)
+
+When running under `playright test --matrix[=<spec>]`, workers automatically apply each cell's `viewport`, `colorScheme`, `engine`, `isMobile`, `hasTouch`, and `deviceScaleFactor`, expose `testInfo.matrixCell` / `workerInfo.matrixCell` (and `PLAYRIGHT_MATRIX_{CELL,VIEWPORT,THEME,ENGINE}` env vars), and generate collision-free matrix screenshot baselines grouped in `playright review`.
+
+### Deterministic Network Mock Vault (`use.mock`)
+
+Record and replay API traffic per test into atomic `0600` `.playright/mocks/<slug>-<hash8>.mock.json` vaults with UUID/timestamp/port canonicalization, FIFO replay, and automatic URL/header/body secret redaction:
+
+```ts
+// In playright.config.ts (or pass --mock=record|replay|auto|off on the CLI)
+export default defineConfig({
+  use: {
+    mock: { mode: 'auto', dir: '.playright/mocks' },
+  },
+});
+```
+
+Verify recorded vaults contain zero unredacted credentials with `playright mock verify`.
 
 ### Custom Matchers, Soft Assertions & Polling
 
@@ -253,7 +295,7 @@ await context.tracing.groupEnd();
 await context.tracing.stop({ path: 'test-results/checkout-trace.zip' });
 ```
 
-Inspect any archive locally with `playright show-trace test-results/checkout-trace.zip`.
+Inspect any archive locally with `playright show-trace test-results/checkout-trace.zip`, which includes a frame-by-frame **Time-Travel Scrubber** (synchronized screenshot, locator highlight box, DOM/ARIA, console, network) and a 1-click redacted **"Copy Prompt for AI"** exporter.
 
 ## Video Recording (`use.video`, `recordVideo` & `page.video()`)
 

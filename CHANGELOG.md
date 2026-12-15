@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-15
+
+### Added
+- **Live Time-Travel Debugger & 1-Click Redacted "Copy Prompt for AI" (`playright show-trace`, `playright watch`, `@crewkit/playright`)**: enriches v7 trace events (`tracing.ts`) with optional backward-compatible locator bounding boxes, DOM snippets, ARIA snapshots, and capture-time secret redaction; upgrades `playright show-trace` with a smooth frame-by-frame scrubber (`←`/`→`/`Space`, `0.5x`/`1x`/`2x`), locator highlight overlay, synchronized DOM/ARIA/Console/Network/AI Prompt tabs, loopback `Host` DNS-rebinding guard, and 1-click **"Copy Prompt for AI"** (`GET /api/ai-prompt` in `show-trace` and token-authenticated `watch`) with defense-in-depth secret redaction across URLs, headers, cookies, JWTs, Bearer/Basic tokens, vendor API keys, PEM keys, and password fields (#152, PR #153).
+- **Autonomous QA Upgrades (`playright explore` & `playright generate --llm`)**:
+  - `playright explore --audit <a11y,perf,security|all> --engines <chromium,webkit|both> --capture-bugs`: runs passive a11y/perf/security checks per crawled page, replays discovered routes across engines with graceful non-macOS WebKit/iOS skip to compute NTSC YIQ perceptual visual drift, and captures `0600` redacted WebP bug screenshots under `<out-dir>/bugs/` linked safely in XSS-safe zero-`innerHTML` `index.html` (#154).
+  - `playright generate --llm [--llm-model <model>]`: opt-in LLM-assisted step planning supporting Anthropic (`ANTHROPIC_API_KEY`), OpenAI (`OPENAI_API_KEY`), and Ollama/OpenAI-compatible (`PLAYRIGHT_LLM_BASE_URL`) endpoints with live ARIA context capture, strict `http://`/`https://` URL validation, `0600` `-K` config transport (zero keys in `argv`), 30s timeout, 512 KiB response cap, and an 8-action allowlist preventing prompt-injection/code-execution while keeping the deterministic EN/FR parser as default (#154).
+
+### Changed
+- **Architecture & Docs Site Sync (`ARCHITECTURE.md` §7 & `docs/site/`)**: added Post-Phase 3 subsystem architecture contracts (`v0.4.0`–`v0.9.0`) and synced `docs/site/` CLI, SDK, agent workflow, and platform guides to full `v0.9.0` parity.
+
 ## [0.8.0] - 2026-12-15
 
 ### Added

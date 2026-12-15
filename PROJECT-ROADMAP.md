@@ -81,12 +81,12 @@
 
 ---
 
-## LOT-04 Autonomous QA Upgrades (`explore` & `generate --llm`) | state proposed
-- [ ] AQA-1 P2 T2 Add --audit and --engines dual-engine YIQ drift plus WebP bug captures to playright explore
-- [ ] AQA-2 P2 T3 Add optional --llm provider backend (Anthropic, OpenAI, Ollama) with ARIA loop and --verify to playright generate
-- [ ] AQA-3 P2 T3 Add security, redaction, and regression tests for explore and generate upgrades | after AQA-1, AQA-2
+## LOT-04 Autonomous QA Upgrades (`explore` & `generate --llm`)
+- [x] AQA-1 P2 T2 Add --audit and --engines dual-engine YIQ drift plus WebP bug captures to playright explore
+- [x] AQA-2 P2 T3 Add optional --llm provider backend (Anthropic, OpenAI, Ollama) with ARIA loop and --verify to playright generate
+- [x] AQA-3 P2 T3 Add security, redaction, and regression tests for explore and generate upgrades | after AQA-1, AQA-2
 
-- **Status & Classification:** **Proposed / Unscheduled (`v0.7.x` / `v0.8.x` candidate).**
+- **Status & Classification:** **Complete.** Shipped in `v0.9.0`.
 - **Objective & Outcome:** Extend `playright explore` with dual-engine YIQ visual drift + quality-gate audits + WebP captures, and add an opt-in `--llm` backend to `playright generate` alongside the deterministic EN/FR parser.
 - **Required Changes:**
   - `AQA-1`: Wire `--audit a11y,perf,security` and `--engines chromium,webkit` (YIQ drift via `playright-vision`) + safe WebP bug captures in `crates/playright-cli/src/explore_cmd.rs`.
@@ -102,11 +102,11 @@
 
 ---
 
-## LOT-05 Architecture & Docs Site Sync (`v0.4.0`–`v0.7.0`) | state proposed
-- [ ] ARC-1 P2 T1 Add v0.4.0–v0.7.0 architecture addendum to ARCHITECTURE.md
-- [ ] ARC-2 P2 T2 Sync docs/site/ guides and CLI reference with v0.6.0–v0.7.0 commands
+## LOT-05 Architecture & Docs Site Sync (`v0.4.0`–`v0.9.0`)
+- [x] ARC-1 P2 T1 Add v0.4.0–v0.7.0 architecture addendum to ARCHITECTURE.md
+- [x] ARC-2 P2 T2 Sync docs/site/ guides and CLI reference with v0.6.0–v0.7.0 commands
 
-- **Status & Classification:** **Optional recommendation (unscheduled).**
+- **Status & Classification:** **Complete.** Shipped in `v0.9.0`.
 - **Objective & Outcome:** Bring `ARCHITECTURE.md` and `docs/site/` up to parity with `v0.4.0`–`v0.7.0` subsystems (`mcp`, `remote`, `ios-safari`, `review`, `audits`, `flakes`, `explore`, `generate`, `--impacted`, `mock`).
 - **Required Changes:** Add concise contract summaries to `ARCHITECTURE.md` and update `docs/site/` CLI/SDK guides.
 - **Relevant Files & Dependencies:** `ARCHITECTURE.md`, `docs/site/`, `PROJECT-MAP.md`.

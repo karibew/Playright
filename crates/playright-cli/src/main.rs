@@ -476,6 +476,15 @@ enum Subcommands {
         /// Write JSON + self-contained HTML report to this directory
         #[arg(long, value_name = "DIR")]
         out_dir: Option<std::path::PathBuf>,
+        /// Run passive quality audits on each explored page (comma-separated: a11y,perf,security or all)
+        #[arg(long, value_name = "GATES")]
+        audit: Option<String>,
+        /// Comma-separated engines to crawl & compare for YIQ visual drift (e.g. chromium,webkit or both)
+        #[arg(long, value_name = "ENGINES")]
+        engines: Option<String>,
+        /// Capture redacted WebP screenshots for pages with bugs under <out-dir>/bugs/
+        #[arg(long)]
+        capture_bugs: bool,
     },
     /// Compile a natural-language user journey into a deterministic @crewkit/playright .spec.ts
     Generate {
@@ -499,6 +508,12 @@ enum Subcommands {
         /// Run `playright test <output>` after generating to prove deterministic execution
         #[arg(long)]
         verify: bool,
+        /// Opt-in LLM-assisted step planning (uses ANTHROPIC_API_KEY, OPENAI_API_KEY, or PLAYRIGHT_LLM_BASE_URL)
+        #[arg(long)]
+        llm: bool,
+        /// Override LLM model name when using --llm (or PLAYRIGHT_LLM_MODEL)
+        #[arg(long, value_name = "MODEL")]
+        llm_model: Option<String>,
     },
     /// Merge blob reports from sharded test runs into a single report
     MergeReports {
@@ -1585,17 +1600,31 @@ async fn real_main() -> anyhow::Result<()> {
         fail_on_bugs,
         emit_tests,
         out_dir,
+        audit,
+        engines,
+        capture_bugs,
     } = cli.command
     {
-        let engine = match cli.engine {
-            Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
-            Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
-            Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
+        let (engine, effective_engines) = match cli.engine {
+            Some(EngineArg::Chromium) => (Some(EngineKind::Chromium), engines),
+            Some(EngineArg::Webkit) => (Some(EngineKind::WebKit), engines),
+            Some(EngineArg::IosSafari) => (Some(EngineKind::IosSafari), engines),
             Some(EngineArg::Both) => {
-                anyhow::bail!("`playright explore` supports a single engine (`chromium`, `webkit`, or `ios-safari`), not `--engine both`");
+                if engines.is_some() {
+                    anyhow::bail!("cannot combine `--engine both` with `--engines`; pass `--engines chromium,webkit`");
+                }
+                (None, Some("chromium,webkit".to_string()))
             }
-            None => None,
+            None => (None, engines),
         };
+        if let Some(ref raw_audit) = audit {
+            explore_cmd::parse_explore_audit_gates(raw_audit)?;
+        }
+        explore_cmd::parse_explore_engines(
+            effective_engines.as_deref(),
+            engine,
+            cfg!(target_os = "macos"),
+        )?;
         let code = explore_cmd::run_explore_command(
             &paths,
             explore_cmd::ExploreOpts {
@@ -1610,6 +1639,9 @@ async fn real_main() -> anyhow::Result<()> {
                 fail_on_bugs,
                 emit_tests,
                 out_dir,
+                audit,
+                engines: effective_engines,
+                capture_bugs,
                 timeout_ms: cli.timeout,
                 json: cli.json,
             },
@@ -1629,6 +1661,8 @@ async fn real_main() -> anyhow::Result<()> {
         name,
         plan_only,
         verify,
+        llm,
+        llm_model,
     } = cli.command
     {
         let engine = match cli.engine {
@@ -1651,6 +1685,8 @@ async fn real_main() -> anyhow::Result<()> {
                 name,
                 plan_only,
                 verify,
+                llm,
+                llm_model,
                 timeout_ms: cli.timeout,
                 json: cli.json,
             },
@@ -2468,6 +2504,61 @@ mod tests {
                 assert_eq!(targets, vec!["tests/home.spec.ts".to_string()]);
             }
             _ => panic!("expected Subcommands::Test"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_explore_aqa_and_generate_llm_flags() {
+        let parsed_explore = Cli::try_parse_from([
+            "playright",
+            "explore",
+            "http://127.0.0.1:3000",
+            "--audit",
+            "a11y,perf,security",
+            "--engines",
+            "chromium,webkit",
+            "--capture-bugs",
+        ])
+        .expect("parse explore AQA flags");
+        match parsed_explore.command {
+            Subcommands::Explore {
+                url,
+                audit,
+                engines,
+                capture_bugs,
+                ..
+            } => {
+                assert_eq!(url, "http://127.0.0.1:3000");
+                assert_eq!(audit.as_deref(), Some("a11y,perf,security"));
+                assert_eq!(engines.as_deref(), Some("chromium,webkit"));
+                assert!(capture_bugs);
+            }
+            _ => panic!("expected Subcommands::Explore"),
+        }
+
+        let parsed_gen = Cli::try_parse_from([
+            "playright",
+            "generate",
+            "sign in and check dashboard",
+            "--url",
+            "http://127.0.0.1:3000",
+            "--llm",
+            "--llm-model",
+            "claude-3-5-sonnet-latest",
+        ])
+        .expect("parse generate --llm flags");
+        match parsed_gen.command {
+            Subcommands::Generate {
+                prompt,
+                llm,
+                llm_model,
+                ..
+            } => {
+                assert_eq!(prompt, "sign in and check dashboard");
+                assert!(llm);
+                assert_eq!(llm_model.as_deref(), Some("claude-3-5-sonnet-latest"));
+            }
+            _ => panic!("expected Subcommands::Generate"),
         }
     }
 

@@ -137,9 +137,23 @@ playright record http://localhost:3000 -o tests/smoke.spec.ts --as admin
 playright export-test tests/checkout.spec.ts --name "completes checkout"
 ```
 
+### Time-Travel Debugger & "Copy Prompt for AI" (`playright show-trace`)
+
+Open any `trace.zip` with `playright show-trace <path>` to scrub frame-by-frame through synchronized screenshots, locator highlight overlays, DOM/ARIA snapshots, console logs, and network events. Click **"Copy Prompt for AI"** to export a deterministic, secret-redacted Markdown debugging bundle ready to paste into an AI assistant.
+
+### Autonomous QA (`playright explore` & `playright generate`)
+
+- **Exploratory Bug Hunter (`playright explore <url>`)**: Performs a bounded same-origin BFS crawl on the warm daemon (`--max-pages`, `--max-depth`, `--as <profile>`), supports `--audit <a11y,perf,security|all>`, dual-engine YIQ visual drift via `--engines chromium,webkit`, redacted WebP bug captures (`--capture-bugs`), XSS-safe HTML reports, and optional deterministic smoke test generation (`--emit-tests`).
+- **Test-from-a-Sentence (`playright generate "<prompt>"`)**: Compiles natural-language user journeys (EN/FR) into zero-AI-runtime `@crewkit/playright` specs and verifies steps live on `playrightd` (`--verify`). Deterministic parsing is the default; pass `--llm` (with `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `PLAYRIGHT_LLM_BASE_URL` for Ollama + optional `--llm-model`) for opt-in LLM step planning backed by strict action allowlisting and API key redaction.
+
+### Self-Healing (`playright fix`) & Agent Visual Review (`playright review --json`)
+
+- `playright fix --dry-run` / `--apply` previews or applies confidence-scored locator healing patches from `test-results/.playright-heal.json`.
+- `playright review --json` exposes structured visual diff and `--matrix` group metadata so agents can inspect regressions without launching a browser UI.
+
 ## Embedded MCP Server & Agent Skill Integration
 
-### 12-Tool Stdio MCP Server
+### 17-Tool Multi-Session Stdio MCP Server
 
 Wire Claude Code, Cursor, or Windsurf directly to the `playright` binary in one command:
 
@@ -161,7 +175,7 @@ Manual MCP config:
 }
 ```
 
-Exposed tools: `playright_open`, `playright_snap`, `playright_do`, `playright_click`, `playright_fill`, `playright_eval`, `playright_auth`, `playright_sessions`, `playright_console`, `playright_network`, `playright_export_test`, `playright_diff_engines`.
+Exposed tools (bounded to 32 sessions, 16 tabs/session, and automatic EOF teardown): `browser_session_create`, `browser_session_list`, `browser_session_close`, `browser_tab_new`, `browser_tab_list`, `browser_tab_select`, `browser_tab_close`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_type`, `browser_press`, `browser_evaluate`, `browser_screenshot`, `browser_console`, `browser_network`.
 
 ### Agent Skill (`SKILL.md`)
 
