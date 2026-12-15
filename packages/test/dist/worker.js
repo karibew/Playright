@@ -8142,45 +8142,155 @@ var CAPTURE_METHODS = new Set([
 ]);
 var MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
 var MAX_SNAPSHOT_HTML_BYTES = 512 * 1024;
+var MAX_DOM_SNIPPET_CHARS = 1024;
+var MAX_SNAPSHOT_DOM_PREVIEW_CHARS = 2048;
+var MAX_ARIA_SNAPSHOT_CHARS = 2048;
 var MAX_TRACE_SCREENSHOTS = 100;
 var MAX_TRACE_SNAPSHOTS = 100;
 var MAX_TRACE_RESOURCE_BYTES = 64 * 1024 * 1024;
 var CAPTURE_THROTTLE_MS = 100;
 var CAPTURE_FLUSH_TIMEOUT_MS = 2500;
+var LOCATOR_PROBE_TIMEOUT_MS = 400;
+var LOCATOR_BRAND2 = Symbol.for("playright.LocatorImpl");
+function asLocatorTarget(target) {
+  if (typeof target !== "object" || target === null)
+    return null;
+  const rec = target;
+  if (rec[LOCATOR_BRAND2] !== true)
+    return null;
+  if (typeof rec.sessionId === "string" && rec.chain !== undefined && typeof rec.client === "object" && rec.client !== null && typeof rec.client.send === "function") {
+    return target;
+  }
+  return null;
+}
+function normalizeBoundingBox(raw) {
+  if (typeof raw !== "object" || raw === null)
+    return;
+  const r = raw;
+  if (typeof r.x !== "number" || typeof r.y !== "number" || typeof r.width !== "number" || typeof r.height !== "number") {
+    return;
+  }
+  if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+    return;
+  }
+  return {
+    x: Math.round(r.x * 100) / 100,
+    y: Math.round(r.y * 100) / 100,
+    width: Math.round(r.width * 100) / 100,
+    height: Math.round(r.height * 100) / 100
+  };
+}
 var SENSITIVE_HEADER_NAMES = new Set([
   "authorization",
   "cookie",
   "set-cookie",
   "proxy-authorization",
-  "x-api-key"
+  "x-api-key",
+  "x-auth-token",
+  "x-csrf-token"
 ]);
 var SENSITIVE_QUERY_KEYS = new Set([
   "token",
   "code",
   "secret",
   "password",
+  "passwd",
+  "pwd",
   "key",
   "api_key",
   "apikey",
-  "access_token"
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "auth",
+  "jwt",
+  "session",
+  "session_id",
+  "client_secret",
+  "private_key",
+  "signature",
+  "sig",
+  "x-api-key"
 ]);
 var SENSITIVE_INPUT_RE = /password|passwd|secret|token|otp|pin|passcode|api[_-]?key|cvv|ssn/i;
+function isSensitiveParamKey(key) {
+  const lower = key.toLowerCase();
+  return SENSITIVE_QUERY_KEYS.has(lower) || SENSITIVE_INPUT_RE.test(lower);
+}
+function redactFragmentParams(hash) {
+  if (!hash || hash.length <= 1)
+    return hash;
+  const body = hash.slice(1);
+  if (!body.includes("=")) {
+    return redactSecrets(hash);
+  }
+  const parts = body.split("&");
+  let changed = false;
+  const redacted = parts.map((part) => {
+    const eq = part.indexOf("=");
+    if (eq <= 0)
+      return part;
+    const key = part.slice(0, eq);
+    if (isSensitiveParamKey(key)) {
+      changed = true;
+      return `${key}=REDACTED`;
+    }
+    return part;
+  });
+  return changed ? `#${redacted.join("&")}` : hash;
+}
 function redactUrl2(rawUrl) {
-  if (!rawUrl || !rawUrl.includes("?"))
+  if (!rawUrl)
     return rawUrl;
   try {
     const u = new URL(rawUrl);
     let changed = false;
+    if (u.username || u.password) {
+      u.username = "REDACTED";
+      u.password = "";
+      changed = true;
+    }
     for (const key of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+      if (isSensitiveParamKey(key)) {
         u.searchParams.set(key, "REDACTED");
+        changed = true;
+      }
+    }
+    if (u.hash) {
+      const nextHash = redactFragmentParams(u.hash);
+      if (nextHash !== u.hash) {
+        u.hash = nextHash;
         changed = true;
       }
     }
     return changed ? u.toString() : rawUrl;
   } catch {
-    return rawUrl;
+    return redactSecrets(rawUrl);
   }
+}
+function redactSecrets(input) {
+  if (!input)
+    return input;
+  let out = input;
+  out = out.replace(/(\bhttps?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1REDACTED@");
+  out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
+  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,})\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\b(Authorization|Cookie|Set-Cookie|Proxy-Authorization|X-API-Key|X-Auth-Token)\s*:\s*([^\r\n]+)/gi, "$1: [REDACTED]");
+  out = out.replace(/([?&#])(token|access_token|id_token|refresh_token|api_key|apikey|secret|password|passwd|pwd|auth|jwt|client_secret|private_key|session_id|key)=([^&#\s"'<>]+)/gi, "$1$2=REDACTED");
+  out = out.replace(/("(?:password|passwd|pwd|secret|token|apiKey|api_key|accessToken|access_token|clientSecret|privateKey|authorization|cookie)"\s*:\s*")([^"]*)(")/gi, "$1[REDACTED]$3");
+  out = out.replace(/(<input\b[^>]*\btype\s*=\s*["']?password["']?[^>]*\bvalue\s*=\s*)(["'])[^"']*\2/gi, "$1$2[REDACTED]$2");
+  out = out.replace(/(<input\b[^>]*\bvalue\s*=\s*)(["'])[^"']*\2([^>]*\btype\s*=\s*["']?password["']?)/gi, "$1$2[REDACTED]$2$3");
+  return out;
+}
+function truncateRedacted(input, maxChars) {
+  const redacted = redactSecrets(input);
+  return redacted.length > maxChars ? `${redacted.slice(0, maxChars)}…` : redacted;
 }
 function addChunkResource(chunk, key, data) {
   if (chunk.resources.has(key))
@@ -8346,7 +8456,8 @@ function sanitizeParamValue(val, depth = 0) {
   if (typeof val === "boolean" || typeof val === "number")
     return val;
   if (typeof val === "string") {
-    return val.length > 500 ? `${val.slice(0, 500)}…` : val;
+    const redacted = redactSecrets(val);
+    return redacted.length > 500 ? `${redacted.slice(0, 500)}…` : redacted;
   }
   if (val instanceof RegExp)
     return val.toString();
@@ -8430,13 +8541,13 @@ function serializeError(err) {
   if (err instanceof Error) {
     return {
       name: err.name || "Error",
-      message: err.message || String(err),
-      ...err.stack ? { stack: err.stack } : {}
+      message: redactSecrets(err.message || String(err)),
+      ...err.stack ? { stack: redactSecrets(err.stack) } : {}
     };
   }
   return {
     name: "Error",
-    message: String(err)
+    message: redactSecrets(String(err))
   };
 }
 function headersRecordToArray(record) {
@@ -8452,7 +8563,7 @@ function parseQueryParams(rawUrl) {
     u.searchParams.forEach((value, name) => {
       out.push({
         name,
-        value: SENSITIVE_QUERY_KEYS.has(name.toLowerCase()) ? "[REDACTED]" : value
+        value: isSensitiveParamKey(name) ? "[REDACTED]" : value
       });
     });
     return out;
@@ -8662,7 +8773,25 @@ class TracingImpl {
     }
     const pageId = this.host.pageIdForTarget(ev.target) ?? this.defaultPageId();
     const params = buildActionParams(ev);
-    this.activeCallIds.set(ev.callId, { pageId, apiName: ev.name });
+    const page = this.pickPage(pageId);
+    const pageUrl = page ? redactUrl2(page.url()) : "";
+    const locatorDesc = ev.locator ? redactSecrets(ev.locator) : undefined;
+    const selectorStr = typeof params.selector === "string" && params.selector ? redactSecrets(params.selector) : locatorDesc;
+    let probe;
+    const locatorTarget = CAPTURE_METHODS.has(ev.name) ? asLocatorTarget(ev.target) : null;
+    if (locatorTarget && (this.captureScreenshots || this.captureSnapshots)) {
+      probe = this.probeLocatorMetadata(locatorTarget);
+      const trackedProbe = probe.then(() => {
+        return;
+      }, () => {
+        return;
+      });
+      this.pendingCaptures.add(trackedProbe);
+      trackedProbe.finally(() => {
+        this.pendingCaptures.delete(trackedProbe);
+      });
+    }
+    this.activeCallIds.set(ev.callId, { pageId, apiName: ev.name, probe });
     chunk.traceEvents.push({
       type: "before",
       callId: ev.callId,
@@ -8672,6 +8801,9 @@ class TracingImpl {
       method,
       apiName: ev.name,
       params,
+      ...locatorDesc ? { locator: locatorDesc } : {},
+      ...selectorStr ? { selector: selectorStr } : {},
+      ...pageUrl ? { pageUrl } : {},
       ...pageId ? { pageId } : {},
       ...stack.length > 0 ? { stack } : {}
     });
@@ -8684,23 +8816,86 @@ class TracingImpl {
     if (!tracked)
       return;
     this.activeCallIds.delete(ev.callId);
+    const page = this.pickPage(tracked.pageId);
+    const pageUrl = page ? redactUrl2(page.url()) : "";
     const afterEvent = {
       type: "after",
       callId: ev.callId,
-      endTime
+      endTime,
+      ...pageUrl ? { pageUrl } : {}
     };
     if (error !== undefined) {
       afterEvent.error = serializeError(error);
     }
     chunk.traceEvents.push(afterEvent);
+    if (tracked.probe) {
+      const attachTask = tracked.probe.then((meta) => {
+        if (meta.box)
+          afterEvent.box = meta.box;
+        if (meta.domSnippet)
+          afterEvent.domSnippet = meta.domSnippet;
+        if (meta.ariaSnapshot)
+          afterEvent.ariaSnapshot = meta.ariaSnapshot;
+      }).catch(() => {
+        return;
+      });
+      this.pendingCaptures.add(attachTask);
+      attachTask.finally(() => {
+        this.pendingCaptures.delete(attachTask);
+      });
+    }
     const shouldCapture = (this.captureScreenshots || this.captureSnapshots) && (CAPTURE_METHODS.has(ev.name) || error !== undefined);
     if (shouldCapture) {
       const now = performance.now();
       if (error !== undefined || now - chunk.lastCaptureAt >= CAPTURE_THROTTLE_MS) {
         chunk.lastCaptureAt = now;
-        this.scheduleCapture(chunk, ev.callId, tracked.pageId);
+        this.scheduleCapture(chunk, ev.callId, tracked.pageId, tracked.probe);
       }
     }
+  }
+  async probeLocatorMetadata(target) {
+    const withTimeout = (p) => Promise.race([
+      p.catch(() => null),
+      new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), LOCATOR_PROBE_TIMEOUT_MS);
+        t.unref?.();
+      })
+    ]);
+    const boxPromise = withTimeout(target.client.send(target.sessionId, "locator_query", {
+      locator: target.chain,
+      query: { query: "bounding_box" },
+      timeout_ms: 0
+    }).then((resp) => normalizeBoundingBox(resp.data?.payload)));
+    const domPromise = this.captureSnapshots ? withTimeout(target.client.send(target.sessionId, "locator_query", {
+      locator: target.chain,
+      query: {
+        query: "evaluate",
+        expression: '(el) => (el && typeof el.outerHTML === "string" ? el.outerHTML.slice(0, 1024) : "")',
+        arg: null
+      },
+      timeout_ms: 0
+    }).then((resp) => {
+      const payload = resp.data?.payload;
+      return typeof payload?.__pr_val === "string" && payload.__pr_val ? truncateRedacted(payload.__pr_val, MAX_DOM_SNIPPET_CHARS) : undefined;
+    })) : Promise.resolve(null);
+    const ariaPromise = this.captureSnapshots ? withTimeout(target.client.send(target.sessionId, "locator_query", {
+      locator: target.chain,
+      query: { query: "aria_snapshot" },
+      timeout_ms: 0
+    }).then((resp) => typeof resp.data?.payload === "string" && resp.data.payload ? truncateRedacted(resp.data.payload, MAX_ARIA_SNAPSHOT_CHARS) : undefined)) : Promise.resolve(null);
+    const [box, domSnippet, ariaSnapshot] = await Promise.all([
+      boxPromise,
+      domPromise,
+      ariaPromise
+    ]);
+    const result = {};
+    if (box)
+      result.box = box;
+    if (domSnippet)
+      result.domSnippet = domSnippet;
+    if (ariaSnapshot)
+      result.ariaSnapshot = ariaSnapshot;
+    return result;
   }
   defaultPageId() {
     const pages = this.host.pagesForTrace();
@@ -8717,8 +8912,8 @@ class TracingImpl {
     }
     return pages[0];
   }
-  scheduleCapture(chunk, callId, pageId) {
-    const task = this.captureStateForChunk(chunk, callId, pageId).catch(() => {
+  scheduleCapture(chunk, callId, pageId, probe) {
+    const task = this.captureStateForChunk(chunk, callId, pageId, probe).catch(() => {
       return;
     });
     this.pendingCaptures.add(task);
@@ -8726,7 +8921,7 @@ class TracingImpl {
       this.pendingCaptures.delete(task);
     });
   }
-  async captureStateForChunk(chunk, callId, pageId) {
+  async captureStateForChunk(chunk, callId, pageId, probe) {
     if (this.chunk !== chunk)
       return;
     const page = this.pickPage(pageId);
@@ -8734,6 +8929,7 @@ class TracingImpl {
       return;
     const resolvedPageId = `page@${page.sessionId}`;
     const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    const probeMeta = probe ? await probe.catch(() => ({})) : undefined;
     if (this.captureScreenshots && chunk.screenshotCount < MAX_TRACE_SCREENSHOTS) {
       const imgBuf = await page.captureTraceScreenshot().catch(() => null);
       if (imgBuf && imgBuf.length > 0 && this.chunk === chunk) {
@@ -8744,11 +8940,13 @@ class TracingImpl {
           chunk.traceEvents.push({
             type: "screencast-frame",
             pageId: resolvedPageId,
+            callId,
             sha1,
             width: viewport.width,
             height: viewport.height,
             timestamp: performance.now(),
-            frameSwapWallTime: Date.now()
+            frameSwapWallTime: Date.now(),
+            ...probeMeta?.box ? { box: probeMeta.box } : {}
           });
         }
       }
@@ -8757,6 +8955,8 @@ class TracingImpl {
       const html = await page.captureTraceHtml().catch(() => null);
       if (typeof html === "string" && this.chunk === chunk) {
         const trimmed = html.length > MAX_SNAPSHOT_HTML_BYTES ? html.slice(0, MAX_SNAPSHOT_HTML_BYTES) : html;
+        const safeHtml = redactSecrets(trimmed);
+        const domSnippet = safeHtml.length > MAX_SNAPSHOT_DOM_PREVIEW_CHARS ? `${safeHtml.slice(0, MAX_SNAPSHOT_DOM_PREVIEW_CHARS)}…` : safeHtml;
         chunk.snapshotCount++;
         chunk.traceEvents.push({
           type: "frame-snapshot",
@@ -8767,10 +8967,12 @@ class TracingImpl {
             frameId: `frame@${page.sessionId}`,
             frameUrl: redactUrl2(page.url()),
             doctype: "html",
-            html: htmlToSnapshotTuple(trimmed),
+            html: htmlToSnapshotTuple(safeHtml),
             viewport,
             timestamp: performance.now(),
-            resourceOverrides: []
+            resourceOverrides: [],
+            ...domSnippet ? { domSnippet } : {},
+            ...probeMeta?.ariaSnapshot ? { ariaSnapshot: probeMeta.ariaSnapshot } : {}
           }
         });
       }
@@ -8785,7 +8987,7 @@ class TracingImpl {
       type: "console",
       time: performance.now(),
       messageType: msg.type(),
-      text: msg.text(),
+      text: redactSecrets(msg.text()),
       location: {
         url: redactUrl2(loc?.url ?? ""),
         lineNumber: loc?.lineNumber ?? 0,

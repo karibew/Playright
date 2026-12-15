@@ -264,6 +264,7 @@ const WATCH_HTML: &str = r##"<!doctype html>
         <button onclick="togglePin()" id="btn-pin">Pin</button>
         <button onclick="saveAuthPrompt()">Save Auth Vault</button>
         <button onclick="exportSpec()">Export .spec.ts</button>
+        <button class="primary" onclick="copyAiPrompt()">Copy Prompt for AI</button>
         <button class="danger" onclick="closeTargetSession()">Close Tab</button>
         <button onclick="closeModal()">Close View</button>
       </div>
@@ -562,6 +563,25 @@ async function exportSpec() {
   if (resp && resp.data && resp.data.payload) {
     document.getElementById("export-box").style.display = "block";
     document.getElementById("st-export").textContent = resp.data.payload.code || "";
+  }
+}
+async function copyAiPrompt() {
+  if (!activeSession) return;
+  const statusEl = document.getElementById("action-status");
+  statusEl.textContent = "Building redacted AI prompt...";
+  try {
+    const data = await api(`/api/ai-prompt?id=${encodeURIComponent(activeSession)}`);
+    const md = data.markdown || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(md);
+      statusEl.textContent = "Copied redacted AI prompt to clipboard.";
+    } else {
+      document.getElementById("export-box").style.display = "block";
+      document.getElementById("st-export").textContent = md;
+      statusEl.textContent = "Redacted AI prompt rendered below (clipboard unavailable).";
+    }
+  } catch (e) {
+    statusEl.textContent = "AI prompt error: " + String(e.message || e);
   }
 }
 
@@ -1106,6 +1126,146 @@ async fn handle_http(
                     "capsule": capsule_val,
                     "console": console_val,
                     "network": network_val,
+                }),
+            )
+            .await?;
+        }
+        ("GET", "/api/ai-prompt") => {
+            let Some(sid) = query.get("id") else {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": "missing id" }))
+                    .await?;
+                return Ok(());
+            };
+            if let Err(msg) = validate_session_id(sid) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+
+            let list_resp = send_command(paths, "default", Command::ListSessions, true).await?;
+            let session_info = match list_resp.data {
+                Some(ResponsePayload::Sessions(ref list)) => {
+                    list.iter().find(|s| s.session_id == *sid).cloned()
+                }
+                _ => None,
+            };
+            let Some(sess) = session_info else {
+                write_json_resp(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": format!("session not found: {sid}") }),
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let capsule_opt = if sess.last_frame_path.is_some() {
+                let snap_resp = send_command(
+                    paths,
+                    sid,
+                    Command::Snap(SnapOpts {
+                        full_page: false,
+                        raw_only: false,
+                        cached: true,
+                        out_path: None,
+                    }),
+                    true,
+                )
+                .await?;
+                match snap_resp.data {
+                    Some(ResponsePayload::Capsule(cap)) => Some(cap),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let con_resp = send_command(
+                paths,
+                sid,
+                Command::GetConsole {
+                    errors_only: false,
+                    clear: false,
+                    limit: 20,
+                },
+                true,
+            )
+            .await?;
+            let net_resp = send_command(
+                paths,
+                sid,
+                Command::GetNetwork {
+                    errors_only: false,
+                    clear: false,
+                    limit: 20,
+                    since_seq: 0,
+                    include_started: false,
+                },
+                true,
+            )
+            .await?;
+
+            use std::fmt::Write as _;
+            let mut md = String::with_capacity(1024);
+            let _ = writeln!(md, "# PlayRight Mission Control Debug Context\n");
+            let _ = writeln!(
+                md,
+                "- **Session:** `{}` ({:?} · {:?})",
+                sess.session_id, sess.engine, sess.state
+            );
+            let _ = writeln!(md, "- **URL:** `{}`", sess.url);
+            if let Some(ref cap) = capsule_opt {
+                if let (Some(w), Some(h)) = (cap.viewport_width, cap.viewport_height) {
+                    let _ = writeln!(md, "- **Viewport:** {}x{}", w, h);
+                }
+                if !cap.refs.is_empty() {
+                    let _ = writeln!(md, "\n## Interactive @refs (top 25)");
+                    for r in cap.refs.iter().take(25) {
+                        let _ = writeln!(md, "- `@{} [{}] \"{}\"`", r.ref_id, r.role, r.name);
+                    }
+                }
+            }
+            if let Some(ResponsePayload::TelemetryList(events)) = con_resp.data {
+                if !events.is_empty() {
+                    let _ = writeln!(md, "\n## Console Logs");
+                    for ev in events.iter().rev().take(15).rev() {
+                        if let Ok(v) = serde_json::to_value(&ev.kind) {
+                            let typ = v.get("type").and_then(Value::as_str).unwrap_or("log");
+                            let msg = v.get("message").and_then(Value::as_str).unwrap_or("");
+                            let _ = writeln!(md, "- `[{typ}]` {msg}");
+                        }
+                    }
+                }
+            }
+            if let Some(ResponsePayload::TelemetryList(events)) = net_resp.data {
+                if !events.is_empty() {
+                    let _ = writeln!(md, "\n## Network Requests");
+                    for ev in events.iter().rev().take(15).rev() {
+                        if let Ok(v) = serde_json::to_value(&ev.kind) {
+                            let method = v.get("method").and_then(Value::as_str).unwrap_or("GET");
+                            let url = v.get("url").and_then(Value::as_str).unwrap_or("");
+                            let status = v
+                                .get("status")
+                                .and_then(Value::as_i64)
+                                .map(|s| s.to_string())
+                                .or_else(|| {
+                                    v.get("error_text")
+                                        .and_then(Value::as_str)
+                                        .map(|e| format!("FAIL ({e})"))
+                                })
+                                .unwrap_or_else(|| "-".to_string());
+                            let _ = writeln!(md, "- `{method} {status}` {url}");
+                        }
+                    }
+                }
+            }
+
+            let redacted_md = crate::trace_viewer::redact_ai_prompt_secrets(&md);
+            write_json_resp(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "markdown": redacted_md,
+                    "redacted": true,
                 }),
             )
             .await?;
