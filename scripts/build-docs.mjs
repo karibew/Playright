@@ -251,21 +251,26 @@ function renderInline(text) {
 }
 
 function renderInlineText(text) {
-  // Parse links [label](href) first so URLs aren't mangled by bold/italic
+  // Parse bold-wrapped links (**[label](href)**) and plain links ([label](href)) first
+  // so URLs aren't mangled by bold/italic formatting.
   let result = '';
   let i = 0;
-  const linkRe = /\[([^\]]+)\]\(([^)]+)\)/g;
+  const linkRe = /(\*\*)?\[([^\]]+)\]\(([^)]+)\)(\*\*)?/g;
   let m;
   while ((m = linkRe.exec(text)) !== null) {
-    if (m.index > i) {
-      result += formatEmphasis(text.slice(i, m.index));
+    const isBoldWrapped = Boolean(m[1] && m[4]);
+    const matchStart = isBoldWrapped ? m.index : m.index + (m[1] ? 2 : 0);
+    const matchEnd = isBoldWrapped ? m.index + m[0].length : m.index + m[0].length - (m[4] ? 2 : 0);
+    if (matchStart > i) {
+      result += formatEmphasis(text.slice(i, matchStart));
     }
-    const labelHtml = formatEmphasis(m[1]);
-    const safeHref = sanitizeUrl(m[2]);
+    const labelHtml = formatEmphasis(m[2]);
+    const safeHref = sanitizeUrl(m[3]);
     const isExternal = /^https?:\/\//i.test(safeHref);
     const extra = isExternal ? ' target="_blank" rel="noopener noreferrer"' : '';
-    result += `<a href="${escapeHtml(safeHref)}"${extra}>${labelHtml}</a>`;
-    i = m.index + m[0].length;
+    const linkHtml = `<a href="${escapeHtml(safeHref)}"${extra}>${labelHtml}</a>`;
+    result += isBoldWrapped ? `<strong>${linkHtml}</strong>` : linkHtml;
+    i = matchEnd;
   }
   if (i < text.length) {
     result += formatEmphasis(text.slice(i));

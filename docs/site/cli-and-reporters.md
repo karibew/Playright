@@ -136,7 +136,7 @@ playright export-test tests/checkout.spec.ts --name "completes checkout" [--no-a
 | `status` | `playright status [--json]` | Daemon PID, uptime, Chromium/WebKit PIDs, RSS, and tab pool state. |
 | `sessions` | `playright sessions list\|pin\|unpin\|close [<id>\|--all]` | Inspect `HOT`/`FROZEN`/`COLD` tabs, pin sessions against eviction, or close contexts. |
 | `daemon` | `playright daemon start\|stop\|restart\|logs` | Explicit daemon lifecycle control and log tailing. |
-| `diff-engines` | `playright diff-engines [--url <u >] [--as <p>] [--viewport WxH] [--threshold 0.15] [--out-dir <d>]` | Run Chromium vs native macOS `WKWebView` YIQ visual + bounding-box parity diff. |
+| `diff-engines` | `playright diff-engines [--url <url>] [--as <p>] [--viewport WxH] [--threshold 0.15] [--out-dir <d>]` | Run Chromium vs native macOS `WKWebView` YIQ visual + bounding-box parity diff. |
 | `init` | `playright init [--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and SDK link. |
 | `migrate` / `codemod` | `playright migrate [--dir <path>] [--dry-run] [--keep-playwright]` | Automated migration from `@playwright/test` to `@crewkit/playright`. |
 | `install` | `playright install [chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run] [--latest]` | Download & SHA-256 verify managed `chrome-headless-shell` (or check macOS WebKit). |
