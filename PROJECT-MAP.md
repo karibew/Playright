@@ -33,7 +33,7 @@ Verified with `astack map` (Phase 8B engine, 512 KiB limit for JS/TS/Rust/Swift)
 
 ## F-005 · Vision, Set-of-Mark & Perceptual Diff
 - RGBA processing, WebP encoding, greedy SoM badge compositor, and YIQ perceptual diff: `crates/playright-vision/src/lib.rs`.
-- Interactive Visual Review UI (`playright review`): `crates/playright-cli/src/visual_review.rs`.
+- Interactive Visual Review UI & `[5] Matrix Grid` (`playright review`, `v0.5.1` / `v0.8.0`): `crates/playright-cli/src/visual_review.rs`.
 - Tests: `crates/playright-cli/tests/visual_review.rs`, `crates/playright-cli/tests/screenshot_options.rs`.
 
 ## F-006 · Daemon Core (`playrightd`), Hibernation, Budgets & Retention
@@ -46,11 +46,11 @@ Verified with `astack map` (Phase 8B engine, 512 KiB limit for JS/TS/Rust/Swift)
 ## F-007 · CLI Entry Point, MCP Server & Interactive Modes
 - CLI command dispatch, UDS/TCP client, session ID resolution, output formatting: `crates/playright-cli/src/main.rs`, `crates/playright-cli/src/client.rs`, `crates/playright-cli/src/session_id.rs`, `crates/playright-cli/src/format.rs`, `crates/playright-cli/src/init_cmd.rs`, `crates/playright-cli/src/setup_cmd.rs`.
 - Multi-session / multi-tab stdio MCP server (`playright mcp`, 17 tools): `crates/playright-cli/src/mcp_server.rs`.
-- Interactive debugging, Mission Control watch, UI mode, trace viewer, headful recorder: `crates/playright-cli/src/watch.rs`, `crates/playright-cli/src/ui_mode.rs`, `crates/playright-cli/src/trace_viewer.rs`, `crates/playright-cli/src/headful.rs`, `crates/playright-cli/src/recorder_init.js`.
+- Interactive debugging, Mission Control watch, UI mode, Time-Travel trace viewer & redacted "Copy Prompt for AI" (`v0.9.0`), headful recorder: `crates/playright-cli/src/watch.rs`, `crates/playright-cli/src/ui_mode.rs`, `crates/playright-cli/src/trace_viewer.rs`, `crates/playright-cli/src/headful.rs`, `crates/playright-cli/src/recorder_init.js`.
 - Tests: `crates/playright-cli/tests/mcp_server.rs`, `crates/playright-cli/tests/ui_debug_pause.rs`, `crates/playright-cli/tests/tracing.rs`.
 
 ## F-008 · Test Runner, Reporters & `@crewkit/playright` SDK
-- Rust test coordinator, HTML/blob/merge reporters: `crates/playright-cli/src/test_runner.rs`, `crates/playright-cli/src/html_reporter.rs`, `crates/playright-cli/src/blob_report.rs`.
+- Rust test coordinator (including `--matrix` expansion, `v0.8.0`), HTML/blob/merge reporters: `crates/playright-cli/src/test_runner.rs`, `crates/playright-cli/src/html_reporter.rs`, `crates/playright-cli/src/blob_report.rs`.
 - TypeScript SDK entry, runner, worker, page, locator, expect, frame, handles, network/HAR/WS, tracing, clock, CDP session:
   `packages/test/src/index.ts`, `packages/test/src/runner.ts`, `packages/test/src/worker.ts`, `packages/test/src/page.ts`, `packages/test/src/locator.ts`, `packages/test/src/expect.ts`, `packages/test/src/frame.ts`, `packages/test/src/handles.ts`, `packages/test/src/har.ts`, `packages/test/src/ws_route.ts`, `packages/test/src/tracing.ts`, `packages/test/src/clock.ts`, `packages/test/src/cdpSession.ts`, `packages/test/src/types.ts`, `packages/test/src/ariaTemplate.ts`, `packages/test/src/selectors.ts`, `packages/test/src/cookieJar.ts`, `packages/test/src/download.ts`, `packages/test/src/apiCall.ts`, `packages/test/src/warmup.ts`.
 - SDK build & CLI shim: `packages/test/scripts/build.mjs`, `packages/test/scripts/pack-npm.mjs`, `packages/test/bin/playright.mjs`, `packages/test/index.ts`.
@@ -69,9 +69,9 @@ Verified with `astack map` (Phase 8B engine, 512 KiB limit for JS/TS/Rust/Swift)
 - Self-healing locators (`playright fix`) & migration scanner (`playright migrate --report`): `crates/playright-cli/src/fix_cmd.rs`, `crates/playright-cli/src/migrate_report.rs`.
 - Tests: `crates/playright-cli/tests/flake_diagnosis.rs`, `crates/playright-cli/tests/self_healing_fix.rs`, `crates/playright-cli/tests/migrate_report.rs`.
 
-## F-011 · Autonomous QA (`explore` & `generate`, v0.6.2)
-- Same-origin BFS exploratory bug hunter (`playright explore <url>`): `crates/playright-cli/src/explore_cmd.rs`.
-- Deterministic EN/FR test-from-a-sentence generator (`playright generate "<prompt>"`): `crates/playright-cli/src/generate_cmd.rs`.
+## F-011 · Autonomous QA (`explore` & `generate`, v0.6.2–v0.9.0)
+- Same-origin BFS exploratory bug hunter (`playright explore <url>`, `--audit`, `--engines` dual-engine YIQ drift, `--capture-bugs` redacted WebP captures): `crates/playright-cli/src/explore_cmd.rs`.
+- Natural-language test generator (`playright generate "<prompt>"`, deterministic EN/FR default + opt-in `--llm` / `--llm-model` with security guardrails): `crates/playright-cli/src/generate_cmd.rs`.
 - Spec: `docs/specs/v0.6.2-autonomous-qa.md`.
 
 ## F-012 · Smart Test Selection (`--impacted`) & Mock Vault (`playright mock`, v0.7.0)

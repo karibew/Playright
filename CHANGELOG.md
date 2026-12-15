@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-15
+
+### Added
+- **PlayRight 1.0.0 General Availability**: verified across 510/510 dual-engine workspace tests (Chromium CDP + native macOS `WKWebView`), 0 Clippy warnings (`-D warnings`), 0 strict TypeScript declaration errors (`tsc --noEmit --strict`), and 22/22 parallel-agent benchmark tests (#156).
+
+### Fixed
+- **Strict `@crewkit/playright` `.d.ts` parity**: exported `BrowserChannel`, `ProxySettings`, `LaunchOptions`, and `BrowserTracingOptions` in `packages/test/dist/index.d.ts`, and replaced Node/ES2015-dependent `Buffer`/`Map` references with portable `BinaryBuffer`/`PropertyMap` so bare `tsc --noEmit --strict` passes with 0 errors without `@types/node` or `--lib` (#156).
+- **Reliability & Dual-Engine Parity**:
+  - Fixed `JSHandle.evaluate` fallback IIFE invocation in `packages/test/src/handles.ts` (resolving `console_message_args_and_location` and `page_wait_for_function` failures).
+  - Serialized `set_file_chooser_interception` toggles in both SDK (`packages/test/src/page.ts` via `fileChooserToggleChain`) and CDP (`crates/playright-cdp/src/engine.rs` via per-page `file_chooser_op_lock`), and eliminated orphaned `poll_file_chooser` event loss on listener re-registration (`filechooser_and_page_apis`).
+  - Expanded `context_emulation` acceptance tests to exercise real WebKit macOS 14+ `context.setOffline()` and `use.httpCredentials` via `playright-test.localhost` loopback proxy routing.
+
+### Changed
+- **Documentation Sync**: updated `README.md` (below L186), `PROJECT-CONTEXT.md`, and `PROJECT-MAP.md` for `v0.8.0`–`v1.0.0` parity.
+
 ## [0.9.0] - 2026-12-15
 
 ### Added

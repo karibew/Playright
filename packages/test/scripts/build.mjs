@@ -79,7 +79,7 @@ if (bunBin) {
 
 const rawTypesSrc = fs.readFileSync(path.join(srcDir, 'types.ts'), 'utf8').trim();
 const internalStart = rawTypesSrc.indexOf('export type StringMatcherPayload =');
-const internalEnd = rawTypesSrc.indexOf('export interface PlayRightUseOptions');
+const internalEnd = rawTypesSrc.indexOf('export type BrowserChannel =');
 const publicTypesSrc =
   internalStart >= 0 && internalEnd > internalStart
     ? (

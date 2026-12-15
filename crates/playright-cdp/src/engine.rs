@@ -260,6 +260,7 @@ struct PageTelemetryState {
     file_chooser_order: VecDeque<String>,
     file_chooser_queue: VecDeque<InterceptedFileChooserPayload>,
     file_chooser_notify: Arc<Notify>,
+    file_chooser_op_lock: Arc<Mutex<()>>,
     exposed_bindings: HashSet<String>,
     cdp_binding_installed: bool,
     next_binding_call_id: u64,
@@ -451,6 +452,7 @@ impl PageTelemetryState {
             file_chooser_order: VecDeque::new(),
             file_chooser_queue: VecDeque::new(),
             file_chooser_notify: Arc::new(Notify::new()),
+            file_chooser_op_lock: Arc::new(Mutex::new(())),
             exposed_bindings: HashSet::new(),
             cdp_binding_installed: false,
             next_binding_call_id: 1,
@@ -5568,6 +5570,8 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn set_file_chooser_interception(&self, enabled: bool) -> Result<(), EngineError> {
+        let op_lock = { self.telemetry.lock().await.file_chooser_op_lock.clone() };
+        let _op_guard = op_lock.lock().await;
         {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_file_chooser = enabled;
