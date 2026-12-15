@@ -89,6 +89,7 @@ enum ReadReqOutcome {
     Request {
         method: String,
         target: String,
+        headers: HashMap<String, String>,
         body: Vec<u8>,
     },
 }
@@ -594,7 +595,7 @@ pub async fn run_ui_mode(paths: &RuntimePaths, opts: UiModeOpts) -> anyhow::Resu
 }
 
 async fn handle_http(mut stream: TcpStream, ctx: Arc<UiServerCtx>) -> anyhow::Result<()> {
-    let (method, target, body) = match read_http_request(&mut stream).await? {
+    let (method, target, headers, body) = match read_http_request(&mut stream).await? {
         ReadReqOutcome::Eof => return Ok(()),
         ReadReqOutcome::BadRequest(msg) => {
             write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
@@ -612,11 +613,22 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<UiServerCtx>) -> anyhow::Re
         ReadReqOutcome::Request {
             method,
             target,
+            headers,
             body,
-        } => (method, target, body),
+        } => (method, target, headers, body),
     };
 
     let (path, _query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+
+    if method == "POST" && !is_allowed_post_origin(&headers, &ctx.bound_host, ctx.bound_port) {
+        write_json_resp(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "error": "cross-origin POST rejected" }),
+        )
+        .await?;
+        return Ok(());
+    }
 
     match (method.as_str(), path) {
         ("GET", "/") => {
@@ -692,6 +704,11 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<UiServerCtx>) -> anyhow::Re
                     }
                 }
             };
+
+            if let Err(msg) = validate_run_request(&req) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
 
             let (run_id, cancel_rx) = {
                 let mut st = ctx.state.lock().await;
@@ -1050,8 +1067,53 @@ async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutc
     Ok(ReadReqOutcome::Request {
         method,
         target,
+        headers,
         body,
     })
+}
+
+fn is_allowed_post_origin(
+    headers: &HashMap<String, String>,
+    bound_host: &str,
+    bound_port: u16,
+) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let sfs_l = sfs.trim().to_ascii_lowercase();
+        if sfs_l != "same-origin" && sfs_l != "none" {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get("origin") {
+        let origin = origin.trim();
+        let bound_origin = format_host_url(bound_host, bound_port);
+        let allowed = origin == bound_origin
+            || origin == format!("http://127.0.0.1:{bound_port}")
+            || origin == format!("http://localhost:{bound_port}")
+            || origin == format!("http://[::1]:{bound_port}");
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_run_request(req: &RunRequestBody) -> Result<(), &'static str> {
+    if let Some(target) = req.target.as_deref() {
+        if target.starts_with('-') || target.contains('\0') {
+            return Err("invalid target: must not start with '-' or contain NUL");
+        }
+    }
+    if let Some(grep) = req.grep.as_deref() {
+        if grep.contains('\0') {
+            return Err("invalid grep: must not contain NUL");
+        }
+    }
+    if let Some(project) = req.project.as_deref() {
+        if project.contains('\0') {
+            return Err("invalid project: must not contain NUL");
+        }
+    }
+    Ok(())
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
@@ -1191,5 +1253,59 @@ mod tests {
         assert!(run.contains(&"--update-snapshots".to_string()));
         assert!(run.contains(&"tests/a.spec.ts:10".to_string()));
         assert!(!run.contains(&"tests/a.spec.ts".to_string()));
+    }
+
+    #[test]
+    fn post_origin_guard_blocks_cross_site_requests() {
+        let empty = HashMap::new();
+        assert!(is_allowed_post_origin(&empty, "127.0.0.1", 9323));
+
+        let mut same = HashMap::new();
+        same.insert("origin".to_string(), "http://127.0.0.1:9323".to_string());
+        same.insert("sec-fetch-site".to_string(), "same-origin".to_string());
+        assert!(is_allowed_post_origin(&same, "127.0.0.1", 9323));
+
+        let mut localhost = HashMap::new();
+        localhost.insert("origin".to_string(), "http://localhost:9323".to_string());
+        assert!(is_allowed_post_origin(&localhost, "127.0.0.1", 9323));
+
+        let mut evil = HashMap::new();
+        evil.insert("origin".to_string(), "https://evil.example".to_string());
+        assert!(!is_allowed_post_origin(&evil, "127.0.0.1", 9323));
+
+        let mut wrong_port = HashMap::new();
+        wrong_port.insert("origin".to_string(), "http://127.0.0.1:9999".to_string());
+        assert!(!is_allowed_post_origin(&wrong_port, "127.0.0.1", 9323));
+
+        let mut cross_site = HashMap::new();
+        cross_site.insert("sec-fetch-site".to_string(), "cross-site".to_string());
+        assert!(!is_allowed_post_origin(&cross_site, "127.0.0.1", 9323));
+    }
+
+    #[test]
+    fn validate_run_request_rejects_flag_injection_and_nul() {
+        let ok_req = RunRequestBody {
+            target: Some("tests/a.spec.ts:10".to_string()),
+            ..RunRequestBody::default()
+        };
+        assert!(validate_run_request(&ok_req).is_ok());
+
+        let flag_req = RunRequestBody {
+            target: Some("--config=/tmp/evil.ts".to_string()),
+            ..RunRequestBody::default()
+        };
+        assert!(validate_run_request(&flag_req).is_err());
+
+        let short_flag_req = RunRequestBody {
+            target: Some("-x".to_string()),
+            ..RunRequestBody::default()
+        };
+        assert!(validate_run_request(&short_flag_req).is_err());
+
+        let nul_req = RunRequestBody {
+            target: Some("tests/a.spec.ts\0".to_string()),
+            ..RunRequestBody::default()
+        };
+        assert!(validate_run_request(&nul_req).is_err());
     }
 }
