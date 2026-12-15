@@ -132,10 +132,78 @@ export interface PlayRightUseOptions {
   settleMode?: 'navigation' | 'smart' | 'load' | 'none';
   screenshot?: 'off' | 'on' | 'only-on-failure';
   snapshotDir?: string;
-  /** Accepted for Playwright config compatibility; traces are not recorded. */
-  trace?: string | Record<string, unknown>;
+  /** Whether to record a Playwright-compatible trace (`trace.zip`) for each test. */
+  trace?: TraceOptions;
   /** Whether to record video for each test. */
   video?: VideoOptions;
+}
+
+export type TraceMode =
+  | 'off'
+  | 'on'
+  | 'retain-on-failure'
+  | 'on-first-retry'
+  | 'on-all-retries'
+  | 'retain-on-first-failure';
+
+export type TraceOptions =
+  | TraceMode
+  | {
+      mode: TraceMode;
+      screenshots?: boolean;
+      snapshots?: boolean;
+      sources?: boolean;
+      attachments?: boolean;
+    };
+
+export interface TracingStartOptions {
+  /** Optional trace name (used for default chunk naming). */
+  name?: string;
+  /** Trace name to be shown in the Trace Viewer. */
+  title?: string;
+  /** Whether to capture screenshots during tracing (used to build a timeline preview). */
+  screenshots?: boolean;
+  /** Whether to capture DOM snapshots and network activity during tracing. */
+  snapshots?: boolean;
+  /** Whether to include source files for trace actions. */
+  sources?: boolean;
+}
+
+export interface TracingStartChunkOptions {
+  /** Optional chunk name. */
+  name?: string;
+  /** Trace name to be shown in the Trace Viewer. */
+  title?: string;
+}
+
+export interface TracingStopOptions {
+  /** Export trace into the file with the given path. */
+  path?: string;
+}
+
+export interface TracingGroupOptions {
+  /** Specifies a custom location for the group to be shown in the trace viewer. */
+  location?: {
+    file: string;
+    line?: number;
+    column?: number;
+  };
+}
+
+/** API for collecting and saving Playwright-compatible traces (`context.tracing`). */
+export interface Tracing {
+  /** Start tracing. */
+  start(options?: TracingStartOptions): Promise<void>;
+  /** Start a new trace chunk. */
+  startChunk(options?: TracingStartChunkOptions): Promise<void>;
+  /** Stop the current trace chunk and optionally save it to `options.path`. */
+  stopChunk(options?: TracingStopOptions): Promise<void>;
+  /** Stop tracing and optionally save the trace archive to `options.path`. */
+  stop(options?: TracingStopOptions): Promise<void>;
+  /** Creates a new group within the trace, assigning any subsequent API calls to this group until `groupEnd()`. */
+  group(name: string, options?: TracingGroupOptions): Promise<void>;
+  /** Closes the last group created by `group()`. */
+  groupEnd(): Promise<void>;
 }
 
 export type VideoMode =
@@ -1237,6 +1305,8 @@ export interface BrowserContext {
   readonly request: APIRequestContext;
   /** Fake time for this context's pages. */
   readonly clock: Clock;
+  /** Tracing controller for recording Playwright-compatible `trace.zip` archives. */
+  readonly tracing: Tracing;
   /** Routes the requests of every page of the context, pages opened later included. */
   route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   /** Serves matching requests from a HAR file for every page of the context, or records when `options.update` is true. */

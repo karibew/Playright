@@ -8,6 +8,7 @@ import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
 import { HarRecorder, HarRouter } from './har.ts';
+import { TracingImpl } from './tracing.ts';
 import {
   FrameTree,
   type DaemonFrameSnapshot,
@@ -81,6 +82,7 @@ import type {
   StorageState,
   StorageStateOptions,
   TimeoutOption,
+  Tracing,
   Video,
   ViewportSize,
   WaitForEventOptions,
@@ -3693,6 +3695,47 @@ ${rawExpr}
     return bytes;
   }
 
+  /** Internal: captures a JPEG screenshot for tracing without triggering API call instrumentation. */
+  async captureTraceScreenshot(): Promise<Buffer | null> {
+    if (this.closed) return null;
+    try {
+      const query = buildScreenshotQuery({ type: 'jpeg', quality: 60 });
+      const resp = await this.client.send(this.sessionId, 'locator_query', {
+        query,
+        timeout_ms: 2000,
+      });
+      const res = resp.data?.payload as { base64?: string } | undefined;
+      return res?.base64 ? Buffer.from(res.base64, 'base64') : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Internal: captures document HTML for tracing without triggering API call instrumentation. */
+  async captureTraceHtml(): Promise<string | null> {
+    if (this.closed) return null;
+    try {
+      const resp = await this.client.send(this.sessionId, 'locator_query', {
+        query: { query: 'page_content' },
+        timeout_ms: 2000,
+      });
+      return typeof resp.data?.payload === 'string'
+        ? resp.data.payload
+        : String(resp.data?.payload ?? '');
+    } catch {
+      return null;
+    }
+  }
+
+  /** Internal: flushes pending network and console telemetry for tracing. */
+  async flushTelemetryForTrace(): Promise<void> {
+    if (this.closed) return;
+    await this.flushNetworkNow().catch(() => undefined);
+    if (this.consoleClient) {
+      await this.flushConsole().catch(() => undefined);
+    }
+  }
+
   async pdf(options?: PdfOptions): Promise<BinaryBuffer> {
     const dim = (v: string | number | undefined): string | undefined =>
       v === undefined ? undefined : typeof v === 'number' ? `${v}px` : v;
@@ -4305,6 +4348,7 @@ export class BrowserContextImpl implements BrowserContext {
     }
   > = new Map();
   private clockImpl: ClockImpl | null = null;
+  private tracingImpl: TracingImpl | null = null;
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
   /** The engine this context runs on (`browserName`). */
@@ -4338,6 +4382,60 @@ export class BrowserContextImpl implements BrowserContext {
       });
     }
     return this.clockImpl;
+  }
+
+  get tracing(): Tracing {
+    if (!this.tracingImpl) {
+      this.tracingImpl = new TracingImpl({
+        engineName: this.engineName,
+        pagesForTrace: () => this.openPages,
+        ownsTarget: (target: unknown) => {
+          if (target === this || target === this.request) return true;
+          if (target && typeof target === 'object') {
+            const sid = (target as { sessionId?: unknown }).sessionId;
+            if (typeof sid === 'string') {
+              return this.openPages.some((p) => p.sessionId === sid);
+            }
+            const pageFn = (target as { page?: unknown }).page;
+            if (typeof pageFn === 'function') {
+              const p = (pageFn as () => unknown).call(target);
+              return this.openPages.includes(p as PageImpl);
+            }
+          }
+          return false;
+        },
+        pageIdForTarget: (target: unknown) => {
+          if (target && typeof target === 'object') {
+            const sid = (target as { sessionId?: unknown }).sessionId;
+            if (typeof sid === 'string') return `page@${sid}`;
+            const pageFn = (target as { page?: unknown }).page;
+            if (typeof pageFn === 'function') {
+              const p = (pageFn as () => unknown).call(target) as PageImpl | undefined;
+              if (p && typeof p.sessionId === 'string') return `page@${p.sessionId}`;
+            }
+          }
+          return undefined;
+        },
+        subscribeTraceEvents: (handlers) => {
+          this.on('console', handlers.onConsole);
+          this.on('pageerror', handlers.onPageError);
+          this.on('response', handlers.onResponse);
+          this.on('requestfailed', handlers.onRequestFailed);
+          return () => {
+            this.off('console', handlers.onConsole);
+            this.off('pageerror', handlers.onPageError);
+            this.off('response', handlers.onResponse);
+            this.off('requestfailed', handlers.onRequestFailed);
+          };
+        },
+      });
+    }
+    return this.tracingImpl;
+  }
+
+  /** Internal: whether `context.tracing` is currently recording. */
+  isTracingActive(): boolean {
+    return this.tracingImpl?.isActive() ?? false;
   }
   private closeHook: (() => Promise<void>) | null = null;
   private closed = false;
@@ -5150,6 +5248,7 @@ export class BrowserContextImpl implements BrowserContext {
       }
     }
     this.closed = true;
+    this.tracingImpl?.dispose();
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
       sw.markClosed();
@@ -5632,6 +5731,9 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'cleanup',
   'finalizeVideo',
   'videoHandle',
+  'captureTraceScreenshot',
+  'captureTraceHtml',
+  'flushTelemetryForTrace',
 ]);
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'attachChildSession',
@@ -5640,6 +5742,7 @@ instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'flushServiceWorkers',
   'videos',
   'startHarRecording',
+  'isTracingActive',
 ]);
 instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');
 instrumentApi(VideoImpl.prototype, 'video', undefined, [

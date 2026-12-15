@@ -26,6 +26,21 @@ interface ApiCallScope {
   pending: Set<ApiCall>;
 }
 
+export interface ApiCallEvent {
+  callId: string;
+  name: string;
+  locator?: string;
+  args?: unknown[];
+  stack: string;
+  target?: unknown;
+  startTime: number;
+}
+
+export interface ApiCallObserver {
+  onBefore?(ev: ApiCallEvent): void;
+  onAfter?(ev: ApiCallEvent, endTime: number, error?: unknown): void;
+}
+
 interface ApiCallState {
   /** The call being made, for the code it runs: calls made inside it are not recorded. */
   calls: AsyncLocalStorage<ApiCall>;
@@ -33,6 +48,10 @@ interface ApiCallState {
   scopes: AsyncLocalStorage<ApiCallScope>;
   /** Scope of the test running now. */
   current: ApiCallScope | null;
+  /** Active observers (e.g. context tracing) receiving before/after notifications. */
+  observers: Set<ApiCallObserver>;
+  /** Monotonic call counter for unique call IDs. */
+  nextCallSeq: number;
 }
 
 /** Shared through `globalThis`: the SDK and the worker may be separate bundles. */
@@ -43,9 +62,23 @@ function state(): ApiCallState {
       calls: new AsyncLocalStorage<ApiCall>(),
       scopes: new AsyncLocalStorage<ApiCallScope>(),
       current: null,
+      observers: new Set<ApiCallObserver>(),
+      nextCallSeq: 1,
     } satisfies ApiCallState;
+  } else {
+    const existing = g.__playrightApiCalls as Partial<ApiCallState>;
+    if (!existing.observers) existing.observers = new Set<ApiCallObserver>();
+    if (typeof existing.nextCallSeq !== 'number') existing.nextCallSeq = 1;
   }
   return g.__playrightApiCalls as ApiCallState;
+}
+
+export function addApiCallObserver(observer: ApiCallObserver): void {
+  state().observers.add(observer);
+}
+
+export function removeApiCallObserver(observer: ApiCallObserver): void {
+  state().observers.delete(observer);
 }
 
 /**
@@ -75,29 +108,68 @@ function isThenable(v: unknown): v is PromiseLike<unknown> {
 export function trackApiCall<T>(
   name: string,
   describeLocator: (() => string | undefined) | undefined,
-  fn: () => T
+  fn: () => T,
+  target?: unknown,
+  args?: unknown[]
 ): T {
   const st = state();
   const scope = st.scopes.getStore();
-  if (!scope || st.calls.getStore()) return fn();
+  const hasObservers = st.observers.size > 0;
+  if ((!scope && !hasObservers) || st.calls.getStore()) return fn();
   const call: ApiCall = { name, stack: '' };
+  const startTime = performance.now();
+  let callEvent: ApiCallEvent | null = null;
+  if (hasObservers) {
+    let locatorDesc: string | undefined;
+    try {
+      locatorDesc = describeLocator?.();
+    } catch {
+      // Ignore
+    }
+    callEvent = {
+      callId: `call@${st.nextCallSeq++}`,
+      name,
+      locator: locatorDesc,
+      args,
+      stack: new Error().stack ?? '',
+      target,
+      startTime,
+    };
+  }
   const out = st.calls.run(call, fn);
   if (!isThenable(out)) return out;
   // Still synchronous: the caller's frames are on the stack.
-  call.stack = new Error().stack ?? '';
-  try {
-    call.locator = describeLocator?.();
-  } catch {
-    // A locator that cannot describe itself is simply not named.
+  call.stack = callEvent ? callEvent.stack : (new Error().stack ?? '');
+  if (callEvent) {
+    call.locator = callEvent.locator;
+  } else {
+    try {
+      call.locator = describeLocator?.();
+    } catch {
+      // A locator that cannot describe itself is simply not named.
+    }
   }
-  scope.pending.add(call);
+  if (scope) scope.pending.add(call);
+  if (callEvent && st.observers.size > 0) {
+    for (const obs of st.observers) {
+      try {
+        obs.onBefore?.(callEvent);
+      } catch {
+        // Never break user calls because of an observer
+      }
+    }
+  }
   // Awaited from an async function, not followed with `.then()`: a plain reaction on the
   // promise would cut the async stack trace, and errors raised after an `await` inside the
   // call would lose the spec line they come from.
   const tracked = (async () => {
+    let caughtError: unknown = undefined;
+    let hadError = false;
     try {
       return await out;
     } catch (err) {
+      hadError = true;
+      caughtError = err;
       // Some runtimes (Bun 1.3) drop the async frames across this wrapper: the error then
       // carries no spec line. Keep the stack captured above, where the spec made the call.
       // Not on a test timeout: that one error is shared by every call made after it, and the
@@ -112,7 +184,17 @@ export function trackApiCall<T>(
       }
       throw err;
     } finally {
-      scope.pending.delete(call);
+      if (scope) scope.pending.delete(call);
+      if (callEvent && st.observers.size > 0) {
+        const endTime = performance.now();
+        for (const obs of st.observers) {
+          try {
+            obs.onAfter?.(callEvent, endTime, hadError ? caughtError : undefined);
+          } catch {
+            // Never break user calls because of an observer
+          }
+        }
+      }
     }
   })();
   return tracked as T;
@@ -137,7 +219,13 @@ export function instrumentApi(
     Object.defineProperty(proto, key, {
       ...desc,
       value: function (this: unknown, ...args: unknown[]) {
-        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+        return trackApiCall(
+          name,
+          describe ? () => describe(this) : undefined,
+          () => original.apply(this, args),
+          this,
+          args
+        );
       },
     });
   }
