@@ -2280,6 +2280,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     crate::fix_cmd::enrich_test_results(&mut all_results);
     save_last_run(&results_dir, &all_results, stop.is_stopped());
     crate::fix_cmd::save_heal_report(&results_dir, &all_results);
+    let visual_diff_count =
+        crate::visual_review::save_visual_manifest(&results_dir, &cwd, &all_results);
 
     for reporter_kind in &reporters {
         render_report(
@@ -2327,6 +2329,12 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         || stop_reason.is_some()
         || (opts.fail_on_flaky_tests && flaky_count > 0)
         || all_results.iter().any(|r| r.status == "failed");
+
+    if any_failed && visual_diff_count > 0 && !opts.json && !machine_stdout {
+        eprintln!(
+            "Visual diffs detected ({visual_diff_count}) — run `playright review` to inspect and accept/reject baselines."
+        );
+    }
 
     let html_has_failures = all_results
         .iter()

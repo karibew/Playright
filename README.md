@@ -283,6 +283,11 @@ PLAYRIGHT_SECRET='…' playright test tests/checkout.spec.ts
 playright test tests/checkout.spec.ts -u
 playright test tests/checkout.spec.ts --workers=4
 playright test --shard 1/4 --reporter=list
+
+# Inspect, accept, reject, or undo visual diffs in the local Visual Review UI
+# (4 modes: Side-by-Side, Swipe, Onion Skin, Diff; shortcuts: a/r/u; atomic backups + undo)
+playright review
+playright review --json          # machine-readable manifest for AI agents
 ```
 
 ---
@@ -363,7 +368,7 @@ playright watch            # opens Live Mission Control web dashboard for all ru
 
 ### 2. Core CLI Cheat Sheet
 
-Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--timeout <ms>` · `--engine <chromium|webkit|both>` · `--headed` · `--strict-settle` · `--show-secrets`
+Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--timeout <ms>` · `--engine <chromium|webkit|ios-safari|both>` · `--headed` · `--strict-settle` · `--show-secrets` · `--remote <url>` · `--remote-token-file <path>`
 
 | Command | Arguments & Key Flags | Purpose |
 | :--- | :--- | :--- |
@@ -388,11 +393,14 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `sessions` | `list \| close [<id>\|--all] \| pin \| unpin` | Inspect session states (`HOT`/`FROZEN`/`COLD`), RSS footprint, pin or close tabs |
 | `status` | `[--json]` | Inspect `playrightd` PID, uptime, Chromium/WebKit PIDs, RSS & tab counts |
 | `top` | `[--once] [--watch] [--json]` | Live resource monitor for daemon, browsers, web servers, sessions & test workers |
-| `daemon` | `start \| stop \| restart \| logs` | Explicit daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
+| `daemon` | `start [--listen <host:port>] [--allow-remote-bind] \| connect <ssh://...> \| stop \| restart \| logs` | Local or remote TCP/SSH daemon supervision and log tailing (use `--headed` on start/restart for visible windows) |
+| `ios` | `list \| boot \| shutdown \| open \| status` | Manage macOS Xcode iOS Simulator devices and Mobile Safari (`--engine ios-safari`) |
 | `init` | `[--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and `@crewkit/playright` workspace link |
+| `fix` | `[path] [--apply \| --dry-run] [--min-confidence <f>] [--json]` | Preview or apply self-healing locator fixes from the last test run |
 | `codemod` | `[transform] [path] [--dir <path>] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
-| `migrate` | `[--dir <path>] [--dry-run] [--keep-playwright]` | Alias for `playright codemod playwright-to-playright` |
+| `migrate` | `[path] [--dir <path>] [--report] [--dry-run] [--keep-playwright] [--json]` | Migrate Playwright repo to `@crewkit/playright`, or run read-only compatibility audit with `--report` |
 | `test` | `[paths...] [--workers <n>] [--grep <re>] [--grep-invert <re>] [--reporter <mode>] [--repeat-each <n>] [--last-failed] [--only-changed [ref]] [--list] [--fail-on-flaky-tests] [--pass-with-no-tests] [-x \| --max-failures <n>] [--global-timeout <ms>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts |
+| `review` | `[path] [--host <host>] [--port <port>] [--no-open] [--json]` | Open local Visual Review UI (Side-by-Side, Swipe, Onion Skin, Diff; shortcuts `a`/`r`/`u`; atomic backups + undo; `--json` agent mode) |
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |
 | `record` | `<url> [-o <out.spec.ts>] [--as <profile>] [--name <title>]` | Interactive headful browser recording straight into `@crewkit/playright` |
 | `diff-engines` | `[--url <url>] [--as <profile>] [--viewport WxH] [--threshold <f>] [--out-dir <path>]` | Run Chromium vs macOS `WKWebView` visual + bounding-box parity diff |
@@ -438,7 +446,7 @@ For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`ski
 
 ## Playwright API Compatibility
 
-Per-API parity of `@crewkit/playright` (v0.5.0, cross-checked against [`packages/test/src/types.ts`](packages/test/src/types.ts), the test runner, and both engines) to help evaluate a migration from `@playwright/test`:
+Per-API parity of `@crewkit/playright` (v0.5.1, cross-checked against [`packages/test/src/types.ts`](packages/test/src/types.ts), the test runner, and both engines) to help evaluate a migration from `@playwright/test`:
 
 | Area | API | Status | Notes & Open Issues |
 | :--- | :--- | :--- | :--- |
