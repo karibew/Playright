@@ -78,7 +78,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         }
     };
 
-    handle_rpc_loop(reader, writer, state, peer_pid, fmt).await;
+    Box::pin(handle_rpc_loop(reader, writer, state, peer_pid, fmt)).await;
 }
 
 pub async fn handle_tcp_connection(
@@ -102,7 +102,7 @@ pub async fn handle_tcp_connection(
         }
     };
 
-    handle_rpc_loop(reader, writer, state, None, fmt).await;
+    Box::pin(handle_rpc_loop(reader, writer, state, None, fmt)).await;
 }
 
 async fn handle_rpc_loop<R, W>(
@@ -264,7 +264,8 @@ async fn handle_rpc_loop<R, W>(
         };
         let is_ping = matches!(req.command, Command::Ping);
         let has_session_target = target_for_access.is_some();
-        let (result, telemetry_delta) = dispatch_command(&state, req, started, peer_pid).await;
+        let (result, telemetry_delta) =
+            Box::pin(dispatch_command(&state, req, started, peer_pid)).await;
         // A released, closed, or session-less command has no page left to report.
         // `Ping` is used by `expect.poll(() => page.url())` to refresh a session's URL stamp;
         // report it only when `peer_pid` is authorized for `session_id` (no cross-PID leak).

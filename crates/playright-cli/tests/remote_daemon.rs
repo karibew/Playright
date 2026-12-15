@@ -248,8 +248,9 @@ fn remote_tcp_daemon_auth_cli_sdk_test_and_shutdown() {
         .unwrap();
     assert!(
         open_out.status.success(),
-        "remote open failed: {}",
-        String::from_utf8_lossy(&open_out.stderr)
+        "remote open failed: {}\ndaemon stderr:\n{}",
+        String::from_utf8_lossy(&open_out.stderr),
+        fs::read_to_string(fx.root.join("daemon.stderr")).unwrap_or_default()
     );
 
     let eval_out = fx
