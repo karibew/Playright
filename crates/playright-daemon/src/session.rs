@@ -2611,6 +2611,13 @@ impl DaemonState {
             None
         };
 
+        let ios_opt = { self.ios_safari_engine.read().await.clone() };
+        let ios_health = if let Some(eng) = ios_opt {
+            eng.health_check().await.ok()
+        } else {
+            None
+        };
+
         let mut hot_tabs = 0;
         let mut frozen_tabs = 0;
         let mut cold_tabs = 0;
@@ -2634,8 +2641,12 @@ impl DaemonState {
             .unwrap_or(0);
         let chromium_pid = chrom_health.as_ref().and_then(|h| h.pid);
         let chromium_rss = chrom_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
-        let webkit_pid = wk_health.as_ref().and_then(|h| h.pid);
-        let webkit_rss = wk_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
+        let webkit_pid = wk_health
+            .as_ref()
+            .and_then(|h| h.pid)
+            .or_else(|| ios_health.as_ref().and_then(|h| h.pid));
+        let webkit_rss = wk_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0)
+            + ios_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
         let prewarmed = chrom_health.as_ref().map(|h| h.prewarmed_count).unwrap_or(0);
 
         DaemonStatus {

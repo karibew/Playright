@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use clap::Subcommand;
+use playright_webkit::ios_simulator::{validate_screenshot_path, validate_simulator_url};
 use playright_webkit::{
     boot_simulator, list_ios_simulators, open_url_in_simulator, screenshot_simulator,
     select_simulator, shutdown_simulator,
@@ -129,6 +130,7 @@ pub async fn run_ios_command(
             Ok(())
         }
         IosSubcommand::Open { url, udid } => {
+            validate_simulator_url(&url).map_err(|e| anyhow::anyhow!("{e}"))?;
             let target_udid = resolve_target_udid(udid.as_deref()).await?;
             open_url_in_simulator(&target_udid, &url)
                 .await
@@ -148,8 +150,10 @@ pub async fn run_ios_command(
             Ok(())
         }
         IosSubcommand::Screenshot { output, udid } => {
+            let out_path = Path::new(&output);
+            validate_screenshot_path(out_path).map_err(|e| anyhow::anyhow!("{e}"))?;
             let target_udid = resolve_target_udid(udid.as_deref()).await?;
-            let saved = screenshot_simulator(&target_udid, Path::new(&output))
+            let saved = screenshot_simulator(&target_udid, out_path)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             if json {

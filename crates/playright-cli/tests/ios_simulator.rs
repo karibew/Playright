@@ -54,13 +54,8 @@ fn protocol_engine_kind_ios_safari_serde_and_batch() {
     assert_eq!(de_alias, EngineKind::IosSafari);
 
     for eng in ["ios-safari", "ios"] {
-        let step = parse_batch_step(&[
-            "open".to_string(),
-            "--engine".to_string(),
-            eng.to_string(),
-            "https://example.com".to_string(),
-        ])
-        .expect("parse batch open with ios-safari");
+        let step = parse_batch_step(&format!("open --engine {eng} https://example.com"))
+            .expect("parse batch open with ios-safari");
         match step {
             BatchStep::Open(opts) => assert_eq!(opts.engine, Some(EngineKind::IosSafari)),
             other => panic!("expected BatchStep::Open, got {other:?}"),

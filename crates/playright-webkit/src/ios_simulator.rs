@@ -138,10 +138,10 @@ pub fn validate_screenshot_path(out_path: &Path) -> Result<(), EngineError> {
             false,
         ));
     }
-    if raw.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(EngineError::coded(
             ErrorCode::InvalidRequest,
-            "invalid screenshot output path: contains NUL or newline characters",
+            "invalid screenshot output path: contains NUL or control characters",
             false,
         ));
     }
@@ -493,14 +493,12 @@ pub async fn screenshot_simulator(udid: &str, out_path: &Path) -> Result<PathBuf
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    EngineError::Internal(format!(
-                        "failed to create parent directory for simulator screenshot: {e}"
-                    ))
-                })?;
-            }
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                EngineError::Internal(format!(
+                    "failed to create parent directory for simulator screenshot: {e}"
+                ))
+            })?;
         }
         let path_str = out_path.to_str().ok_or_else(|| {
             EngineError::coded(

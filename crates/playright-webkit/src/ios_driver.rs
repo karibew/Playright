@@ -115,10 +115,17 @@ mod macos {
       define(window.screen, 'availWidth', {width});
       define(window.screen, 'availHeight', {height});
     }}
-    const root = document.documentElement;
-    if (root && root.style) {{
-      root.style.setProperty('--playright-ios-safe-area-top', '59px');
-      root.style.setProperty('--playright-ios-safe-area-bottom', '34px');
+    const applySafeArea = () => {{
+      const root = document.documentElement;
+      if (root && root.style) {{
+        root.style.setProperty('--playright-ios-safe-area-top', '59px');
+        root.style.setProperty('--playright-ios-safe-area-bottom', '34px');
+      }}
+    }};
+    if (document.documentElement) {{
+      applySafeArea();
+    }} else {{
+      document.addEventListener('DOMContentLoaded', applySafeArea, {{ once: true }});
     }}
   }} catch (_) {{}}
 }})();"#
