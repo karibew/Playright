@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-15
+
+### Added
+- **Autonomous Exploratory Bug Hunter (`playright explore <url>`)**: performs a same-origin BFS crawl on the warm `playrightd` daemon with configurable `--max-pages` (1..=200), `--max-depth` (0..=10), `--include`/`--exclude` globs, `--as <profile>` Auth Vault injection, and a percent-decode-aware destructive-URL guard (`--allow-destructive` opt-in). Detects `console.error`/uncaught exceptions, HTTP >= 400 network failures, broken images, horizontal overflow (`clientWidth`), and accessibility basics; redacts userinfo/query/fragment/embedded URL secrets; writes `report.json` + self-contained XSS-safe `index.html` (`--out-dir`); and optionally emits a deterministic `@crewkit/playright` smoke `.spec.ts` suite (`--emit-tests`, safe JSON-escaped string literals).
+- **Deterministic Test-from-a-Sentence (`playright generate "<prompt>"`)**: compiles natural-language user journeys (EN/FR) into structured browser steps, validates all URLs strictly to `http://`/`https://`, verifies every step live on `playrightd` using semantic `LocatorAction` chains matching the generated spec (or previews without executing via `--plan-only`), emits clean zero-AI-runtime `@crewkit/playright` TypeScript with regex-escaped URL matchers, and optionally runs `playright test <output>` via `--verify` to prove deterministic execution.
+
 ## [0.6.1] - 2026-12-15
 
 ### Added
