@@ -237,11 +237,10 @@ function detectProcessNiceness() {
 }
 
 function detectBuildProfile(playrightBin) {
+  if (!fs.existsSync(playrightBin)) return 'missing';
   const norm = playrightBin.split(path.sep).join('/');
   if (norm.includes('/target/debug/')) return 'debug';
   if (norm.includes('/target/release/')) return 'release';
-  if (!fs.existsSync(playrightBin)) return 'missing';
-  // Heuristic for binaries installed outside target/: check if debug symbols / cargo debug paths exist
   return 'release-or-installed';
 }
 
@@ -452,6 +451,8 @@ function readDaemonPid(runtimeDir) {
 // ---------------------------------------------------------------------------
 
 const activeChildren = new Set();
+let activeRuntimeDir = null;
+let activePlayrightBin = null;
 
 function terminatePidExact(pid) {
   if (!pid || pid <= 1) return;
@@ -788,6 +789,8 @@ async function runRealisticSuite(opts, metadata) {
 
   // Short /tmp runtime dir to stay well under the 104-byte macOS Unix socket path limit.
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prb-'));
+  activeRuntimeDir = runtimeDir;
+  activePlayrightBin = opts.playrightBin;
   const results = { skipped: false, engines: {} };
 
   try {
@@ -846,6 +849,10 @@ async function runRealisticSuite(opts, metadata) {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     } catch {
       // best effort cleanup
+    }
+    if (activeRuntimeDir === runtimeDir) {
+      activeRuntimeDir = null;
+      activePlayrightBin = null;
     }
   }
 
@@ -1112,10 +1119,26 @@ async function main() {
     return;
   }
 
+  let shuttingDown = false;
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       for (const pid of activeChildren) {
         terminatePidExact(pid);
+      }
+      if (activeRuntimeDir && activePlayrightBin) {
+        safeExec(activePlayrightBin, ['daemon', 'stop'], {
+          cwd: REPO_DIR,
+          env: { ...process.env, PLAYRIGHT_RUNTIME_DIR: activeRuntimeDir },
+        });
+        try {
+          fs.rmSync(activeRuntimeDir, { recursive: true, force: true });
+        } catch {
+          // best effort cleanup
+        }
+        activeRuntimeDir = null;
+        activePlayrightBin = null;
       }
       process.exit(128 + (os.constants.signals[sig] ?? 15));
     });
