@@ -101,7 +101,6 @@ fn start_server() -> String {
                 };
                 let (path, query) = raw_target
                     .split_once('?')
-                    .map(|(p, q)| (p, q))
                     .unwrap_or((raw_target.as_str(), ""));
                 match (method.as_str(), path) {
                     ("GET", "/") => respond(&mut socket, "200 OK", "text/html; charset=utf-8", PAGE),

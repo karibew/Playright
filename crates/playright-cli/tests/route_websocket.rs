@@ -199,10 +199,8 @@ fn handle_ws_connection(mut socket: TcpStream, key: &str, protocol: Option<&str>
                 let _ = write_ws_frame(&mut socket, 0x8, &payload);
                 return;
             }
-            0x9 => {
-                if write_ws_frame(&mut socket, 0xA, &payload).is_err() {
-                    return;
-                }
+            0x9 if write_ws_frame(&mut socket, 0xA, &payload).is_err() => {
+                return;
             }
             _ => {}
         }

@@ -567,7 +567,7 @@ fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
 }
 
 fn headers_to_telemetry_map(headers: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in headers {
         if out.len() >= MAX_TELEMETRY_HEADERS {
             break;
@@ -1432,7 +1432,7 @@ async fn handle_http_request(
                     }
 
                     if write_http_response(
-                        *reader.get_mut(),
+                        reader.get_mut(),
                         status,
                         &reason,
                         &resp_headers,
@@ -1627,7 +1627,7 @@ async fn handle_http_request(
                 )
                 .await;
                 if write_http_response_head(
-                    *reader.get_mut(),
+                    reader.get_mut(),
                     resp_head.status,
                     &resp_head.reason,
                     &resp_head.headers,
@@ -1665,7 +1665,7 @@ async fn handle_http_request(
                 )
                 .await;
                 if write_http_response_head(
-                    *reader.get_mut(),
+                    reader.get_mut(),
                     resp_head.status,
                     &resp_head.reason,
                     &resp_head.headers,
@@ -1675,7 +1675,7 @@ async fn handle_http_request(
                 {
                     return ExchangeOutcome::Close;
                 }
-                let client_stream: &mut TcpStream = *reader.get_mut();
+                let client_stream: &mut TcpStream = reader.get_mut();
                 let _ = tokio::select! {
                     biased;
                     _ = ctx.shutdown_rx.changed() => Ok(0),
@@ -1784,7 +1784,7 @@ async fn handle_http_request(
             out_headers.push(("Connection".to_string(), conn_val.to_string()));
 
             if write_http_response(
-                *reader.get_mut(),
+                reader.get_mut(),
                 resp_head.status,
                 &resp_head.reason,
                 &out_headers,
