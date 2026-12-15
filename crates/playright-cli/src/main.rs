@@ -1,9 +1,11 @@
 mod blob_report;
 mod client;
+mod explore_cmd;
 mod fix_cmd;
 mod flake_diagnosis;
 mod flakes_cmd;
 mod format;
+mod generate_cmd;
 mod headful;
 mod html_reporter;
 mod init_cmd;
@@ -416,6 +418,61 @@ enum Subcommands {
         all: bool,
         #[command(subcommand)]
         action: Option<flakes_cmd::FlakesSubcommand>,
+    },
+    /// Autonomously crawl a site on the warm daemon to catch console/network/layout/a11y bugs
+    Explore {
+        /// Starting http:// or https:// URL
+        url: String,
+        /// Auth Vault profile to load before crawling
+        #[arg(long = "as", value_name = "PROFILE")]
+        as_profile: Option<String>,
+        /// Maximum number of pages to visit (1..=200)
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
+        max_pages: u64,
+        /// Maximum BFS link depth (0..=10)
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(0..=10))]
+        max_depth: u64,
+        /// Only crawl URLs matching this glob (repeatable)
+        #[arg(long, value_name = "GLOB")]
+        include: Vec<String>,
+        /// Skip URLs matching this glob (repeatable)
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Allow visiting destructive-looking URLs (logout, delete, remove, purchase)
+        #[arg(long)]
+        allow_destructive: bool,
+        /// Exit with code 1 when any bug is discovered
+        #[arg(long)]
+        fail_on_bugs: bool,
+        /// Emit a deterministic @crewkit/playright smoke .spec.ts covering discovered routes
+        #[arg(long, value_name = "SPEC_PATH")]
+        emit_tests: Option<std::path::PathBuf>,
+        /// Write JSON + self-contained HTML report to this directory
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<std::path::PathBuf>,
+    },
+    /// Compile a natural-language user journey into a deterministic @crewkit/playright .spec.ts
+    Generate {
+        /// Natural-language test description (e.g. `fill "Email" with "a@b.com", click "Sign in", verify "Dashboard"`)
+        prompt: String,
+        /// Starting http:// or https:// URL
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Auth Vault profile to inject
+        #[arg(long = "as", value_name = "PROFILE")]
+        as_profile: Option<String>,
+        /// Write generated spec to this file (prints to stdout when omitted)
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<std::path::PathBuf>,
+        /// Custom test title (defaults to truncated prompt)
+        #[arg(long, value_name = "TITLE")]
+        name: Option<String>,
+        /// Parse and render the spec without executing steps against a live browser
+        #[arg(long)]
+        plan_only: bool,
+        /// Run `playright test <output>` after generating to prove deterministic execution
+        #[arg(long)]
+        verify: bool,
     },
     /// Merge blob reports from sharded test runs into a single report
     MergeReports {
@@ -992,6 +1049,11 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::ShowTrace { .. }
             | Subcommands::Review { .. }
             | Subcommands::Flakes { .. }
+            | Subcommands::Generate {
+                plan_only: true,
+                verify: false,
+                ..
+            }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
@@ -1440,6 +1502,94 @@ async fn real_main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Subcommands::Explore {
+        url,
+        as_profile,
+        max_pages,
+        max_depth,
+        include,
+        exclude,
+        allow_destructive,
+        fail_on_bugs,
+        emit_tests,
+        out_dir,
+    } = cli.command
+    {
+        let engine = match cli.engine {
+            Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+            Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+            Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
+            Some(EngineArg::Both) => {
+                anyhow::bail!("`playright explore` supports a single engine (`chromium`, `webkit`, or `ios-safari`), not `--engine both`");
+            }
+            None => None,
+        };
+        let code = explore_cmd::run_explore_command(
+            &paths,
+            explore_cmd::ExploreOpts {
+                url,
+                as_profile,
+                engine,
+                max_pages: max_pages as usize,
+                max_depth: max_depth as usize,
+                include,
+                exclude,
+                allow_destructive,
+                fail_on_bugs,
+                emit_tests,
+                out_dir,
+                timeout_ms: cli.timeout,
+                json: cli.json,
+            },
+        )
+        .await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    if let Subcommands::Generate {
+        prompt,
+        url,
+        as_profile,
+        output,
+        name,
+        plan_only,
+        verify,
+    } = cli.command
+    {
+        let engine = match cli.engine {
+            Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+            Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+            Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
+            Some(EngineArg::Both) => {
+                anyhow::bail!("`playright generate` supports a single engine (`chromium`, `webkit`, or `ios-safari`), not `--engine both`");
+            }
+            None => None,
+        };
+        let code = generate_cmd::run_generate_command(
+            &paths,
+            generate_cmd::GenerateOpts {
+                prompt,
+                url,
+                as_profile,
+                engine,
+                output,
+                name,
+                plan_only,
+                verify,
+                timeout_ms: cli.timeout,
+                json: cli.json,
+            },
+        )
+        .await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let session_id = resolve_session_id(cli.session.as_deref())?;
     let timeout = cli.timeout;
     let strict_settle = cli.strict_settle;
@@ -1775,6 +1925,8 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::ShowTrace { .. }
         | Subcommands::Review { .. }
         | Subcommands::Flakes { .. }
+        | Subcommands::Explore { .. }
+        | Subcommands::Generate { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Codegen { .. }
