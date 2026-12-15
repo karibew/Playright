@@ -9,9 +9,9 @@
 ---
 
 ## LOT-01 Post-v0.7.0 Documentation & Policy Reconciliation
-- [ ] DOC-1 P1 T0 Backfill v0.7.0 release notes in CHANGELOG.md | order 1
+- [x] DOC-1 P1 T0 Backfill v0.7.0 release notes in CHANGELOG.md | order 1
 - [ ] DOC-2 P1 T0 Reconcile SECURITY.md supported version policy after maintainer confirmation | state owner | order 2
-- [ ] DOC-3 P2 T1 Add v0.6.0–v0.7.0 capabilities SVG and README section below line 186 | order 3
+- [x] DOC-3 P2 T1 Add v0.6.0–v0.7.0 capabilities SVG and README section below line 186 | order 3
 
 - **Status & Classification:** **Approved next direction (awaiting explicit go to execute).** `DOC-1` & `DOC-2` = *Verified discrepancies*; `DOC-3` = *Previously planned enhancement*. (`DOC-4` retired after verifying via `git ls-remote --heads origin` that `refs/heads/main` is the only live remote branch.)
 - **Objective & Outcome:** Eliminate factual drift left after the `v0.7.0` release so `CHANGELOG.md`, `SECURITY.md`, and `README.md` accurately reflect the shipped product.
