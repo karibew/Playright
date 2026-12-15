@@ -5,6 +5,7 @@ mod headful;
 mod html_reporter;
 mod init_cmd;
 mod mcp;
+mod migrate_report;
 use playright_daemon::reaper;
 mod session_id;
 mod setup_cmd;
@@ -497,10 +498,15 @@ enum Subcommands {
         #[arg(long)]
         keep_playwright: bool,
     },
-    /// Migrate an existing Playwright repository to @crewkit/playright (alias for `codemod`)
+    /// Migrate an existing Playwright repository to @crewkit/playright, or audit compatibility with `--report`
     Migrate {
+        /// Optional target directory (positional shorthand for `--dir`)
+        path: Option<String>,
         #[arg(long)]
         dir: Option<String>,
+        /// Run a read-only static compatibility audit without modifying any files
+        #[arg(long)]
+        report: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -972,12 +978,18 @@ async fn real_main() -> anyhow::Result<()> {
     }
 
     if let Subcommands::Migrate {
+        path,
         dir,
+        report,
         dry_run,
         keep_playwright,
     } = cli.command
     {
-        return init_cmd::run_migrate(&paths, dir.as_deref(), dry_run, keep_playwright, cli.json);
+        let target = dir.as_deref().or(path.as_deref());
+        if report {
+            return migrate_report::run_migrate_report(target, cli.json, cli.quiet);
+        }
+        return init_cmd::run_migrate(&paths, target, dry_run, keep_playwright, cli.json);
     }
 
     if let Subcommands::Auth {
@@ -1823,5 +1835,61 @@ mod tests {
         assert!(validate_codegen_browser(Some("webkit")).is_err());
         assert!(validate_codegen_target(Some("playwright-test")).is_ok());
         assert!(validate_codegen_target(Some("python")).is_err());
+    }
+
+    #[test]
+    fn cli_parses_migrate_report_positional_and_json() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "migrate",
+            "--report",
+            "./e2e",
+            "--json",
+        ])
+        .expect("parse migrate --report ./e2e --json");
+        assert!(parsed.json);
+        match parsed.command {
+            Subcommands::Migrate {
+                path,
+                dir,
+                report,
+                dry_run,
+                keep_playwright,
+            } => {
+                assert_eq!(path.as_deref(), Some("./e2e"));
+                assert!(dir.is_none());
+                assert!(report);
+                assert!(!dry_run);
+                assert!(!keep_playwright);
+            }
+            _ => panic!("expected Subcommands::Migrate"),
+        }
+
+        let legacy = Cli::try_parse_from([
+            "playright",
+            "migrate",
+            "--dir",
+            "./suite",
+            "--dry-run",
+            "--keep-playwright",
+        ])
+        .expect("parse legacy migrate flags");
+        assert!(!legacy.json);
+        match legacy.command {
+            Subcommands::Migrate {
+                path,
+                dir,
+                report,
+                dry_run,
+                keep_playwright,
+            } => {
+                assert!(path.is_none());
+                assert_eq!(dir.as_deref(), Some("./suite"));
+                assert!(!report);
+                assert!(dry_run);
+                assert!(keep_playwright);
+            }
+            _ => panic!("expected Subcommands::Migrate"),
+        }
     }
 }
