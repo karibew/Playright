@@ -1,8 +1,8 @@
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs6 from "node:fs";
+import fs7 from "node:fs";
 import { STATUS_CODES } from "node:http";
-import path6 from "node:path";
+import path7 from "node:path";
 
 // src/ipc.ts
 import net from "node:net";
@@ -3730,9 +3730,9 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fsSync from "node:fs";
-import fs5 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 import https from "node:https";
-import path5 from "node:path";
+import path6 from "node:path";
 import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
@@ -6022,8 +6022,8 @@ class HarRecorder {
 
 // src/tracing.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import fs4 from "node:fs/promises";
-import path4 from "node:path";
+import fs5 from "node:fs/promises";
+import path5 from "node:path";
 var CAPTURE_METHODS = new Set([
   "page.goto",
   "page.reload",
@@ -6229,15 +6229,15 @@ function parseQueryParams(rawUrl) {
   }
 }
 async function atomicWriteFile2(targetPath, data) {
-  const resolved = path4.resolve(targetPath);
-  const dir = path4.dirname(resolved);
-  await fs4.mkdir(dir, { recursive: true });
-  const tmpPath = path4.join(dir, `${path4.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
+  const resolved = path5.resolve(targetPath);
+  const dir = path5.dirname(resolved);
+  await fs5.mkdir(dir, { recursive: true });
+  const tmpPath = path5.join(dir, `${path5.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
   try {
-    await fs4.writeFile(tmpPath, data);
-    await fs4.rename(tmpPath, resolved);
+    await fs5.writeFile(tmpPath, data);
+    await fs5.rename(tmpPath, resolved);
   } catch (err) {
-    await fs4.unlink(tmpPath).catch(() => {
+    await fs5.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -6701,10 +6701,10 @@ class TracingImpl {
     if (this.captureSources && chunk.sourceFiles.size > 0) {
       for (const filePath of chunk.sourceFiles) {
         try {
-          const stat = await fs4.stat(filePath);
+          const stat = await fs5.stat(filePath);
           if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES)
             continue;
-          const content = await fs4.readFile(filePath);
+          const content = await fs5.readFile(filePath);
           const key = `resources/src@${sha1Hex(filePath)}.txt`;
           if (!chunk.resources.has(key)) {
             chunk.resources.set(key, content);
@@ -8406,7 +8406,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs5.readFile(path5.resolve(script.path), "utf8");
+      return await fs6.readFile(path6.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -8501,7 +8501,7 @@ class DialogImpl {
   }
 }
 function guessFileMimeType(name) {
-  const ext = path5.extname(name).toLowerCase();
+  const ext = path6.extname(name).toLowerCase();
   switch (ext) {
     case ".txt":
       return "text/plain";
@@ -8590,7 +8590,7 @@ class FileChooserImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setFiles requires non-empty file path string(s)");
       }
-      return path5.resolve(f);
+      return path6.resolve(f);
     });
     await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
       chooser_id: this.chooserId,
@@ -8746,7 +8746,7 @@ class VideoImpl {
   finalizedPromise;
   targetPath;
   constructor(targetPath) {
-    this.targetPath = path5.resolve(targetPath);
+    this.targetPath = path6.resolve(targetPath);
     this.finalizedPromise = new Promise((resolve, reject) => {
       this.resolveFinalized = resolve;
       this.rejectFinalized = reject;
@@ -8756,7 +8756,7 @@ class VideoImpl {
   markFinalized(actualPath) {
     if (this.finalizedPath !== null)
       return;
-    this.finalizedPath = path5.resolve(actualPath);
+    this.finalizedPath = path6.resolve(actualPath);
     this.resolveFinalized(this.finalizedPath);
   }
   markFailed(err) {
@@ -8772,9 +8772,9 @@ class VideoImpl {
   }
   async saveAs(targetPath) {
     const src = await this.finalizedPromise;
-    const dest = path5.resolve(targetPath);
-    await fs5.mkdir(path5.dirname(dest), { recursive: true });
-    await fs5.copyFile(src, dest);
+    const dest = path6.resolve(targetPath);
+    await fs6.mkdir(path6.dirname(dest), { recursive: true });
+    await fs6.copyFile(src, dest);
   }
   async delete() {
     const src = await this.finalizedPromise;
@@ -8782,7 +8782,7 @@ class VideoImpl {
       return;
     this.deleted = true;
     try {
-      await fs5.unlink(src);
+      await fs6.unlink(src);
     } catch (err) {
       if (err?.code !== "ENOENT") {
         throw err;
@@ -10320,8 +10320,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path5.resolve(options.path);
-      const raw = await fs5.readFile(absPath, "utf8");
+      const absPath = path6.resolve(options.path);
+      const raw = await fs6.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -10360,8 +10360,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path5.resolve(options.path);
-      const raw = await fs5.readFile(absPath, "utf8");
+      const absPath = path6.resolve(options.path);
+      const raw = await fs6.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -11240,8 +11240,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
-      await fs5.writeFile(options.path, bytes);
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, bytes);
     }
     return bytes;
   }
@@ -11330,8 +11330,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
-      await fs5.writeFile(options.path, buf);
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -12365,10 +12365,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
-      await fs5.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs5.chmod(options.path, 384);
+        await fs6.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -12528,10 +12528,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
-      await fs5.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs5.chmod(options.path, 384);
+        await fs6.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -13300,7 +13300,7 @@ function resolveAriaSnapshotPath(name, ctx) {
       throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
     }
     const last = rawSegments[rawSegments.length - 1];
-    if (!path6.extname(last)) {
+    if (!path7.extname(last)) {
       rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
     }
     segments = rawSegments;
@@ -13313,11 +13313,11 @@ function resolveAriaSnapshotPath(name, ctx) {
   if (typeof ctx?.testInfo.snapshotPath === "function") {
     return ctx.testInfo.snapshotPath(...segments);
   }
-  const specFile = ctx?.testInfo.file ?? path6.join(process.cwd(), "default.spec.ts");
-  const specDir = path6.dirname(specFile);
-  const specBase = path6.basename(specFile);
+  const specFile = ctx?.testInfo.file ?? path7.join(process.cwd(), "default.spec.ts");
+  const specDir = path7.dirname(specFile);
+  const specBase = path7.basename(specFile);
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-  return path6.join(specDir, snapshotDir, specBase, ...segments);
+  return path7.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -13548,10 +13548,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs6.mkdirSync(path6.dirname(snapshotPath), { recursive: true });
-        fs6.writeFileSync(snapshotPath, normalized, "utf8");
+        fs7.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
+        fs7.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs6.existsSync(snapshotPath)) {
+      if (!fs7.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -13570,7 +13570,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs6.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs7.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -13762,8 +13762,8 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path6.dirname(specFile);
-  const specBase = path6.basename(specFile);
+  const specDir = path7.dirname(specFile);
+  const specBase = path7.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -13773,15 +13773,15 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
-    baselinePath = path6.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    baselinePath = path7.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
     if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
       const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path6.sep);
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path7.sep);
       const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-      playwrightBaselinePath = path6.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+      playwrightBaselinePath = path7.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
-  const artifactDir = ctx?.testInfo.outputDir ?? path6.join(process.cwd(), "test-results", safeName);
+  const artifactDir = ctx?.testInfo.outputDir ?? path7.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -14177,28 +14177,28 @@ Matcher error: received value must be a string or Buffer
       if (typeof ctx?.testInfo.snapshotPath === "function") {
         snapshotPath = ctx.testInfo.snapshotPath(...segments);
       } else {
-        const specFile = ctx?.testInfo.file ?? path6.join(process.cwd(), "default.spec.ts");
-        const specDir = path6.dirname(specFile);
-        const specBase = path6.basename(specFile);
+        const specFile = ctx?.testInfo.file ?? path7.join(process.cwd(), "default.spec.ts");
+        const specDir = path7.dirname(specFile);
+        const specBase = path7.basename(specFile);
         const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-        snapshotPath = path6.join(specDir, snapshotDir, specBase, ...segments);
+        snapshotPath = path7.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs6.existsSync(snapshotPath)) {
-        fs6.mkdirSync(path6.dirname(snapshotPath), { recursive: true });
-        fs6.writeFileSync(snapshotPath, actualBuf);
+      if (!fs7.existsSync(snapshotPath)) {
+        fs7.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
+        fs7.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs6.readFileSync(snapshotPath);
+      const expectedBuf = fs7.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs6.writeFileSync(snapshotPath, actualBuf);
+        fs7.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {
