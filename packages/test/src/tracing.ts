@@ -58,6 +58,7 @@ interface TraceChunkState {
   traceEvents: Array<Record<string, unknown>>;
   networkEvents: Array<Record<string, unknown>>;
   resources: Map<string, Buffer>;
+  resourceBytes: number;
   sourceFiles: Set<string>;
   groupStack: string[];
   screenshotCount: number;
@@ -93,8 +94,156 @@ const CAPTURE_METHODS = new Set([
 
 const MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_HTML_BYTES = 512 * 1024;
+const MAX_TRACE_SCREENSHOTS = 100;
+const MAX_TRACE_SNAPSHOTS = 100;
+const MAX_TRACE_RESOURCE_BYTES = 64 * 1024 * 1024;
 const CAPTURE_THROTTLE_MS = 100;
 const CAPTURE_FLUSH_TIMEOUT_MS = 2500;
+
+const SENSITIVE_HEADER_NAMES = new Set([
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'proxy-authorization',
+  'x-api-key',
+]);
+
+const SENSITIVE_QUERY_KEYS = new Set([
+  'token',
+  'code',
+  'secret',
+  'password',
+  'key',
+  'api_key',
+  'apikey',
+  'access_token',
+]);
+
+const SENSITIVE_INPUT_RE = /password|passwd|secret|token|otp|pin|passcode|api[_-]?key|cvv|ssn/i;
+
+function redactUrl(rawUrl: string): string {
+  if (!rawUrl || !rawUrl.includes('?')) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    let changed = false;
+    for (const key of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        u.searchParams.set(key, 'REDACTED');
+        changed = true;
+      }
+    }
+    return changed ? u.toString() : rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function addChunkResource(chunk: TraceChunkState, key: string, data: Buffer): boolean {
+  if (chunk.resources.has(key)) return true;
+  if (chunk.resourceBytes + data.length > MAX_TRACE_RESOURCE_BYTES) return false;
+  chunk.resources.set(key, data);
+  chunk.resourceBytes += data.length;
+  return true;
+}
+
+const VOID_HTML_TAGS = new Set([
+  'AREA',
+  'BASE',
+  'BR',
+  'COL',
+  'EMBED',
+  'HR',
+  'IMG',
+  'INPUT',
+  'LINK',
+  'META',
+  'PARAM',
+  'SOURCE',
+  'TRACK',
+  'WBR',
+]);
+
+/**
+ * Converts HTML markup into a Playwright Trace Viewer v7 DOM tuple tree
+ * (`[TAG, { attrs }, ...children]`) with bounded node count and safe fallback.
+ */
+function htmlToSnapshotTuple(html: string): unknown {
+  type TupleNode = [string, Record<string, string>, ...unknown[]];
+  const root: TupleNode = ['HTML', {}];
+  const stack: TupleNode[] = [root];
+  const tagRe = /<!--[\s\S]*?-->|<\/([A-Za-z][A-Za-z0-9:-]*)\s*>|<([A-Za-z][A-Za-z0-9:-]*)((?:\s+[^<>'"=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/g;
+  const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const MAX_NODES = 2000;
+  let nodes = 0;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let sawHtmlRoot = false;
+
+  while ((match = tagRe.exec(html)) !== null && nodes < MAX_NODES) {
+    if (match.index > lastIdx) {
+      const text = html.slice(lastIdx, match.index);
+      if (text.trim()) {
+        stack[stack.length - 1].push(text.length > 2000 ? text.slice(0, 2000) : text);
+      }
+    }
+    lastIdx = tagRe.lastIndex;
+
+    const full = match[0];
+    if (full.startsWith('<!--')) continue;
+
+    const closeTag = match[1];
+    if (closeTag) {
+      const upper = closeTag.toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i][0] === upper) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const openTag = match[2]?.toUpperCase();
+    if (!openTag) continue;
+    const rawAttrs = match[3] ?? '';
+    const selfClosing = match[4] === '/' || VOID_HTML_TAGS.has(openTag);
+    const attrs: Record<string, string> = {};
+    if (rawAttrs) {
+      attrRe.lastIndex = 0;
+      let am: RegExpExecArray | null;
+      while ((am = attrRe.exec(rawAttrs)) !== null) {
+        const k = am[1];
+        if (!k || k === '/') continue;
+        attrs[k] = am[2] ?? am[3] ?? am[4] ?? '';
+      }
+    }
+
+    if (openTag === 'HTML' && !sawHtmlRoot) {
+      sawHtmlRoot = true;
+      root[1] = attrs;
+      continue;
+    }
+
+    const node: TupleNode = [openTag, attrs];
+    stack[stack.length - 1].push(node);
+    nodes++;
+    if (!selfClosing && stack.length < 64) {
+      stack.push(node);
+    }
+  }
+
+  if (lastIdx < html.length && nodes < MAX_NODES) {
+    const tail = html.slice(lastIdx);
+    if (tail.trim()) {
+      stack[stack.length - 1].push(tail.length > 2000 ? tail.slice(0, 2000) : tail);
+    }
+  }
+
+  if (root.length <= 2) {
+    return ['HTML', {}, html];
+  }
+  return root;
+}
 
 function sha1Hex(data: Buffer | string): string {
   return createHash('sha1').update(data).digest('hex');
@@ -211,7 +360,7 @@ function buildActionParams(ev: ApiCallEvent): Record<string, unknown> {
 
   const { method } = splitApiName(ev.name);
   if (method === 'goto' && typeof args[0] === 'string') {
-    params.url = args[0];
+    params.url = redactUrl(args[0]);
     if (args[1] && typeof args[1] === 'object') {
       Object.assign(params, sanitizeParamValue(args[1]));
     }
@@ -220,9 +369,14 @@ function buildActionParams(ev: ApiCallEvent): Record<string, unknown> {
   if ((method === 'fill' || method === 'pressSequentially') && typeof args[0] === 'string') {
     if (ev.name === 'page.fill' && typeof args[1] === 'string') {
       params.selector = args[0];
-      params.value = sanitizeParamValue(args[1]);
+      params.value = SENSITIVE_INPUT_RE.test(args[0])
+        ? '[REDACTED]'
+        : sanitizeParamValue(args[1]);
     } else {
-      params.value = sanitizeParamValue(args[0]);
+      const targetDesc = ev.locator ?? '';
+      params.value = SENSITIVE_INPUT_RE.test(targetDesc)
+        ? '[REDACTED]'
+        : sanitizeParamValue(args[0]);
     }
     return params;
   }
@@ -272,7 +426,10 @@ function serializeError(err: unknown): { name: string; message: string; stack?: 
 }
 
 function headersRecordToArray(record: Record<string, string>): Array<{ name: string; value: string }> {
-  return Object.entries(record).map(([name, value]) => ({ name, value: String(value) }));
+  return Object.entries(record).map(([name, value]) => ({
+    name,
+    value: SENSITIVE_HEADER_NAMES.has(name.toLowerCase()) ? '[REDACTED]' : String(value),
+  }));
 }
 
 function parseQueryParams(rawUrl: string): Array<{ name: string; value: string }> {
@@ -280,7 +437,10 @@ function parseQueryParams(rawUrl: string): Array<{ name: string; value: string }
     const u = new URL(rawUrl);
     const out: Array<{ name: string; value: string }> = [];
     u.searchParams.forEach((value, name) => {
-      out.push({ name, value });
+      out.push({
+        name,
+        value: SENSITIVE_QUERY_KEYS.has(name.toLowerCase()) ? '[REDACTED]' : value,
+      });
     });
     return out;
   } catch {
@@ -462,6 +622,7 @@ export class TracingImpl implements Tracing {
       traceEvents: [headerEvent],
       networkEvents: [],
       resources: new Map(),
+      resourceBytes: 0,
       sourceFiles: new Set(),
       groupStack: [],
       screenshotCount: 0,
@@ -581,26 +742,27 @@ export class TracingImpl implements Tracing {
     const resolvedPageId = `page@${page.sessionId}`;
     const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
 
-    if (this.captureScreenshots) {
+    if (this.captureScreenshots && chunk.screenshotCount < MAX_TRACE_SCREENSHOTS) {
       const imgBuf = await page.captureTraceScreenshot().catch(() => null);
       if (imgBuf && imgBuf.length > 0 && this.chunk === chunk) {
         const ext = detectImageExt(imgBuf);
         const sha1 = `${sha1Hex(imgBuf)}.${ext}`;
-        chunk.resources.set(`resources/${sha1}`, imgBuf);
-        chunk.screenshotCount++;
-        chunk.traceEvents.push({
-          type: 'screencast-frame',
-          pageId: resolvedPageId,
-          sha1,
-          width: viewport.width,
-          height: viewport.height,
-          timestamp: performance.now(),
-          frameSwapWallTime: Date.now(),
-        });
+        if (addChunkResource(chunk, `resources/${sha1}`, imgBuf)) {
+          chunk.screenshotCount++;
+          chunk.traceEvents.push({
+            type: 'screencast-frame',
+            pageId: resolvedPageId,
+            sha1,
+            width: viewport.width,
+            height: viewport.height,
+            timestamp: performance.now(),
+            frameSwapWallTime: Date.now(),
+          });
+        }
       }
     }
 
-    if (this.captureSnapshots) {
+    if (this.captureSnapshots && chunk.snapshotCount < MAX_TRACE_SNAPSHOTS) {
       const html = await page.captureTraceHtml().catch(() => null);
       if (typeof html === 'string' && this.chunk === chunk) {
         const trimmed =
@@ -613,9 +775,9 @@ export class TracingImpl implements Tracing {
             snapshotName: `after@${callId}`,
             pageId: resolvedPageId,
             frameId: `frame@${page.sessionId}`,
-            frameUrl: page.url(),
+            frameUrl: redactUrl(page.url()),
             doctype: 'html',
-            html: ['HTML', {}, trimmed],
+            html: htmlToSnapshotTuple(trimmed),
             viewport,
             timestamp: performance.now(),
             resourceOverrides: [],
@@ -635,7 +797,7 @@ export class TracingImpl implements Tracing {
       messageType: msg.type(),
       text: msg.text(),
       location: {
-        url: loc?.url ?? '',
+        url: redactUrl(loc?.url ?? ''),
         lineNumber: loc?.lineNumber ?? 0,
         columnNumber: loc?.columnNumber ?? 0,
       },
@@ -680,7 +842,7 @@ export class TracingImpl implements Tracing {
         time: 0,
         request: {
           method: req.method(),
-          url: req.url(),
+          url: redactUrl(req.url()),
           httpVersion: 'HTTP/1.1',
           cookies: [],
           headers: reqHeaders,
@@ -698,7 +860,9 @@ export class TracingImpl implements Tracing {
             size,
             mimeType,
           },
-          redirectURL: resHeaders.find((h) => h.name.toLowerCase() === 'location')?.value ?? '',
+          redirectURL: redactUrl(
+            resHeaders.find((h) => h.name.toLowerCase() === 'location')?.value ?? ''
+          ),
           headersSize: -1,
           bodySize: size,
         },
@@ -722,7 +886,7 @@ export class TracingImpl implements Tracing {
         time: 0,
         request: {
           method: req.method(),
-          url: req.url(),
+          url: redactUrl(req.url()),
           httpVersion: 'HTTP/1.1',
           cookies: [],
           headers: reqHeaders,
@@ -796,9 +960,7 @@ export class TracingImpl implements Tracing {
           if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES) continue;
           const content = await fs.readFile(filePath);
           const key = `resources/src@${sha1Hex(filePath)}.txt`;
-          if (!chunk.resources.has(key)) {
-            chunk.resources.set(key, content);
-          }
+          addChunkResource(chunk, key, content);
         } catch {
           // Ignore unreadable or virtual source paths
         }

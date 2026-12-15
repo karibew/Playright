@@ -125,9 +125,12 @@ function decodeUnserializable(raw: string): unknown {
 
 function unwrapReturnByValue<R>(payload: unknown): R {
   if (payload && typeof payload === 'object') {
-    const rec = payload as { value?: R; undefined?: boolean };
+    const rec = payload as { value?: R; undefined?: boolean; unserializable_value?: string };
     if (rec.undefined) {
       return undefined as R;
+    }
+    if (typeof rec.unserializable_value === 'string') {
+      return decodeUnserializable(rec.unserializable_value) as R;
     }
     if ('value' in rec) {
       return rec.value as R;
@@ -684,6 +687,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     const { host, handleId } = this.requireHost('$eval');
     return dollarEvalOnHost<R, Arg>(host, selector, pageFunction, arg, {
       parentHandleId: handleId,
+      frameId: this.frameId ?? undefined,
     });
   }
 
@@ -695,6 +699,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     const { host, handleId } = this.requireHost('$$eval');
     return doubleDollarEvalOnHost<R, Arg>(host, selector, pageFunction, arg, {
       parentHandleId: handleId,
+      frameId: this.frameId ?? undefined,
     });
   }
 
@@ -703,7 +708,10 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     options?: WaitForSelectorOptions
   ): Promise<ElementHandle | null> {
     const { host, handleId } = this.requireHost('waitForSelector');
-    return waitForSelectorOnHost(host, selector, options, { parentHandleId: handleId });
+    return waitForSelectorOnHost(host, selector, options, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined,
+    });
   }
 
   async scrollIntoViewIfNeeded(_options?: TimeoutOption): Promise<void> {
@@ -718,16 +726,113 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     );
   }
 
+  private async ancestorFrameOffset(): Promise<{ x: number; y: number }> {
+    if (!this.frameId || this.frameId === 'main') {
+      return { x: 0, y: 0 };
+    }
+    const owner = await this.ownerFrame();
+    if (!owner || !owner.parentFrame()) {
+      return { x: 0, y: 0 };
+    }
+    let ox = 0;
+    let oy = 0;
+    let cur: Frame | null = owner;
+    while (cur && cur.parentFrame()) {
+      const parent = cur.parentFrame()!;
+      const fname = cur.name();
+      const furl = cur.url();
+      let found: { x: number; y: number } | null = null;
+      try {
+        const iframes = await parent.$$('iframe, frame');
+        try {
+          for (const el of iframes) {
+            const matches = await el.evaluate(
+              (node: any, spec: { name: string; url: string }) => {
+                const n = node.getAttribute('name') || '';
+                const id = node.id || '';
+                const src = node.getAttribute('src') || '';
+                if (spec.name && (n === spec.name || id === spec.name)) return true;
+                if (spec.url && src && (spec.url === src || spec.url.endsWith(src))) return true;
+                try {
+                  if (spec.url && node.contentWindow?.location?.href === spec.url) return true;
+                } catch {}
+                return false;
+              },
+              { name: fname, url: furl }
+            );
+            if (matches) {
+              const r = await el.evaluate((node: any) => {
+                const rect = node.getBoundingClientRect();
+                const cs = window.getComputedStyle(node);
+                const bl = parseFloat(cs.borderLeftWidth) || 0;
+                const bt = parseFloat(cs.borderTopWidth) || 0;
+                const pl = parseFloat(cs.paddingLeft) || 0;
+                const pt = parseFloat(cs.paddingTop) || 0;
+                return { x: rect.x + bl + pl, y: rect.y + bt + pt };
+              });
+              found = r;
+              break;
+            }
+          }
+        } finally {
+          await Promise.all(iframes.map((el) => el.dispose().catch(() => {})));
+        }
+      } catch {
+        // Best-effort ancestor iframe offset lookup
+      }
+      if (found) {
+        ox += found.x;
+        oy += found.y;
+      }
+      cur = parent;
+    }
+    return { x: ox, y: oy };
+  }
+
   async boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null> {
     this.requireHost('boundingBox');
-    return this.callSelf<{ x: number; y: number; width: number; height: number } | null>(
+    const local = await this.callSelf<{
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      reachedTop: boolean;
+    } | null>(
       `function() {
         if (!this.isConnected) return null;
         const r = this.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) return null;
-        return { x: r.x, y: r.y, width: r.width, height: r.height };
+        let ox = 0;
+        let oy = 0;
+        let reachedTop = true;
+        try {
+          let win = this.ownerDocument && this.ownerDocument.defaultView ? this.ownerDocument.defaultView : window;
+          while (win && win !== win.top) {
+            const fe = win.frameElement;
+            if (!fe) { reachedTop = false; break; }
+            const fr = fe.getBoundingClientRect();
+            const cs = win.parent.getComputedStyle(fe);
+            ox += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            oy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+            win = win.parent;
+          }
+        } catch {
+          reachedTop = false;
+        }
+        return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, reachedTop };
       }`
     );
+    if (!local) return null;
+    if (!local.reachedTop) {
+      const extra = await this.ancestorFrameOffset();
+      return {
+        x: local.x + extra.x,
+        y: local.y + extra.y,
+        width: local.width,
+        height: local.height,
+      };
+    }
+    return { x: local.x, y: local.y, width: local.width, height: local.height };
   }
 
   private async clickPoint(
@@ -1300,6 +1405,9 @@ export async function doubleDollarEvalOnHost<R, Arg = unknown>(
     } else if (extraArgs.length > 0) {
       expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
       args = [...elemArgs, ...extraArgs];
+    } else if (elemArgs.length === 0) {
+      expression = `(${fnSrc})([])`;
+      args = [];
     } else {
       expression = `(...__els) => (${fnSrc})(__els)`;
       args = elemArgs;

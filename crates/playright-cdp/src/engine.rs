@@ -1027,6 +1027,15 @@ impl BrowserEngine for ChromiumEngine {
     }
 
     async fn browser_cdp_session_attach(&self) -> Result<String, EngineError> {
+        const MAX_BROWSER_RAW_SESSIONS: usize = 64;
+        let mut sessions = self.browser_raw_sessions.lock().await;
+        if sessions.len() >= MAX_BROWSER_RAW_SESSIONS {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("maximum concurrent browser CDP sessions ({MAX_BROWSER_RAW_SESSIONS}) exceeded"),
+                false,
+            ));
+        }
         let rx = self.conn.subscribe_events();
         let id = format!(
             "browser-cdp-{}",
@@ -1038,10 +1047,7 @@ impl BrowserEngine for ChromiumEngine {
             next_seq: 1,
             detached: false,
         };
-        self.browser_raw_sessions
-            .lock()
-            .await
-            .insert(id.clone(), Arc::new(Mutex::new(session)));
+        sessions.insert(id.clone(), Arc::new(Mutex::new(session)));
         Ok(id)
     }
 
@@ -1154,7 +1160,10 @@ impl BrowserEngine for ChromiumEngine {
         let mut rx = self.conn.subscribe_events();
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let collector = tokio::spawn(async move {
+            const MAX_BROWSER_TRACE_BYTES: usize = 32 * 1024 * 1024;
             let mut events: Vec<Value> = Vec::new();
+            let mut approx_bytes: usize = 0;
+            let mut truncated = false;
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => {
@@ -1164,8 +1173,21 @@ impl BrowserEngine for ChromiumEngine {
                         match recv {
                             Ok(ev) if ev.session_id.is_none() => {
                                 if ev.method == "Tracing.dataCollected" {
-                                    if let Some(arr) = ev.params["value"].as_array() {
-                                        events.extend(arr.iter().cloned());
+                                    if !truncated {
+                                        if let Some(arr) = ev.params["value"].as_array() {
+                                            for item in arr {
+                                                let sz = serde_json::to_string(item).map(|s| s.len()).unwrap_or(64);
+                                                if approx_bytes.saturating_add(sz) > MAX_BROWSER_TRACE_BYTES {
+                                                    warn!(
+                                                        "browser tracing exceeded {MAX_BROWSER_TRACE_BYTES} byte cap; dropping further trace chunks"
+                                                    );
+                                                    truncated = true;
+                                                    break;
+                                                }
+                                                approx_bytes += sz;
+                                                events.push(item.clone());
+                                            }
+                                        }
                                     }
                                 } else if ev.method == "Tracing.tracingComplete" {
                                     return Ok(events);
@@ -6413,10 +6435,14 @@ impl EnginePage for ChromiumPage {
 
         if return_by_value {
             let is_undef = res["result"]["type"].as_str() == Some("undefined");
-            return Ok(json!({
+            let mut out = json!({
                 "value": res["result"]["value"],
                 "undefined": is_undef,
-            }));
+            });
+            if let Some(u) = res["result"]["unserializableValue"].as_str() {
+                out["unserializable_value"] = json!(u);
+            }
+            return Ok(out);
         }
 
         let desc = self
@@ -6468,10 +6494,14 @@ impl EnginePage for ChromiumPage {
 
         if return_by_value {
             let is_undef = res["result"]["type"].as_str() == Some("undefined");
-            return Ok(json!({
+            let mut out = json!({
                 "value": res["result"]["value"],
                 "undefined": is_undef,
-            }));
+            });
+            if let Some(u) = res["result"]["unserializableValue"].as_str() {
+                out["unserializable_value"] = json!(u);
+            }
+            return Ok(out);
         }
 
         let desc = self
@@ -6525,6 +6555,7 @@ impl EnginePage for ChromiumPage {
     async fn release_handle(&self, handle_id: &str) -> Result<(), EngineError> {
         let owner = {
             let mut reg = self.handles.lock().await;
+            reg.order.retain(|id| id != handle_id);
             reg.handles.remove(handle_id)
         };
         let cdp_sid = owner

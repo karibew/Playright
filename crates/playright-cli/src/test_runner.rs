@@ -2418,7 +2418,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
 const TSCONFIG_PATH = __PR_TSCONFIG_JSON__;
-const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test']);
+const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test', '@playwright/test', '@playwright/test/test']);
 function stripJsonc(text) {
   let out = '';
   let i = 0;
@@ -3867,8 +3867,10 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
     let nm_root = paths.runtime_dir.join("node_modules");
     let primary_link = nm_root.join("@crewkit").join("playright");
     let legacy_link = nm_root.join("@playright").join("test");
+    let pw_compat_link = nm_root.join("@playwright").join("test");
     let _ = ensure_symlink_alias(&primary_link, pkg_dir)?;
     let _ = ensure_symlink_alias(&legacy_link, pkg_dir)?;
+    let _ = ensure_symlink_alias(&pw_compat_link, pkg_dir)?;
     Ok(nm_root)
 }
 
@@ -3948,6 +3950,12 @@ fn find_config_path(cwd: &Path, explicit: Option<&str>) -> anyhow::Result<Option
             "playright.config.js",
             "playright.config.mjs",
             "playright.config.cjs",
+            "playwright.config.ts",
+            "playwright.config.mts",
+            "playwright.config.cts",
+            "playwright.config.js",
+            "playwright.config.mjs",
+            "playwright.config.cjs",
         ] {
             let cand = anc.join(name);
             if cand.exists() {

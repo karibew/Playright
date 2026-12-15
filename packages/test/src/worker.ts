@@ -476,6 +476,16 @@ function makeBrowser(args: {
   baseUse: () => PlayRightUseOptions;
   mainContext: () => BrowserContextImpl | null;
   extraContexts: BrowserContextImpl[];
+  extraTracedContexts?: BrowserContextImpl[];
+  autoTrace?: () => {
+    enabled: boolean;
+    screenshots: boolean;
+    snapshots: boolean;
+    sources: boolean;
+    title: string;
+  };
+  browserCdpSessions?: BrowserCDPSessionImpl[];
+  browserTracingState?: { active: boolean };
 }): Browser {
   let tracingPath: string | null = null;
   const browser: Browser = {
@@ -505,6 +515,16 @@ function makeBrowser(args: {
           // Best-effort release
         }
       });
+      const traceCfg = args.autoTrace?.();
+      if (traceCfg?.enabled) {
+        await extra.context.tracing.start({
+          title: traceCfg.title,
+          screenshots: traceCfg.screenshots,
+          snapshots: traceCfg.snapshots,
+          sources: traceCfg.sources,
+        });
+        args.extraTracedContexts?.push(extra.context);
+      }
       args.extraContexts.push(extra.context);
       return extra.context;
     },
@@ -517,11 +537,13 @@ function makeBrowser(args: {
     version: () => '',
     isConnected: () => true,
     newBrowserCDPSession: async (): Promise<CDPSession> => {
-      return BrowserCDPSessionImpl.attach({
+      const session = await BrowserCDPSessionImpl.attach({
         client: args.client,
         socketPath: args.socketPath,
         engine: args.engine,
       });
+      args.browserCdpSessions?.push(session);
+      return session;
     },
     startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
       // Support both standard `startTracing(page?, options?)` and `startTracing(options)` if someone omits `page`.
@@ -541,10 +563,12 @@ function makeBrowser(args: {
         ...(opts?.categories ? { categories: opts.categories } : {}),
       });
       tracingPath = opts?.path ?? null;
+      if (args.browserTracingState) args.browserTracingState.active = true;
     },
     stopTracing: async (): Promise<Buffer> => {
       const outPath = tracingPath;
       tracingPath = null;
+      if (args.browserTracingState) args.browserTracingState.active = false;
       const resp = await args.client.send('default', 'browser_stop_tracing', {
         engine: args.engine,
       });
@@ -555,8 +579,19 @@ function makeBrowser(args: {
       const buf = Buffer.from(b64, 'base64');
       if (outPath) {
         const resolved = path.resolve(outPath);
-        await fs.mkdir(path.dirname(resolved), { recursive: true });
-        await fs.writeFile(resolved, buf);
+        const dir = path.dirname(resolved);
+        await fs.mkdir(dir, { recursive: true });
+        const tmpPath = path.join(
+          dir,
+          `${path.basename(resolved)}.playright-${process.pid}-${randomUUID()}.tmp`
+        );
+        try {
+          await fs.writeFile(tmpPath, buf);
+          await fs.rename(tmpPath, resolved);
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => undefined);
+          throw err;
+        }
       }
       return buf;
     },
@@ -1722,6 +1757,9 @@ async function main(): Promise<void> {
                 requestContexts.push(rc);
                 return rc;
               };
+              const extraTracedContexts: BrowserContextImpl[] = [];
+              const browserCdpSessions: BrowserCDPSessionImpl[] = [];
+              const browserTracingState = { active: false };
               const browser = makeBrowser({
                 client,
                 socketPath: job.socketPath,
@@ -1730,8 +1768,53 @@ async function main(): Promise<void> {
                 baseUse: () => effectiveUse,
                 mainContext: () => mainContext,
                 extraContexts,
+                extraTracedContexts,
+                autoTrace: () => ({
+                  enabled: shouldRecordTrace(effectiveTraceCfg.mode, attempt),
+                  screenshots: effectiveTraceCfg.screenshots,
+                  snapshots: effectiveTraceCfg.snapshots,
+                  sources: effectiveTraceCfg.sources,
+                  title: t.titlePath.join(' › '),
+                }),
+                browserCdpSessions,
+                browserTracingState,
               });
               cleanupExtras = async () => {
+                const attemptFailedForExtra =
+                  !skippedDynamic && (!!failedErr || expectCtx.softErrors.length > 0);
+                const retainExtra =
+                  !skippedDynamic &&
+                  shouldRetainTrace(effectiveTraceCfg.mode, attempt, attemptFailedForExtra);
+                for (let i = 0; i < extraTracedContexts.length; i++) {
+                  const ctx = extraTracedContexts[i];
+                  if (!ctx.isTracingActive()) continue;
+                  try {
+                    if (retainExtra) {
+                      const extraTracePath = testInfo.outputPath(`trace-context-${i + 1}.zip`);
+                      await ctx.tracing.stop({ path: extraTracePath });
+                      if (fsSync.existsSync(extraTracePath)) {
+                        testInfo.attachments.push({
+                          name: `trace-context-${i + 1}`,
+                          contentType: 'application/zip',
+                          path: extraTracePath,
+                        });
+                      }
+                    } else {
+                      await ctx.tracing.stop();
+                    }
+                  } catch {
+                    // Best-effort extra context trace finalization
+                  }
+                }
+                if (browserTracingState.active) {
+                  browserTracingState.active = false;
+                  await client
+                    .send('default', 'browser_stop_tracing', { engine }, { privileged: true })
+                    .catch(() => undefined);
+                }
+                for (const cdp of browserCdpSessions) {
+                  await cdp.detach().catch(() => undefined);
+                }
                 await closeContexts(extraContexts);
                 for (const rc of requestContexts) await rc.dispose();
               };

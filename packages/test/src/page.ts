@@ -3020,6 +3020,13 @@ ${rawExpr}
       }
     }
 
+    if (!hasTty && !pauseFile && !bannerInjected) {
+      process.stderr.write(
+        '[playright] page.pause() skipped: no interactive resume channel available (no TTY, no PLAYRIGHT_PAUSE_FILE, and browser banner unavailable)\n'
+      );
+      return;
+    }
+
     let fileTimer: ReturnType<typeof setInterval> | null = null;
     let bannerTimer: ReturnType<typeof setInterval> | null = null;
     let onStdinData: ((chunk: Buffer | string) => void) | null = null;

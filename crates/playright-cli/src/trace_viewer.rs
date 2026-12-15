@@ -605,7 +605,11 @@ pub async fn run_show_trace(opts: ShowTraceOpts) -> anyhow::Result<()> {
         cwd.join(opts.trace_path)
     };
 
-    let loaded = Arc::new(LoadedTrace::from_file(&trace_path)?);
+    let loaded = Arc::new(
+        tokio::task::spawn_blocking(move || LoadedTrace::from_file(&trace_path))
+            .await
+            .context("trace loader task failed")??,
+    );
 
     let listener = match TcpListener::bind((opts.host.as_str(), opts.port)).await {
         Ok(l) => l,
@@ -1034,17 +1038,21 @@ pub(crate) fn read_zip_archive(buf: &[u8]) -> anyhow::Result<BTreeMap<String, Ve
     if entry_count > MAX_ZIP_ENTRIES {
         bail!("ZIP archive exceeds maximum entry count ({MAX_ZIP_ENTRIES})");
     }
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > eocd_pos) {
-        bail!("corrupt ZIP central directory bounds");
-    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd_pos)
+        .context("corrupt ZIP central directory bounds")?;
 
     let mut result = BTreeMap::new();
     let mut total_decompressed = 0usize;
     let mut pos = cd_offset;
-    let cd_end = cd_offset + cd_size;
 
     for _ in 0..entry_count {
-        if pos + 46 > cd_end || read_u32_le(buf, pos)? != ZIP_CENTRAL_HEADER_SIG {
+        let header_end = pos
+            .checked_add(46)
+            .filter(|&e| e <= cd_end)
+            .context("corrupt ZIP central directory header")?;
+        if read_u32_le(buf, pos)? != ZIP_CENTRAL_HEADER_SIG {
             bail!("corrupt ZIP central directory header");
         }
         let method = read_u16_le(buf, pos + 10)?;
@@ -1060,12 +1068,16 @@ pub(crate) fn read_zip_archive(buf: &[u8]) -> anyhow::Result<BTreeMap<String, Ve
             bail!("unsupported ZIP64 entry");
         }
 
-        let name_end = pos + 46 + name_len;
-        let next_pos = name_end + extra_len + comment_len;
-        if name_end > cd_end || next_pos > cd_end {
-            bail!("truncated ZIP central directory entry");
-        }
-        let raw_name = String::from_utf8_lossy(&buf[pos + 46..name_end]).to_string();
+        let name_end = header_end
+            .checked_add(name_len)
+            .filter(|&e| e <= cd_end)
+            .context("truncated ZIP central directory entry")?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|e| e.checked_add(comment_len))
+            .filter(|&e| e <= cd_end)
+            .context("truncated ZIP central directory entry")?;
+        let raw_name = String::from_utf8_lossy(&buf[header_end..name_end]).to_string();
         pos = next_pos;
 
         if raw_name.ends_with('/') {
@@ -1083,13 +1095,19 @@ pub(crate) fn read_zip_archive(buf: &[u8]) -> anyhow::Result<BTreeMap<String, Ve
             bail!("ZIP archive exceeds max total decompressed size ({MAX_ZIP_TOTAL_BYTES} bytes)");
         }
 
-        if local_offset + 30 > buf.len() || read_u32_le(buf, local_offset)? != ZIP_LOCAL_HEADER_SIG
-        {
+        let local_hdr_end = local_offset
+            .checked_add(30)
+            .filter(|&e| e <= buf.len())
+            .with_context(|| format!("corrupt ZIP local file header for '{safe_name}'"))?;
+        if read_u32_le(buf, local_offset)? != ZIP_LOCAL_HEADER_SIG {
             bail!("corrupt ZIP local file header for '{safe_name}'");
         }
         let local_name_len = usize::from(read_u16_le(buf, local_offset + 26)?);
         let local_extra_len = usize::from(read_u16_le(buf, local_offset + 28)?);
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_start = local_hdr_end
+            .checked_add(local_name_len)
+            .and_then(|e| e.checked_add(local_extra_len))
+            .context("ZIP entry payload offset overflow")?;
         let data_end = data_start
             .checked_add(comp_size)
             .context("ZIP entry payload offset overflow")?;
@@ -1229,6 +1247,14 @@ impl HuffmanTable {
                 counts[usize::from(len)] = counts[usize::from(len)]
                     .checked_add(1)
                     .context("Huffman code count overflow")?;
+            }
+        }
+        let mut left: i32 = 1;
+        for bits in 1..=15 {
+            left <<= 1;
+            left -= i32::from(counts[bits]);
+            if left < 0 {
+                bail!("oversubscribed DEFLATE Huffman tree");
             }
         }
         let total: usize = counts.iter().map(|&c| usize::from(c)).sum();

@@ -21,7 +21,7 @@ bench-snapshot:
 	cargo test --release -p playright-cli --test phase3_acceptance test_retina_snapshot_strict_35ms_budget -- --ignored --nocapture
 
 test-realistic: build
-	cd trials/realistic-suite && "$(PLAYRIGHT_BIN)" test
+	cd trials/realistic-suite && PLAYRIGHT_TEST_PKG_DIR="$(CURDIR)/packages/test" "$(PLAYRIGHT_BIN)" test
 
 uninstall:
 	rm -f "$(HOME)/.local/bin/playright" "$(HOME)/.local/bin/playright-webkit"

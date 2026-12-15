@@ -575,19 +575,81 @@ export class LocatorImpl implements Locator {
     }
   }
 
+  private async resolveFrameChainForHandle(): Promise<{
+    frameId?: string;
+    locator: LocatorChainPayload;
+  } | null> {
+    if (!this.handleHost) return null;
+    const steps = this.chain.steps;
+    const hasEnterFrame = steps.some((s) => s.kind === 'enter_frame');
+    if (!hasEnterFrame) {
+      return { frameId: undefined, locator: this.chain };
+    }
+    let currentFrameId: string | undefined;
+    let segment: LocatorStepPayload[] = [];
+    for (const step of steps) {
+      if (step.kind === 'enter_frame') {
+        const iframeEl = await queryHandleOnHost(this.handleHost, '', {
+          frameId: currentFrameId,
+          locator: { steps: segment },
+        });
+        if (!iframeEl) return null;
+        try {
+          const cf = await iframeEl.contentFrame();
+          const fid = (cf as { frameId?: string } | null)?.frameId;
+          if (!fid) return null;
+          currentFrameId = fid;
+        } finally {
+          await iframeEl.dispose().catch(() => {});
+        }
+        segment = [];
+      } else {
+        segment.push(step);
+      }
+    }
+    return { frameId: currentFrameId, locator: { steps: segment } };
+  }
+
   async elementHandle(options?: TimeoutOption): Promise<ElementHandle | null> {
     if (!this.handleHost) {
       throw new Error('locator.elementHandle: missing handle host');
     }
-    await this.waitFor({ state: 'attached', timeout: options?.timeout });
-    return queryHandleOnHost(this.handleHost, '', { locator: this.chain });
+    const hasEnterFrame = this.chain.steps.some((s) => s.kind === 'enter_frame');
+    if (!hasEnterFrame) {
+      await this.waitFor({ state: 'attached', timeout: options?.timeout });
+      return queryHandleOnHost(this.handleHost, '', { locator: this.chain });
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeoutMs;
+    while (true) {
+      const resolved = await this.resolveFrameChainForHandle();
+      if (resolved) {
+        const el = await queryHandleOnHost(this.handleHost, '', {
+          frameId: resolved.frameId,
+          locator: resolved.locator,
+        });
+        if (el) return el;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`
+        );
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
   }
 
   async elementHandles(): Promise<ElementHandle[]> {
     if (!this.handleHost) {
       throw new Error('locator.elementHandles: missing handle host');
     }
-    return queryHandlesOnHost(this.handleHost, '', { locator: this.chain });
+    const resolved = await this.resolveFrameChainForHandle();
+    if (!resolved) return [];
+    return queryHandlesOnHost(this.handleHost, '', {
+      frameId: resolved.frameId,
+      locator: resolved.locator,
+    });
   }
 
   async click(options?: ClickOptions): Promise<void> {

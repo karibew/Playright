@@ -287,6 +287,7 @@ impl EngineContext for WebKitContext {
             javascript_enabled: self.javascript_enabled,
             proxy: Arc::clone(&self.proxy),
             handles: Mutex::new(WebKitHandleRegistry::default()),
+            handle_registry_key: next_wk_handle_registry_key(&self.page_id),
         }))
     }
 
@@ -702,6 +703,19 @@ pub struct WebKitPage {
     proxy: Arc<ContextProxy>,
     /// Bounded tracking map of live remote handles (`handle_id` -> `frame_id`), cap 2048.
     handles: Mutex<WebKitHandleRegistry>,
+    /// Per-page unguessable symbol key for the in-page handle registry (`configurable: false, writable: false`).
+    handle_registry_key: String,
+}
+
+static WK_HANDLE_KEY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_wk_handle_registry_key(page_id: &str) -> String {
+    let seq = WK_HANDLE_KEY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("__pr_hreg_{}_{}_{}_{}", std::process::id(), page_id, seq, nanos)
 }
 
 const WK_MAX_TRACKED_HANDLES: usize = 2048;
@@ -3174,13 +3188,13 @@ impl EnginePage for WebKitPage {
             )
         };
         let finish = if return_by_value {
-            "return JSON.stringify({ value: __val === undefined ? null : __val, undefined: __val === undefined });"
-                .to_string()
+            "return __prSerializeReturn(__val);".to_string()
         } else {
             format!("return JSON.stringify(__prAlloc(__val, {frame_json}));")
         };
+        let runtime = self.wk_handle_runtime_js();
         let script = format!(
-            "(async () => {{\n{WK_HANDLE_RUNTIME_JS}\n{invoke}\n{finish}\n}})()"
+            "(async () => {{\n{runtime}\n{invoke}\n{finish}\n}})()"
         );
         let parsed = self
             .run_wk_handle_js(&script, true, target_frame, timeout_ms)
@@ -3209,14 +3223,14 @@ impl EnginePage for WebKitPage {
         let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".to_string());
         let await_kw = if await_promise { "await " } else { "" };
         let finish = if return_by_value {
-            "return JSON.stringify({ value: __val === undefined ? null : __val, undefined: __val === undefined });"
-                .to_string()
+            "return __prSerializeReturn(__val);".to_string()
         } else {
             format!("return JSON.stringify(__prAlloc(__val, {frame_json}));")
         };
+        let runtime = self.wk_handle_runtime_js();
         let script = format!(
             "(async () => {{\n\
-             {WK_HANDLE_RUNTIME_JS}\n\
+             {runtime}\n\
              if (!__prReg.map.has({hid_json})) {{\n\
                throw new Error('JSHandle is disposed or from another execution context');\n\
              }}\n\
@@ -3245,9 +3259,10 @@ impl EnginePage for WebKitPage {
         let owner_frame = self.lookup_wk_handle_frame(handle_id).await;
         let frame_json = json!(owner_frame.as_deref());
         let hid_json = json!(handle_id);
+        let runtime = self.wk_handle_runtime_js();
         let script = format!(
             "(() => {{\n\
-             {WK_HANDLE_RUNTIME_JS}\n\
+             {runtime}\n\
              if (!__prReg.map.has({hid_json})) {{\n\
                throw new Error('JSHandle is disposed or from another execution context');\n\
              }}\n\
@@ -3278,12 +3293,14 @@ impl EnginePage for WebKitPage {
     async fn release_handle(&self, handle_id: &str) -> Result<(), EngineError> {
         let owner_frame = {
             let mut reg = self.handles.lock().await;
+            reg.order.retain(|id| id != handle_id);
             reg.handles.remove(handle_id).flatten()
         };
         let hid_json = json!(handle_id);
+        let key_json = json!(&self.handle_registry_key);
         let script = format!(
             "(() => {{\n\
-             const sym = Symbol.for('__playright_handle_registry__');\n\
+             const sym = Symbol.for({key_json});\n\
              const reg = globalThis[sym];\n\
              if (reg && reg.map) reg.map.delete({hid_json});\n\
              return 'ok';\n\
@@ -3369,9 +3386,10 @@ impl EnginePage for WebKitPage {
             )
         };
         let frame_json = json!(target_frame.as_deref());
+        let runtime = self.wk_handle_runtime_js();
         let script = format!(
             "(() => {{\n\
-             {WK_HANDLE_RUNTIME_JS}\n\
+             {runtime}\n\
              {body}\n\
              const __out = [];\n\
              if (Array.isArray(__list)) {{\n\
@@ -3399,18 +3417,20 @@ impl EnginePage for WebKitPage {
     }
 }
 
-const WK_HANDLE_RUNTIME_JS: &str = r#"
-const __prReg = (() => {
-  const sym = Symbol.for('__playright_handle_registry__');
-  if (!globalThis[sym]) {
-    Object.defineProperty(globalThis, sym, {
-      value: { map: new Map(), seq: 0, max: 2048 },
-      enumerable: false,
-      configurable: true,
-    });
+const WK_HANDLE_RUNTIME_BODY_JS: &str = r#"
+const __prSerializeReturn = (val) => {
+  if (val === undefined) return JSON.stringify({ value: null, undefined: true });
+  if (typeof val === 'number') {
+    if (Object.is(val, -0)) return JSON.stringify({ value: null, undefined: false, unserializable_value: '-0' });
+    if (Number.isNaN(val)) return JSON.stringify({ value: null, undefined: false, unserializable_value: 'NaN' });
+    if (val === Infinity) return JSON.stringify({ value: null, undefined: false, unserializable_value: 'Infinity' });
+    if (val === -Infinity) return JSON.stringify({ value: null, undefined: false, unserializable_value: '-Infinity' });
   }
-  return globalThis[sym];
-})();
+  if (typeof val === 'bigint') {
+    return JSON.stringify({ value: null, undefined: false, unserializable_value: val.toString() + 'n' });
+  }
+  return JSON.stringify({ value: val, undefined: false });
+};
 const __prAlloc = (val, frameId) => {
   const t = typeof val;
   if (val === null) {
@@ -3475,6 +3495,25 @@ const __prResolveArgs = (specs) => specs.map((spec) => {
 "#;
 
 impl WebKitPage {
+    fn wk_handle_runtime_js(&self) -> String {
+        let key_json = json!(&self.handle_registry_key);
+        format!(
+            "const __prReg = (() => {{\n\
+             const sym = Symbol.for({key_json});\n\
+             if (!globalThis[sym]) {{\n\
+               Object.defineProperty(globalThis, sym, {{\n\
+                 value: {{ map: new Map(), seq: 0, max: 2048 }},\n\
+                 enumerable: false,\n\
+                 configurable: false,\n\
+                 writable: false,\n\
+               }});\n\
+             }}\n\
+             return globalThis[sym];\n\
+             }})();\n\
+             {WK_HANDLE_RUNTIME_BODY_JS}"
+        )
+    }
+
     async fn run_wk_handle_js(
         &self,
         script: &str,

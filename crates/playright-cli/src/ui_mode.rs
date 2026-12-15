@@ -17,6 +17,7 @@ use tokio::sync::{oneshot, Mutex, Semaphore};
 
 const MAX_UI_HEADER_BYTES: usize = 32 * 1024;
 const MAX_UI_BODY_BYTES: usize = 256 * 1024;
+const MAX_UI_OUTPUT_BYTES: usize = 256 * 1024;
 const UI_CONN_LIMIT: usize = 64;
 const UI_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
@@ -70,6 +71,7 @@ struct UiState {
     active_target: Option<String>,
     last_run: Option<UiRunSummary>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    active_run_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct UiServerCtx {
@@ -296,15 +298,6 @@ const state = {
   lastRun: null,
   htmlReportAvailable: false,
 };
-
-function escHtml(s) {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function relFile(file) {
   if (state.cwd && file.startsWith(state.cwd + '/')) {
@@ -559,6 +552,7 @@ pub async fn run_ui_mode(paths: &RuntimePaths, opts: UiModeOpts) -> anyhow::Resu
             active_target: None,
             last_run: None,
             cancel_tx: None,
+            active_run_task: None,
         }),
     });
 
@@ -566,9 +560,15 @@ pub async fn run_ui_mode(paths: &RuntimePaths, opts: UiModeOpts) -> anyhow::Resu
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                let mut st = ctx.state.lock().await;
-                if let Some(tx) = st.cancel_tx.take() {
-                    let _ = tx.send(());
+                let active_handle = {
+                    let mut st = ctx.state.lock().await;
+                    if let Some(tx) = st.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    st.active_run_task.take()
+                };
+                if let Some(handle) = active_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
                 }
                 break;
             }
@@ -710,7 +710,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<UiServerCtx>) -> anyhow::Re
                 return Ok(());
             }
 
-            let (run_id, cancel_rx) = {
+            let run_id = {
                 let mut st = ctx.state.lock().await;
                 if st.running {
                     drop(st);
@@ -724,16 +724,16 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<UiServerCtx>) -> anyhow::Re
                 }
                 st.running = true;
                 st.run_id += 1;
+                let run_id = st.run_id;
                 st.active_target = req.target.clone();
                 let (tx, rx) = oneshot::channel();
                 st.cancel_tx = Some(tx);
-                (st.run_id, rx)
+                let run_ctx = Arc::clone(&ctx);
+                st.active_run_task = Some(tokio::spawn(async move {
+                    execute_ui_run(run_ctx, run_id, req, rx).await;
+                }));
+                run_id
             };
-
-            let run_ctx = Arc::clone(&ctx);
-            tokio::spawn(async move {
-                execute_ui_run(run_ctx, run_id, req, cancel_rx).await;
-            });
 
             write_json_resp(
                 &mut stream,
@@ -814,8 +814,7 @@ fn build_run_args(opts: &UiModeOpts, req: &RunRequestBody) -> Vec<String> {
         .or(opts.project.as_deref())
         .filter(|p| !p.is_empty());
     if let Some(proj) = project {
-        args.push("--project".to_string());
-        args.push(proj.to_string());
+        args.push(format!("--project={proj}"));
     }
     let grep = req
         .grep
@@ -823,8 +822,7 @@ fn build_run_args(opts: &UiModeOpts, req: &RunRequestBody) -> Vec<String> {
         .or(opts.grep.as_deref())
         .filter(|g| !g.is_empty());
     if let Some(g) = grep {
-        args.push("--grep".to_string());
-        args.push(g.to_string());
+        args.push(format!("--grep={g}"));
     }
     if let Some(ref gi) = opts.grep_invert {
         args.push("--grep-invert".to_string());
@@ -834,8 +832,10 @@ fn build_run_args(opts: &UiModeOpts, req: &RunRequestBody) -> Vec<String> {
         args.push("--update-snapshots".to_string());
     }
     if let Some(target) = req.target.as_deref().filter(|t| !t.is_empty()) {
+        args.push("--".to_string());
         args.push(target.to_string());
-    } else {
+    } else if !opts.targets.is_empty() {
+        args.push("--".to_string());
         args.extend(opts.targets.iter().cloned());
     }
     args
@@ -848,7 +848,8 @@ async fn list_tests(ctx: &UiServerCtx) -> anyhow::Result<Value> {
         .current_dir(&ctx.cwd)
         .env("PLAYRIGHT_RUNTIME_DIR", &ctx.paths.runtime_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let output = cmd.output().await.context("failed to run `playright test --list --json`")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -888,6 +889,7 @@ async fn execute_ui_run(
             st.running = false;
             st.active_target = None;
             st.cancel_tx = None;
+            st.active_run_task = None;
             st.last_run = Some(UiRunSummary {
                 run_id,
                 exit_code: 1,
@@ -966,10 +968,13 @@ async fn execute_ui_run(
         };
     }
 
+    let combined_output = truncate_output(combined_output, MAX_UI_OUTPUT_BYTES);
+
     let mut st = ctx.state.lock().await;
     st.running = false;
     st.active_target = None;
     st.cancel_tx = None;
+    st.active_run_task = None;
     st.last_run = Some(UiRunSummary {
         run_id,
         exit_code,
@@ -1097,6 +1102,19 @@ fn is_allowed_post_origin(
     true
 }
 
+fn truncate_output(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    s.push_str("\n... (output truncated)");
+    s
+}
+
 fn validate_run_request(req: &RunRequestBody) -> Result<(), &'static str> {
     if let Some(target) = req.target.as_deref() {
         if target.starts_with('-') || target.contains('\0') {
@@ -1109,8 +1127,8 @@ fn validate_run_request(req: &RunRequestBody) -> Result<(), &'static str> {
         }
     }
     if let Some(project) = req.project.as_deref() {
-        if project.contains('\0') {
-            return Err("invalid project: must not contain NUL");
+        if project.starts_with('-') || project.contains('\0') {
+            return Err("invalid project: must not start with '-' or contain NUL");
         }
     }
     Ok(())
@@ -1251,6 +1269,9 @@ mod tests {
         let run = build_run_args(&opts, &req);
         assert!(run.contains(&"--headed".to_string()));
         assert!(run.contains(&"--update-snapshots".to_string()));
+        assert!(run.contains(&"--project=chromium".to_string()));
+        assert!(run.contains(&"--grep=smoke".to_string()));
+        assert!(run.contains(&"--".to_string()));
         assert!(run.contains(&"tests/a.spec.ts:10".to_string()));
         assert!(!run.contains(&"tests/a.spec.ts".to_string()));
     }
@@ -1307,5 +1328,11 @@ mod tests {
             ..RunRequestBody::default()
         };
         assert!(validate_run_request(&nul_req).is_err());
+
+        let project_flag_req = RunRequestBody {
+            project: Some("--headed".to_string()),
+            ..RunRequestBody::default()
+        };
+        assert!(validate_run_request(&project_flag_req).is_err());
     }
 }

@@ -1963,6 +1963,9 @@ function unwrapReturnByValue(payload) {
     if (rec.undefined) {
       return;
     }
+    if (typeof rec.unserializable_value === "string") {
+      return decodeUnserializable(rec.unserializable_value);
+    }
     if ("value" in rec) {
       return rec.value;
     }
@@ -2415,18 +2418,23 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
   async $eval(selector, pageFunction, arg) {
     const { host, handleId } = this.requireHost("$eval");
     return dollarEvalOnHost(host, selector, pageFunction, arg, {
-      parentHandleId: handleId
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
     });
   }
   async $$eval(selector, pageFunction, arg) {
     const { host, handleId } = this.requireHost("$$eval");
     return doubleDollarEvalOnHost(host, selector, pageFunction, arg, {
-      parentHandleId: handleId
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
     });
   }
   async waitForSelector(selector, options) {
     const { host, handleId } = this.requireHost("waitForSelector");
-    return waitForSelectorOnHost(host, selector, options, { parentHandleId: handleId });
+    return waitForSelectorOnHost(host, selector, options, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
   }
   async scrollIntoViewIfNeeded(_options) {
     this.requireHost("scrollIntoViewIfNeeded");
@@ -2437,14 +2445,103 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
         if (!inView) this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       }`);
   }
+  async ancestorFrameOffset() {
+    if (!this.frameId || this.frameId === "main") {
+      return { x: 0, y: 0 };
+    }
+    const owner = await this.ownerFrame();
+    if (!owner || !owner.parentFrame()) {
+      return { x: 0, y: 0 };
+    }
+    let ox = 0;
+    let oy = 0;
+    let cur = owner;
+    while (cur && cur.parentFrame()) {
+      const parent = cur.parentFrame();
+      const fname = cur.name();
+      const furl = cur.url();
+      let found = null;
+      try {
+        const iframes = await parent.$$("iframe, frame");
+        try {
+          for (const el of iframes) {
+            const matches = await el.evaluate((node, spec) => {
+              const n = node.getAttribute("name") || "";
+              const id = node.id || "";
+              const src = node.getAttribute("src") || "";
+              if (spec.name && (n === spec.name || id === spec.name))
+                return true;
+              if (spec.url && src && (spec.url === src || spec.url.endsWith(src)))
+                return true;
+              try {
+                if (spec.url && node.contentWindow?.location?.href === spec.url)
+                  return true;
+              } catch {}
+              return false;
+            }, { name: fname, url: furl });
+            if (matches) {
+              const r = await el.evaluate((node) => {
+                const rect = node.getBoundingClientRect();
+                const cs = window.getComputedStyle(node);
+                const bl = parseFloat(cs.borderLeftWidth) || 0;
+                const bt = parseFloat(cs.borderTopWidth) || 0;
+                const pl = parseFloat(cs.paddingLeft) || 0;
+                const pt = parseFloat(cs.paddingTop) || 0;
+                return { x: rect.x + bl + pl, y: rect.y + bt + pt };
+              });
+              found = r;
+              break;
+            }
+          }
+        } finally {
+          await Promise.all(iframes.map((el) => el.dispose().catch(() => {})));
+        }
+      } catch {}
+      if (found) {
+        ox += found.x;
+        oy += found.y;
+      }
+      cur = parent;
+    }
+    return { x: ox, y: oy };
+  }
   async boundingBox() {
     this.requireHost("boundingBox");
-    return this.callSelf(`function() {
+    const local = await this.callSelf(`function() {
         if (!this.isConnected) return null;
         const r = this.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) return null;
-        return { x: r.x, y: r.y, width: r.width, height: r.height };
+        let ox = 0;
+        let oy = 0;
+        let reachedTop = true;
+        try {
+          let win = this.ownerDocument && this.ownerDocument.defaultView ? this.ownerDocument.defaultView : window;
+          while (win && win !== win.top) {
+            const fe = win.frameElement;
+            if (!fe) { reachedTop = false; break; }
+            const fr = fe.getBoundingClientRect();
+            const cs = win.parent.getComputedStyle(fe);
+            ox += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            oy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+            win = win.parent;
+          }
+        } catch {
+          reachedTop = false;
+        }
+        return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, reachedTop };
       }`);
+    if (!local)
+      return null;
+    if (!local.reachedTop) {
+      const extra = await this.ancestorFrameOffset();
+      return {
+        x: local.x + extra.x,
+        y: local.y + extra.y,
+        width: local.width,
+        height: local.height
+      };
+    }
+    return { x: local.x, y: local.y, width: local.width, height: local.height };
   }
   async clickPoint(method, options) {
     const { host } = this.requireHost(method);
@@ -2908,6 +3005,9 @@ async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
     } else if (extraArgs.length > 0) {
       expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
       args = [...elemArgs, ...extraArgs];
+    } else if (elemArgs.length === 0) {
+      expression = `(${fnSrc})([])`;
+      args = [];
     } else {
       expression = `(...__els) => (${fnSrc})(__els)`;
       args = elemArgs;
@@ -3375,18 +3475,79 @@ class LocatorImpl {
       await handle.dispose();
     }
   }
+  async resolveFrameChainForHandle() {
+    if (!this.handleHost)
+      return null;
+    const steps = this.chain.steps;
+    const hasEnterFrame = steps.some((s) => s.kind === "enter_frame");
+    if (!hasEnterFrame) {
+      return { frameId: undefined, locator: this.chain };
+    }
+    let currentFrameId;
+    let segment = [];
+    for (const step of steps) {
+      if (step.kind === "enter_frame") {
+        const iframeEl = await queryHandleOnHost(this.handleHost, "", {
+          frameId: currentFrameId,
+          locator: { steps: segment }
+        });
+        if (!iframeEl)
+          return null;
+        try {
+          const cf = await iframeEl.contentFrame();
+          const fid = cf?.frameId;
+          if (!fid)
+            return null;
+          currentFrameId = fid;
+        } finally {
+          await iframeEl.dispose().catch(() => {});
+        }
+        segment = [];
+      } else {
+        segment.push(step);
+      }
+    }
+    return { frameId: currentFrameId, locator: { steps: segment } };
+  }
   async elementHandle(options) {
     if (!this.handleHost) {
       throw new Error("locator.elementHandle: missing handle host");
     }
-    await this.waitFor({ state: "attached", timeout: options?.timeout });
-    return queryHandleOnHost(this.handleHost, "", { locator: this.chain });
+    const hasEnterFrame = this.chain.steps.some((s) => s.kind === "enter_frame");
+    if (!hasEnterFrame) {
+      await this.waitFor({ state: "attached", timeout: options?.timeout });
+      return queryHandleOnHost(this.handleHost, "", { locator: this.chain });
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeoutMs;
+    while (true) {
+      const resolved = await this.resolveFrameChainForHandle();
+      if (resolved) {
+        const el = await queryHandleOnHost(this.handleHost, "", {
+          frameId: resolved.frameId,
+          locator: resolved.locator
+        });
+        if (el)
+          return el;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
   }
   async elementHandles() {
     if (!this.handleHost) {
       throw new Error("locator.elementHandles: missing handle host");
     }
-    return queryHandlesOnHost(this.handleHost, "", { locator: this.chain });
+    const resolved = await this.resolveFrameChainForHandle();
+    if (!resolved)
+      return [];
+    return queryHandlesOnHost(this.handleHost, "", {
+      frameId: resolved.frameId,
+      locator: resolved.locator
+    });
   }
   async click(options) {
     await this.runAction({
@@ -6051,8 +6212,142 @@ var CAPTURE_METHODS = new Set([
 ]);
 var MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
 var MAX_SNAPSHOT_HTML_BYTES = 512 * 1024;
+var MAX_TRACE_SCREENSHOTS = 100;
+var MAX_TRACE_SNAPSHOTS = 100;
+var MAX_TRACE_RESOURCE_BYTES = 64 * 1024 * 1024;
 var CAPTURE_THROTTLE_MS = 100;
 var CAPTURE_FLUSH_TIMEOUT_MS = 2500;
+var SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "proxy-authorization",
+  "x-api-key"
+]);
+var SENSITIVE_QUERY_KEYS = new Set([
+  "token",
+  "code",
+  "secret",
+  "password",
+  "key",
+  "api_key",
+  "apikey",
+  "access_token"
+]);
+var SENSITIVE_INPUT_RE = /password|passwd|secret|token|otp|pin|passcode|api[_-]?key|cvv|ssn/i;
+function redactUrl(rawUrl) {
+  if (!rawUrl || !rawUrl.includes("?"))
+    return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    let changed = false;
+    for (const key of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        u.searchParams.set(key, "REDACTED");
+        changed = true;
+      }
+    }
+    return changed ? u.toString() : rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+function addChunkResource(chunk, key, data) {
+  if (chunk.resources.has(key))
+    return true;
+  if (chunk.resourceBytes + data.length > MAX_TRACE_RESOURCE_BYTES)
+    return false;
+  chunk.resources.set(key, data);
+  chunk.resourceBytes += data.length;
+  return true;
+}
+var VOID_HTML_TAGS = new Set([
+  "AREA",
+  "BASE",
+  "BR",
+  "COL",
+  "EMBED",
+  "HR",
+  "IMG",
+  "INPUT",
+  "LINK",
+  "META",
+  "PARAM",
+  "SOURCE",
+  "TRACK",
+  "WBR"
+]);
+function htmlToSnapshotTuple(html) {
+  const root = ["HTML", {}];
+  const stack = [root];
+  const tagRe = /<!--[\s\S]*?-->|<\/([A-Za-z][A-Za-z0-9:-]*)\s*>|<([A-Za-z][A-Za-z0-9:-]*)((?:\s+[^<>'"=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/g;
+  const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const MAX_NODES = 2000;
+  let nodes = 0;
+  let lastIdx = 0;
+  let match;
+  let sawHtmlRoot = false;
+  while ((match = tagRe.exec(html)) !== null && nodes < MAX_NODES) {
+    if (match.index > lastIdx) {
+      const text = html.slice(lastIdx, match.index);
+      if (text.trim()) {
+        stack[stack.length - 1].push(text.length > 2000 ? text.slice(0, 2000) : text);
+      }
+    }
+    lastIdx = tagRe.lastIndex;
+    const full = match[0];
+    if (full.startsWith("<!--"))
+      continue;
+    const closeTag = match[1];
+    if (closeTag) {
+      const upper = closeTag.toUpperCase();
+      for (let i = stack.length - 1;i >= 1; i--) {
+        if (stack[i][0] === upper) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const openTag = match[2]?.toUpperCase();
+    if (!openTag)
+      continue;
+    const rawAttrs = match[3] ?? "";
+    const selfClosing = match[4] === "/" || VOID_HTML_TAGS.has(openTag);
+    const attrs = {};
+    if (rawAttrs) {
+      attrRe.lastIndex = 0;
+      let am;
+      while ((am = attrRe.exec(rawAttrs)) !== null) {
+        const k = am[1];
+        if (!k || k === "/")
+          continue;
+        attrs[k] = am[2] ?? am[3] ?? am[4] ?? "";
+      }
+    }
+    if (openTag === "HTML" && !sawHtmlRoot) {
+      sawHtmlRoot = true;
+      root[1] = attrs;
+      continue;
+    }
+    const node = [openTag, attrs];
+    stack[stack.length - 1].push(node);
+    nodes++;
+    if (!selfClosing && stack.length < 64) {
+      stack.push(node);
+    }
+  }
+  if (lastIdx < html.length && nodes < MAX_NODES) {
+    const tail = html.slice(lastIdx);
+    if (tail.trim()) {
+      stack[stack.length - 1].push(tail.length > 2000 ? tail.slice(0, 2000) : tail);
+    }
+  }
+  if (root.length <= 2) {
+    return ["HTML", {}, html];
+  }
+  return root;
+}
 function sha1Hex(data) {
   return createHash2("sha1").update(data).digest("hex");
 }
@@ -6160,7 +6455,7 @@ function buildActionParams(ev) {
     return params;
   const { method } = splitApiName(ev.name);
   if (method === "goto" && typeof args[0] === "string") {
-    params.url = args[0];
+    params.url = redactUrl(args[0]);
     if (args[1] && typeof args[1] === "object") {
       Object.assign(params, sanitizeParamValue(args[1]));
     }
@@ -6169,9 +6464,10 @@ function buildActionParams(ev) {
   if ((method === "fill" || method === "pressSequentially") && typeof args[0] === "string") {
     if (ev.name === "page.fill" && typeof args[1] === "string") {
       params.selector = args[0];
-      params.value = sanitizeParamValue(args[1]);
+      params.value = SENSITIVE_INPUT_RE.test(args[0]) ? "[REDACTED]" : sanitizeParamValue(args[1]);
     } else {
-      params.value = sanitizeParamValue(args[0]);
+      const targetDesc = ev.locator ?? "";
+      params.value = SENSITIVE_INPUT_RE.test(targetDesc) ? "[REDACTED]" : sanitizeParamValue(args[0]);
     }
     return params;
   }
@@ -6214,14 +6510,20 @@ function serializeError(err) {
   };
 }
 function headersRecordToArray(record) {
-  return Object.entries(record).map(([name, value]) => ({ name, value: String(value) }));
+  return Object.entries(record).map(([name, value]) => ({
+    name,
+    value: SENSITIVE_HEADER_NAMES.has(name.toLowerCase()) ? "[REDACTED]" : String(value)
+  }));
 }
 function parseQueryParams(rawUrl) {
   try {
     const u = new URL(rawUrl);
     const out = [];
     u.searchParams.forEach((value, name) => {
-      out.push({ name, value });
+      out.push({
+        name,
+        value: SENSITIVE_QUERY_KEYS.has(name.toLowerCase()) ? "[REDACTED]" : value
+      });
     });
     return out;
   } catch {
@@ -6390,6 +6692,7 @@ class TracingImpl {
       traceEvents: [headerEvent],
       networkEvents: [],
       resources: new Map,
+      resourceBytes: 0,
       sourceFiles: new Set,
       groupStack: [],
       screenshotCount: 0,
@@ -6501,25 +6804,26 @@ class TracingImpl {
       return;
     const resolvedPageId = `page@${page.sessionId}`;
     const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
-    if (this.captureScreenshots) {
+    if (this.captureScreenshots && chunk.screenshotCount < MAX_TRACE_SCREENSHOTS) {
       const imgBuf = await page.captureTraceScreenshot().catch(() => null);
       if (imgBuf && imgBuf.length > 0 && this.chunk === chunk) {
         const ext = detectImageExt(imgBuf);
         const sha1 = `${sha1Hex(imgBuf)}.${ext}`;
-        chunk.resources.set(`resources/${sha1}`, imgBuf);
-        chunk.screenshotCount++;
-        chunk.traceEvents.push({
-          type: "screencast-frame",
-          pageId: resolvedPageId,
-          sha1,
-          width: viewport.width,
-          height: viewport.height,
-          timestamp: performance.now(),
-          frameSwapWallTime: Date.now()
-        });
+        if (addChunkResource(chunk, `resources/${sha1}`, imgBuf)) {
+          chunk.screenshotCount++;
+          chunk.traceEvents.push({
+            type: "screencast-frame",
+            pageId: resolvedPageId,
+            sha1,
+            width: viewport.width,
+            height: viewport.height,
+            timestamp: performance.now(),
+            frameSwapWallTime: Date.now()
+          });
+        }
       }
     }
-    if (this.captureSnapshots) {
+    if (this.captureSnapshots && chunk.snapshotCount < MAX_TRACE_SNAPSHOTS) {
       const html = await page.captureTraceHtml().catch(() => null);
       if (typeof html === "string" && this.chunk === chunk) {
         const trimmed = html.length > MAX_SNAPSHOT_HTML_BYTES ? html.slice(0, MAX_SNAPSHOT_HTML_BYTES) : html;
@@ -6531,9 +6835,9 @@ class TracingImpl {
             snapshotName: `after@${callId}`,
             pageId: resolvedPageId,
             frameId: `frame@${page.sessionId}`,
-            frameUrl: page.url(),
+            frameUrl: redactUrl(page.url()),
             doctype: "html",
-            html: ["HTML", {}, trimmed],
+            html: htmlToSnapshotTuple(trimmed),
             viewport,
             timestamp: performance.now(),
             resourceOverrides: []
@@ -6553,7 +6857,7 @@ class TracingImpl {
       messageType: msg.type(),
       text: msg.text(),
       location: {
-        url: loc?.url ?? "",
+        url: redactUrl(loc?.url ?? ""),
         lineNumber: loc?.lineNumber ?? 0,
         columnNumber: loc?.columnNumber ?? 0
       },
@@ -6595,7 +6899,7 @@ class TracingImpl {
         time: 0,
         request: {
           method: req.method(),
-          url: req.url(),
+          url: redactUrl(req.url()),
           httpVersion: "HTTP/1.1",
           cookies: [],
           headers: reqHeaders,
@@ -6613,7 +6917,7 @@ class TracingImpl {
             size,
             mimeType
           },
-          redirectURL: resHeaders.find((h) => h.name.toLowerCase() === "location")?.value ?? "",
+          redirectURL: redactUrl(resHeaders.find((h) => h.name.toLowerCase() === "location")?.value ?? ""),
           headersSize: -1,
           bodySize: size
         },
@@ -6637,7 +6941,7 @@ class TracingImpl {
         time: 0,
         request: {
           method: req.method(),
-          url: req.url(),
+          url: redactUrl(req.url()),
           httpVersion: "HTTP/1.1",
           cookies: [],
           headers: reqHeaders,
@@ -6706,9 +7010,7 @@ class TracingImpl {
             continue;
           const content = await fs5.readFile(filePath);
           const key = `resources/src@${sha1Hex(filePath)}.txt`;
-          if (!chunk.resources.has(key)) {
-            chunk.resources.set(key, content);
-          }
+          addChunkResource(chunk, key, content);
         } catch {}
       }
     }
@@ -10483,6 +10785,11 @@ ${rawExpr}
       } catch {
         bannerInjected = false;
       }
+    }
+    if (!hasTty && !pauseFile && !bannerInjected) {
+      process.stderr.write(`[playright] page.pause() skipped: no interactive resume channel available (no TTY, no PLAYRIGHT_PAUSE_FILE, and browser banner unavailable)
+`);
+      return;
     }
     let fileTimer = null;
     let bannerTimer = null;

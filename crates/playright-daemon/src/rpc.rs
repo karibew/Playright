@@ -4877,12 +4877,16 @@ async fn dispatch_command(
             let page_res = if let Some(page) = page_opt {
                 Ok(page)
             } else {
-                let arc = state.get_or_create_session(&session_id).await;
-                let mut entry = arc.lock().await;
-                state
-                    .ensure_session_hot(&mut entry, None, None, None, false)
-                    .await
-                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                match state.get_or_create_session_checked(&session_id).await {
+                    Ok(arc) => {
+                        let mut entry = arc.lock().await;
+                        state
+                            .ensure_session_hot(&mut entry, None, None, None, false)
+                            .await
+                            .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                    }
+                    Err(e) => Err(e),
+                }
             };
             let res = match page_res {
                 Ok(page) => page
@@ -4914,12 +4918,16 @@ async fn dispatch_command(
             let page_res = if let Some(page) = page_opt {
                 Ok(page)
             } else {
-                let arc = state.get_or_create_session(&session_id).await;
-                let mut entry = arc.lock().await;
-                state
-                    .ensure_session_hot(&mut entry, None, None, None, false)
-                    .await
-                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                match state.get_or_create_session_checked(&session_id).await {
+                    Ok(arc) => {
+                        let mut entry = arc.lock().await;
+                        state
+                            .ensure_session_hot(&mut entry, None, None, None, false)
+                            .await
+                            .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                    }
+                    Err(e) => Err(e),
+                }
             };
             let res = match page_res {
                 Ok(page) => page
@@ -4944,12 +4952,16 @@ async fn dispatch_command(
             let page_res = if let Some(page) = page_opt {
                 Ok(page)
             } else {
-                let arc = state.get_or_create_session(&session_id).await;
-                let mut entry = arc.lock().await;
-                state
-                    .ensure_session_hot(&mut entry, None, None, None, false)
-                    .await
-                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                match state.get_or_create_session_checked(&session_id).await {
+                    Ok(arc) => {
+                        let mut entry = arc.lock().await;
+                        state
+                            .ensure_session_hot(&mut entry, None, None, None, false)
+                            .await
+                            .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                    }
+                    Err(e) => Err(e),
+                }
             };
             let res = match page_res {
                 Ok(page) => page
@@ -4976,9 +4988,13 @@ async fn dispatch_command(
             let page_opt = if let Some(page) = page_opt {
                 Some(page)
             } else {
-                let arc = state.get_or_create_session(&session_id).await;
-                let entry = arc.lock().await;
-                entry.live.as_ref().map(|l| Arc::clone(&l.page))
+                match state.get_or_create_session_checked(&session_id).await {
+                    Ok(arc) => {
+                        let entry = arc.lock().await;
+                        entry.live.as_ref().map(|l| Arc::clone(&l.page))
+                    }
+                    Err(e) => return (Err(e), None),
+                }
             };
             let res = match page_opt {
                 Some(page) => page
@@ -5004,12 +5020,16 @@ async fn dispatch_command(
             let page_res = if let Some(page) = page_opt {
                 Ok(page)
             } else {
-                let arc = state.get_or_create_session(&session_id).await;
-                let mut entry = arc.lock().await;
-                state
-                    .ensure_session_hot(&mut entry, None, None, None, false)
-                    .await
-                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                match state.get_or_create_session_checked(&session_id).await {
+                    Ok(arc) => {
+                        let mut entry = arc.lock().await;
+                        state
+                            .ensure_session_hot(&mut entry, None, None, None, false)
+                            .await
+                            .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                    }
+                    Err(e) => Err(e),
+                }
             };
             let res = match page_res {
                 Ok(page) => page
@@ -5046,12 +5066,16 @@ async fn dispatch_command(
             let page_res = if let Some(page) = page_opt {
                 Ok(page)
             } else {
-                let arc = state.get_or_create_session(&session_id).await;
-                let mut entry = arc.lock().await;
-                state
-                    .ensure_session_hot(&mut entry, None, None, None, false)
-                    .await
-                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                match state.get_or_create_session_checked(&session_id).await {
+                    Ok(arc) => {
+                        let mut entry = arc.lock().await;
+                        state
+                            .ensure_session_hot(&mut entry, None, None, None, false)
+                            .await
+                            .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                    }
+                    Err(e) => Err(e),
+                }
             };
             let res = match page_res {
                 Ok(page) => page
