@@ -423,7 +423,10 @@ function createUpstreamWebSocket(
   protocols: string[],
   cb: UpstreamCallbacks
 ): UpstreamClient {
-  if (typeof (globalThis as unknown as { WebSocket?: unknown }).WebSocket === 'function') {
+  // Bun's global WebSocket.protocol can return corrupted string slices after open;
+  // prefer the pure RFC 6455 net/tls client on Bun and whenever global WebSocket is absent.
+  const isBun = typeof (globalThis as unknown as { Bun?: unknown }).Bun !== 'undefined';
+  if (!isBun && typeof (globalThis as unknown as { WebSocket?: unknown }).WebSocket === 'function') {
     return createNativeGlobalUpstream(url, protocols, cb);
   }
   return createFallbackRfc6455Upstream(url, protocols, cb);

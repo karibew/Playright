@@ -5332,7 +5332,8 @@ function createFallbackRfc6455Upstream(rawUrl, protocols, cb) {
   };
 }
 function createUpstreamWebSocket(url, protocols, cb) {
-  if (typeof globalThis.WebSocket === "function") {
+  const isBun = typeof globalThis.Bun !== "undefined";
+  if (!isBun && typeof globalThis.WebSocket === "function") {
     return createNativeGlobalUpstream(url, protocols, cb);
   }
   return createFallbackRfc6455Upstream(url, protocols, cb);
