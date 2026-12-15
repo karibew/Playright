@@ -1,0 +1,351 @@
+//! Authenticated remote TCP transport helpers for `playrightd` (#133).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use playright_protocol::framing::{
+    read_frame, read_handshake, write_frame, AuthHandshake, AuthHandshakeResponse, WireFormat,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+pub const REMOTE_TOKEN_FILE: &str = "remote.token";
+pub const REMOTE_ADDR_FILE: &str = "remote.addr";
+pub const TCP_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_TCP_CONNECTIONS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteListenConfig {
+    pub addr: SocketAddr,
+    pub allow_remote_bind: bool,
+}
+
+/// Validates a `<host:port>` TCP bind address and enforces the loopback-only guard
+/// unless `allow_remote_bind` is explicitly true.
+pub fn validate_tcp_bind_addr(raw: &str, allow_remote_bind: bool) -> anyhow::Result<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--listen address cannot be empty");
+    }
+
+    let addr: SocketAddr = if let Some(port_str) = trimmed
+        .strip_prefix("localhost:")
+        .or_else(|| trimmed.strip_prefix("LOCALHOST:"))
+    {
+        let port: u16 = port_str.parse().map_err(|_| {
+            anyhow::anyhow!("invalid --listen port in '{trimmed}': expected host:port")
+        })?;
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    } else {
+        trimmed.parse::<SocketAddr>().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid --listen address '{trimmed}': expected IP:port (e.g. 127.0.0.1:9444 or [::1]:9444)"
+            )
+        })?
+    };
+
+    if !addr.ip().is_loopback() && !allow_remote_bind {
+        anyhow::bail!(
+            "refusing to bind TCP listener on non-loopback address {addr} without --allow-remote-bind \
+             (bind to 127.0.0.1:<port> and use `playright daemon connect ssh://...`, or pass --allow-remote-bind explicitly)"
+        );
+    }
+
+    Ok(addr)
+}
+
+/// Resolves remote TCP listen configuration from CLI flags and `PLAYRIGHT_DAEMON_LISTEN` /
+/// `PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND` environment variables.
+pub fn resolve_listen_config_from_env(
+    cli_listen: Option<&str>,
+    cli_allow_remote_bind: bool,
+) -> anyhow::Result<Option<RemoteListenConfig>> {
+    let env_listen = std::env::var("PLAYRIGHT_DAEMON_LISTEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let raw = cli_listen
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(env_listen);
+
+    let Some(raw_addr) = raw else {
+        return Ok(None);
+    };
+
+    let allow_remote_bind = cli_allow_remote_bind
+        || matches!(
+            std::env::var("PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        );
+
+    let addr = validate_tcp_bind_addr(&raw_addr, allow_remote_bind)?;
+    Ok(Some(RemoteListenConfig {
+        addr,
+        allow_remote_bind,
+    }))
+}
+
+/// Constant-time equality comparison for bearer tokens.
+/// Hashes both inputs to fixed 32-byte digests to avoid length-oracle timing leaks,
+/// then XOR-folds every byte behind `std::hint::black_box`.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (&x, &y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
+}
+
+/// Generates a cryptographically random 256-bit (64 lowercase hex char) bearer token.
+pub fn generate_bearer_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut urandom = std::fs::File::open("/dev/urandom")?;
+        urandom.read_exact(&mut bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("random token generation requires a Unix OS (/dev/urandom)");
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Writes `token` to `runtime_dir/remote.token` with strict `0600` owner-only permissions.
+pub fn write_token_file(runtime_dir: &Path, token: &str) -> anyhow::Result<PathBuf> {
+    write_private_file(&runtime_dir.join(REMOTE_TOKEN_FILE), token)
+}
+
+/// Writes the actual bound TCP address to `runtime_dir/remote.addr` with `0600` permissions.
+pub fn write_addr_file(runtime_dir: &Path, addr: SocketAddr) -> anyhow::Result<PathBuf> {
+    write_private_file(&runtime_dir.join(REMOTE_ADDR_FILE), &addr.to_string())
+}
+
+fn write_private_file(path: &Path, content: &str) -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{content}\n"))?;
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolves the TCP bearer token from `PLAYRIGHT_DAEMON_TOKEN`, or auto-generates a
+/// random 256-bit hex token and writes it to `runtime_dir/remote.token` (`0600`).
+/// Returns `(token, was_generated, token_file_path)`.
+pub fn resolve_or_create_bearer_token(
+    runtime_dir: &Path,
+) -> anyhow::Result<(String, bool, Option<PathBuf>)> {
+    if let Ok(env_token) = std::env::var("PLAYRIGHT_DAEMON_TOKEN") {
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            return Ok((trimmed.to_string(), false, None));
+        }
+    }
+    let token = generate_bearer_token()?;
+    let path = write_token_file(runtime_dir, &token)?;
+    Ok((token, true, Some(path)))
+}
+
+/// Removes runtime files written for the TCP listener on clean shutdown.
+pub fn cleanup_remote_files(runtime_dir: &Path, remove_token: bool) {
+    let _ = std::fs::remove_file(runtime_dir.join(REMOTE_ADDR_FILE));
+    if remove_token {
+        let _ = std::fs::remove_file(runtime_dir.join(REMOTE_TOKEN_FILE));
+    }
+}
+
+/// Performs the wire-format + bearer-token authentication handshake on an incoming
+/// TCP stream with a strict 5-second timeout. Returns the negotiated [`WireFormat`]
+/// only when authentication succeeds.
+pub async fn authenticate_tcp_stream<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    expected_token: &str,
+) -> Result<WireFormat, String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let handshake = tokio::time::timeout(TCP_AUTH_TIMEOUT, async {
+        let fmt = read_handshake(reader)
+            .await
+            .map_err(|e| format!("handshake error: {e}"))?;
+        let auth: AuthHandshake = match read_frame(reader, fmt).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err("EOF before auth handshake".to_string()),
+            Err(e) => return Err(format!("invalid auth frame: {e}")),
+        };
+        if !ct_eq(auth.token.as_bytes(), expected_token.as_bytes()) {
+            let reply = AuthHandshakeResponse {
+                ok: false,
+                error: Some("authentication failed".to_string()),
+            };
+            let _ = write_frame(writer, fmt, &reply).await;
+            return Err("authentication failed".to_string());
+        }
+        let reply = AuthHandshakeResponse {
+            ok: true,
+            error: None,
+        };
+        write_frame(writer, fmt, &reply)
+            .await
+            .map_err(|e| format!("failed to write auth response: {e}"))?;
+        Ok(fmt)
+    })
+    .await;
+
+    match handshake {
+        Ok(res) => res,
+        Err(_) => Err("authentication timed out".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use playright_protocol::framing::send_handshake;
+
+    #[test]
+    fn ct_eq_matches_identical_and_rejects_different_tokens() {
+        let tok = "0123456789abcdef".repeat(4);
+        assert!(ct_eq(tok.as_bytes(), tok.as_bytes()));
+        assert!(!ct_eq(tok.as_bytes(), b"wrong"));
+        let mut flipped = tok.clone().into_bytes();
+        flipped[63] ^= 1;
+        assert!(!ct_eq(tok.as_bytes(), &flipped));
+        assert!(!ct_eq(b"", tok.as_bytes()));
+        assert!(ct_eq(b"", b""));
+    }
+
+    #[test]
+    fn validate_tcp_bind_addr_enforces_loopback_guard() {
+        assert_eq!(
+            validate_tcp_bind_addr("127.0.0.1:9444", false).unwrap(),
+            "127.0.0.1:9444".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_tcp_bind_addr("127.0.0.1:0", false).unwrap(),
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_tcp_bind_addr("[::1]:9444", false).unwrap(),
+            "[::1]:9444".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_tcp_bind_addr("localhost:9444", false).unwrap(),
+            "127.0.0.1:9444".parse::<SocketAddr>().unwrap()
+        );
+
+        // Non-loopback binds MUST be refused unless --allow-remote-bind is set.
+        assert!(validate_tcp_bind_addr("0.0.0.0:9444", false).is_err());
+        assert!(validate_tcp_bind_addr("[::]:9444", false).is_err());
+        assert!(validate_tcp_bind_addr("192.168.1.10:9444", false).is_err());
+
+        // Allowed when explicitly opted in.
+        assert_eq!(
+            validate_tcp_bind_addr("0.0.0.0:9444", true).unwrap(),
+            "0.0.0.0:9444".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_tcp_bind_addr("192.168.1.10:9444", true).unwrap(),
+            "192.168.1.10:9444".parse::<SocketAddr>().unwrap()
+        );
+
+        // Invalid addresses always fail.
+        assert!(validate_tcp_bind_addr("", true).is_err());
+        assert!(validate_tcp_bind_addr("not-an-addr", true).is_err());
+    }
+
+    #[test]
+    fn generate_bearer_token_is_256_bit_hex_and_unique() {
+        let t1 = generate_bearer_token().unwrap();
+        let t2 = generate_bearer_token().unwrap();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(t1, t2);
+    }
+
+    #[tokio::test]
+    async fn authenticate_tcp_stream_accepts_valid_and_rejects_invalid() {
+        let secret = generate_bearer_token().unwrap();
+
+        for fmt in [WireFormat::MsgPack, WireFormat::Json] {
+            // Valid token succeeds
+            let (client, server) = tokio::io::duplex(4096);
+            let (mut cr, mut cw) = tokio::io::split(client);
+            let (mut sr, mut sw) = tokio::io::split(server);
+
+            let sec = secret.clone();
+            let server_task = tokio::spawn(async move {
+                authenticate_tcp_stream(&mut sr, &mut sw, &sec).await
+            });
+
+            send_handshake(&mut cw, fmt).await.unwrap();
+            write_frame(&mut cw, fmt, &AuthHandshake { token: secret.clone() })
+                .await
+                .unwrap();
+            let reply: AuthHandshakeResponse = read_frame(&mut cr, fmt)
+                .await
+                .unwrap()
+                .expect("auth reply");
+            assert!(reply.ok);
+            assert!(reply.error.is_none());
+            assert_eq!(server_task.await.unwrap().unwrap(), fmt);
+
+            // Invalid token fails and receives ok: false
+            let (client, server) = tokio::io::duplex(4096);
+            let (mut cr, mut cw) = tokio::io::split(client);
+            let (mut sr, mut sw) = tokio::io::split(server);
+
+            let sec = secret.clone();
+            let server_task = tokio::spawn(async move {
+                authenticate_tcp_stream(&mut sr, &mut sw, &sec).await
+            });
+
+            send_handshake(&mut cw, fmt).await.unwrap();
+            write_frame(
+                &mut cw,
+                fmt,
+                &AuthHandshake {
+                    token: "bad-token".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            let reply: AuthHandshakeResponse = read_frame(&mut cr, fmt)
+                .await
+                .unwrap()
+                .expect("auth rejection reply");
+            assert!(!reply.ok);
+            assert!(reply.error.is_some());
+            assert!(server_task.await.unwrap().is_err());
+        }
+    }
+}

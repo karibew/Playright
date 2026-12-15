@@ -266,6 +266,9 @@ fn human(r: &Report) -> String {
 }
 
 pub async fn run(paths: &RuntimePaths, json: bool, once: bool, watch: bool) -> anyhow::Result<()> {
+    if crate::client::is_remote_configured() {
+        return run_remote(paths, json, once, watch).await;
+    }
     let terminal = std::io::stdout().is_terminal() && !json;
     let live = watch || (terminal && !once);
     loop {
@@ -301,6 +304,90 @@ pub async fn run(paths: &RuntimePaths, json: bool, once: bool, watch: bool) -> a
         tokio::select! {
             _=tokio::time::sleep(Duration::from_secs(2))=>{},
             _=tokio::signal::ctrl_c()=>return Ok(()),
+        }
+    }
+}
+
+async fn run_remote(
+    paths: &RuntimePaths,
+    json: bool,
+    once: bool,
+    watch: bool,
+) -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+    let terminal = std::io::stdout().is_terminal() && !json;
+    let live = watch || (terminal && !once);
+    loop {
+        let st_resp = crate::client::send_command_no_retry(
+            paths,
+            "default",
+            playright_protocol::Command::Status,
+            false,
+        )
+        .await?;
+        let status = match st_resp.data {
+            Some(playright_protocol::ResponsePayload::Status(s)) => s,
+            _ => anyhow::bail!("unexpected response from remote playrightd status"),
+        };
+        let sess_resp = crate::client::send_command_no_retry(
+            paths,
+            "default",
+            playright_protocol::Command::ListSessions,
+            false,
+        )
+        .await?;
+        let sessions = match sess_resp.data {
+            Some(playright_protocol::ResponsePayload::Sessions(list)) => list,
+            _ => Vec::new(),
+        };
+        let output = if json {
+            serde_json::to_string(&serde_json::json!({
+                "remote": true,
+                "status": status,
+                "sessions": sessions,
+            }))?
+        } else {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "remote playrightd pid {}  uptime {}s  tabs {}/{} hot ({} frozen, {} cold)  RSS {:.1} MiB",
+                status.daemon_pid,
+                status.uptime_secs,
+                status.hot_tabs,
+                status.max_hot_tabs,
+                status.frozen_tabs,
+                status.cold_tabs,
+                status.total_rss_bytes as f64 / 1_048_576.0,
+            );
+            if !sessions.is_empty() {
+                out.push_str("\nSESSION                    ENGINE     STATE      IDLE\n");
+                for s in &sessions {
+                    let _ = writeln!(
+                        out,
+                        "{:<26} {:<10} {:<10} {}s",
+                        s.session_id, s.engine, s.state, s.idle_secs
+                    );
+                }
+            }
+            out
+        };
+        let prefix = if terminal && live {
+            "\x1b[H\x1b[2J"
+        } else {
+            ""
+        };
+        if let Err(e) = writeln!(std::io::stdout().lock(), "{prefix}{output}") {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        if !live {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            _ = tokio::signal::ctrl_c() => return Ok(()),
         }
     }
 }

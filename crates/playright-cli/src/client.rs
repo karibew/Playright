@@ -1,16 +1,323 @@
 use std::fs::OpenOptions;
+use std::net::Ipv6Addr;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
+use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use playright_daemon::config::RuntimePaths;
+use playright_daemon::remote::REMOTE_TOKEN_FILE;
 use playright_protocol::framing::{
-    read_frame, send_handshake, write_frame, WireFormat,
+    read_frame, send_handshake, write_frame, AuthHandshake, AuthHandshakeResponse, WireFormat,
 };
-use playright_protocol::{Command, ErrorCode, ResponseStatus, RpcRequest, RpcResponse, PROTOCOL_VERSION};
-use tokio::net::UnixStream;
+use playright_protocol::{
+    Command, ErrorCode, ResponseStatus, RpcRequest, RpcResponse, PROTOCOL_VERSION,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, UnixStream};
+
+pub const DEFAULT_REMOTE_PORT: u16 = 9444;
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+impl RemoteEndpoint {
+    pub fn display_url(&self) -> String {
+        if self.host.contains(':') {
+            format!("tcp://[{}]:{}", self.host, self.port)
+        } else {
+            format!("tcp://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    pub endpoint: RemoteEndpoint,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshDestination {
+    pub destination: String,
+    pub port: Option<u16>,
+}
+
+pub enum ClientStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Parses a `tcp://<host>:<port>` (or `tcp://[<ipv6>]:<port>`) remote daemon endpoint URL.
+pub fn parse_remote_endpoint(raw: &str) -> anyhow::Result<RemoteEndpoint> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("tcp://") else {
+        anyhow::bail!(
+            "invalid remote URL '{trimmed}': expected tcp://<host>:<port> (e.g. tcp://127.0.0.1:9444)"
+        );
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        anyhow::bail!(
+            "invalid remote URL '{trimmed}': expected tcp://<host>:<port> with no path, query, or userinfo"
+        );
+    }
+
+    let (host, port_str) = if let Some(ipv6_rest) = rest.strip_prefix('[') {
+        let Some((addr, after)) = ipv6_rest.split_once("]:") else {
+            anyhow::bail!("invalid IPv6 remote URL '{trimmed}': expected tcp://[<ipv6>]:<port>");
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            anyhow::bail!("invalid IPv6 address '{addr}' in remote URL '{trimmed}'");
+        }
+        (addr.to_string(), after)
+    } else {
+        let Some((h, p)) = rest.rsplit_once(':') else {
+            anyhow::bail!("invalid remote URL '{trimmed}': missing :<port>");
+        };
+        if h.is_empty() || h.contains(':') {
+            anyhow::bail!(
+                "invalid host in remote URL '{trimmed}' (wrap IPv6 addresses in brackets, e.g. tcp://[::1]:9444)"
+            );
+        }
+        (h.to_string(), p)
+    };
+
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid port '{port_str}' in remote URL '{trimmed}'"))?;
+    if port == 0 {
+        anyhow::bail!("invalid port 0 in remote URL '{trimmed}': port must be 1..=65535");
+    }
+
+    Ok(RemoteEndpoint { host, port })
+}
+
+/// Validates an SSH destination (`ssh://user@host[:port]` or `user@host[:port]`) for
+/// `playright daemon connect`, strictly rejecting `-`-prefixed destinations, whitespace,
+/// control characters, paths, and shell metacharacters.
+pub fn parse_ssh_destination(raw: &str) -> anyhow::Result<SshDestination> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("SSH destination cannot be empty");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("invalid SSH destination '{trimmed}': whitespace and control characters are not allowed");
+    }
+
+    let authority = if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        rest
+    } else if trimmed.contains("://") {
+        anyhow::bail!(
+            "invalid SSH destination '{trimmed}': only ssh:// scheme is supported (e.g. ssh://user@host)"
+        );
+    } else {
+        trimmed
+    };
+
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        anyhow::bail!(
+            "invalid SSH destination '{trimmed}': expected ssh://[user@]host[:port]"
+        );
+    }
+
+    let (user, host_port) = if let Some((u, hp)) = authority.split_once('@') {
+        if u.is_empty() || u.starts_with('-') || hp.contains('@') {
+            anyhow::bail!("invalid SSH username in '{trimmed}'");
+        }
+        if !u
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+'))
+        {
+            anyhow::bail!("invalid characters in SSH username '{u}'");
+        }
+        (Some(u), hp)
+    } else {
+        (None, authority)
+    };
+
+    let (host, port) = if let Some(ipv6_rest) = host_port.strip_prefix('[') {
+        if let Some((addr, after)) = ipv6_rest.split_once(']') {
+            if addr.parse::<Ipv6Addr>().is_err() {
+                anyhow::bail!("invalid IPv6 host '{addr}' in SSH destination '{trimmed}'");
+            }
+            let parsed_port = if after.is_empty() {
+                None
+            } else if let Some(p_str) = after.strip_prefix(':') {
+                let p: u16 = p_str
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid SSH port '{p_str}' in '{trimmed}'"))?;
+                if p == 0 {
+                    anyhow::bail!("invalid SSH port 0 in '{trimmed}'");
+                }
+                Some(p)
+            } else {
+                anyhow::bail!("invalid SSH destination '{trimmed}'");
+            };
+            (addr.to_string(), parsed_port)
+        } else {
+            anyhow::bail!("unclosed IPv6 bracket in SSH destination '{trimmed}'");
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p: u16 = p_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid SSH port '{p_str}' in '{trimmed}'"))?;
+        if p == 0 {
+            anyhow::bail!("invalid SSH port 0 in '{trimmed}'");
+        }
+        (h.to_string(), Some(p))
+    } else {
+        (host_port.to_string(), None)
+    };
+
+    if host.is_empty() {
+        anyhow::bail!("missing SSH host in '{trimmed}'");
+    }
+    if host.starts_with('-') {
+        anyhow::bail!(
+            "invalid SSH host '{host}': destinations starting with '-' are not allowed"
+        );
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        anyhow::bail!("invalid characters in SSH host '{host}'");
+    }
+
+    let destination = match user {
+        Some(u) => format!("{u}@{host}"),
+        None => host,
+    };
+    if destination.starts_with('-') {
+        anyhow::bail!("invalid SSH destination '{destination}'");
+    }
+
+    Ok(SshDestination { destination, port })
+}
+
+/// Returns true if `PLAYRIGHT_REMOTE` is configured in the environment.
+pub fn is_remote_configured() -> bool {
+    std::env::var("PLAYRIGHT_REMOTE")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Reads a bearer token from a file path, trimming surrounding whitespace.
+pub fn read_token_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read remote token file {}: {e}",
+            path.display()
+        )
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("remote token file {} is empty", path.display());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves remote daemon endpoint and bearer token if `PLAYRIGHT_REMOTE` is set.
+pub fn resolve_remote_config(paths: &RuntimePaths) -> anyhow::Result<Option<RemoteConfig>> {
+    let Ok(raw_remote) = std::env::var("PLAYRIGHT_REMOTE") else {
+        return Ok(None);
+    };
+    let trimmed_remote = raw_remote.trim();
+    if trimmed_remote.is_empty() {
+        return Ok(None);
+    }
+
+    let endpoint = parse_remote_endpoint(trimmed_remote)?;
+
+    let token = if let Ok(token_file) = std::env::var("PLAYRIGHT_REMOTE_TOKEN_FILE") {
+        let tf = token_file.trim();
+        if !tf.is_empty() {
+            read_token_file(std::path::Path::new(tf))?
+        } else {
+            resolve_env_or_runtime_token(paths)?
+        }
+    } else {
+        resolve_env_or_runtime_token(paths)?
+    };
+
+    Ok(Some(RemoteConfig { endpoint, token }))
+}
+
+fn resolve_env_or_runtime_token(paths: &RuntimePaths) -> anyhow::Result<String> {
+    if let Ok(env_token) = std::env::var("PLAYRIGHT_REMOTE_TOKEN") {
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+        anyhow::bail!(
+            "PLAYRIGHT_REMOTE_TOKEN is empty; provide a valid bearer token or pass --remote-token-file <path>"
+        );
+    }
+    let default_token_file = paths.runtime_dir.join(REMOTE_TOKEN_FILE);
+    if default_token_file.is_file() {
+        return read_token_file(&default_token_file);
+    }
+    anyhow::bail!(
+        "remote daemon requires a bearer token: set PLAYRIGHT_REMOTE_TOKEN or pass --remote-token-file <path>"
+    )
+}
 
 pub async fn send_command_no_retry(
     paths: &RuntimePaths,
@@ -19,7 +326,6 @@ pub async fn send_command_no_retry(
     auto_spawn: bool,
 ) -> anyhow::Result<RpcResponse> {
     let mut stream = connect(paths, auto_spawn).await?;
-    send_handshake(&mut stream, WireFormat::MsgPack).await?;
 
     let req = RpcRequest {
         protocol_version: PROTOCOL_VERSION,
@@ -58,8 +364,9 @@ pub async fn send_command(
     command: Command,
     auto_spawn: bool,
 ) -> anyhow::Result<RpcResponse> {
-    let first = send_command_no_retry(paths, session_id, command.clone(), auto_spawn).await;
-    if auto_spawn {
+    let remote = is_remote_configured();
+    let first = send_command_no_retry(paths, session_id, command.clone(), auto_spawn && !remote).await;
+    if auto_spawn && !remote {
         let should_restart = match &first {
             Ok(resp) => {
                 resp.status == ResponseStatus::Error
@@ -98,9 +405,61 @@ pub async fn send_command(
     first
 }
 
-pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<UnixStream> {
+async fn connect_remote(remote: &RemoteConfig) -> anyhow::Result<ClientStream> {
+    let url = remote.endpoint.display_url();
+    let stream = tokio::time::timeout(
+        REMOTE_CONNECT_TIMEOUT,
+        TcpStream::connect((remote.endpoint.host.as_str(), remote.endpoint.port)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out connecting to remote playrightd at {url}"))?
+    .map_err(|e| anyhow::anyhow!("failed to connect to remote playrightd at {url}: {e}"))?;
+
+    let _ = stream.set_nodelay(true);
+    let mut client = ClientStream::Tcp(stream);
+    send_handshake(&mut client, WireFormat::MsgPack)
+        .await
+        .map_err(|e| anyhow::anyhow!("remote playrightd handshake failed ({url}): {e}"))?;
+
+    let auth = AuthHandshake {
+        token: remote.token.clone(),
+    };
+    write_frame(&mut client, WireFormat::MsgPack, &auth)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to send auth handshake to {url}: {e}"))?;
+
+    let reply: Option<AuthHandshakeResponse> = tokio::time::timeout(
+        REMOTE_CONNECT_TIMEOUT,
+        read_frame(&mut client, WireFormat::MsgPack),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for auth response from remote playrightd at {url}"))?
+    .map_err(|e| anyhow::anyhow!("invalid auth response from remote playrightd at {url}: {e}"))?;
+
+    match reply {
+        Some(AuthHandshakeResponse { ok: true, .. }) => Ok(client),
+        Some(AuthHandshakeResponse {
+            ok: false, error, ..
+        }) => {
+            let detail = error.unwrap_or_else(|| "authentication failed".to_string());
+            anyhow::bail!("remote playrightd authentication failed ({url}): {detail}");
+        }
+        None => {
+            anyhow::bail!("remote playrightd ({url}) closed connection during authentication");
+        }
+    }
+}
+
+pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<ClientStream> {
+    if let Some(remote) = resolve_remote_config(paths)? {
+        // NEVER auto-spawn a local daemon when --remote / PLAYRIGHT_REMOTE is configured.
+        return connect_remote(&remote).await;
+    }
+
     if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
-        return Ok(stream);
+        let mut client = ClientStream::Unix(stream);
+        send_handshake(&mut client, WireFormat::MsgPack).await?;
+        return Ok(client);
     }
     if !auto_spawn {
         anyhow::bail!(
@@ -132,7 +491,9 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<U
 
     // Re-check inside lock in case a sibling just booted playrightd.
     if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
-        return Ok(stream);
+        let mut client = ClientStream::Unix(stream);
+        send_handshake(&mut client, WireFormat::MsgPack).await?;
+        return Ok(client);
     }
 
     if paths.socket_path.exists() {
@@ -153,7 +514,9 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<U
     while tokio::time::Instant::now() < deadline {
         if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
             drop(lock_file);
-            return Ok(stream);
+            let mut client = ClientStream::Unix(stream);
+            send_handshake(&mut client, WireFormat::MsgPack).await?;
+            return Ok(client);
         }
         tokio::time::sleep(Duration::from_millis(delay)).await;
         delay = (delay * 2).min(50);
@@ -201,4 +564,67 @@ fn spawn_detached_daemon(paths: &RuntimePaths) -> anyhow::Result<()> {
 
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_remote_endpoint_handles_valid_and_invalid_urls() {
+        let v4 = parse_remote_endpoint("tcp://127.0.0.1:9444").unwrap();
+        assert_eq!(v4.host, "127.0.0.1");
+        assert_eq!(v4.port, 9444);
+        assert_eq!(v4.display_url(), "tcp://127.0.0.1:9444");
+
+        let v6 = parse_remote_endpoint("tcp://[::1]:9444").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 9444);
+        assert_eq!(v6.display_url(), "tcp://[::1]:9444");
+
+        let host = parse_remote_endpoint("tcp://ci-runner.internal:10443").unwrap();
+        assert_eq!(host.host, "ci-runner.internal");
+        assert_eq!(host.port, 10443);
+
+        // Reject missing scheme, wrong scheme, port 0, paths, userinfo, whitespace
+        assert!(parse_remote_endpoint("127.0.0.1:9444").is_err());
+        assert!(parse_remote_endpoint("http://127.0.0.1:9444").is_err());
+        assert!(parse_remote_endpoint("tcp://127.0.0.1:0").is_err());
+        assert!(parse_remote_endpoint("tcp://127.0.0.1").is_err());
+        assert!(parse_remote_endpoint("tcp://user@127.0.0.1:9444").is_err());
+        assert!(parse_remote_endpoint("tcp://127.0.0.1:9444/extra").is_err());
+        assert!(parse_remote_endpoint("tcp://:9444").is_err());
+        assert!(parse_remote_endpoint("tcp://::1:9444").is_err());
+    }
+
+    #[test]
+    fn parse_ssh_destination_validates_and_rejects_injection() {
+        let a = parse_ssh_destination("ssh://ci@build.example.com").unwrap();
+        assert_eq!(a.destination, "ci@build.example.com");
+        assert_eq!(a.port, None);
+
+        let b = parse_ssh_destination("ssh://ubuntu@10.0.0.5:2222").unwrap();
+        assert_eq!(b.destination, "ubuntu@10.0.0.5");
+        assert_eq!(b.port, Some(2222));
+
+        let c = parse_ssh_destination("ssh://[::1]:2200").unwrap();
+        assert_eq!(c.destination, "::1");
+        assert_eq!(c.port, Some(2200));
+
+        let d = parse_ssh_destination("build-host").unwrap();
+        assert_eq!(d.destination, "build-host");
+        assert_eq!(d.port, None);
+
+        // Strictly reject `-`-prefixed destinations and shell/option injection
+        assert!(parse_ssh_destination("-oProxyCommand=id").is_err());
+        assert!(parse_ssh_destination("ssh://-oProxyCommand=id").is_err());
+        assert!(parse_ssh_destination("ssh://-user@host").is_err());
+        assert!(parse_ssh_destination("ssh://user@-host").is_err());
+        assert!(parse_ssh_destination("ssh://user@host;id").is_err());
+        assert!(parse_ssh_destination("ssh://user@host name").is_err());
+        assert!(parse_ssh_destination("http://user@host").is_err());
+        assert!(parse_ssh_destination("ssh://user@host:0").is_err());
+        assert!(parse_ssh_destination("ssh://user@host/path").is_err());
+        assert!(parse_ssh_destination("").is_err());
+    }
 }
