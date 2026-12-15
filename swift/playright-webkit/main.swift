@@ -1160,6 +1160,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             const isMain = (window === window.top);
             if (isMain) return;
             const docId = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+            try { window.__pr_doc_id = docId; } catch (_) {}
+            const getParentInfo = () => {
+              let parentDocId = '';
+              let parentUrl = '';
+              try {
+                if (window.parent && window.parent !== window.top) {
+                  try { parentDocId = String(window.parent.__pr_doc_id || ''); } catch (_) {}
+                  try { parentUrl = String(window.parent.location.href || ''); } catch (_) {}
+                  if (!parentUrl) {
+                    try { parentUrl = String(document.referrer || ''); } catch (_) {}
+                  }
+                }
+              } catch (_) {}
+              return { parentDocId, parentUrl };
+            };
             const getName = () => {
               try { if (window.name) return String(window.name); } catch (_) {}
               try {
@@ -1170,9 +1185,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             };
             const send = (ev) => {
               try {
+                const p = getParentInfo();
                 mh.postMessage({
                   event: ev,
                   docId: docId,
+                  parentDocId: p.parentDocId,
+                  parentUrl: p.parentUrl,
                   name: getName(),
                   url: String(location.href || ''),
                   isMain: false
@@ -2770,6 +2788,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         guard !isDisposed else { return }
         let ev = dict["event"] as? String ?? ""
         let docId = Self.clip(dict["docId"] as? String ?? "", 64)
+        let parentDocId = Self.clip(dict["parentDocId"] as? String ?? "", 64)
+        let parentUrl = Self.clip(dict["parentUrl"] as? String ?? "", 4096)
         let name = Self.clip(dict["name"] as? String ?? "", 256)
         let url = Self.clip(dict["url"] as? String ?? "", 4096)
         let info = message.frameInfo
@@ -2777,6 +2797,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             trackedFrames["main"]?.url = url
             return
         }
+
+        func resolveParentFrameId() -> String {
+            if !parentDocId.isEmpty,
+               let byDoc = trackedFrames.values.first(where: { !$0.isMain && $0.docId == parentDocId }) {
+                return byDoc.frameId
+            }
+            if !parentUrl.isEmpty,
+               let byUrl = trackedFrames.values.first(where: { !$0.isMain && $0.url == parentUrl }) {
+                return byUrl.frameId
+            }
+            return "main"
+        }
+        let resolvedParentId = resolveParentFrameId()
 
         pruneExpiredPendingFrameNavs()
 
@@ -2822,7 +2855,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 let fid = "wk-frame-\(order)"
                 trackedFrames[fid] = TrackedWebKitFrame(
                     frameId: fid,
-                    parentFrameId: "main",
+                    parentFrameId: resolvedParentId,
                     name: name,
                     url: url,
                     docId: docId,
@@ -2834,7 +2867,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     "kind": [
                         "type": "frame_attached",
                         "frame_id": fid,
-                        "parent_frame_id": "main",
+                        "parent_frame_id": resolvedParentId,
                         "name": name,
                         "url": url
                     ]
@@ -2856,7 +2889,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 fid = "wk-frame-\(order)"
                 trackedFrames[fid] = TrackedWebKitFrame(
                     frameId: fid,
-                    parentFrameId: "main",
+                    parentFrameId: resolvedParentId,
                     name: name,
                     url: url,
                     docId: docId,
@@ -2868,17 +2901,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     "kind": [
                         "type": "frame_attached",
                         "frame_id": fid,
-                        "parent_frame_id": "main",
+                        "parent_frame_id": resolvedParentId,
                         "name": name,
                         "url": url
                     ]
                 ])
             }
+            let effectiveParentId = trackedFrames[fid]?.parentFrameId ?? resolvedParentId
             server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
                 "kind": [
                     "type": "frame_navigated",
                     "frame_id": fid,
-                    "parent_frame_id": "main",
+                    "parent_frame_id": effectiveParentId,
                     "name": trackedFrames[fid]?.name ?? name,
                     "url": url
                 ]

@@ -438,7 +438,7 @@ For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`ski
 
 ## Playwright API Compatibility
 
-Per-API parity of `@crewkit/playright` (v0.3.16, cross-checked against [`packages/test/src/types.ts`](packages/test/src/types.ts), the test runner, and both engines) to help evaluate a migration from `@playwright/test`:
+Per-API parity of `@crewkit/playright` (v0.3.17, cross-checked against [`packages/test/src/types.ts`](packages/test/src/types.ts), the test runner, and both engines) to help evaluate a migration from `@playwright/test`:
 
 | Area | API | Status | Notes & Open Issues |
 | :--- | :--- | :--- | :--- |

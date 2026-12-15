@@ -851,6 +851,9 @@ impl JsLauncher {
         cmd.envs(&self.extra_env);
         if self.is_bun {
             cmd.arg("--no-install");
+            if let Some(preload) = bun_preload_path(&self.node_modules_root) {
+                cmd.arg("--preload").arg(preload);
+            }
             if let Some(ref tc) = self.tsconfig_path {
                 cmd.arg("--tsconfig-override").arg(tc);
             }
@@ -3868,6 +3871,11 @@ pub(crate) fn remove_stale_legacy_alias(node_modules: &Path, pkg_dir: &Path) {
     let _ = std::fs::remove_dir(&scope);
 }
 
+fn bun_preload_path(node_modules_root: &Path) -> Option<PathBuf> {
+    let p = node_modules_root.parent()?.join("bun-preload.mjs");
+    p.is_file().then_some(p)
+}
+
 fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Result<PathBuf> {
     let nm_root = paths.runtime_dir.join("node_modules");
     let primary_link = nm_root.join("@crewkit").join("playright");
@@ -3876,6 +3884,44 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
     let _ = ensure_symlink_alias(&primary_link, pkg_dir)?;
     let _ = ensure_symlink_alias(&legacy_link, pkg_dir)?;
     let _ = ensure_symlink_alias(&pw_compat_link, pkg_dir)?;
+    // Write a Bun `--preload` plugin so `@playwright/test` / `@playright/test` / `@crewkit/playright`
+    // resolve to PlayRight's SDK BEFORE any local `node_modules/@playwright/test` installed in the repo.
+    let bun_index = resolve_index_entrypoint(pkg_dir, true);
+    let target_json = serde_json::to_string(&bun_index.to_string_lossy().as_ref())?;
+    let preload_src = format!(
+        "import {{ plugin }} from 'bun';\n\
+         const TARGET = {target_json};\n\
+         const SPECS = [\n\
+           '@crewkit/playright',\n\
+           '@crewkit/playright/test',\n\
+           '@playright/test',\n\
+           '@playright/test/test',\n\
+           '@playwright/test',\n\
+           '@playwright/test/test',\n\
+         ];\n\
+         plugin({{\n\
+           name: 'playright-sdk-alias',\n\
+           setup(build) {{\n\
+             for (const spec of SPECS) {{\n\
+               build.module(spec, async () => {{\n\
+                 const mod = await import(TARGET);\n\
+                 return {{ exports: {{ ...mod, default: mod.default ?? mod }}, loader: 'object' }};\n\
+               }});\n\
+             }}\n\
+           }},\n\
+         }});\n"
+    );
+    let preload_path = paths.runtime_dir.join("bun-preload.mjs");
+    let needs_write = std::fs::read_to_string(&preload_path)
+        .map(|existing| existing != preload_src)
+        .unwrap_or(true);
+    if needs_write {
+        let tmp = paths
+            .runtime_dir
+            .join(format!(".bun-preload-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &preload_src)?;
+        std::fs::rename(&tmp, &preload_path)?;
+    }
     Ok(nm_root)
 }
 
@@ -3982,6 +4028,9 @@ async fn load_config_metadata(
     cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
     if is_bun {
         cmd.arg("--no-install");
+        if let Some(preload) = bun_preload_path(node_modules_root) {
+            cmd.arg("--preload").arg(preload);
+        }
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
         cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
