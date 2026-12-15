@@ -2,6 +2,7 @@ mod blob_report;
 mod client;
 mod fix_cmd;
 mod flake_diagnosis;
+mod flakes_cmd;
 mod format;
 mod headful;
 mod html_reporter;
@@ -18,6 +19,7 @@ mod trace_viewer;
 mod ui_mode;
 mod visual_review;
 mod watch;
+mod watch_test;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use playright_daemon::config::RuntimePaths;
@@ -397,6 +399,23 @@ enum Subcommands {
         /// Run built-in quality gates after each passing test (comma-separated: a11y,perf,security or all)
         #[arg(long, value_name = "GATES")]
         audit: Option<String>,
+        /// Downgrade failures of tests in `.playright/quarantine.json` to warnings (exit 0)
+        #[arg(long)]
+        quarantine: bool,
+        /// Watch files and re-run changed specs automatically on save
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Inspect flake history, flake scores, first-flaky commits, and manage test quarantine
+    Flakes {
+        /// Maximum number of flaky tests to display (when no subcommand is given)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Show all tracked tests, including 0-score stable tests (when no subcommand is given)
+        #[arg(long)]
+        all: bool,
+        #[command(subcommand)]
+        action: Option<flakes_cmd::FlakesSubcommand>,
     },
     /// Merge blob reports from sharded test runs into a single report
     MergeReports {
@@ -972,6 +991,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::ShowReport { .. }
             | Subcommands::ShowTrace { .. }
             | Subcommands::Review { .. }
+            | Subcommands::Flakes { .. }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
@@ -1251,18 +1271,23 @@ async fn real_main() -> anyhow::Result<()> {
         ui_host,
         ui_port,
         audit,
+        quarantine,
+        watch,
     } = cli.command
     {
+        if let Some(ref raw_audit) = audit {
+            test_runner::validate_audit_flag(raw_audit)?;
+        }
         let engine_override = match cli.engine {
             Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
             Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
             _ => None,
         };
-        if let Some(ref raw_audit) = audit {
-            test_runner::validate_audit_flag(raw_audit)?;
-        }
         if ui {
+            if watch {
+                anyhow::bail!("--watch cannot be combined with --ui");
+            }
             if audit.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
                 anyhow::bail!("--audit cannot be combined with --ui; configure `use.audit` in playright.config.ts or run `playright test --audit=...`");
             }
@@ -1287,38 +1312,47 @@ async fn real_main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        if watch && list {
+            anyhow::bail!("--watch cannot be combined with --list");
+        }
+        if watch && shard.is_some() {
+            anyhow::bail!("--watch cannot be combined with --shard");
+        }
         let max_failures = if fail_fast { Some(1) } else { max_failures };
-        let code = test_runner::run_test_command(
-            &paths,
-            test_runner::TestCmdOpts {
-                targets,
-                config,
-                workers,
-                grep,
-                project,
-                reporter,
-                json: cli.json,
-                update_snapshots,
-                retries,
-                repeat_each,
-                forbid_only,
-                engine_override,
-                timeout_ms: cli.timeout,
-                output_dir: output,
-                max_failures,
-                global_timeout,
-                grep_invert,
-                list,
-                pass_with_no_tests,
-                fail_on_flaky_tests,
-                last_failed,
-                only_changed,
-                shard,
-                debug,
-                audit,
-            },
-        )
-        .await?;
+        let test_opts = test_runner::TestCmdOpts {
+            targets,
+            config,
+            workers,
+            grep,
+            project,
+            reporter,
+            json: cli.json,
+            update_snapshots,
+            retries,
+            repeat_each,
+            forbid_only,
+            engine_override,
+            timeout_ms: cli.timeout,
+            output_dir: output,
+            max_failures,
+            global_timeout,
+            grep_invert,
+            list,
+            pass_with_no_tests,
+            fail_on_flaky_tests,
+            last_failed,
+            only_changed,
+            shard,
+            debug,
+            audit,
+            quarantine,
+            suppress_html_open: false,
+        };
+        let code = if watch {
+            watch_test::run_watch_test_loop(&paths, test_opts).await?
+        } else {
+            test_runner::run_test_command(&paths, test_opts).await?
+        };
         if code != 0 {
             std::process::exit(code);
         }
@@ -1396,6 +1430,14 @@ async fn real_main() -> anyhow::Result<()> {
             json: cli.json,
         })
         .await;
+    }
+
+    if let Subcommands::Flakes { limit, all, action } = cli.command {
+        let code = flakes_cmd::run_flakes_command(action, limit, all, cli.json)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
     }
 
     let session_id = resolve_session_id(cli.session.as_deref())?;
@@ -1732,6 +1774,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::ShowReport { .. }
         | Subcommands::ShowTrace { .. }
         | Subcommands::Review { .. }
+        | Subcommands::Flakes { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Codegen { .. }
@@ -2141,8 +2184,10 @@ mod tests {
             "9444",
             "--audit",
             "a11y,perf,security",
+            "--quarantine",
+            "--watch",
         ])
-        .expect("parse test --debug --ui --audit");
+        .expect("parse test --debug --ui --audit --quarantine --watch");
         match parsed.command {
             Subcommands::Test {
                 debug,
@@ -2150,6 +2195,8 @@ mod tests {
                 ui_host,
                 ui_port,
                 audit,
+                quarantine,
+                watch,
                 ..
             } => {
                 assert!(debug);
@@ -2157,6 +2204,8 @@ mod tests {
                 assert_eq!(ui_host, "127.0.0.1");
                 assert_eq!(ui_port, 9444);
                 assert_eq!(audit.as_deref(), Some("a11y,perf,security"));
+                assert!(quarantine);
+                assert!(watch);
             }
             _ => panic!("expected Subcommands::Test"),
         }
