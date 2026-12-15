@@ -1976,7 +1976,7 @@ const REVIEW_HTML: &str = r##"<!doctype html>
     width: 100%;
     overflow: auto;
     display: flex;
-    justify-content: center;
+    justify-content: safe center;
   }
   .empty-state {
     padding: 36px 24px;
