@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest `0.3.x` version of PlayRight. Older releases are not backported.
+Security fixes are released on the latest minor release of PlayRight (currently `0.7.x`). Older releases are not backported.
 
 | Version | Supported |
 | :--- | :--- |
-| Latest `0.3.x` | Yes |
-| `< 0.3.x` | No |
+| Latest minor release (currently `0.7.x`) | Yes |
+| Older releases | No |
 
 ## Reporting a Vulnerability
 

@@ -425,6 +425,9 @@ enum Subcommands {
         /// Override directory storing `.mock.json` vault files (default: .playright/mocks)
         #[arg(long, value_name = "DIR")]
         mock_dir: Option<std::path::PathBuf>,
+        /// Run tests across a viewport × theme × engine matrix (default: desktop,mobile x light,dark x chromium,webkit)
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "default", value_name = "SPEC")]
+        matrix: Option<String>,
     },
     /// Inspect, verify, and clean deterministic network mock vaults
     Mock {
@@ -1364,6 +1367,7 @@ async fn real_main() -> anyhow::Result<()> {
         impact_map,
         mock,
         mock_dir,
+        matrix,
     } = cli.command
     {
         if let Some(ref raw_audit) = audit {
@@ -1388,6 +1392,9 @@ async fn real_main() -> anyhow::Result<()> {
             Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
             _ => None,
         };
+        if let Some(ref raw_matrix) = matrix {
+            test_runner::validate_matrix_flag(raw_matrix, engine_override)?;
+        }
         if ui {
             if watch {
                 anyhow::bail!("--watch cannot be combined with --ui");
@@ -1400,6 +1407,9 @@ async fn real_main() -> anyhow::Result<()> {
             }
             if validated_mock.is_some() {
                 anyhow::bail!("--mock cannot be combined with --ui; configure `use.mock` in playright.config.ts or run `playright test --mock=...`");
+            }
+            if matrix.is_some() {
+                anyhow::bail!("--matrix cannot be combined with --ui");
             }
             let code = ui_mode::run_ui_mode(
                 &paths,
@@ -1462,6 +1472,7 @@ async fn real_main() -> anyhow::Result<()> {
             impact_map,
             mock_mode: validated_mock,
             mock_dir,
+            matrix,
         };
         let code = if watch {
             watch_test::run_watch_test_loop(&paths, test_opts).await?
@@ -2420,6 +2431,41 @@ mod tests {
                 assert_eq!(audit.as_deref(), Some("a11y,perf,security"));
                 assert!(quarantine);
                 assert!(watch);
+            }
+            _ => panic!("expected Subcommands::Test"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_test_matrix_flag_default_and_custom() {
+        let parsed_default = Cli::try_parse_from(["playright", "test", "--matrix", "tests/a.spec.ts"])
+            .expect("parse test --matrix with positional target");
+        match parsed_default.command {
+            Subcommands::Test {
+                matrix, targets, ..
+            } => {
+                assert_eq!(matrix.as_deref(), Some("default"));
+                assert_eq!(targets, vec!["tests/a.spec.ts".to_string()]);
+            }
+            _ => panic!("expected Subcommands::Test"),
+        }
+
+        let parsed_custom = Cli::try_parse_from([
+            "playright",
+            "test",
+            "--matrix=desktop,mobile x light,dark x chromium",
+            "tests/home.spec.ts",
+        ])
+        .expect("parse test --matrix=<spec>");
+        match parsed_custom.command {
+            Subcommands::Test {
+                matrix, targets, ..
+            } => {
+                assert_eq!(
+                    matrix.as_deref(),
+                    Some("desktop,mobile x light,dark x chromium")
+                );
+                assert_eq!(targets, vec!["tests/home.spec.ts".to_string()]);
             }
             _ => panic!("expected Subcommands::Test"),
         }

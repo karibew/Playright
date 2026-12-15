@@ -195,6 +195,14 @@ fn review_json_prints_manifest_and_loads_results_json_without_daemon() {
     assert_eq!(parsed["items"].as_array().unwrap().len(), 1);
     assert_eq!(parsed["items"][0]["id"], id);
     assert_eq!(parsed["items"][0]["status"], "pending");
+    assert!(
+        parsed.get("matrix").is_none(),
+        "non-matrix manifest must omit matrix summary"
+    );
+    assert!(
+        parsed.get("matrix_groups").is_none(),
+        "non-matrix manifest must omit matrix_groups"
+    );
 
     // Also test loading from a PlayRight results.json file directly.
     let results_json = json!({
@@ -362,4 +370,273 @@ fn review_http_server_supports_inspect_accept_undo_reject_and_csrf_guard() {
     assert_eq!(rejected_state["counts"]["rejected"], 1);
     assert_eq!(rejected_state["counts"]["pending"], 0);
     assert_eq!(fs::read(&exp).unwrap(), orig_expected_bytes);
+}
+
+struct MatrixFixtureCell {
+    expected: PathBuf,
+    orig_expected_bytes: Vec<u8>,
+    actual_bytes: Vec<u8>,
+}
+
+fn write_matrix_manifest(ws: &TempWorkspace) -> Vec<MatrixFixtureCell> {
+    let specs = [
+        ("m001", "desktop-light-chromium", "desktop", 1280u32, 720u32, "light", "chromium", "hero", [10, 20, 30, 255], [200, 20, 30, 255]),
+        ("m002", "desktop-dark-chromium", "desktop", 1280, 720, "dark", "chromium", "hero", [20, 30, 40, 255], [210, 30, 40, 255]),
+        ("m003", "mobile-light-webkit", "mobile", 390, 844, "light", "webkit", "hero", [30, 40, 50, 255], [220, 40, 50, 255]),
+        ("m004", "mobile-dark-webkit", "mobile", 390, 844, "dark", "webkit", "hero", [40, 50, 60, 255], [230, 50, 60, 255]),
+        ("m005", "desktop-light-chromium", "desktop", 1280, 720, "light", "chromium", "footer", [50, 60, 70, 255], [240, 60, 70, 255]),
+        ("m006", "mobile-dark-webkit", "mobile", 390, 844, "dark", "webkit", "footer", [60, 70, 80, 255], [250, 70, 80, 255]),
+    ];
+
+    let mut items = Vec::new();
+    let mut fixtures = Vec::new();
+    for (id, cell_id, vp, w, h, theme, engine, snap, exp_rgba, act_rgba) in specs {
+        let exp = ws.write_png(
+            &format!("tests/__snapshots__/home.spec.ts/{cell_id}-{snap}.png"),
+            4,
+            4,
+            exp_rgba,
+        );
+        let act = ws.write_png(
+            &format!("test-results/{cell_id}-{snap}-actual.png"),
+            4,
+            4,
+            act_rgba,
+        );
+        let diff = ws.write_png(
+            &format!("test-results/{cell_id}-{snap}-diff.png"),
+            4,
+            4,
+            [255, 0, 255, 255],
+        );
+        let orig_expected_bytes = fs::read(&exp).unwrap();
+        let actual_bytes = fs::read(&act).unwrap();
+        assert_ne!(orig_expected_bytes, actual_bytes);
+
+        items.push(json!({
+            "id": id,
+            "test_title": format!("Home > {snap} matches baseline"),
+            "file": ws.0.join("tests/home.spec.ts").to_string_lossy(),
+            "line": if snap == "hero" { 14 } else { 28 },
+            "project": cell_id,
+            "expected_path": exp.to_string_lossy(),
+            "actual_path": act.to_string_lossy(),
+            "diff_path": diff.to_string_lossy(),
+            "is_new_baseline": false,
+            "expected_size": [4, 4],
+            "actual_size": [4, 4],
+            "diff_pixels": 16,
+            "diff_ratio": 1.0,
+            "status": "pending",
+            "matrix": {
+                "id": cell_id,
+                "viewport": vp,
+                "width": w,
+                "height": h,
+                "theme": theme,
+                "engine": engine
+            },
+            "snapshot_name": snap
+        }));
+
+        fixtures.push(MatrixFixtureCell {
+            expected: exp,
+            orig_expected_bytes,
+            actual_bytes,
+        });
+    }
+
+    let manifest = json!({
+        "version": 1,
+        "generated_at_ms": 1700000000000u64,
+        "workspace_root": ws.0.to_string_lossy(),
+        "matrix": {
+            "viewports": ["desktop", "mobile"],
+            "themes": ["light", "dark"],
+            "engines": ["chromium", "webkit"]
+        },
+        "items": items
+    });
+    ws.write_text(
+        "test-results/.playright-visual.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+    fixtures
+}
+
+#[test]
+fn review_matrix_json_groups_variants_across_viewports_themes_and_engines() {
+    let ws = TempWorkspace::new("matrix-json");
+    let _fixtures = write_matrix_manifest(&ws);
+
+    let out = ws
+        .cli()
+        .args(["review", "--json"])
+        .output()
+        .expect("run playright review --json on matrix manifest");
+    assert!(
+        out.status.success(),
+        "playright review --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !ws.0.join(".rt/playrightd.sock").exists(),
+        "playright review must not start playrightd"
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse matrix review JSON");
+    assert_eq!(parsed["matrix"]["viewports"], json!(["desktop", "mobile"]));
+    assert_eq!(parsed["matrix"]["themes"], json!(["light", "dark"]));
+    assert_eq!(parsed["matrix"]["engines"], json!(["chromium", "webkit"]));
+
+    let groups = parsed["matrix_groups"]
+        .as_array()
+        .expect("matrix_groups array present");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["snapshot_name"], "hero");
+    assert_eq!(groups[0]["item_ids"], json!(["m001", "m002", "m003", "m004"]));
+    assert_eq!(groups[0]["pending"], 4);
+    assert_eq!(groups[1]["snapshot_name"], "footer");
+    assert_eq!(groups[1]["item_ids"], json!(["m005", "m006"]));
+    assert_eq!(groups[1]["pending"], 2);
+}
+
+#[test]
+fn review_matrix_http_server_supports_grid_ui_cell_actions_and_scoped_accept_all() {
+    let ws = TempWorkspace::new("matrix-http");
+    let fixtures = write_matrix_manifest(&ws);
+
+    let mut child = ws
+        .cli()
+        .args(["review", "--host", "127.0.0.1", "--port", "0", "--no-open"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn playright review matrix server");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read listening URL line");
+    let _guard = ChildGuard(child);
+
+    let port = parse_bound_port(&line)
+        .unwrap_or_else(|| panic!("could not parse bound port from line: {line:?}"));
+    let same_origin = format!("http://127.0.0.1:{port}");
+    let same_origin_hdrs = [
+        ("Origin", same_origin.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+
+    // 1. HTML includes Matrix Grid mode, CSP header, and zero innerHTML.
+    let (status, head, body) = http_request(port, "GET", "/", &[], None);
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Security-Policy:"));
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("Matrix Grid"));
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains("outerHTML"));
+    assert!(!html.contains("insertAdjacentHTML"));
+
+    // 2. GET /api/state exposes matrix summary & matrix_groups.
+    let (status, _head, body) = http_request(port, "GET", "/api/state", &[], None);
+    assert_eq!(status, 200);
+    let st: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st["counts"]["total"], 6);
+    assert_eq!(st["counts"]["pending"], 6);
+    assert_eq!(st["matrix"]["viewports"], json!(["desktop", "mobile"]));
+    assert_eq!(st["matrix_groups"].as_array().unwrap().len(), 2);
+
+    // 3. Accept single matrix cell (m001: desktop-light-chromium hero).
+    let body_m001 = serde_json::to_vec(&json!({ "id": "m001" })).unwrap();
+    let (status, _head, body) =
+        http_request(port, "POST", "/api/accept", &same_origin_hdrs, Some(&body_m001));
+    assert_eq!(status, 200);
+    let st: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st["counts"]["accepted"], 1);
+    assert_eq!(st["matrix_groups"][0]["accepted"], 1);
+    assert_eq!(st["matrix_groups"][0]["pending"], 3);
+    assert_eq!(fs::read(&fixtures[0].expected).unwrap(), fixtures[0].actual_bytes);
+    assert_eq!(
+        fs::read(&fixtures[1].expected).unwrap(),
+        fixtures[1].orig_expected_bytes
+    );
+
+    // 4. Reject single matrix cell (m002: desktop-dark-chromium hero).
+    let body_m002 = serde_json::to_vec(&json!({ "id": "m002" })).unwrap();
+    let (status, _head, body) =
+        http_request(port, "POST", "/api/reject", &same_origin_hdrs, Some(&body_m002));
+    assert_eq!(status, 200);
+    let st: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st["matrix_groups"][0]["rejected"], 1);
+    assert_eq!(st["matrix_groups"][0]["pending"], 2);
+    assert_eq!(
+        fs::read(&fixtures[1].expected).unwrap(),
+        fixtures[1].orig_expected_bytes
+    );
+
+    // 5. Cross-origin POST /api/accept-all is rejected with 403.
+    let accept_mobile = serde_json::to_vec(&json!({ "viewport": "mobile" })).unwrap();
+    let (status, _head, _body) = http_request(
+        port,
+        "POST",
+        "/api/accept-all",
+        &[("Origin", "https://evil.example")],
+        Some(&accept_mobile),
+    );
+    assert_eq!(status, 403);
+
+    // 5b. Explicit empty ids list in POST /api/accept-all must fail-closed (accept 0 items).
+    let empty_ids = serde_json::to_vec(&json!({ "ids": [] })).unwrap();
+    let (status, _head, body) = http_request(
+        port,
+        "POST",
+        "/api/accept-all",
+        &same_origin_hdrs,
+        Some(&empty_ids),
+    );
+    assert_eq!(status, 200);
+    let st: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st["accepted_count"], 0);
+    assert_eq!(st["counts"]["accepted"], 1);
+    assert_eq!(st["counts"]["pending"], 4);
+
+    // 6. Scoped POST /api/accept-all for viewport=mobile accepts all 3 pending mobile cells (m003, m004, m006).
+    let (status, _head, body) = http_request(
+        port,
+        "POST",
+        "/api/accept-all",
+        &same_origin_hdrs,
+        Some(&accept_mobile),
+    );
+    assert_eq!(status, 200);
+    let st: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st["accepted_count"], 3);
+    assert_eq!(st["counts"]["accepted"], 4);
+    assert_eq!(st["counts"]["rejected"], 1);
+    assert_eq!(st["counts"]["pending"], 1); // m005 (desktop footer) still pending
+    assert_eq!(fs::read(&fixtures[2].expected).unwrap(), fixtures[2].actual_bytes);
+    assert_eq!(fs::read(&fixtures[3].expected).unwrap(), fixtures[3].actual_bytes);
+    assert_eq!(fs::read(&fixtures[5].expected).unwrap(), fixtures[5].actual_bytes);
+    assert_eq!(
+        fs::read(&fixtures[4].expected).unwrap(),
+        fixtures[4].orig_expected_bytes
+    );
+
+    // 7. Undo m003 restores its original baseline bytes and updates matrix group counts.
+    let body_m003 = serde_json::to_vec(&json!({ "id": "m003" })).unwrap();
+    let (status, _head, body) =
+        http_request(port, "POST", "/api/undo", &same_origin_hdrs, Some(&body_m003));
+    assert_eq!(status, 200);
+    let st: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st["counts"]["accepted"], 3);
+    assert_eq!(st["counts"]["pending"], 2);
+    assert_eq!(st["matrix_groups"][0]["accepted"], 2);
+    assert_eq!(st["matrix_groups"][0]["pending"], 1);
+    assert_eq!(
+        fs::read(&fixtures[2].expected).unwrap(),
+        fixtures[2].orig_expected_bytes
+    );
 }

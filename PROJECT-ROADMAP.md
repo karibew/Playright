@@ -10,10 +10,10 @@
 
 ## LOT-01 Post-v0.7.0 Documentation & Policy Reconciliation
 - [x] DOC-1 P1 T0 Backfill v0.7.0 release notes in CHANGELOG.md | order 1
-- [ ] DOC-2 P1 T0 Reconcile SECURITY.md supported version policy after maintainer confirmation | state owner | order 2
+- [x] DOC-2 P1 T0 Reconcile SECURITY.md supported version policy after maintainer confirmation | order 2
 - [x] DOC-3 P2 T1 Add v0.6.0–v0.7.0 capabilities SVG and README section below line 186 | order 3
 
-- **Status & Classification:** **Approved next direction (awaiting explicit go to execute).** `DOC-1` & `DOC-2` = *Verified discrepancies*; `DOC-3` = *Previously planned enhancement*. (`DOC-4` retired after verifying via `git ls-remote --heads origin` that `refs/heads/main` is the only live remote branch.)
+- **Status & Classification:** **Complete.** `DOC-1` & `DOC-2` = *Verified discrepancies*; `DOC-3` = *Previously planned enhancement*. (`DOC-4` retired after verifying via `git ls-remote --heads origin` that `refs/heads/main` is the only live remote branch.)
 - **Objective & Outcome:** Eliminate factual drift left after the `v0.7.0` release so `CHANGELOG.md`, `SECURITY.md`, and `README.md` accurately reflect the shipped product.
 - **Required Changes:**
   - `DOC-1`: Add `## [0.7.0] - 2026-12-15` section to `CHANGELOG.md` summarizing `--impacted` and `playright mock` verified against `crates/playright-cli/src/{impact.rs,mock_cmd.rs}` and `packages/test/src/mock-vault.ts`.
@@ -32,13 +32,13 @@
 
 ---
 
-## LOT-02 Cross-Viewport & Theme Matrix (`--matrix` + Visual Review Grid) | state proposed
-- [ ] MTX-1 P1 T2 Add --matrix CLI flag and matrix expansion in test_runner.rs | order 10
-- [ ] MTX-2 P1 T2 Propagate viewport, colorScheme, and engine matrix dimensions in SDK worker | after MTX-1 | order 11
-- [ ] MTX-3 P1 T3 Add unified matrix comparison grid and keyboard review flow in playright review | after MTX-1, MTX-2 | order 12
-- [ ] MTX-4 P1 T2 Add dual-engine integration and visual review matrix tests | after MTX-2, MTX-3 | order 13
+## LOT-02 Cross-Viewport & Theme Matrix (`--matrix` + Visual Review Grid)
+- [x] MTX-1 P1 T2 Add --matrix CLI flag and matrix expansion in test_runner.rs | order 10
+- [x] MTX-2 P1 T2 Propagate viewport, colorScheme, and engine matrix dimensions in SDK worker | after MTX-1 | order 11
+- [x] MTX-3 P1 T3 Add unified matrix comparison grid and keyboard review flow in playright review | after MTX-1, MTX-2 | order 12
+- [x] MTX-4 P1 T2 Add dual-engine integration and visual review matrix tests | after MTX-2, MTX-3 | order 13
 
-- **Status & Classification:** **Proposed `v0.8.0` flagship (next after `LOT-01`, awaiting explicit go to execute).**
+- **Status & Classification:** **Complete (PR open).** Approved `v0.8.0` flagship.
 - **Objective & Outcome:** Enable `playright test --matrix` to run `desktop × mobile × dark × light × chromium × webkit` variants in parallel on the warm `playrightd` daemon, and display variant diffs side-by-side in `playright review` for rapid keyboard approval (`a`/`r`/`u`).
 - **Required Changes:**
   - `MTX-1`: Define matrix flag/spec syntax and defaults (`desktop`/`mobile`, `light`/`dark`, `chromium`/`webkit`) in `crates/playright-cli/src/main.rs` and `crates/playright-cli/src/test_runner.rs`; encode matrix dimensions in snapshot naming and `.playright-visual.json` without collisions.

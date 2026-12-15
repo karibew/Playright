@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::test_runner::TestResultEvent;
+use crate::test_runner::{MatrixCellMeta, TestResultEvent};
 
 pub(crate) const VISUAL_MANIFEST_FILENAME: &str = ".playright-visual.json";
 pub(crate) const DEFAULT_VISUAL_MANIFEST: &str = "test-results/.playright-visual.json";
@@ -52,6 +52,44 @@ pub enum VisualReviewStatus {
     Rejected,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualMatrixCell {
+    pub id: String,
+    pub viewport: String,
+    pub width: u32,
+    pub height: u32,
+    pub theme: String,
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualMatrixSummary {
+    #[serde(default)]
+    pub viewports: Vec<String>,
+    #[serde(default)]
+    pub themes: Vec<String>,
+    #[serde(default)]
+    pub engines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualMatrixGroup {
+    pub group_key: String,
+    pub test_title: String,
+    pub file: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_project: Option<String>,
+    pub item_ids: Vec<String>,
+    pub pending: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VisualDiffItem {
     pub id: String,
@@ -80,6 +118,10 @@ pub struct VisualDiffItem {
     pub backup_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub backup_was_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<VisualMatrixCell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_name: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -96,6 +138,8 @@ pub struct VisualReviewManifest {
     pub version: u32,
     pub generated_at_ms: u64,
     pub workspace_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<VisualMatrixSummary>,
     #[serde(default)]
     pub items: Vec<VisualDiffItem>,
 }
@@ -109,6 +153,14 @@ struct ItemIdRequest {
 struct AcceptAllRequest {
     #[serde(default)]
     project: Option<String>,
+    #[serde(default)]
+    viewport: Option<String>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    ids: Option<Vec<String>>,
 }
 
 struct ReviewState {
@@ -245,11 +297,234 @@ pub(crate) fn compute_image_metrics(expected_path: &Path, actual_path: &Path) ->
     }
 }
 
+fn sanitize_snapshot_prefix(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Derives a logical snapshot name by stripping the file extension and any leading/trailing
+/// `<project>-` or `<cell_id>-` matrix prefix/suffix so cross-matrix variants group together.
+pub(crate) fn derive_snapshot_name(
+    expected_path: &str,
+    project: &str,
+    cell_id: Option<&str>,
+) -> Option<String> {
+    let stem = Path::new(expected_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let sanitized_project = sanitize_snapshot_prefix(project);
+    let mut prefixes: Vec<String> = Vec::new();
+    if !project.is_empty() {
+        prefixes.push(format!("{project}-"));
+        if sanitized_project != project && !sanitized_project.is_empty() {
+            prefixes.push(format!("{sanitized_project}-"));
+        }
+    }
+    if let Some(cid) = cell_id.filter(|s| !s.is_empty()) {
+        let p = format!("{cid}-");
+        if !prefixes.contains(&p) {
+            prefixes.push(p);
+        }
+    }
+    for prefix in &prefixes {
+        if let Some(rest) = stem
+            .strip_prefix(prefix.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            return Some(rest.to_string());
+        }
+    }
+
+    let mut suffixes: Vec<String> = Vec::new();
+    if !project.is_empty() {
+        suffixes.push(format!("-{project}"));
+        if sanitized_project != project && !sanitized_project.is_empty() {
+            suffixes.push(format!("-{sanitized_project}"));
+        }
+    }
+    if let Some(cid) = cell_id.filter(|s| !s.is_empty()) {
+        let s = format!("-{cid}");
+        if !suffixes.contains(&s) {
+            suffixes.push(s);
+        }
+    }
+    for suffix in &suffixes {
+        if let Some(rest) = stem
+            .strip_suffix(suffix.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            return Some(rest.to_string());
+        }
+    }
+
+    Some(stem.to_string())
+}
+
+fn push_unique(list: &mut Vec<String>, seen: &mut HashSet<String>, value: &str) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+        list.push(trimmed.to_string());
+    }
+}
+
+pub(crate) fn summarize_matrix_from_items(items: &[VisualDiffItem]) -> Option<VisualMatrixSummary> {
+    let mut viewports = Vec::new();
+    let mut themes = Vec::new();
+    let mut engines = Vec::new();
+    let mut seen_vp = HashSet::new();
+    let mut seen_th = HashSet::new();
+    let mut seen_en = HashSet::new();
+    let mut any = false;
+
+    for item in items {
+        let Some(ref cell) = item.matrix else {
+            continue;
+        };
+        any = true;
+        push_unique(&mut viewports, &mut seen_vp, &cell.viewport);
+        push_unique(&mut themes, &mut seen_th, &cell.theme);
+        push_unique(&mut engines, &mut seen_en, &cell.engine);
+    }
+
+    if any {
+        Some(VisualMatrixSummary {
+            viewports,
+            themes,
+            engines,
+        })
+    } else {
+        None
+    }
+}
+
+fn compute_group_key(
+    file: &str,
+    test_title: &str,
+    snapshot_name: &str,
+    base_project: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(file.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(test_title.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(snapshot_name.as_bytes());
+    hasher.update(b"\0");
+    if let Some(bp) = base_project {
+        hasher.update(bp.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Groups matrix visual diffs by `(file, test_title, snapshot_name, base_project)` in stable
+/// first-seen order. Returns an empty vector when no items carry matrix metadata.
+pub(crate) fn compute_matrix_groups(items: &[VisualDiffItem]) -> Vec<VisualMatrixGroup> {
+    if !items.iter().any(|i| i.matrix.is_some()) {
+        return Vec::new();
+    }
+
+    let mut groups: Vec<VisualMatrixGroup> = Vec::new();
+    let mut index_by_key: HashMap<(String, String, String, Option<String>), usize> = HashMap::new();
+
+    for item in items {
+        let snap = item.snapshot_name.clone().or_else(|| {
+            derive_snapshot_name(
+                &item.expected_path,
+                &item.project,
+                item.matrix.as_ref().map(|m| m.id.as_str()),
+            )
+        });
+        let snap_key = snap.clone().unwrap_or_default();
+        let base_project = item
+            .matrix
+            .as_ref()
+            .and_then(|m| m.base_project.clone());
+        let tuple_key = (
+            item.file.clone(),
+            item.test_title.clone(),
+            snap_key.clone(),
+            base_project.clone(),
+        );
+
+        let group_idx = if let Some(&idx) = index_by_key.get(&tuple_key) {
+            idx
+        } else {
+            let idx = groups.len();
+            index_by_key.insert(tuple_key, idx);
+            groups.push(VisualMatrixGroup {
+                group_key: compute_group_key(
+                    &item.file,
+                    &item.test_title,
+                    &snap_key,
+                    base_project.as_deref(),
+                ),
+                test_title: item.test_title.clone(),
+                file: item.file.clone(),
+                line: item.line,
+                snapshot_name: snap,
+                base_project,
+                item_ids: Vec::new(),
+                pending: 0,
+                accepted: 0,
+                rejected: 0,
+            });
+            idx
+        };
+
+        let grp = &mut groups[group_idx];
+        grp.item_ids.push(item.id.clone());
+        match item.status {
+            VisualReviewStatus::Pending => grp.pending += 1,
+            VisualReviewStatus::Accepted => grp.accepted += 1,
+            VisualReviewStatus::Rejected => grp.rejected += 1,
+        }
+    }
+
+    groups
+}
+
+/// Builds the JSON payload emitted by `playright review --json`.
+/// Non-matrix manifests serialize identically to `VisualReviewManifest`; matrix manifests
+/// additionally include `matrix_groups` for structured side-by-side grouping.
+pub(crate) fn review_json_payload(manifest: &VisualReviewManifest) -> anyhow::Result<Value> {
+    let mut val = serde_json::to_value(manifest)?;
+    let groups = compute_matrix_groups(&manifest.items);
+    if let Some(obj) = val.as_object_mut().filter(|_| !groups.is_empty()) {
+        obj.insert("matrix_groups".to_string(), serde_json::to_value(&groups)?);
+    }
+    Ok(val)
+}
+
 /// Builds a `VisualReviewManifest` from test results containing `diff_paths`.
 /// Excludes tests that subsequently passed on retry.
 pub(crate) fn build_visual_manifest(
     workspace_root: &Path,
     results: &[TestResultEvent],
+) -> VisualReviewManifest {
+    build_visual_manifest_with_matrix(workspace_root, results, &HashMap::new())
+}
+
+/// Builds a `VisualReviewManifest` with optional per-project matrix cell metadata.
+/// Excludes tests that subsequently passed on retry.
+pub(crate) fn build_visual_manifest_with_matrix(
+    workspace_root: &Path,
+    results: &[TestResultEvent],
+    matrix_cells_by_project: &HashMap<String, MatrixCellMeta>,
 ) -> VisualReviewManifest {
     let ws_canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut passed_tests: HashSet<(String, String, String)> = HashSet::new();
@@ -299,6 +574,23 @@ pub(crate) fn build_visual_manifest(
             _ => ImageMetrics::default(),
         };
 
+        let (matrix, snapshot_name) = match matrix_cells_by_project.get(&r.project_name) {
+            Some(meta) => {
+                let cell = VisualMatrixCell {
+                    id: meta.id.clone(),
+                    viewport: meta.viewport.clone(),
+                    width: meta.width,
+                    height: meta.height,
+                    theme: meta.theme.clone(),
+                    engine: meta.engine.clone(),
+                    base_project: meta.base_project.clone(),
+                };
+                let snap = derive_snapshot_name(&dp.expected, &r.project_name, Some(&meta.id));
+                (Some(cell), snap)
+            }
+            None => (None, None),
+        };
+
         let item = VisualDiffItem {
             id: id.clone(),
             test_title,
@@ -317,6 +609,8 @@ pub(crate) fn build_visual_manifest(
             status: VisualReviewStatus::Pending,
             backup_path: None,
             backup_was_missing: false,
+            matrix,
+            snapshot_name,
         };
 
         if let Some(&idx) = index_by_id.get(&id) {
@@ -327,10 +621,12 @@ pub(crate) fn build_visual_manifest(
         }
     }
 
+    let matrix = summarize_matrix_from_items(&items);
     VisualReviewManifest {
         version: VISUAL_MANIFEST_VERSION,
         generated_at_ms: now_unix_ms(),
         workspace_root: ws_canon.to_string_lossy().to_string(),
+        matrix,
         items,
     }
 }
@@ -338,13 +634,27 @@ pub(crate) fn build_visual_manifest(
 /// Atomically persists `test-results/.playright-visual.json` whenever any failed result has `diff_paths`.
 /// Removes any stale `.playright-visual.json` when a run completes with 0 visual diffs.
 /// Returns the number of visual diff items recorded.
+#[allow(dead_code)]
 pub(crate) fn save_visual_manifest(
     results_dir: &Path,
     workspace_root: &Path,
     results: &[TestResultEvent],
 ) -> usize {
+    save_visual_manifest_with_matrix(results_dir, workspace_root, results, &HashMap::new())
+}
+
+/// Atomically persists `test-results/.playright-visual.json` with optional matrix metadata.
+/// Removes any stale `.playright-visual.json` when a run completes with 0 visual diffs.
+/// Returns the number of visual diff items recorded.
+pub(crate) fn save_visual_manifest_with_matrix(
+    results_dir: &Path,
+    workspace_root: &Path,
+    results: &[TestResultEvent],
+    matrix_cells_by_project: &HashMap<String, MatrixCellMeta>,
+) -> usize {
     let path = results_dir.join(VISUAL_MANIFEST_FILENAME);
-    let manifest = build_visual_manifest(workspace_root, results);
+    let manifest =
+        build_visual_manifest_with_matrix(workspace_root, results, matrix_cells_by_project);
     let count = manifest.items.len();
     if count == 0 {
         if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -434,6 +744,18 @@ pub(crate) fn load_visual_manifest(
             })?;
         let anchored = anchor_workspace_root(&cwd_canon, &manifest.workspace_root);
         manifest.workspace_root = anchored.to_string_lossy().to_string();
+        if manifest.matrix.is_none() {
+            manifest.matrix = summarize_matrix_from_items(&manifest.items);
+        }
+        for item in &mut manifest.items {
+            if item.matrix.is_some() && item.snapshot_name.is_none() {
+                item.snapshot_name = derive_snapshot_name(
+                    &item.expected_path,
+                    &item.project,
+                    item.matrix.as_ref().map(|m| m.id.as_str()),
+                );
+            }
+        }
         backfill_manifest_metrics(&anchored, &mut manifest);
         return Ok((manifest, input_path.to_path_buf()));
     }
@@ -868,7 +1190,9 @@ fn state_payload(ctx: &ReviewServerCtx, manifest: &VisualReviewManifest) -> Valu
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
 
-    json!({
+    let matrix_groups = compute_matrix_groups(&manifest.items);
+
+    let mut payload = json!({
         "version": manifest.version,
         "generated_at_ms": manifest.generated_at_ms,
         "workspace_root": manifest.workspace_root,
@@ -882,7 +1206,16 @@ fn state_payload(ctx: &ReviewServerCtx, manifest: &VisualReviewManifest) -> Valu
         },
         "projects": projects_set.into_iter().collect::<Vec<_>>(),
         "items": manifest.items,
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ref matrix) = manifest.matrix {
+            obj.insert("matrix".to_string(), json!(matrix));
+        }
+        if !matrix_groups.is_empty() {
+            obj.insert("matrix_groups".to_string(), json!(matrix_groups));
+        }
+    }
+    payload
 }
 
 /// Runs `playright review [path] [--host] [--port] [--no-open] [--json]`.
@@ -897,7 +1230,8 @@ pub async fn run_review_command(opts: ReviewCmdOpts) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("manifest loader worker failed: {e}"))??;
 
     if opts.json {
-        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        let payload = review_json_payload(&manifest)?;
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
 
@@ -1283,6 +1617,30 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let filter_viewport = req
+                    .viewport
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let filter_theme = req
+                    .theme
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let filter_engine = req
+                    .engine
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let filter_ids: Option<HashSet<String>> = req.ids.map(|ids| {
+                    ids.into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
 
                 let mut st = ctx.state.lock().await;
                 let mut items_clone = st.manifest.items.clone();
@@ -1299,6 +1657,27 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
                             if &item.project != proj {
                                 continue;
                             }
+                        }
+                        if filter_viewport.as_deref().is_some_and(|vp| {
+                            item.matrix.as_ref().map(|m| m.viewport.as_str()) != Some(vp)
+                        }) {
+                            continue;
+                        }
+                        if filter_theme.as_deref().is_some_and(|th| {
+                            item.matrix.as_ref().map(|m| m.theme.as_str()) != Some(th)
+                        }) {
+                            continue;
+                        }
+                        if filter_engine.as_deref().is_some_and(|en| {
+                            item.matrix.as_ref().map(|m| m.engine.as_str()) != Some(en)
+                        }) {
+                            continue;
+                        }
+                        if filter_ids
+                            .as_ref()
+                            .is_some_and(|ids| !ids.contains(&item.id))
+                        {
+                            continue;
                         }
                         match accept_item_sync(&ws, &rd, item) {
                             Ok(()) => accepted_count += 1,
@@ -2091,6 +2470,101 @@ const REVIEW_HTML: &str = r##"<!doctype html>
   .toast.show { opacity: 1; }
   .toast.err { border-color: var(--red); color: var(--red); }
   .kbd-hint { font-size: 11px; color: var(--muted); }
+  .matrix-filter-select { display: none; }
+  .matrix-filter-select.visible { display: inline-block; }
+  .matrix-bar {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+  }
+  .matrix-bar-meta { font-size: 12px; color: var(--muted); }
+  .matrix-group {
+    width: 100%;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .matrix-group-head {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel2);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .matrix-group-title-wrap { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .matrix-group-title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .matrix-group-sub { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .matrix-group-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .matrix-rows { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+  .matrix-vp-row { display: flex; flex-direction: column; gap: 8px; }
+  .matrix-vp-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .matrix-cells-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .matrix-cell {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    cursor: pointer;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+  .matrix-cell:hover { border-color: var(--border-hi); }
+  .matrix-cell.active { border-color: var(--emerald); box-shadow: 0 0 0 1px var(--emerald); }
+  .matrix-cell-head {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .matrix-cell-id { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .matrix-cell .img-wrap { min-height: 140px; max-height: 360px; padding: 8px; }
+  .matrix-cell-foot {
+    padding: 6px 10px;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .matrix-cell-btns { display: flex; align-items: center; gap: 4px; }
+  .matrix-cell-btns button { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
+  .tag-vp { background: var(--blue-bg); border-color: transparent; color: var(--blue); }
+  .tag-theme { background: var(--panel2); border-color: var(--border); color: var(--text); }
+  .tag-engine { background: var(--emerald-bg); border-color: transparent; color: var(--emerald); }
 </style>
 </head>
 <body>
@@ -2120,6 +2594,15 @@ const REVIEW_HTML: &str = r##"<!doctype html>
     <select id="project-filter" aria-label="Filter by project">
       <option value="">All projects</option>
     </select>
+    <select id="viewport-filter" class="matrix-filter-select" aria-label="Filter by viewport">
+      <option value="">All viewports</option>
+    </select>
+    <select id="theme-filter" class="matrix-filter-select" aria-label="Filter by theme">
+      <option value="">All themes</option>
+    </select>
+    <select id="engine-filter" class="matrix-filter-select" aria-label="Filter by engine">
+      <option value="">All engines</option>
+    </select>
     <input id="search-input" type="search" placeholder="Search test or file..." aria-label="Search diffs" />
     <button class="btn-accept" id="btn-accept-all">Accept All Pending</button>
     <button id="btn-theme" title="Toggle dark/light theme">Light</button>
@@ -2138,6 +2621,7 @@ const REVIEW_HTML: &str = r##"<!doctype html>
         <button data-mode="swipe">[2] Swipe</button>
         <button data-mode="onion">[3] Onion Skin</button>
         <button data-mode="diff">[4] Diff</button>
+        <button data-mode="matrix" id="btn-mode-matrix" style="display:none">[5] Matrix Grid</button>
       </div>
       <div class="toolbar-group">
         <button id="btn-checker">[C] Checker</button>
@@ -2161,13 +2645,20 @@ const state = {
   items: [],
   counts: { total: 0, pending: 0, accepted: 0, rejected: 0 },
   projects: [],
+  matrix: null,
+  matrixGroups: [],
   workspaceRoot: '',
   workspaceName: '',
   filter: 'pending',
   project: '',
+  viewport: '',
+  theme: '',
+  engine: '',
   search: '',
   selectedId: null,
   mode: 'sbs',
+  matrixPreview: 'actual',
+  initializedMode: false,
   zoom: 'fit',
   checker: false,
   swipePct: 50,
@@ -2227,13 +2718,31 @@ function imgUrl(id, kind) {
   return '/api/image/' + encodeURIComponent(id) + '/' + kind + '?v=' + state.rev;
 }
 
+function matchesDimensionFilters(item) {
+  if (state.project && item.project !== state.project) return false;
+  if (state.viewport && (!item.matrix || item.matrix.viewport !== state.viewport)) return false;
+  if (state.theme && (!item.matrix || item.matrix.theme !== state.theme)) return false;
+  if (state.engine && (!item.matrix || item.matrix.engine !== state.engine)) return false;
+  return true;
+}
+
 function filteredItems() {
   const q = state.search.trim().toLowerCase();
   return state.items.filter((item) => {
     if (state.filter !== 'all' && item.status !== state.filter) return false;
-    if (state.project && item.project !== state.project) return false;
+    if (!matchesDimensionFilters(item)) return false;
     if (q) {
-      const hay = (item.test_title + ' ' + item.file + ' ' + item.project).toLowerCase();
+      const m = item.matrix;
+      const hay = (
+        item.test_title +
+        ' ' +
+        item.file +
+        ' ' +
+        item.project +
+        ' ' +
+        (item.snapshot_name || '') +
+        (m ? ' ' + m.viewport + ' ' + m.theme + ' ' + m.engine + ' ' + (m.base_project || '') : '')
+      ).toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -2253,9 +2762,20 @@ function applyPayload(data) {
   state.items = Array.isArray(data.items) ? data.items : [];
   state.counts = data.counts || { total: state.items.length, pending: 0, accepted: 0, rejected: 0 };
   state.projects = Array.isArray(data.projects) ? data.projects : [];
+  state.matrix = data.matrix || null;
+  state.matrixGroups = Array.isArray(data.matrix_groups) ? data.matrix_groups : [];
   state.workspaceRoot = data.workspace_root || '';
   state.workspaceName = data.workspace_name || 'workspace';
   state.rev += 1;
+
+  if (!state.initializedMode) {
+    state.initializedMode = true;
+    if (state.matrix && state.matrixGroups.length > 0) {
+      state.mode = 'matrix';
+    }
+  } else if (!state.matrix && state.mode === 'matrix') {
+    state.mode = 'sbs';
+  }
 
   // If filter is 'pending' and nothing is pending anymore, switch to 'all' so user sees reviewed items.
   if (state.filter === 'pending' && state.counts.pending === 0 && state.counts.total > 0) {
@@ -2336,9 +2856,33 @@ function renderHeader() {
   }
   sel.value = state.projects.includes(prevVal) ? prevVal : '';
 
+  function syncMatrixSelect(id, allLabel, values, curKey) {
+    const node = document.getElementById(id);
+    const hasValues = state.matrix && Array.isArray(values) && values.length > 0;
+    node.classList.toggle('visible', !!hasValues);
+    if (!hasValues) {
+      state[curKey] = '';
+      return;
+    }
+    const prev = state[curKey];
+    node.replaceChildren(el('option', { value: '' }, allLabel));
+    for (const v of values) {
+      node.appendChild(el('option', { value: v }, v));
+    }
+    if (values.includes(prev)) {
+      node.value = prev;
+    } else {
+      state[curKey] = '';
+      node.value = '';
+    }
+  }
+  syncMatrixSelect('viewport-filter', 'All viewports', state.matrix && state.matrix.viewports, 'viewport');
+  syncMatrixSelect('theme-filter', 'All themes', state.matrix && state.matrix.themes, 'theme');
+  syncMatrixSelect('engine-filter', 'All engines', state.matrix && state.matrix.engines, 'engine');
+
   const btnAll = document.getElementById('btn-accept-all');
   const pendingCount = state.items.filter(
-    (i) => i.status === 'pending' && (!state.project || i.project === state.project)
+    (i) => i.status === 'pending' && matchesDimensionFilters(i)
   ).length;
   btnAll.disabled = state.busy || pendingCount === 0;
   btnAll.textContent = 'Accept All Pending (' + pendingCount + ')';
@@ -2368,7 +2912,11 @@ function renderSidebar() {
     meta.appendChild(el('span', { className: 'row-file mono', title: loc }, loc));
 
     const badges = el('span', { className: 'row-badges' });
-    if (item.project) {
+    if (item.matrix) {
+      badges.appendChild(el('span', { className: 'tag tag-vp' }, item.matrix.viewport));
+      badges.appendChild(el('span', { className: 'tag tag-theme' }, item.matrix.theme));
+      badges.appendChild(el('span', { className: 'tag tag-engine' }, item.matrix.engine));
+    } else if (item.project) {
       badges.appendChild(el('span', { className: 'tag' }, item.project));
     }
     if (item.is_new_baseline) {
@@ -2390,6 +2938,10 @@ function renderSidebar() {
 
 function renderToolbarButtons() {
   const item = currentItem();
+  const matrixBtn = document.getElementById('btn-mode-matrix');
+  if (matrixBtn) {
+    matrixBtn.style.display = state.matrix ? '' : 'none';
+  }
   for (const btn of document.querySelectorAll('#mode-buttons button')) {
     btn.classList.toggle('btn-active', btn.dataset.mode === state.mode);
   }
@@ -2425,7 +2977,21 @@ function renderItemHeader(item) {
 
   const meta = el('div', { className: 'item-meta-row mono' });
   meta.appendChild(el('span', null, shortPath(item.file) + (item.line ? ':' + item.line : '')));
-  if (item.project) meta.appendChild(el('span', { className: 'tag' }, item.project));
+  if (item.matrix) {
+    meta.appendChild(
+      el('span', { className: 'tag tag-vp' }, item.matrix.viewport + ' (' + item.matrix.width + 'x' + item.matrix.height + ')')
+    );
+    meta.appendChild(el('span', { className: 'tag tag-theme' }, item.matrix.theme));
+    meta.appendChild(el('span', { className: 'tag tag-engine' }, item.matrix.engine));
+    if (item.matrix.base_project) {
+      meta.appendChild(el('span', { className: 'tag' }, item.matrix.base_project));
+    }
+  } else if (item.project) {
+    meta.appendChild(el('span', { className: 'tag' }, item.project));
+  }
+  if (item.snapshot_name) {
+    meta.appendChild(el('span', { className: 'tag' }, item.snapshot_name));
+  }
   if (item.expected_size) meta.appendChild(el('span', null, 'Expected: ' + fmtSize(item.expected_size)));
   if (item.actual_size) meta.appendChild(el('span', null, 'Actual: ' + fmtSize(item.actual_size)));
   if (typeof item.diff_pixels === 'number') {
@@ -2638,6 +3204,316 @@ function renderDiffOnly(stage, item) {
   );
 }
 
+function matrixCellImage(cell) {
+  if (state.matrixPreview === 'expected') {
+    if (cell.is_new_baseline && cell.status !== 'accepted') {
+      return { src: null, missing: 'New baseline — no previous snapshot.' };
+    }
+    return { src: imgUrl(cell.id, 'expected'), missing: 'Expected snapshot not found.' };
+  }
+  if (state.matrixPreview === 'diff') {
+    return {
+      src: cell.diff_path ? imgUrl(cell.id, 'diff') : null,
+      missing: 'No diff image generated.',
+    };
+  }
+  return { src: imgUrl(cell.id, 'actual'), missing: 'Actual screenshot not available.' };
+}
+
+function renderMatrixGrid(stage, activeItem) {
+  const visible = filteredItems();
+  const byId = new Map();
+  for (const it of visible) byId.set(it.id, it);
+
+  const groupsToShow = [];
+  const usedIds = new Set();
+  for (const g of state.matrixGroups) {
+    const cells = [];
+    for (const id of g.item_ids || []) {
+      const it = byId.get(id);
+      if (it) {
+        cells.push(it);
+        usedIds.add(id);
+      }
+    }
+    if (cells.length > 0) {
+      groupsToShow.push({ meta: g, cells });
+    }
+  }
+  const leftovers = visible.filter((it) => !usedIds.has(it.id));
+  if (leftovers.length > 0) {
+    groupsToShow.push({
+      meta: {
+        test_title: leftovers[0].test_title,
+        file: leftovers[0].file,
+        line: leftovers[0].line,
+        snapshot_name: leftovers[0].snapshot_name || null,
+        base_project: null,
+      },
+      cells: leftovers,
+    });
+  }
+
+  const bar = el('div', { className: 'matrix-bar' });
+  const previewPills = el('div', { className: 'filter-pills' });
+  for (const [key, label] of [
+    ['actual', 'Actual'],
+    ['diff', 'Diff'],
+    ['expected', 'Expected'],
+  ]) {
+    const btn = el(
+      'button',
+      { className: 'filter-pill' + (state.matrixPreview === key ? ' active' : '') },
+      label
+    );
+    btn.addEventListener('click', () => {
+      state.matrixPreview = key;
+      renderStage();
+    });
+    previewPills.appendChild(btn);
+  }
+  bar.appendChild(previewPills);
+  bar.appendChild(
+    el(
+      'div',
+      { className: 'matrix-bar-meta mono' },
+      groupsToShow.length +
+        ' snapshot group(s) · ' +
+        visible.length +
+        ' cell(s) · click cell to select, double-click to inspect'
+    )
+  );
+  stage.appendChild(bar);
+
+  const vpOrder = (state.matrix && state.matrix.viewports) || [];
+  const thOrder = (state.matrix && state.matrix.themes) || [];
+  const enOrder = (state.matrix && state.matrix.engines) || [];
+
+  function orderIdx(arr, val) {
+    const idx = arr.indexOf(val);
+    return idx >= 0 ? idx : arr.length + 1;
+  }
+
+  for (const grp of groupsToShow) {
+    const card = el('section', { className: 'matrix-group' });
+    const head = el('div', { className: 'matrix-group-head' });
+
+    const titleWrap = el('div', { className: 'matrix-group-title-wrap' });
+    const titleRow = el('div', { className: 'matrix-group-title' });
+    titleRow.appendChild(el('span', null, grp.meta.test_title));
+    if (grp.meta.snapshot_name) {
+      titleRow.appendChild(el('span', { className: 'tag mono' }, grp.meta.snapshot_name));
+    }
+    if (grp.meta.base_project) {
+      titleRow.appendChild(el('span', { className: 'tag' }, grp.meta.base_project));
+    }
+    titleWrap.appendChild(titleRow);
+
+    const subRow = el('div', { className: 'matrix-group-sub mono' });
+    subRow.appendChild(
+      el('span', null, shortPath(grp.meta.file) + (grp.meta.line ? ':' + grp.meta.line : ''))
+    );
+    titleWrap.appendChild(subRow);
+    head.appendChild(titleWrap);
+
+    const pendingIds = grp.cells.filter((c) => c.status === 'pending').map((c) => c.id);
+    const accCount = grp.cells.filter((c) => c.status === 'accepted').length;
+    const rejCount = grp.cells.filter((c) => c.status === 'rejected').length;
+
+    const actions = el('div', { className: 'matrix-group-actions' });
+    const counts = el('div', { className: 'counts' });
+    counts.appendChild(el('span', { className: 'pill-count c-pending' }, pendingIds.length + ' pending'));
+    counts.appendChild(el('span', { className: 'pill-count c-accepted' }, accCount + ' accepted'));
+    counts.appendChild(el('span', { className: 'pill-count c-rejected' }, rejCount + ' rejected'));
+    actions.appendChild(counts);
+
+    const btnAcceptGrp = el(
+      'button',
+      { className: 'btn-accept' },
+      'Accept Group (' + pendingIds.length + ')'
+    );
+    btnAcceptGrp.disabled = state.busy || pendingIds.length === 0;
+    btnAcceptGrp.addEventListener('click', () => {
+      if (!pendingIds.length) return;
+      if (
+        !window.confirm(
+          'Accept all ' +
+            pendingIds.length +
+            ' pending cell(s) in "' +
+            grp.meta.test_title +
+            '"? Backups will be saved so each can still be undone.'
+        )
+      ) {
+        return;
+      }
+      postAction(
+        '/api/accept-all',
+        { ids: pendingIds },
+        (data) => {
+          const count = typeof data.accepted_count === 'number' ? data.accepted_count : 0;
+          const errs = Array.isArray(data.errors) ? data.errors : [];
+          if (errs.length > 0) {
+            return {
+              text: 'Accepted ' + count + ' cell(s), ' + errs.length + ' failed: ' + errs[0],
+              isErr: true,
+            };
+          }
+          return { text: 'Accepted ' + count + ' matrix cell(s)', isErr: false };
+        },
+        false
+      );
+    });
+    actions.appendChild(btnAcceptGrp);
+    head.appendChild(actions);
+    card.appendChild(head);
+
+    // Group cells into viewport rows, sorted by theme x engine inside each row.
+    const rowMap = new Map();
+    for (const cell of grp.cells) {
+      const vpKey = cell.matrix ? cell.matrix.viewport : 'default';
+      if (!rowMap.has(vpKey)) rowMap.set(vpKey, []);
+      rowMap.get(vpKey).push(cell);
+    }
+    const vpKeys = Array.from(rowMap.keys()).sort((a, b) => {
+      const ia = orderIdx(vpOrder, a);
+      const ib = orderIdx(vpOrder, b);
+      return ia !== ib ? ia - ib : a.localeCompare(b);
+    });
+
+    const rowsWrap = el('div', { className: 'matrix-rows' });
+    for (const vpKey of vpKeys) {
+      const rowCells = rowMap.get(vpKey);
+      rowCells.sort((a, b) => {
+        const am = a.matrix;
+        const bm = b.matrix;
+        if (am && bm) {
+          const ta = orderIdx(thOrder, am.theme);
+          const tb = orderIdx(thOrder, bm.theme);
+          if (ta !== tb) return ta - tb;
+          const ea = orderIdx(enOrder, am.engine);
+          const eb = orderIdx(enOrder, bm.engine);
+          if (ea !== eb) return ea - eb;
+        }
+        return a.project.localeCompare(b.project);
+      });
+
+      const vpRow = el('div', { className: 'matrix-vp-row' });
+      const firstM = rowCells[0] && rowCells[0].matrix;
+      const vpTitle = firstM
+        ? vpKey + ' (' + firstM.width + 'x' + firstM.height + ')'
+        : vpKey;
+      vpRow.appendChild(el('div', { className: 'matrix-vp-label mono' }, vpTitle));
+
+      const grid = el('div', { className: 'matrix-cells-grid' });
+      for (const cell of rowCells) {
+        const isActive = activeItem && activeItem.id === cell.id;
+        const cellEl = el('div', {
+          className: 'matrix-cell' + (isActive ? ' active' : ''),
+          dataset: { id: cell.id },
+        });
+
+        const cellHead = el('div', { className: 'matrix-cell-head' });
+        const cellId = el('div', { className: 'matrix-cell-id' });
+        cellId.appendChild(el('span', { className: 'status-dot dot-' + cell.status }));
+        if (cell.matrix) {
+          cellId.appendChild(el('span', { className: 'tag tag-theme' }, cell.matrix.theme));
+          cellId.appendChild(el('span', { className: 'tag tag-engine' }, cell.matrix.engine));
+        } else if (cell.project) {
+          cellId.appendChild(el('span', { className: 'tag' }, cell.project));
+        }
+        cellHead.appendChild(cellId);
+
+        if (cell.is_new_baseline) {
+          cellHead.appendChild(el('span', { className: 'tag tag-new' }, 'NEW'));
+        } else if (typeof cell.diff_ratio === 'number') {
+          cellHead.appendChild(el('span', { className: 'tag tag-diff mono' }, fmtRatio(cell.diff_ratio)));
+        }
+        cellEl.appendChild(cellHead);
+
+        const wrap = el('div', {
+          className: 'img-wrap zoom-' + state.zoom + (state.checker ? ' checker' : ''),
+        });
+        const preview = matrixCellImage(cell);
+        if (!preview.src) {
+          wrap.appendChild(el('div', { className: 'empty-state' }, preview.missing));
+        } else {
+          const img = el('img', {
+            src: preview.src,
+            alt: cell.test_title + ' ' + cell.project,
+          });
+          applyZoom200(img);
+          img.addEventListener('error', () => {
+            wrap.replaceChildren(el('div', { className: 'empty-state' }, preview.missing));
+          });
+          wrap.appendChild(img);
+        }
+        cellEl.appendChild(wrap);
+
+        const foot = el('div', { className: 'matrix-cell-foot' });
+        foot.appendChild(
+          el('span', { className: 'pill-count c-' + cell.status }, cell.status.toUpperCase())
+        );
+
+        const btns = el('div', { className: 'matrix-cell-btns' });
+        const bAcc = el('button', { className: 'btn-accept', title: 'Accept cell [A]' }, 'Accept');
+        bAcc.disabled = state.busy || cell.status === 'accepted';
+        bAcc.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          state.selectedId = cell.id;
+          postAction('/api/accept', { id: cell.id }, acceptToastFor(cell), true);
+        });
+        const bRej = el('button', { className: 'btn-reject', title: 'Reject cell [R]' }, 'Reject');
+        bRej.disabled = state.busy || cell.status !== 'pending';
+        bRej.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          state.selectedId = cell.id;
+          postAction('/api/reject', { id: cell.id }, 'Marked as rejected', true);
+        });
+        const bUndo = el('button', { className: 'btn-undo', title: 'Undo cell [U]' }, 'Undo');
+        bUndo.disabled = state.busy || cell.status === 'pending';
+        bUndo.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          state.selectedId = cell.id;
+          postAction('/api/undo', { id: cell.id }, 'Undid review decision', false);
+        });
+        const bInspect = el('button', { title: 'Inspect Side-by-Side [1]' }, 'Inspect');
+        bInspect.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          state.selectedId = cell.id;
+          state.mode = 'sbs';
+          renderSidebar();
+          renderStage();
+        });
+
+        btns.appendChild(bAcc);
+        btns.appendChild(bRej);
+        btns.appendChild(bUndo);
+        btns.appendChild(bInspect);
+        foot.appendChild(btns);
+        cellEl.appendChild(foot);
+
+        cellEl.addEventListener('click', () => {
+          state.selectedId = cell.id;
+          renderSidebar();
+          renderStage();
+        });
+        cellEl.addEventListener('dblclick', () => {
+          state.selectedId = cell.id;
+          state.mode = 'sbs';
+          renderSidebar();
+          renderStage();
+        });
+
+        grid.appendChild(cellEl);
+      }
+      vpRow.appendChild(grid);
+      rowsWrap.appendChild(vpRow);
+    }
+    card.appendChild(rowsWrap);
+    stage.appendChild(card);
+  }
+}
+
 function renderStage() {
   const item = currentItem();
   renderItemHeader(item);
@@ -2654,12 +3530,14 @@ function renderStage() {
   else if (state.mode === 'swipe') renderSwipe(stage, item);
   else if (state.mode === 'onion') renderOnion(stage, item);
   else if (state.mode === 'diff') renderDiffOnly(stage, item);
+  else if (state.mode === 'matrix') renderMatrixGrid(stage, item);
 
+  const modeHint = state.matrix ? '[1-5] Mode' : '[1-4] Mode';
   stage.appendChild(
     el(
       'div',
       { className: 'kbd-hint mono' },
-      'Shortcuts: [A] Accept  [R] Reject  [U] Undo  [J/K] Next/Prev  [1-4] Mode  [C] Checker'
+      'Shortcuts: [A] Accept  [R] Reject  [U] Undo  [J/K] Next/Prev  ' + modeHint + '  [C] Checker'
     )
   );
 }
@@ -2680,6 +3558,8 @@ function moveSelection(delta) {
   renderStage();
   const activeEl = document.querySelector('.diff-row.active');
   if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+  const activeCell = document.querySelector('.matrix-cell.active');
+  if (activeCell) activeCell.scrollIntoView({ block: 'nearest' });
 }
 
 document.querySelectorAll('#filter-pills .filter-pill').forEach((btn) => {
@@ -2691,6 +3571,21 @@ document.querySelectorAll('#filter-pills .filter-pill').forEach((btn) => {
 
 document.getElementById('project-filter').addEventListener('change', (ev) => {
   state.project = ev.target.value;
+  renderAll();
+});
+
+document.getElementById('viewport-filter').addEventListener('change', (ev) => {
+  state.viewport = ev.target.value;
+  renderAll();
+});
+
+document.getElementById('theme-filter').addEventListener('change', (ev) => {
+  state.theme = ev.target.value;
+  renderAll();
+});
+
+document.getElementById('engine-filter').addEventListener('change', (ev) => {
+  state.engine = ev.target.value;
   renderAll();
 });
 
@@ -2741,16 +3636,26 @@ document.getElementById('btn-undo').addEventListener('click', () => {
 
 document.getElementById('btn-accept-all').addEventListener('click', () => {
   const pendingCount = state.items.filter(
-    (i) => i.status === 'pending' && (!state.project || i.project === state.project)
+    (i) => i.status === 'pending' && matchesDimensionFilters(i)
   ).length;
   if (pendingCount === 0) return;
-  const scope = state.project ? ' in project "' + state.project + '"' : '';
+  const scopeParts = [];
+  if (state.project) scopeParts.push('project "' + state.project + '"');
+  if (state.viewport) scopeParts.push('viewport "' + state.viewport + '"');
+  if (state.theme) scopeParts.push('theme "' + state.theme + '"');
+  if (state.engine) scopeParts.push('engine "' + state.engine + '"');
+  const scope = scopeParts.length ? ' matching ' + scopeParts.join(', ') : '';
   if (!window.confirm('Accept all ' + pendingCount + ' pending baseline(s)' + scope + '? Backups will be saved so each can still be undone.')) {
     return;
   }
+  const reqBody = {};
+  if (state.project) reqBody.project = state.project;
+  if (state.viewport) reqBody.viewport = state.viewport;
+  if (state.theme) reqBody.theme = state.theme;
+  if (state.engine) reqBody.engine = state.engine;
   postAction(
     '/api/accept-all',
-    state.project ? { project: state.project } : {},
+    reqBody,
     (data) => {
       const count = typeof data.accepted_count === 'number' ? data.accepted_count : 0;
       const errs = Array.isArray(data.errors) ? data.errors : [];
@@ -2800,6 +3705,7 @@ document.addEventListener('keydown', (ev) => {
   else if (key === '2') { state.mode = 'swipe'; renderStage(); }
   else if (key === '3') { state.mode = 'onion'; renderStage(); }
   else if (key === '4') { state.mode = 'diff'; renderStage(); }
+  else if (key === '5' && state.matrix) { state.mode = 'matrix'; renderStage(); }
   else if (key === 'c' || key === 'C') { state.checker = !state.checker; renderStage(); }
   else if (key === 'j' || key === 'J' || key === 'ArrowDown') { ev.preventDefault(); moveSelection(1); }
   else if (key === 'k' || key === 'K' || key === 'ArrowUp') { ev.preventDefault(); moveSelection(-1); }
@@ -2965,6 +3871,8 @@ mod tests {
             status: VisualReviewStatus::Pending,
             backup_path: None,
             backup_was_missing: false,
+            matrix: None,
+            snapshot_name: None,
         };
 
         accept_item_sync(&ws, &results_dir, &mut item).expect("accept");
@@ -3013,6 +3921,8 @@ mod tests {
             status: VisualReviewStatus::Pending,
             backup_path: None,
             backup_was_missing: false,
+            matrix: None,
+            snapshot_name: None,
         };
 
         accept_item_sync(&ws, &results_dir, &mut item).expect("accept new baseline");
@@ -3124,6 +4034,8 @@ mod tests {
             status: VisualReviewStatus::Accepted,
             backup_path: Some(victim.to_string_lossy().to_string()),
             backup_was_missing: false,
+            matrix: None,
+            snapshot_name: None,
         };
 
         let err = undo_item_sync(&ws, &results_dir, &mut crafted)
@@ -3217,6 +4129,168 @@ mod tests {
         let count2 = save_visual_manifest(&results_dir, &ws, &[failed_attempt, passed_retry]);
         assert_eq!(count2, 0);
         assert!(!results_dir.join(VISUAL_MANIFEST_FILENAME).exists());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn derive_snapshot_name_strips_matrix_prefixes_and_suffixes() {
+        assert_eq!(
+            derive_snapshot_name(
+                "tests/__snapshots__/home.spec.ts/desktop-light-chromium-hero.png",
+                "desktop-light-chromium",
+                Some("desktop-light-chromium"),
+            ),
+            Some("hero".to_string())
+        );
+        assert_eq!(
+            derive_snapshot_name(
+                "tests/__snapshots__/home.spec.ts/web-app-mobile-dark-webkit-pricing-card.png",
+                "web app-mobile-dark-webkit",
+                Some("mobile-dark-webkit"),
+            ),
+            Some("pricing-card".to_string())
+        );
+        assert_eq!(
+            derive_snapshot_name(
+                "tests/__snapshots__/hero-desktop-dark-chromium.png",
+                "desktop-dark-chromium",
+                Some("desktop-dark-chromium"),
+            ),
+            Some("hero".to_string())
+        );
+        assert_eq!(
+            derive_snapshot_name("tests/__snapshots__/plain.png", "chromium", None),
+            Some("plain".to_string())
+        );
+    }
+
+    #[test]
+    fn matrix_manifest_builds_summary_groups_and_preserves_non_matrix_compat() {
+        let ws = make_temp_dir("matrix-manifest");
+        let results_dir = ws.join("test-results");
+        fs::create_dir_all(&results_dir).unwrap();
+
+        let mut cells: HashMap<String, MatrixCellMeta> = HashMap::new();
+        let specs = [
+            ("desktop-light-chromium", "desktop", 1280, 720, "light", "chromium", false, 1),
+            ("desktop-dark-chromium", "desktop", 1280, 720, "dark", "chromium", false, 1),
+            ("mobile-light-webkit", "mobile", 390, 844, "light", "webkit", true, 3),
+            ("mobile-dark-webkit", "mobile", 390, 844, "dark", "webkit", true, 3),
+        ];
+
+        let mut events = Vec::new();
+        for (id, vp, w, h, theme, engine, is_mobile, dpr) in specs {
+            cells.insert(
+                id.to_string(),
+                MatrixCellMeta {
+                    id: id.to_string(),
+                    viewport: vp.to_string(),
+                    width: w,
+                    height: h,
+                    theme: theme.to_string(),
+                    engine: engine.to_string(),
+                    is_mobile,
+                    has_touch: is_mobile,
+                    device_scale_factor: dpr,
+                    base_project: None,
+                },
+            );
+            let exp = ws.join(format!("tests/__snapshots__/home.spec.ts/{id}-hero.png"));
+            let act = results_dir.join(format!("{id}-hero-actual.png"));
+            write_solid_png(&exp, 4, 4, [10, 20, 30, 255]);
+            write_solid_png(&act, 4, 4, [200, 20, 30, 255]);
+            events.push(sample_event(
+                "tests/home.spec.ts",
+                "hero snapshot",
+                id,
+                Some("mismatch"),
+                Some(DiffPathsMeta {
+                    expected: exp.to_string_lossy().to_string(),
+                    actual: act.to_string_lossy().to_string(),
+                    diff: None,
+                }),
+            ));
+        }
+
+        let manifest = build_visual_manifest_with_matrix(&ws, &events, &cells);
+        let summary = manifest.matrix.as_ref().expect("matrix summary populated");
+        assert_eq!(summary.viewports, vec!["desktop", "mobile"]);
+        assert_eq!(summary.themes, vec!["light", "dark"]);
+        assert_eq!(summary.engines, vec!["chromium", "webkit"]);
+        assert_eq!(manifest.items.len(), 4);
+        for item in &manifest.items {
+            assert_eq!(item.snapshot_name.as_deref(), Some("hero"));
+            assert!(item.matrix.is_some());
+        }
+
+        let groups = compute_matrix_groups(&manifest.items);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].snapshot_name.as_deref(), Some("hero"));
+        assert_eq!(groups[0].item_ids.len(), 4);
+        assert_eq!(groups[0].pending, 4);
+        assert_eq!(groups[0].accepted, 0);
+        assert_eq!(groups[0].rejected, 0);
+
+        let json_out = review_json_payload(&manifest).expect("review json payload");
+        assert_eq!(json_out["matrix"]["viewports"], json!(["desktop", "mobile"]));
+        assert_eq!(json_out["matrix_groups"].as_array().unwrap().len(), 1);
+
+        // Non-matrix manifest omits matrix and matrix_groups for 100% backward compatibility.
+        let plain = build_visual_manifest(&ws, &events[..1]);
+        assert!(plain.matrix.is_none());
+        assert!(plain.items[0].matrix.is_none());
+        assert!(plain.items[0].snapshot_name.is_none());
+        let plain_json = review_json_payload(&plain).expect("plain json payload");
+        assert!(plain_json.get("matrix").is_none());
+        assert!(plain_json.get("matrix_groups").is_none());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn load_visual_manifest_backfills_matrix_summary_and_snapshot_name() {
+        let ws = make_temp_dir("matrix-backfill");
+        let exp = ws.join("tests/__snapshots__/home.spec.ts/desktop-dark-chromium-nav.png");
+        let act = ws.join("test-results/desktop-dark-chromium-nav-actual.png");
+        write_solid_png(&exp, 2, 2, [0, 0, 0, 255]);
+        write_solid_png(&act, 2, 2, [255, 255, 255, 255]);
+
+        // Hand-written manifest with item.matrix but no top-level matrix or snapshot_name.
+        let raw = json!({
+            "version": 1,
+            "generated_at_ms": 1700000000000u64,
+            "workspace_root": ws.to_string_lossy(),
+            "items": [{
+                "id": "1122334455667788",
+                "test_title": "Nav > renders",
+                "file": ws.join("tests/home.spec.ts").to_string_lossy(),
+                "line": 7,
+                "project": "desktop-dark-chromium",
+                "expected_path": exp.to_string_lossy(),
+                "actual_path": act.to_string_lossy(),
+                "is_new_baseline": false,
+                "status": "pending",
+                "matrix": {
+                    "id": "desktop-dark-chromium",
+                    "viewport": "desktop",
+                    "width": 1280,
+                    "height": 720,
+                    "theme": "dark",
+                    "engine": "chromium"
+                }
+            }]
+        });
+        let manifest_path = ws.join("test-results/.playright-visual.json");
+        fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        fs::write(&manifest_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        let (loaded, _) = load_visual_manifest(&ws, &manifest_path).expect("load matrix manifest");
+        let summary = loaded.matrix.as_ref().expect("summary backfilled");
+        assert_eq!(summary.viewports, vec!["desktop"]);
+        assert_eq!(summary.themes, vec!["dark"]);
+        assert_eq!(summary.engines, vec!["chromium"]);
+        assert_eq!(loaded.items[0].snapshot_name.as_deref(), Some("nav"));
 
         let _ = fs::remove_dir_all(&ws);
     }

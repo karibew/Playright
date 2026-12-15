@@ -717,6 +717,7 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                 impact_map: None,
                 mock_mode: None,
                 mock_dir: None,
+                matrix: None,
             },
         )
         .await?;

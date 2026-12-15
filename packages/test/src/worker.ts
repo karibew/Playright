@@ -46,6 +46,7 @@ import type {
   BrowserTracingOptions,
   CDPSession,
   EngineName,
+  MatrixCellInfo,
   NewContextOptions,
   Page,
   PlayRightConfig,
@@ -69,6 +70,8 @@ interface WorkerJob {
   projectName?: string | null;
   projectUse?: PlayRightUseOptions | null;
   engineOverride?: EngineName | null;
+  /** Active `--matrix` cell metadata propagated from the Rust test runner. */
+  matrixCell?: MatrixCellInfo | null;
   updateSnapshots: boolean;
   retries: number;
   forbidOnly?: boolean;
@@ -173,6 +176,47 @@ function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
 
 function sanitizeForFilePath(s: string): string {
   return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
+}
+
+function matrixCellUseOverrides(cell: MatrixCellInfo | null | undefined): PlayRightUseOptions {
+  if (!cell) return {};
+  return {
+    viewport: { width: cell.width, height: cell.height },
+    colorScheme: cell.theme,
+    engine: cell.engine,
+    isMobile: cell.isMobile,
+    hasTouch: cell.hasTouch,
+    deviceScaleFactor: cell.deviceScaleFactor,
+  };
+}
+
+function buildMatrixSnapshotPath(opts: {
+  absFile: string;
+  snapshotDir: string;
+  projectName: string;
+  segments: string[];
+}): string {
+  const baseDir = path.join(
+    path.dirname(opts.absFile),
+    opts.snapshotDir,
+    path.basename(opts.absFile)
+  );
+  const flat = opts.segments
+    .flatMap((s) => s.split(/[/\\]+/))
+    .filter((s) => Boolean(s) && s !== '.' && s !== '..');
+  if (flat.length === 0) return baseDir;
+  const safeProject =
+    sanitizeForFilePath(opts.projectName).replace(/^-+|-+$/g, '') || 'matrix';
+  const dirs = flat
+    .slice(0, -1)
+    .map((s) => sanitizeForFilePath(s).replace(/^-+|-+$/g, ''))
+    .filter(Boolean);
+  const last = flat[flat.length - 1];
+  const rawExt = path.extname(last);
+  const safeExt = /^\.[a-zA-Z0-9]+$/.test(rawExt) ? rawExt : '';
+  const stem = safeExt ? last.slice(0, -safeExt.length) : last;
+  const safeStem = sanitizeForFilePath(stem).replace(/^-+|-+$/g, '') || 'snapshot';
+  return path.join(baseDir, ...dirs, `${safeProject}-${safeStem}${safeExt}`);
 }
 
 function expandSnapshotPathTemplate(opts: {
@@ -1060,8 +1104,9 @@ function selectTests(
   absFile: string,
   rawFile: string
 ): RegisteredTest[] {
-  const projectCfg = job.projectName
-    ? config.projects?.find((p) => p.name === job.projectName)
+  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
+  const projectCfg = baseProjectName
+    ? config.projects?.find((p) => p.name === baseProjectName)
     : undefined;
   const grepList = job.grep
     ? [new RegExp(job.grep)]
@@ -1118,8 +1163,9 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
   const counts: Record<string, number> = {};
   const listed: Array<{ file: string; line: number; title: string; titlePath: string[]; projectName: string }> = [];
   const units: Array<{ file: string; testIds: number[] }> = [];
-  const projectCfg = job.projectName
-    ? config.projects?.find((p) => p.name === job.projectName)
+  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
+  const projectCfg = baseProjectName
+    ? config.projects?.find((p) => p.name === baseProjectName)
     : undefined;
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
@@ -1202,6 +1248,13 @@ async function main(): Promise<void> {
   // As Playwright sets them for the worker process.
   process.env.TEST_WORKER_INDEX = String(job.workerIndex ?? 0);
   process.env.TEST_PARALLEL_INDEX = String(job.parallelIndex ?? 0);
+  if (job.matrixCell) {
+    process.env.PLAYRIGHT_MATRIX_CELL = job.matrixCell.id;
+    process.env.PLAYRIGHT_MATRIX_VIEWPORT = job.matrixCell.viewport;
+    process.env.PLAYRIGHT_MATRIX_THEME = job.matrixCell.theme;
+    process.env.PLAYRIGHT_MATRIX_ENGINE = job.matrixCell.engine;
+  }
+  const matrixUse = matrixCellUseOverrides(job.matrixCell);
 
   let config: PlayRightConfig = {};
   if (job.configPath) {
@@ -1277,7 +1330,11 @@ async function main(): Promise<void> {
       } catch (loadErr) {
         // A file that cannot load fails on its own; the other files still run.
         const engine =
-          job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? 'chromium';
+          job.engineOverride ??
+          job.matrixCell?.engine ??
+          job.projectUse?.engine ??
+          config.use?.engine ??
+          'chromium';
         emitEvent({
           type: 'test_result',
           file: absFile,
@@ -1316,7 +1373,11 @@ async function main(): Promise<void> {
 
       // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
       // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
-      const fileUse: PlayRightUseOptions = { ...(config.use ?? {}), ...(job.projectUse ?? {}) };
+      const fileUse: PlayRightUseOptions = {
+        ...(config.use ?? {}),
+        ...(job.projectUse ?? {}),
+        ...matrixUse,
+      };
       const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
       const hookRequestContexts: APIRequestContextImpl[] = [];
       const newHookRequestContext = async (o: APIRequestNewContextOptions = {}) => {
@@ -1359,6 +1420,7 @@ async function main(): Promise<void> {
         extraHTTPHeaders: fileUse.extraHTTPHeaders,
         ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
         viewport: fileUse.viewport,
+        deviceScaleFactor: fileUse.deviceScaleFactor,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
         colorScheme: fileUse.colorScheme,
@@ -1372,6 +1434,7 @@ async function main(): Promise<void> {
       };
       const workerInfo: WorkerInfo = {
         project: { name: job.projectName ?? '', use: { ...fileUse } },
+        ...(job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {}),
         workerIndex: job.workerIndex ?? 0,
         parallelIndex: job.parallelIndex ?? 0,
         config,
@@ -1451,11 +1514,12 @@ async function main(): Promise<void> {
             ...(config.use ?? {}),
             ...(job.projectUse ?? {}),
             ...t.useOptions,
+            ...matrixUse,
           };
           if (serverOrigin && useOpts.baseURL) {
             useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
           }
-          const engine = job.engineOverride ?? useOpts.engine ?? 'chromium';
+          const engine = job.engineOverride ?? job.matrixCell?.engine ?? useOpts.engine ?? 'chromium';
           const projectName = job.projectName ?? engine;
 
           if (t.skip || (t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId))) {
@@ -1628,8 +1692,9 @@ async function main(): Promise<void> {
             // As in Playwright, each repetition has its own directory (the suffix is never cut).
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : '';
             const outputDir = path.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
-            const projectCfg = job.projectName
-              ? config.projects?.find((p) => p.name === job.projectName)
+            const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
+            const projectCfg = baseProjectName
+              ? config.projects?.find((p) => p.name === baseProjectName)
               : undefined;
             const snapshotPathTemplate =
               projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
@@ -1649,6 +1714,7 @@ async function main(): Promise<void> {
               retry: attempt,
               projectName,
               project: { name: projectName, use: { ...useOpts } },
+              ...(job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {}),
               workerIndex: job.workerIndex ?? 0,
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
@@ -1664,12 +1730,19 @@ async function main(): Promise<void> {
                       titlePath: t.titlePath,
                       segments,
                     })
-                  : path.join(
-                      path.dirname(absFile),
-                      useOpts.snapshotDir ?? '__screenshots__',
-                      path.basename(absFile),
-                      ...segments
-                    ),
+                  : job.matrixCell
+                    ? buildMatrixSnapshotPath({
+                        absFile,
+                        snapshotDir: useOpts.snapshotDir ?? '__screenshots__',
+                        projectName,
+                        segments,
+                      })
+                    : path.join(
+                        path.dirname(absFile),
+                        useOpts.snapshotDir ?? '__screenshots__',
+                        path.basename(absFile),
+                        ...segments
+                      ),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000,
               expectedStatus: 'passed',
               annotations: [...t.annotations],
@@ -1717,7 +1790,7 @@ async function main(): Promise<void> {
               updateSnapshots: job.updateSnapshots,
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? '__screenshots__',
-              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate),
+              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate || job.matrixCell),
               defaultVisualOpts: config.expect?.toMatchScreenshot,
               defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined as string | undefined,
