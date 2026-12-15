@@ -144,6 +144,27 @@ export interface PlayRightUseOptions {
   video?: VideoOptions;
   /** Built-in quality gates run automatically at the end of passing tests (or via `--audit`). */
   audit?: AuditConfig;
+  /** Deterministic network mock vault (`record`, `replay`, `auto`, `off`, or detailed options). */
+  mock?: MockMode | MockOptions;
+}
+
+export type MockMode = 'record' | 'replay' | 'auto' | 'off';
+
+export interface MockOptions {
+  /** Vault behavior: `record`, `replay`, `auto` (replay if present else record), or `off`. */
+  mode: MockMode;
+  /** Directory storing `.mock.json` vaults (default: `.playright/mocks`). */
+  dir?: string;
+  /** Optional URL glob or RegExp to scope interception (default: `**/*`). */
+  url?: string | RegExp;
+  /** Intercept only API calls (`fetch`/`xhr`, default) or `'all'` resource types. */
+  filter?: 'api' | 'all';
+  /** In replay mode, return 502 on unmatched requests (default: `true`) vs passing through. */
+  strict?: boolean;
+  /** Additional query parameters to ignore when computing canonical request keys. */
+  ignoreQueryParams?: string[];
+  /** Additional JSON body field names to treat as volatile when hashing request bodies. */
+  ignoreBodyFields?: string[];
 }
 
 export type A11yImpact = 'minor' | 'moderate' | 'serious' | 'critical';

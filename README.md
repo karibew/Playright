@@ -679,6 +679,7 @@ The phase specs are the original design plans, kept as history: where they diffe
 | **v0.6.0 — Built-in Quality Gates** | Zero-dep dual-engine `toPassAccessibilityAudit()`, `toMeetPerformanceBudget()`, `toPassSecurityAudit()`, `--audit=a11y,perf,security` & `use.audit` | [v0.6.0-quality-gates.md](docs/specs/v0.6.0-quality-gates.md) |
 | **v0.6.1 — Flake History, Quarantine & Watch** | Local `.playright/history.jsonl` flake scoring & commit blame (`playright flakes`), `--quarantine`, and instant watch-on-save (`playright test --watch`) | [v0.6.1-flakes-and-watch.md](docs/specs/v0.6.1-flakes-and-watch.md) |
 | **v0.6.2 — Autonomous QA (`explore` & `generate`)** | Autonomous BFS bug hunter (`playright explore`) with JSON/HTML report + smoke spec emitter, and live-verified Test-from-a-Sentence (`playright generate`) | [v0.6.2-autonomous-qa.md](docs/specs/v0.6.2-autonomous-qa.md) |
+| **v0.7.0 — Smart Test Selection & Mock Vault** | PR-diff smart test selection (`playright test --impacted [--base <ref>]` with 4-layer import/route `.playright/impact-map.json`), and deterministic 0ms Network Mock Vault (`playright test --mock=record\|replay\|auto`, `playright mock list\|inspect\|verify\|clean`) with canonical matching & auto secret redaction | [v0.7.0-impacted-and-mock-vault.md](docs/specs/v0.7.0-impacted-and-mock-vault.md) |
 
 ---
 

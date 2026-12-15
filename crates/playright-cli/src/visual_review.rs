@@ -2884,6 +2884,7 @@ mod tests {
             attachments: Vec::new(),
             repeat_each_index: 0,
             diagnosis: None,
+            visited_routes: Vec::new(),
         }
     }
 

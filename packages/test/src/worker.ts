@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { API_CALL_SITE, pendingApiCall, runInApiCallScope } from './apiCall.ts';
 import { resolveAuditConfig, runConfiguredAudits } from './audits/index.ts';
+import { MockVaultSession, resolveMockConfig } from './mock-vault.ts';
 import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
 import {
   abortRunningTest,
@@ -139,6 +140,7 @@ interface TestResultEvent {
   failureSomPath?: string;
   diffPaths?: { expected: string; actual: string; diff?: string };
   telemetryEvents: Array<Record<string, unknown>>;
+  visitedRoutes?: string[];
   attachments?: Array<{ name: string; contentType: string; path?: string }>;
 }
 
@@ -707,6 +709,7 @@ const CONTEXT_OPTION_KEYS = [
   'recordHar',
   'trace',
   'video',
+  'mock',
 ] as const;
 
 function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
@@ -1742,6 +1745,21 @@ async function main(): Promise<void> {
             let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
             let effectiveTraceCfg = resolveTraceConfig(useOpts.trace);
             let autoTracingStarted = false;
+            let mockVaultSession: MockVaultSession | null = null;
+            const visitedRoutes = new Set<string>();
+            const recordVisitedRoute = (rawUrl: string, priority = false) => {
+              if (!rawUrl) return;
+              if (!priority && visitedRoutes.size >= 64) return;
+              if (priority && visitedRoutes.size >= 128) return;
+              if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return;
+              try {
+                const u = new URL(rawUrl);
+                const p = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+                if (p) visitedRoutes.add(p.toLowerCase());
+              } catch {
+                // Ignore non-URL strings
+              }
+            };
             let failedErr: unknown = null;
             let skippedDynamic = false;
             let failureSomPath: string | undefined;
@@ -1866,6 +1884,29 @@ async function main(): Promise<void> {
                 context = leased.context;
                 page = leased.page;
                 mainContext = leased.context;
+                leased.context.on('response', (res) => {
+                  const rt = res.request().resourceType();
+                  if (rt === 'document') {
+                    recordVisitedRoute(res.url(), true);
+                  } else if (rt === 'fetch' || rt === 'xhr') {
+                    recordVisitedRoute(res.url(), false);
+                  }
+                });
+                const mockCfg = resolveMockConfig(
+                  ctxUse.mock,
+                  process.env.PLAYRIGHT_MOCK,
+                  process.env.PLAYRIGHT_MOCK_DIR
+                );
+                if (mockCfg) {
+                  const relSpec = path.relative(process.cwd(), absFile).replace(/\\/g, '/');
+                  const vaultTestId = `${relSpec}::${t.titlePath.join(' › ')}`;
+                  mockVaultSession = await MockVaultSession.attach(
+                    leased.context,
+                    vaultTestId,
+                    process.cwd(),
+                    mockCfg
+                  );
+                }
                 effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
                 if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
                   await leased.context.tracing.start({
@@ -1906,6 +1947,7 @@ async function main(): Promise<void> {
                   recordHar: useOpts.recordHar,
                   trace: useOpts.trace,
                   video: useOpts.video,
+                  mock: useOpts.mock,
                 },
                 testInfo,
                 effectiveTimeout,
@@ -1996,6 +2038,21 @@ async function main(): Promise<void> {
                       if (auditTimer !== undefined) clearTimeout(auditTimer);
                     }
                   }
+                }
+              }
+              if (page && !page.isClosed()) {
+                recordVisitedRoute(page.url(), true);
+              }
+              if (
+                mockVaultSession &&
+                !skippedDynamic &&
+                failedErr === null &&
+                expectCtx.softErrors.length === 0
+              ) {
+                try {
+                  await mockVaultSession.flush();
+                } catch (mockErr) {
+                  failedErr = mockErr;
                 }
               }
               selectors.setTestIdAttribute(prevTestIdAttr);
@@ -2156,6 +2213,7 @@ async function main(): Promise<void> {
                 retry: attempt,
                 durationMs,
                 telemetryEvents: [],
+                ...(visitedRoutes.size > 0 ? { visitedRoutes: [...visitedRoutes] } : {}),
                 ...(reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}),
               };
               break;
@@ -2191,6 +2249,7 @@ async function main(): Promise<void> {
               failureSomPath,
               diffPaths: expectCtx.lastDiffPaths,
               telemetryEvents,
+              ...(visitedRoutes.size > 0 ? { visitedRoutes: [...visitedRoutes] } : {}),
               ...(reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}),
             };
             // A baseline written by this attempt would make the retry compare the page with

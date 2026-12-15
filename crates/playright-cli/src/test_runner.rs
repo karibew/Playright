@@ -54,6 +54,16 @@ pub struct TestCmdOpts {
     pub quarantine: bool,
     /// Suppress interactive HTML report auto-open (used by `playright test --watch`).
     pub suppress_html_open: bool,
+    /// `--impacted`: smart test selection from git diff + transitive imports + `.playright/impact-map.json`.
+    pub impacted: bool,
+    /// `--base`: explicit git base ref for `--impacted`.
+    pub impact_base: Option<String>,
+    /// `--impact-map`: override path to `.playright/impact-map.json`.
+    pub impact_map: Option<PathBuf>,
+    /// `--mock`: deterministic network mock vault mode (`record`, `replay`, `auto`, `off`).
+    pub mock_mode: Option<String>,
+    /// `--mock-dir`: override directory for `.mock.json` vaults.
+    pub mock_dir: Option<PathBuf>,
 }
 
 /// Validate the comma-separated `--audit` CLI flag early so typos fail fast before spawning workers.
@@ -74,6 +84,15 @@ pub fn validate_audit_flag(raw: &str) -> anyhow::Result<()> {
 fn apply_debug_mode_overrides(opts: &mut TestCmdOpts, extra_env: &mut HashMap<String, String>) {
     if let Some(ref audit) = opts.audit {
         extra_env.insert("PLAYRIGHT_AUDIT".to_string(), audit.trim().to_string());
+    }
+    if let Some(ref mock_mode) = opts.mock_mode {
+        extra_env.insert("PLAYRIGHT_MOCK".to_string(), mock_mode.trim().to_string());
+    }
+    if let Some(ref mock_dir) = opts.mock_dir {
+        extra_env.insert(
+            "PLAYRIGHT_MOCK_DIR".to_string(),
+            mock_dir.to_string_lossy().to_string(),
+        );
     }
     if !opts.debug {
         return;
@@ -1288,6 +1307,9 @@ pub(crate) struct TestResultEvent {
     /// Structured flake/failure diagnosis derived from the failure capsule (#130).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnosis: Option<crate::flake_diagnosis::FlakeDiagnosis>,
+    /// Unique normalized route pathnames visited during the test (used by `--impacted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) visited_routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1334,6 +1356,7 @@ impl TestResultEvent {
             attachments: Vec::new(),
             repeat_each_index: 0,
             diagnosis: None,
+            visited_routes: Vec::new(),
         }
     }
 }
@@ -1399,6 +1422,7 @@ impl TestBegin {
             attachments: Vec::new(),
             repeat_each_index: 0,
             diagnosis: None,
+            visited_routes: Vec::new(),
         }
     }
 }
@@ -1572,6 +1596,51 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         }
     }
 
+    if opts.impacted {
+        let total_before = spec_files.len();
+        match crate::impact::select_impacted_specs(
+            &cwd,
+            opts.impact_base.as_deref(),
+            opts.impact_map.as_deref(),
+            &spec_files,
+        ) {
+            Ok(sel) => {
+                if !opts.json {
+                    if let Some(ref trigger) = sel.global_trigger {
+                        eprintln!(
+                            "Impacted selection: {}/{total_before} specs selected (base: {}, global trigger: {trigger})",
+                            sel.selected.len(),
+                            sel.base_used,
+                        );
+                    } else {
+                        eprintln!(
+                            "Impacted selection: {}/{total_before} specs selected (base: {}, {} changed file(s))",
+                            sel.selected.len(),
+                            sel.base_used,
+                            sel.changed_count,
+                        );
+                        for (spec_path, why) in sel.reasons.iter().take(10) {
+                            let rel = spec_path
+                                .strip_prefix(&cwd)
+                                .unwrap_or(spec_path)
+                                .display();
+                            eprintln!("  - {rel}: {}", why.join("; "));
+                        }
+                        if sel.reasons.len() > 10 {
+                            eprintln!("  … and {} more spec(s)", sel.reasons.len() - 10);
+                        }
+                    }
+                }
+                spec_files = sel.selected;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        }
+    }
+
     let reporters = if opts.json {
         vec![Reporter::simple("json")]
     } else {
@@ -1667,10 +1736,13 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         || opts.grep_invert.is_some()
         || opts.last_failed
         || opts.only_changed.is_some()
+        || opts.impacted
         || shard.is_some();
     let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
-    let (all_spec_files, all_project_files) =
-        if narrowed && has_dependencies && (!opts.targets.is_empty() || opts.only_changed.is_some()) {
+    let (all_spec_files, all_project_files) = if narrowed
+        && has_dependencies
+        && (!opts.targets.is_empty() || opts.only_changed.is_some() || opts.impacted)
+    {
         let (all, _) = match discover_specs(
             &cwd,
             &config_dir,
@@ -1768,7 +1840,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     }
 
     if project_runs.iter().all(|p| p.files.is_empty()) {
-        if project_files.is_some() && !opts.last_failed && opts.only_changed.is_none() {
+        if project_files.is_some() && !opts.last_failed && opts.only_changed.is_none() && !opts.impacted {
             for name in project_runs.iter().filter_map(|p| p.name.as_deref()) {
                 eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
             }
@@ -2317,6 +2389,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let visual_diff_count =
         crate::visual_review::save_visual_manifest(&results_dir, &cwd, &all_results);
     crate::flakes_cmd::record_run_history(&cwd, &all_results);
+    crate::impact::record_impact_map(&cwd, opts.impact_map.as_deref(), &all_results);
 
     for reporter_kind in &reporters {
         render_report(
@@ -5522,6 +5595,7 @@ mod tests {
             attachments: Vec::new(),
             repeat_each_index: 0,
             diagnosis: None,
+            visited_routes: Vec::new(),
         }
     }
 
@@ -6155,6 +6229,11 @@ mod tests {
             audit: Some("a11y,security".to_string()),
             quarantine: false,
             suppress_html_open: false,
+            impacted: false,
+            impact_base: None,
+            impact_map: None,
+            mock_mode: Some("replay".to_string()),
+            mock_dir: Some(PathBuf::from(".playright/mocks")),
         };
         let mut env = HashMap::new();
         apply_debug_mode_overrides(&mut opts, &mut env);
@@ -6166,6 +6245,11 @@ mod tests {
         assert_eq!(
             env.get("PLAYRIGHT_AUDIT").map(String::as_str),
             Some("a11y,security")
+        );
+        assert_eq!(env.get("PLAYRIGHT_MOCK").map(String::as_str), Some("replay"));
+        assert_eq!(
+            env.get("PLAYRIGHT_MOCK_DIR").map(String::as_str),
+            Some(".playright/mocks")
         );
         assert!(validate_audit_flag("a11y,perf,security").is_ok());
         assert!(validate_audit_flag("all").is_ok());

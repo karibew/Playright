@@ -8,10 +8,12 @@ mod format;
 mod generate_cmd;
 mod headful;
 mod html_reporter;
+mod impact;
 mod init_cmd;
 mod ios_cmd;
 mod mcp_server;
 mod migrate_report;
+mod mock_cmd;
 use playright_daemon::reaper;
 mod session_id;
 mod setup_cmd;
@@ -140,6 +142,7 @@ impl From<ScrollDirArg> for ScrollDirection {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Subcommands {
     /// Open URL in isolated session and capture initial Context Capsule
     Open {
@@ -407,6 +410,26 @@ enum Subcommands {
         /// Watch files and re-run changed specs automatically on save
         #[arg(long)]
         watch: bool,
+        /// Select only specs impacted by git changes (direct, transitive imports, and route impact-map)
+        #[arg(long)]
+        impacted: bool,
+        /// Base git ref for `--impacted` diff (default: working tree vs HEAD, or default branch)
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// Override path for the persisted impact map (default: .playright/impact-map.json)
+        #[arg(long, value_name = "PATH")]
+        impact_map: Option<std::path::PathBuf>,
+        /// Deterministic network mock vault mode: record, replay, auto, or off
+        #[arg(long, value_name = "MODE")]
+        mock: Option<String>,
+        /// Override directory storing `.mock.json` vault files (default: .playright/mocks)
+        #[arg(long, value_name = "DIR")]
+        mock_dir: Option<std::path::PathBuf>,
+    },
+    /// Inspect, verify, and clean deterministic network mock vaults
+    Mock {
+        #[command(subcommand)]
+        action: mock_cmd::MockSubcommand,
     },
     /// Inspect flake history, flake scores, first-flaky commits, and manage test quarantine
     Flakes {
@@ -1049,6 +1072,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::ShowTrace { .. }
             | Subcommands::Review { .. }
             | Subcommands::Flakes { .. }
+            | Subcommands::Mock { .. }
             | Subcommands::Generate {
                 plan_only: true,
                 verify: false,
@@ -1335,10 +1359,28 @@ async fn real_main() -> anyhow::Result<()> {
         audit,
         quarantine,
         watch,
+        impacted,
+        base,
+        impact_map,
+        mock,
+        mock_dir,
     } = cli.command
     {
         if let Some(ref raw_audit) = audit {
             test_runner::validate_audit_flag(raw_audit)?;
+        }
+        let validated_mock = match mock.as_deref() {
+            Some(raw_mock) => Some(mock_cmd::validate_mock_flag(raw_mock)?),
+            None => None,
+        };
+        if impacted && only_changed.is_some() {
+            anyhow::bail!("--impacted cannot be combined with --only-changed");
+        }
+        if base.is_some() && !impacted {
+            anyhow::bail!("--base requires --impacted");
+        }
+        if let Some(ref raw_base) = base {
+            impact::validate_git_base_ref(raw_base)?;
         }
         let engine_override = match cli.engine {
             Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
@@ -1352,6 +1394,12 @@ async fn real_main() -> anyhow::Result<()> {
             }
             if audit.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
                 anyhow::bail!("--audit cannot be combined with --ui; configure `use.audit` in playright.config.ts or run `playright test --audit=...`");
+            }
+            if impacted {
+                anyhow::bail!("--impacted cannot be combined with --ui");
+            }
+            if validated_mock.is_some() {
+                anyhow::bail!("--mock cannot be combined with --ui; configure `use.mock` in playright.config.ts or run `playright test --mock=...`");
             }
             let code = ui_mode::run_ui_mode(
                 &paths,
@@ -1409,6 +1457,11 @@ async fn real_main() -> anyhow::Result<()> {
             audit,
             quarantine,
             suppress_html_open: false,
+            impacted,
+            impact_base: base,
+            impact_map,
+            mock_mode: validated_mock,
+            mock_dir,
         };
         let code = if watch {
             watch_test::run_watch_test_loop(&paths, test_opts).await?
@@ -1496,6 +1549,14 @@ async fn real_main() -> anyhow::Result<()> {
 
     if let Subcommands::Flakes { limit, all, action } = cli.command {
         let code = flakes_cmd::run_flakes_command(action, limit, all, cli.json)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    if let Subcommands::Mock { action } = cli.command {
+        let code = mock_cmd::run_mock_command(action, cli.json)?;
         if code != 0 {
             std::process::exit(code);
         }
@@ -1925,6 +1986,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::ShowTrace { .. }
         | Subcommands::Review { .. }
         | Subcommands::Flakes { .. }
+        | Subcommands::Mock { .. }
         | Subcommands::Explore { .. }
         | Subcommands::Generate { .. }
         | Subcommands::Watch { .. }

@@ -1620,6 +1620,7 @@ mod tests {
             attachments: Vec::new(),
             repeat_each_index: 0,
             diagnosis: None,
+            visited_routes: Vec::new(),
         };
         enrich_test_results(std::slice::from_mut(&mut ev));
         let report = build_heal_report(&[ev]);
