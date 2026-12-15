@@ -40,3 +40,12 @@ test-results/
 .env
 .env.*
 !.env.example
+
+# Trial suites (generated auth, reports, dependencies)
+trials/**/node_modules/
+trials/**/.auth/
+trials/**/playwright/.auth/
+trials/**/playwright/.cache/
+trials/**/test-results/
+trials/**/playwright-report/
+trials/**/blob-report/

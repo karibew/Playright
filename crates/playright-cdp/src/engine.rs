@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -16,21 +16,22 @@ use playright_engine::{
 };
 use playright_protocol::{
     ConsoleArg, ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
-    FileChooserPayloadFile, FrameInfo, GeolocationSpec, HttpCredentialsSpec,
-    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, NetworkDetail,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
-    WorkerTargetInfo,
+    FileChooserPayloadFile, FrameInfo, GeolocationSpec, HandleArg, HandlePropertyEntry,
+    HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
+    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
+    NetworkDetail, PageAssertionKind, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
+    TelemetryEventKind, ViewportConfig, WorkerTargetInfo,
 };
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
 use tracing::warn;
 
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
 use crate::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_locator_js, build_resolve_strict_locator_js, build_resolve_strict_locator_sync_js,
-    extract_resilient_selector_fn_js,
+    build_query_chain_all_js, build_query_chain_first_js, build_query_locator_js,
+    build_query_selector_js, build_query_selector_on_this_fn, build_resolve_strict_locator_js,
+    build_resolve_strict_locator_sync_js, extract_resilient_selector_fn_js,
 };
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
@@ -668,6 +669,25 @@ struct PrewarmedSlot {
     events_tx: broadcast::Sender<EngineRawEvent>,
 }
 
+const DEFAULT_TRACING_CATEGORIES: &[&str] = &[
+    "-*",
+    "devtools.timeline",
+    "v8.execute",
+    "disabled-by-default-devtools.timeline",
+    "disabled-by-default-devtools.timeline.frame",
+    "toplevel",
+    "blink.console",
+    "blink.user_timing",
+    "latencyInfo",
+    "disabled-by-default-devtools.timeline.stack",
+    "disabled-by-default-v8.cpu_profiler",
+];
+
+struct ActiveBrowserTrace {
+    collector: tokio::task::JoinHandle<Result<Vec<Value>, EngineError>>,
+    cancel_tx: oneshot::Sender<()>,
+}
+
 pub struct ChromiumEngine {
     launch_cfg: ChromiumLaunchConfig,
     conn: Arc<CdpConnection>,
@@ -676,6 +696,11 @@ pub struct ChromiumEngine {
     inflight_replenishing: Arc<AtomicUsize>,
     page_dispatchers: TelemetryMap,
     shutting_down: Arc<AtomicBool>,
+    /// Browser-level raw CDP sessions (`browser.newBrowserCDPSession()`), by local id.
+    browser_raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+    next_browser_cdp_id: AtomicU64,
+    /// Active browser-level CDP trace (`browser.startTracing()` / `browser.stopTracing()`).
+    active_trace: Mutex<Option<ActiveBrowserTrace>>,
 }
 
 impl ChromiumEngine {
@@ -727,8 +752,12 @@ impl ChromiumEngine {
         prewarmed_target: usize,
     ) -> Result<Arc<Self>, EngineError> {
         let conn = CdpConnection::spawn(&launch_cfg)?;
+        let handshake_timeout = launch_cfg
+            .launch_timeout_ms
+            .map(|ms| Duration::from_millis(ms.max(1000)))
+            .unwrap_or(Duration::from_secs(10));
         if let Err(err) = conn
-            .call_with_timeout(None, "Browser.getVersion", None, Duration::from_secs(10))
+            .call_with_timeout(None, "Browser.getVersion", None, handshake_timeout)
             .await
         {
             conn.shutdown().await;
@@ -745,6 +774,9 @@ impl ChromiumEngine {
             inflight_replenishing: Arc::new(AtomicUsize::new(0)),
             page_dispatchers: page_dispatchers.clone(),
             shutting_down: shutting_down.clone(),
+            browser_raw_sessions: Mutex::new(HashMap::new()),
+            next_browser_cdp_id: AtomicU64::new(1),
+            active_trace: Mutex::new(None),
         });
 
         tokio::spawn(cdp_event_router(conn.clone(), page_dispatchers, shutting_down));
@@ -980,6 +1012,11 @@ impl BrowserEngine for ChromiumEngine {
 
     async fn shutdown(&self) -> Result<(), EngineError> {
         self.shutting_down.store(true, Ordering::Relaxed);
+        if let Some(trace) = self.active_trace.lock().await.take() {
+            let _ = trace.cancel_tx.send(());
+            trace.collector.abort();
+        }
+        self.browser_raw_sessions.lock().await.clear();
         let _ = self
             .conn
             .call_with_timeout(None, "Browser.close", None, Duration::from_secs(2))
@@ -987,6 +1024,245 @@ impl BrowserEngine for ChromiumEngine {
         self.conn.shutdown().await;
         let _ = std::fs::remove_dir_all(download_root());
         Ok(())
+    }
+
+    async fn browser_cdp_session_attach(&self) -> Result<String, EngineError> {
+        const MAX_BROWSER_RAW_SESSIONS: usize = 64;
+        let mut sessions = self.browser_raw_sessions.lock().await;
+        if sessions.len() >= MAX_BROWSER_RAW_SESSIONS {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("maximum concurrent browser CDP sessions ({MAX_BROWSER_RAW_SESSIONS}) exceeded"),
+                false,
+            ));
+        }
+        let rx = self.conn.subscribe_events();
+        let id = format!(
+            "browser-cdp-{}",
+            self.next_browser_cdp_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let session = RawCdpSession {
+            rx,
+            queue: VecDeque::new(),
+            next_seq: 1,
+            detached: false,
+        };
+        sessions.insert(id.clone(), Arc::new(Mutex::new(session)));
+        Ok(id)
+    }
+
+    async fn browser_cdp_session_send(
+        &self,
+        cdp_session_id: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, EngineError> {
+        let session = self
+            .browser_raw_sessions
+            .lock()
+            .await
+            .get(cdp_session_id)
+            .cloned()
+            .ok_or_else(|| raw_cdp_session_detached(Some(method)))?;
+        {
+            let mut guard = session.lock().await;
+            guard.pull_browser();
+            if guard.detached {
+                return Err(raw_cdp_session_detached(Some(method)));
+            }
+        }
+        self.conn
+            .call(None, method, params)
+            .await
+            .map_err(|err| match err {
+                EngineError::Coded {
+                    code,
+                    message,
+                    retryable,
+                } => EngineError::Coded {
+                    code,
+                    message: format!("Protocol error ({method}): {message}"),
+                    retryable,
+                },
+                EngineError::Internal(message) => {
+                    EngineError::Internal(format!("Protocol error ({method}): {message}"))
+                }
+                other => other,
+            })
+    }
+
+    async fn browser_cdp_session_poll(
+        &self,
+        cdp_session_id: &str,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<(Vec<Value>, bool), EngineError> {
+        let session = self
+            .browser_raw_sessions
+            .lock()
+            .await
+            .get(cdp_session_id)
+            .cloned()
+            .ok_or_else(|| raw_cdp_session_detached(None))?;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
+        loop {
+            {
+                let mut guard = session.lock().await;
+                guard.pull_browser();
+                while guard.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
+                    guard.queue.pop_front();
+                }
+                if !guard.queue.is_empty()
+                    || guard.detached
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    let events = guard.queue.iter().map(|(_, ev)| ev.clone()).collect();
+                    return Ok((events, guard.detached));
+                }
+            }
+            tokio::time::sleep(RAW_CDP_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn browser_cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
+        self.browser_raw_sessions.lock().await.remove(cdp_session_id);
+        Ok(())
+    }
+
+    async fn browser_start_tracing(
+        &self,
+        screenshots: bool,
+        categories: Option<Vec<String>>,
+    ) -> Result<(), EngineError> {
+        let mut guard = self.active_trace.lock().await;
+        if guard.is_some() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "Cannot start recording trace twice".to_string(),
+                false,
+            ));
+        }
+        let mut cats: Vec<String> = categories.unwrap_or_else(|| {
+            DEFAULT_TRACING_CATEGORIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        });
+        if screenshots
+            && !cats
+                .iter()
+                .any(|c| c == "disabled-by-default-devtools.screenshot")
+        {
+            cats.push("disabled-by-default-devtools.screenshot".to_string());
+        }
+
+        let mut rx = self.conn.subscribe_events();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let collector = tokio::spawn(async move {
+            const MAX_BROWSER_TRACE_BYTES: usize = 32 * 1024 * 1024;
+            let mut events: Vec<Value> = Vec::new();
+            let mut approx_bytes: usize = 0;
+            let mut truncated = false;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        return Err(EngineError::Internal("browser tracing cancelled".to_string()));
+                    }
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) if ev.session_id.is_none() => {
+                                if ev.method == "Tracing.dataCollected" {
+                                    if !truncated {
+                                        if let Some(arr) = ev.params["value"].as_array() {
+                                            for item in arr {
+                                                let sz = serde_json::to_string(item).map(|s| s.len()).unwrap_or(64);
+                                                if approx_bytes.saturating_add(sz) > MAX_BROWSER_TRACE_BYTES {
+                                                    warn!(
+                                                        "browser tracing exceeded {MAX_BROWSER_TRACE_BYTES} byte cap; dropping further trace chunks"
+                                                    );
+                                                    truncated = true;
+                                                    break;
+                                                }
+                                                approx_bytes += sz;
+                                                events.push(item.clone());
+                                            }
+                                        }
+                                    }
+                                } else if ev.method == "Tracing.tracingComplete" {
+                                    return Ok(events);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                warn!("browser tracing event stream lagged by {n} events");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                return Err(EngineError::Disconnected(
+                                    "CDP connection closed during tracing".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let params = json!({
+            "categories": cats.join(","),
+            "transferMode": "ReportEvents",
+        });
+        if let Err(err) = self.conn.call(None, "Tracing.start", Some(params)).await {
+            let _ = cancel_tx.send(());
+            collector.abort();
+            return Err(err);
+        }
+
+        *guard = Some(ActiveBrowserTrace {
+            collector,
+            cancel_tx,
+        });
+        Ok(())
+    }
+
+    async fn browser_stop_tracing(&self) -> Result<Vec<u8>, EngineError> {
+        let trace = self.active_trace.lock().await.take().ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "Must start tracing before stopping".to_string(),
+                false,
+            )
+        })?;
+        let ActiveBrowserTrace {
+            collector,
+            cancel_tx,
+        } = trace;
+
+        if let Err(err) = self.conn.call(None, "Tracing.end", None).await {
+            let _ = cancel_tx.send(());
+            collector.abort();
+            return Err(err);
+        }
+
+        let events = match tokio::time::timeout(Duration::from_secs(30), collector).await {
+            Ok(Ok(Ok(events))) => events,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(join_err)) => {
+                return Err(EngineError::Internal(format!(
+                    "browser tracing collector task failed: {join_err}"
+                )));
+            }
+            Err(_) => {
+                let _ = cancel_tx.send(());
+                return Err(EngineError::Internal(
+                    "timed out waiting for Tracing.tracingComplete".to_string(),
+                ));
+            }
+        };
+        drop(cancel_tx);
+
+        serde_json::to_vec(&json!({ "traceEvents": events }))
+            .map_err(|e| EngineError::Internal(format!("failed to serialize trace JSON: {e}")))
     }
 }
 
@@ -1419,6 +1695,7 @@ impl EngineContext for ChromiumContext {
             http_credentials: self.http_credentials.clone(),
             javascript_enabled: self.javascript_enabled,
             screencast_task: Mutex::new(None),
+            handles: Mutex::new(CdpHandleRegistry::default()),
         }))
     }
 
@@ -2098,6 +2375,22 @@ pub struct ChromiumPage {
     http_credentials: Option<HttpCredentialsSpec>,
     javascript_enabled: bool,
     screencast_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Tracked CDP remote object handles (`objectId` -> owning session/frame), bounded to `MAX_TRACKED_HANDLES`.
+    handles: Mutex<CdpHandleRegistry>,
+}
+
+const MAX_TRACKED_HANDLES: usize = 2048;
+
+#[derive(Debug, Clone)]
+struct TrackedCdpHandle {
+    cdp_session_id: String,
+    frame_id: Option<String>,
+}
+
+#[derive(Default)]
+struct CdpHandleRegistry {
+    handles: HashMap<String, TrackedCdpHandle>,
+    order: VecDeque<String>,
 }
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
@@ -2153,6 +2446,35 @@ impl RawCdpSession {
                 }
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
                     warn!("raw CDP session {id} lagged by {n} events");
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    self.detached = true;
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+    }
+
+    /// Moves browser-level events (`session_id: None`) received so far into the queue.
+    fn pull_browser(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    if ev.session_id.is_none() {
+                        let seq = self.next_seq;
+                        self.next_seq += 1;
+                        if self.queue.len() >= RAW_CDP_QUEUE_CAP {
+                            self.queue.pop_front();
+                        }
+                        self.queue.push_back((
+                            seq,
+                            json!({ "seq": seq, "method": ev.method, "params": ev.params }),
+                        ));
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    warn!("browser raw CDP session lagged by {n} events");
                 }
                 Err(broadcast::error::TryRecvError::Closed) => {
                     self.detached = true;
@@ -2745,6 +3067,7 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        self.release_all_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -2863,6 +3186,7 @@ impl EnginePage for ChromiumPage {
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_events();
         self.eval_json("history.back()", false).await?;
+        self.release_all_handles().await;
         self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
             .await
     }
@@ -2882,11 +3206,13 @@ impl EnginePage for ChromiumPage {
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_events();
         self.eval_json("history.forward()", false).await?;
+        self.release_all_handles().await;
         self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
             .await
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.release_all_handles().await;
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_events();
@@ -6016,6 +6342,508 @@ impl EnginePage for ChromiumPage {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
+
+    async fn eval_handle(
+        &self,
+        expression: &str,
+        args: &[HandleArg],
+        return_by_value: bool,
+        await_promise: bool,
+        frame_id: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let (cdp_sid, ctx_id) = self.resolve_handle_frame_context(frame_id).await?;
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let res = if args.is_empty() {
+            let mut params = json!({
+                "expression": expression,
+                "awaitPromise": await_promise,
+                "returnByValue": return_by_value,
+            });
+            if let Some(cid) = ctx_id {
+                params["contextId"] = json!(cid);
+            }
+            self.conn
+                .call_with_timeout(Some(&cdp_sid), "Runtime.evaluate", Some(params), timeout)
+                .await?
+        } else {
+            let mut global_params = json!({
+                "expression": "globalThis",
+                "returnByValue": false,
+            });
+            if let Some(cid) = ctx_id {
+                global_params["contextId"] = json!(cid);
+            }
+            let global_res = self
+                .conn
+                .call_with_timeout(
+                    Some(&cdp_sid),
+                    "Runtime.evaluate",
+                    Some(global_params),
+                    Duration::from_secs(5),
+                )
+                .await?;
+            let global_oid = global_res["result"]["objectId"]
+                .as_str()
+                .ok_or_else(|| {
+                    EngineError::coded(
+                        ErrorCode::ScriptEvaluationError,
+                        "failed to resolve globalThis handle for evaluation".to_string(),
+                        false,
+                    )
+                })?
+                .to_string();
+            let call_args = cdp_args_from_handle_args(args);
+            let fn_decl = format!("function(...__pr_args) {{ return ({expression})(...__pr_args); }}");
+            let call_res = self
+                .conn
+                .call_with_timeout(
+                    Some(&cdp_sid),
+                    "Runtime.callFunctionOn",
+                    Some(json!({
+                        "objectId": global_oid,
+                        "functionDeclaration": fn_decl,
+                        "arguments": call_args,
+                        "awaitPromise": await_promise,
+                        "returnByValue": return_by_value,
+                    })),
+                    timeout,
+                )
+                .await;
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_sid),
+                    "Runtime.releaseObject",
+                    Some(json!({ "objectId": global_oid })),
+                )
+                .await;
+            call_res?
+        };
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        if return_by_value {
+            let is_undef = res["result"]["type"].as_str() == Some("undefined");
+            let mut out = json!({
+                "value": res["result"]["value"],
+                "undefined": is_undef,
+            });
+            if let Some(u) = res["result"]["unserializableValue"].as_str() {
+                out["unserializable_value"] = json!(u);
+            }
+            return Ok(out);
+        }
+
+        let desc = self
+            .remote_object_to_descriptor(&res["result"], &cdp_sid, frame_id)
+            .await;
+        serde_json::to_value(desc)
+            .map_err(|e| EngineError::Internal(format!("failed to encode handle descriptor: {e}")))
+    }
+
+    async fn call_on_handle(
+        &self,
+        handle_id: &str,
+        function_declaration: &str,
+        args: &[HandleArg],
+        return_by_value: bool,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let (cdp_sid, frame_id) = self.lookup_handle_owner(handle_id).await;
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let call_args = cdp_args_from_handle_args(args);
+        let res = self
+            .conn
+            .call_with_timeout(
+                Some(&cdp_sid),
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": handle_id,
+                    "functionDeclaration": function_declaration,
+                    "arguments": call_args,
+                    "awaitPromise": await_promise,
+                    "returnByValue": return_by_value,
+                })),
+                timeout,
+            )
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        if return_by_value {
+            let is_undef = res["result"]["type"].as_str() == Some("undefined");
+            let mut out = json!({
+                "value": res["result"]["value"],
+                "undefined": is_undef,
+            });
+            if let Some(u) = res["result"]["unserializableValue"].as_str() {
+                out["unserializable_value"] = json!(u);
+            }
+            return Ok(out);
+        }
+
+        let desc = self
+            .remote_object_to_descriptor(&res["result"], &cdp_sid, frame_id.as_deref())
+            .await;
+        serde_json::to_value(desc)
+            .map_err(|e| EngineError::Internal(format!("failed to encode handle descriptor: {e}")))
+    }
+
+    async fn get_handle_properties(
+        &self,
+        handle_id: &str,
+    ) -> Result<Vec<HandlePropertyEntry>, EngineError> {
+        let (cdp_sid, frame_id) = self.lookup_handle_owner(handle_id).await;
+        let res = self
+            .conn
+            .call(
+                Some(&cdp_sid),
+                "Runtime.getProperties",
+                Some(json!({
+                    "objectId": handle_id,
+                    "ownProperties": true,
+                })),
+            )
+            .await?;
+
+        let mut out = Vec::new();
+        if let Some(list) = res["result"].as_array() {
+            for prop in list {
+                if prop["enumerable"].as_bool() != Some(true) {
+                    continue;
+                }
+                let Some(name) = prop["name"].as_str() else {
+                    continue;
+                };
+                let Some(val) = prop.get("value") else {
+                    continue;
+                };
+                let descriptor = self
+                    .remote_object_to_descriptor(val, &cdp_sid, frame_id.as_deref())
+                    .await;
+                out.push(HandlePropertyEntry {
+                    name: name.to_string(),
+                    descriptor,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn release_handle(&self, handle_id: &str) -> Result<(), EngineError> {
+        let owner = {
+            let mut reg = self.handles.lock().await;
+            reg.order.retain(|id| id != handle_id);
+            reg.handles.remove(handle_id)
+        };
+        let cdp_sid = owner
+            .map(|o| o.cdp_session_id)
+            .unwrap_or_else(|| self.cdp_session_id.clone());
+        let _ = self
+            .conn
+            .call(
+                Some(&cdp_sid),
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": handle_id })),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn query_handle(
+        &self,
+        selector: &str,
+        parent_handle_id: Option<&str>,
+        frame_id: Option<&str>,
+        locator: Option<&LocatorChain>,
+    ) -> Result<Option<RemoteHandleDescriptor>, EngineError> {
+        let val = if let Some(chain) = locator {
+            let expr = build_query_chain_first_js(chain);
+            self.eval_handle(&expr, &[], false, false, frame_id, Some(10_000))
+                .await?
+        } else if let Some(parent_id) = parent_handle_id {
+            let fn_decl = build_query_selector_on_this_fn(selector, false);
+            self.call_on_handle(parent_id, &fn_decl, &[], false, false, Some(10_000))
+                .await?
+        } else {
+            let expr = build_query_selector_js(selector, false);
+            self.eval_handle(&expr, &[], false, false, frame_id, Some(10_000))
+                .await?
+        };
+        let desc: RemoteHandleDescriptor = serde_json::from_value(val)
+            .map_err(|e| EngineError::Internal(format!("failed to decode handle descriptor: {e}")))?;
+        if desc.handle_id.is_none()
+            || !desc.is_element
+            || desc.subtype.as_deref() == Some("null")
+            || desc.js_type == "undefined"
+        {
+            if let Some(oid) = desc.handle_id.as_deref() {
+                let _ = self.release_handle(oid).await;
+            }
+            return Ok(None);
+        }
+        Ok(Some(desc))
+    }
+
+    async fn query_handles(
+        &self,
+        selector: &str,
+        parent_handle_id: Option<&str>,
+        frame_id: Option<&str>,
+        locator: Option<&LocatorChain>,
+    ) -> Result<Vec<RemoteHandleDescriptor>, EngineError> {
+        let val = if let Some(chain) = locator {
+            let expr = build_query_chain_all_js(chain);
+            self.eval_handle(&expr, &[], false, false, frame_id, Some(10_000))
+                .await?
+        } else if let Some(parent_id) = parent_handle_id {
+            let fn_decl = build_query_selector_on_this_fn(selector, true);
+            self.call_on_handle(parent_id, &fn_decl, &[], false, false, Some(10_000))
+                .await?
+        } else {
+            let expr = build_query_selector_js(selector, true);
+            self.eval_handle(&expr, &[], false, false, frame_id, Some(10_000))
+                .await?
+        };
+        let arr_desc: RemoteHandleDescriptor = serde_json::from_value(val)
+            .map_err(|e| EngineError::Internal(format!("failed to decode array handle: {e}")))?;
+        let Some(arr_oid) = arr_desc.handle_id.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let (cdp_sid, owner_frame) = self.lookup_handle_owner(arr_oid).await;
+        let props_res = self
+            .conn
+            .call(
+                Some(&cdp_sid),
+                "Runtime.getProperties",
+                Some(json!({
+                    "objectId": arr_oid,
+                    "ownProperties": true,
+                })),
+            )
+            .await;
+        let _ = self.release_handle(arr_oid).await;
+        let props = props_res?;
+        let mut indexed: Vec<(usize, RemoteHandleDescriptor)> = Vec::new();
+        if let Some(list) = props["result"].as_array() {
+            for prop in list {
+                let Some(idx) = prop["name"].as_str().and_then(|n| n.parse::<usize>().ok()) else {
+                    continue;
+                };
+                let Some(el_val) = prop.get("value") else {
+                    continue;
+                };
+                let d = self
+                    .remote_object_to_descriptor(el_val, &cdp_sid, owner_frame.as_deref())
+                    .await;
+                if d.handle_id.is_some() && d.is_element {
+                    indexed.push((idx, d));
+                } else if let Some(oid) = d.handle_id.as_deref() {
+                    let _ = self.release_handle(oid).await;
+                }
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, d)| d).collect())
+    }
+}
+
+impl ChromiumPage {
+    async fn register_handle(
+        &self,
+        object_id: String,
+        cdp_session_id: String,
+        frame_id: Option<String>,
+    ) {
+        let evicted = {
+            let mut reg = self.handles.lock().await;
+            let mut to_evict = None;
+            if !reg.handles.contains_key(&object_id) {
+                while reg.handles.len() >= MAX_TRACKED_HANDLES {
+                    let Some(old_id) = reg.order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old_meta) = reg.handles.remove(&old_id) {
+                        to_evict = Some((old_id, old_meta.cdp_session_id));
+                        break;
+                    }
+                }
+                reg.order.push_back(object_id.clone());
+            }
+            reg.handles.insert(
+                object_id,
+                TrackedCdpHandle {
+                    cdp_session_id,
+                    frame_id,
+                },
+            );
+            to_evict
+        };
+        if let Some((old_id, old_sid)) = evicted {
+            let _ = self
+                .conn
+                .call(
+                    Some(&old_sid),
+                    "Runtime.releaseObject",
+                    Some(json!({ "objectId": old_id })),
+                )
+                .await;
+        }
+    }
+
+    async fn release_all_handles(&self) {
+        let drained: Vec<(String, TrackedCdpHandle)> = {
+            let mut reg = self.handles.lock().await;
+            reg.order.clear();
+            reg.handles.drain().collect()
+        };
+        for (oid, meta) in drained {
+            let _ = self
+                .conn
+                .call(
+                    Some(&meta.cdp_session_id),
+                    "Runtime.releaseObject",
+                    Some(json!({ "objectId": oid })),
+                )
+                .await;
+        }
+    }
+
+    async fn lookup_handle_owner(&self, handle_id: &str) -> (String, Option<String>) {
+        let reg = self.handles.lock().await;
+        if let Some(meta) = reg.handles.get(handle_id) {
+            (meta.cdp_session_id.clone(), meta.frame_id.clone())
+        } else {
+            (self.cdp_session_id.clone(), None)
+        }
+    }
+
+    async fn resolve_handle_frame_context(
+        &self,
+        frame_id: Option<&str>,
+    ) -> Result<(String, Option<i64>), EngineError> {
+        let Some(fid) = frame_id.filter(|f| !f.is_empty()) else {
+            return Ok((self.cdp_session_id.clone(), None));
+        };
+        let lookup = |guard: &PageTelemetryState| -> Option<(String, Option<i64>, bool)> {
+            guard.frame_tree.get(fid).map(|f| {
+                let is_session_root = f.frame_id == guard.main_frame_id
+                    || guard.oopif_sessions.get(&f.cdp_session_id).map(String::as_str)
+                        == Some(fid);
+                (f.cdp_session_id.clone(), f.execution_context_id, is_session_root)
+            })
+        };
+        let mut target = {
+            let guard = self.telemetry.lock().await;
+            if fid == guard.main_frame_id || fid == "main" {
+                return Ok((self.cdp_session_id.clone(), None));
+            }
+            lookup(&guard)
+        };
+        if target.is_none() {
+            let _ = self.list_frames().await;
+            let guard = self.telemetry.lock().await;
+            if fid == guard.main_frame_id {
+                return Ok((self.cdp_session_id.clone(), None));
+            }
+            target = lookup(&guard);
+        }
+        let (cdp_sid, ctx_id, _is_root) = target.ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{fid}' was detached or not found"),
+                false,
+            )
+        })?;
+        Ok((cdp_sid, ctx_id))
+    }
+
+    async fn remote_object_to_descriptor(
+        &self,
+        obj: &Value,
+        cdp_session_id: &str,
+        frame_id: Option<&str>,
+    ) -> RemoteHandleDescriptor {
+        let js_type = obj["type"].as_str().unwrap_or("undefined").to_string();
+        let subtype = obj["subtype"].as_str().map(String::from);
+        let description = obj["description"].as_str();
+        let unserializable_value = obj["unserializableValue"].as_str().map(String::from);
+        let handle_id = obj["objectId"].as_str().map(String::from);
+        let is_element = subtype.as_deref() == Some("node")
+            && !description.unwrap_or("").starts_with('#');
+        let value = if handle_id.is_none() {
+            obj.get("value").cloned()
+        } else {
+            None
+        };
+        let preview = if is_element {
+            format!("JSHandle@{}", description.unwrap_or("node"))
+        } else if let Some(u) = unserializable_value.as_deref() {
+            format!("JSHandle@{u}")
+        } else if let Some(desc) = description {
+            format!("JSHandle@{desc}")
+        } else if let Some(v) = &value {
+            match v {
+                Value::Null => "JSHandle@null".to_string(),
+                Value::Bool(b) => format!("JSHandle@{b}"),
+                Value::Number(n) => format!("JSHandle@{n}"),
+                Value::String(s) => format!("JSHandle@{s}"),
+                _ => format!("JSHandle@{js_type}"),
+            }
+        } else {
+            format!("JSHandle@{js_type}")
+        };
+        if let Some(oid) = handle_id.clone() {
+            self.register_handle(
+                oid,
+                cdp_session_id.to_string(),
+                frame_id.map(String::from),
+            )
+            .await;
+        }
+        RemoteHandleDescriptor {
+            handle_id,
+            is_element,
+            js_type,
+            subtype,
+            preview,
+            value,
+            unserializable_value,
+            frame_id: frame_id.map(String::from),
+        }
+    }
+}
+
+fn cdp_args_from_handle_args(args: &[HandleArg]) -> Vec<Value> {
+    args.iter()
+        .map(|arg| match arg {
+            HandleArg::Value { value } => json!({ "value": value }),
+            HandleArg::Handle { handle_id } => json!({ "objectId": handle_id }),
+            HandleArg::Undefined => json!({}),
+        })
+        .collect()
 }
 
 fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value, cdp_session_id: &str) {

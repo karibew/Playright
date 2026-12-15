@@ -18,6 +18,7 @@ import {
   isTestAbortedError,
 } from './ipc.ts';
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
+import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { warmEngine } from './warmup.ts';
 import {
   APIRequestContextImpl,
@@ -40,11 +41,15 @@ import type {
   AddCookieInput,
   APIRequestNewContextOptions,
   Browser,
+  BrowserTracingOptions,
+  CDPSession,
   NewContextOptions,
+  Page,
   PlayRightConfig,
   PlayRightUseOptions,
   RecordVideoOptions,
   TestInfo,
+  TraceMode,
   VideoMode,
   WorkerInfo,
 } from './types.ts';
@@ -263,6 +268,79 @@ function shouldRecordVideo(mode: VideoMode, retry: number): boolean {
   }
 }
 
+type ResolvedTraceConfig = {
+  mode: TraceMode;
+  screenshots: boolean;
+  snapshots: boolean;
+  sources: boolean;
+  attachments: boolean;
+};
+
+function resolveTraceConfig(raw: PlayRightUseOptions['trace']): ResolvedTraceConfig {
+  const defaults = {
+    screenshots: true,
+    snapshots: true,
+    sources: true,
+    attachments: true,
+  };
+  if (!raw) return { mode: 'off', ...defaults };
+  const isValidMode = (m: string): m is TraceMode =>
+    m === 'off' ||
+    m === 'on' ||
+    m === 'retain-on-failure' ||
+    m === 'on-first-retry' ||
+    m === 'on-all-retries' ||
+    m === 'retain-on-first-failure';
+  if (typeof raw === 'string') {
+    return { mode: isValidMode(raw) ? raw : 'off', ...defaults };
+  }
+  if (typeof raw === 'object' && 'mode' in raw && typeof raw.mode === 'string') {
+    return {
+      mode: isValidMode(raw.mode) ? raw.mode : 'off',
+      screenshots: raw.screenshots ?? true,
+      snapshots: raw.snapshots ?? true,
+      sources: raw.sources ?? true,
+      attachments: raw.attachments ?? true,
+    };
+  }
+  return { mode: 'off', ...defaults };
+}
+
+function shouldRecordTrace(mode: TraceMode, retry: number): boolean {
+  switch (mode) {
+    case 'on':
+    case 'retain-on-failure':
+      return true;
+    case 'retain-on-first-failure':
+      return retry === 0;
+    case 'on-first-retry':
+      return retry === 1;
+    case 'on-all-retries':
+      return retry >= 1;
+    case 'off':
+    default:
+      return false;
+  }
+}
+
+function shouldRetainTrace(mode: TraceMode, retry: number, attemptFailed: boolean): boolean {
+  switch (mode) {
+    case 'on':
+      return true;
+    case 'on-first-retry':
+      return retry === 1;
+    case 'on-all-retries':
+      return retry >= 1;
+    case 'retain-on-failure':
+      return attemptFailed;
+    case 'retain-on-first-failure':
+      return retry === 0 && attemptFailed;
+    case 'off':
+    default:
+      return false;
+  }
+}
+
 /** Leases a browser context from the daemon with the test's options and seeds its storage. */
 async function leaseBrowserContext(
   client: DaemonSocketClient,
@@ -337,6 +415,7 @@ async function leaseBrowserContext(
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,
     videoPath: leased.video_path ?? null,
+    slowMo: useOpts.launchOptions?.slowMo,
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
@@ -397,7 +476,18 @@ function makeBrowser(args: {
   baseUse: () => PlayRightUseOptions;
   mainContext: () => BrowserContextImpl | null;
   extraContexts: BrowserContextImpl[];
+  extraTracedContexts?: BrowserContextImpl[];
+  autoTrace?: () => {
+    enabled: boolean;
+    screenshots: boolean;
+    snapshots: boolean;
+    sources: boolean;
+    title: string;
+  };
+  browserCdpSessions?: BrowserCDPSessionImpl[];
+  browserTracingState?: { active: boolean };
 }): Browser {
+  let tracingPath: string | null = null;
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
@@ -425,6 +515,16 @@ function makeBrowser(args: {
           // Best-effort release
         }
       });
+      const traceCfg = args.autoTrace?.();
+      if (traceCfg?.enabled) {
+        await extra.context.tracing.start({
+          title: traceCfg.title,
+          screenshots: traceCfg.screenshots,
+          snapshots: traceCfg.snapshots,
+          sources: traceCfg.sources,
+        });
+        args.extraTracedContexts?.push(extra.context);
+      }
       args.extraContexts.push(extra.context);
       return extra.context;
     },
@@ -436,6 +536,65 @@ function makeBrowser(args: {
     browserType: () => ({ name: () => args.engine }),
     version: () => '',
     isConnected: () => true,
+    newBrowserCDPSession: async (): Promise<CDPSession> => {
+      const session = await BrowserCDPSessionImpl.attach({
+        client: args.client,
+        socketPath: args.socketPath,
+        engine: args.engine,
+      });
+      args.browserCdpSessions?.push(session);
+      return session;
+    },
+    startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
+      // Support both standard `startTracing(page?, options?)` and `startTracing(options)` if someone omits `page`.
+      let opts = options;
+      if (
+        opts === undefined &&
+        page !== undefined &&
+        typeof page === 'object' &&
+        page !== null &&
+        !('goto' in page)
+      ) {
+        opts = page as unknown as BrowserTracingOptions;
+      }
+      await args.client.send('default', 'browser_start_tracing', {
+        engine: args.engine,
+        screenshots: !!opts?.screenshots,
+        ...(opts?.categories ? { categories: opts.categories } : {}),
+      });
+      tracingPath = opts?.path ?? null;
+      if (args.browserTracingState) args.browserTracingState.active = true;
+    },
+    stopTracing: async (): Promise<Buffer> => {
+      const outPath = tracingPath;
+      tracingPath = null;
+      if (args.browserTracingState) args.browserTracingState.active = false;
+      const resp = await args.client.send('default', 'browser_stop_tracing', {
+        engine: args.engine,
+      });
+      const b64 = (resp.data?.payload as { base64?: string } | undefined)?.base64;
+      if (typeof b64 !== 'string') {
+        throw new Error('browser.stopTracing: playrightd returned no trace payload');
+      }
+      const buf = Buffer.from(b64, 'base64');
+      if (outPath) {
+        const resolved = path.resolve(outPath);
+        const dir = path.dirname(resolved);
+        await fs.mkdir(dir, { recursive: true });
+        const tmpPath = path.join(
+          dir,
+          `${path.basename(resolved)}.playright-${process.pid}-${randomUUID()}.tmp`
+        );
+        try {
+          await fs.writeFile(tmpPath, buf);
+          await fs.rename(tmpPath, resolved);
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => undefined);
+          throw err;
+        }
+      }
+      return buf;
+    },
   };
   return browser;
 }
@@ -538,6 +697,7 @@ const CONTEXT_OPTION_KEYS = [
   'httpCredentials',
   'javaScriptEnabled',
   'recordHar',
+  'trace',
   'video',
 ] as const;
 
@@ -1562,6 +1722,8 @@ async function main(): Promise<void> {
             let sessionId: string | null = null;
             let context: BrowserContextImpl | null = null;
             let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
+            let effectiveTraceCfg = resolveTraceConfig(useOpts.trace);
+            let autoTracingStarted = false;
             let failedErr: unknown = null;
             let skippedDynamic = false;
             let failureSomPath: string | undefined;
@@ -1595,6 +1757,9 @@ async function main(): Promise<void> {
                 requestContexts.push(rc);
                 return rc;
               };
+              const extraTracedContexts: BrowserContextImpl[] = [];
+              const browserCdpSessions: BrowserCDPSessionImpl[] = [];
+              const browserTracingState = { active: false };
               const browser = makeBrowser({
                 client,
                 socketPath: job.socketPath,
@@ -1603,8 +1768,53 @@ async function main(): Promise<void> {
                 baseUse: () => effectiveUse,
                 mainContext: () => mainContext,
                 extraContexts,
+                extraTracedContexts,
+                autoTrace: () => ({
+                  enabled: shouldRecordTrace(effectiveTraceCfg.mode, attempt),
+                  screenshots: effectiveTraceCfg.screenshots,
+                  snapshots: effectiveTraceCfg.snapshots,
+                  sources: effectiveTraceCfg.sources,
+                  title: t.titlePath.join(' › '),
+                }),
+                browserCdpSessions,
+                browserTracingState,
               });
               cleanupExtras = async () => {
+                const attemptFailedForExtra =
+                  !skippedDynamic && (!!failedErr || expectCtx.softErrors.length > 0);
+                const retainExtra =
+                  !skippedDynamic &&
+                  shouldRetainTrace(effectiveTraceCfg.mode, attempt, attemptFailedForExtra);
+                for (let i = 0; i < extraTracedContexts.length; i++) {
+                  const ctx = extraTracedContexts[i];
+                  if (!ctx.isTracingActive()) continue;
+                  try {
+                    if (retainExtra) {
+                      const extraTracePath = testInfo.outputPath(`trace-context-${i + 1}.zip`);
+                      await ctx.tracing.stop({ path: extraTracePath });
+                      if (fsSync.existsSync(extraTracePath)) {
+                        testInfo.attachments.push({
+                          name: `trace-context-${i + 1}`,
+                          contentType: 'application/zip',
+                          path: extraTracePath,
+                        });
+                      }
+                    } else {
+                      await ctx.tracing.stop();
+                    }
+                  } catch {
+                    // Best-effort extra context trace finalization
+                  }
+                }
+                if (browserTracingState.active) {
+                  browserTracingState.active = false;
+                  await client
+                    .send('default', 'browser_stop_tracing', { engine }, { privileged: true })
+                    .catch(() => undefined);
+                }
+                for (const cdp of browserCdpSessions) {
+                  await cdp.detach().catch(() => undefined);
+                }
                 await closeContexts(extraContexts);
                 for (const rc of requestContexts) await rc.dispose();
               };
@@ -1637,6 +1847,16 @@ async function main(): Promise<void> {
                 sessionId = leased.sessionId;
                 context = leased.context;
                 mainContext = leased.context;
+                effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
+                if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
+                  await leased.context.tracing.start({
+                    title: t.titlePath.join(' › '),
+                    screenshots: effectiveTraceCfg.screenshots,
+                    snapshots: effectiveTraceCfg.snapshots,
+                    sources: effectiveTraceCfg.sources,
+                  });
+                  autoTracingStarted = true;
+                }
                 // The `request` fixture: its own cookie jar, seeded from `storageState`.
                 const request = await newRequestContext();
                 return { page: leased.page, context: leased.context, request };
@@ -1665,6 +1885,7 @@ async function main(): Promise<void> {
                   httpCredentials: useOpts.httpCredentials,
                   javaScriptEnabled: useOpts.javaScriptEnabled,
                   recordHar: useOpts.recordHar,
+                  trace: useOpts.trace,
                   video: useOpts.video,
                 },
                 testInfo,
@@ -1691,6 +1912,30 @@ async function main(): Promise<void> {
               if (cleanupExtras) await cleanupExtras();
               // Set from the fixture step (a closure), which narrowing cannot see.
               const madeContext = context as BrowserContextImpl | null;
+              if (madeContext && autoTracingStarted && madeContext.isTracingActive()) {
+                const attemptFailedForTrace =
+                  !skippedDynamic && (!!failedErr || expectCtx.softErrors.length > 0);
+                try {
+                  if (
+                    !skippedDynamic &&
+                    shouldRetainTrace(effectiveTraceCfg.mode, attempt, attemptFailedForTrace)
+                  ) {
+                    const tracePath = testInfo.outputPath('trace.zip');
+                    await madeContext.tracing.stop({ path: tracePath });
+                    if (fsSync.existsSync(tracePath)) {
+                      testInfo.attachments.push({
+                        name: 'trace',
+                        contentType: 'application/zip',
+                        path: tracePath,
+                      });
+                    }
+                  } else {
+                    await madeContext.tracing.stop();
+                  }
+                } catch {
+                  // Best-effort trace finalization
+                }
+              }
               if (madeContext) {
                 try {
                   await madeContext.close();

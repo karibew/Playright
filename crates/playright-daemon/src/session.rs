@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use globset::Glob;
 use playright_cdp::{
     build_hibernation_init_script, build_hibernation_restore_dom_js,
-    discover_chrome_binary_for_mode, ChromiumEngine, ChromiumLaunchConfig,
+    discover_chrome_binary_for_mode, resolve_channel_binary, ChromiumEngine, ChromiumLaunchConfig,
+    IgnoreDefaultArgs,
 };
 use playright_engine::process_mem::single_process_rss_bytes;
 use playright_engine::{
@@ -16,7 +17,7 @@ use playright_engine::{
     LifecycleState, OriginStorageSnapshot, ScrollSnapshot,
 };
 use playright_protocol::{
-    BatchStep, ContextCapsule, DaemonStatus, DiffEnginesOpts, ElementLayoutDrift,
+    BatchStep, ContextCapsule, DaemonLaunchInfo, DaemonStatus, DiffEnginesOpts, ElementLayoutDrift,
     ElementRefSummary, EngineDiffCapsule, EngineKind, ErrorCode, HistoryDirection, MouseButton,
     RpcError, ScrollDirection, SessionSummary, TabLifecycleState, TelemetryDelta, TelemetryEvent,
     TelemetryEventKind, ViewportConfig,
@@ -754,24 +755,43 @@ impl DaemonState {
             self.discard_chromium_profile().await;
         }
 
-        let bin = discover_chrome_binary_for_mode(
-            &self.paths.runtime_dir,
-            &self.config.engines.chromium.binary_path,
-            self.config.engines.chromium.headless,
-        )
-        .map_err(CodedAppError::from_engine)?;
+        let chrom_cfg = &self.config.engines.chromium;
+        let bin = if (chrom_cfg.binary_path.is_empty() || chrom_cfg.binary_path == "auto")
+            && chrom_cfg.channel.is_some()
+        {
+            resolve_channel_binary(
+                &self.paths.runtime_dir,
+                chrom_cfg.channel.as_deref().unwrap_or_default(),
+                chrom_cfg.headless,
+            )
+            .map_err(CodedAppError::from_engine)?
+        } else {
+            discover_chrome_binary_for_mode(
+                &self.paths.runtime_dir,
+                &chrom_cfg.binary_path,
+                chrom_cfg.headless,
+            )
+            .map_err(CodedAppError::from_engine)?
+        };
 
         let profile_dir = retention::browser_dir(&self.paths, Kind::Profiles)
             .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
         let launch_cfg = ChromiumLaunchConfig {
             binary_path: bin,
             user_data_dir: profile_dir.clone(),
-            headless: self.config.engines.chromium.headless,
-            renderer_process_limit: self.config.engines.chromium.renderer_process_limit,
-            js_max_old_space_mb: self.config.engines.chromium.js_max_old_space_mb,
-            gpu_mem_available_mb: self.config.engines.chromium.gpu_mem_available_mb,
+            headless: chrom_cfg.headless,
+            renderer_process_limit: chrom_cfg.renderer_process_limit,
+            js_max_old_space_mb: chrom_cfg.js_max_old_space_mb,
+            gpu_mem_available_mb: chrom_cfg.gpu_mem_available_mb,
             // A visible browser keeps the GPU: someone is watching it.
-            gpu: self.config.engines.chromium.gpu || !self.config.engines.chromium.headless,
+            gpu: chrom_cfg.gpu || !chrom_cfg.headless,
+            extra_args: chrom_cfg.extra_args.clone(),
+            ignore_default_args: chrom_cfg.ignore_default_args.clone(),
+            devtools: chrom_cfg.devtools,
+            env: chrom_cfg.env.clone(),
+            proxy_server: chrom_cfg.proxy_server.clone(),
+            proxy_bypass: chrom_cfg.proxy_bypass.clone(),
+            launch_timeout_ms: chrom_cfg.launch_timeout_ms,
         };
 
         let eng = match ChromiumEngine::launch(launch_cfg, self.config.memory.prewarmed_contexts).await {
@@ -2502,6 +2522,9 @@ impl DaemonState {
 
     pub async fn daemon_status(&self) -> DaemonStatus {
         let chrom_opt = { self.chromium_engine.read().await.clone() };
+        let chrom_binary = chrom_opt
+            .as_ref()
+            .map(|eng| eng.launch_config().binary_path.to_string_lossy().to_string());
         let chrom_health = if let Some(eng) = chrom_opt {
             eng.health_check().await.ok()
         } else {
@@ -2558,6 +2581,23 @@ impl DaemonState {
             max_hot_tabs: self.effective_max_hot_tabs(),
             headed: !self.config.engines.chromium.headless,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            launch_info: Some(DaemonLaunchInfo {
+                executable_path: chrom_binary.or_else(|| {
+                    let bp = &self.config.engines.chromium.binary_path;
+                    (!bp.is_empty() && bp != "auto").then(|| bp.clone())
+                }),
+                channel: self.config.engines.chromium.channel.clone(),
+                headless: self.config.engines.chromium.headless,
+                devtools: self.config.engines.chromium.devtools,
+                args: self.config.engines.chromium.extra_args.clone(),
+                proxy_server: self.config.engines.chromium.proxy_server.clone(),
+                proxy_bypass: self.config.engines.chromium.proxy_bypass.clone(),
+                has_custom_env: !self.config.engines.chromium.env.is_empty(),
+                has_ignore_default_args: !matches!(
+                    self.config.engines.chromium.ignore_default_args,
+                    IgnoreDefaultArgs::None
+                ),
+            }),
         }
     }
 

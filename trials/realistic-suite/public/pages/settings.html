@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings · Acme Tasks</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main id="main-content">
+    <h1>Settings</h1>
+
+    <section aria-labelledby="notifications-heading">
+      <h2 id="notifications-heading">Notifications</h2>
+      <div class="switch-row">
+        <span id="email-label">Email notifications</span>
+        <button type="button" role="switch" aria-checked="false" aria-labelledby="email-label" data-pref="emailNotifications"></button>
+      </div>
+      <div class="switch-row">
+        <span id="digest-label">Weekly digest</span>
+        <button type="button" role="switch" aria-checked="false" aria-labelledby="digest-label" aria-describedby="digest-hint" data-pref="weeklyDigest"></button>
+      </div>
+      <p id="digest-hint" class="hint">A summary of your projects, every Monday.</p>
+      <div class="switch-row">
+        <span id="desktop-label">Desktop alerts</span>
+        <button type="button" role="switch" aria-checked="false" aria-labelledby="desktop-label" aria-describedby="desktop-hint" disabled></button>
+      </div>
+      <p id="desktop-hint" class="hint">Desktop alerts are not available on this plan.</p>
+    </section>
+
+    <section aria-labelledby="appearance-heading">
+      <h2 id="appearance-heading">Appearance</h2>
+      <fieldset>
+        <legend>Theme</legend>
+        <label><input type="radio" name="theme" value="system"> Match system</label>
+        <label><input type="radio" name="theme" value="light"> Light</label>
+        <label><input type="radio" name="theme" value="dark"> Dark</label>
+      </fieldset>
+      <p><button type="button" class="secondary" id="compact-toggle" aria-pressed="false">Compact mode</button></p>
+      <div class="theme-preview stat" data-testid="theme-preview">Preview card</div>
+    </section>
+
+    <section aria-labelledby="danger-heading">
+      <h2 id="danger-heading">Danger zone</h2>
+      <p>
+        <button type="button" class="secondary" id="reset-prefs">Reset preferences</button>
+        <button type="button" class="danger" id="delete-account">Delete account</button>
+      </p>
+      <p id="account-status" role="status"></p>
+    </section>
+
+    <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-desc">
+      <h2 id="reset-title">Reset preferences?</h2>
+      <p id="reset-desc">Notification and appearance settings will return to their defaults.</p>
+      <form method="dialog">
+        <button class="secondary" value="cancel">Cancel</button>
+        <button class="primary" value="confirm">Reset</button>
+      </form>
+    </dialog>
+  </main>
+  <script type="module" src="/assets/settings.js"></script>
+</body>
+</html>

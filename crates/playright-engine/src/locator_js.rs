@@ -2843,6 +2843,118 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
   return null;
 "#;
 
+/// Evaluates `chain` and returns the first matching DOM Element (or `null`), as a live DOM node
+/// for `locator.elementHandle()`.
+pub fn build_query_chain_first_js(chain: &LocatorChain) -> String {
+    let chain_json = json!(chain);
+    format!(
+        r#"(() => {{
+  {LOCATOR_RUNTIME_CORE}
+  const matched = __prEvalChain([document.documentElement], {chain_json});
+  return matched.length > 0 ? matched[0] : null;
+}})()"#
+    )
+}
+
+/// Evaluates `chain` and returns all matching DOM Elements as a JS Array for `locator.elementHandles()`.
+pub fn build_query_chain_all_js(chain: &LocatorChain) -> String {
+    let chain_json = json!(chain);
+    format!(
+        r#"(() => {{
+  {LOCATOR_RUNTIME_CORE}
+  return __prEvalChain([document.documentElement], {chain_json});
+}})()"#
+    )
+}
+
+/// Shared JS helper body that resolves a Playwright selector string (`css=`, `xpath=`, `//`, `..`,
+/// `text=`, `id=`, `data-testid=`, or plain CSS) relative to `root` (`document` or an Element).
+const QUERY_SELECTOR_HELPER_JS: &str = r#"
+  const __prQuerySel = (root, raw, all) => {
+    const doc = root.nodeType === 9 ? root : (root.ownerDocument || document);
+    const s = String(raw || '').trim();
+    if (!s) return all ? [] : null;
+    if (s.startsWith('xpath=') || s.startsWith('//') || s.startsWith('..')) {
+      const expr = s.startsWith('xpath=') ? s.slice(6) : s;
+      const snap = doc.evaluate(expr, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      if (!all) {
+        for (let i = 0; i < snap.snapshotLength; i++) {
+          const n = snap.snapshotItem(i);
+          if (n && n.nodeType === 1) return n;
+        }
+        return null;
+      }
+      const out = [];
+      for (let i = 0; i < snap.snapshotLength; i++) {
+        const n = snap.snapshotItem(i);
+        if (n && n.nodeType === 1) out.push(n);
+      }
+      return out;
+    }
+    if (s.startsWith('text=')) {
+      let needle = s.slice(5);
+      let exact = false;
+      if ((needle.startsWith('"') && needle.endsWith('"')) || (needle.startsWith("'") && needle.endsWith("'"))) {
+        needle = needle.slice(1, -1);
+        exact = true;
+      }
+      const norm = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+      const target = norm(needle);
+      const lower = target.toLowerCase();
+      const candidates = root.querySelectorAll ? Array.from(root.querySelectorAll('*')) : [];
+      const matches = [];
+      for (const el of candidates) {
+        if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || el.tagName === 'NOSCRIPT') continue;
+        const txt = norm(el.innerText || el.textContent || '');
+        const ok = exact ? txt === target : txt.toLowerCase().includes(lower);
+        if (ok) {
+          // Prefer deepest matching element
+          const hasChildMatch = Array.from(el.children).some((c) => {
+            const ct = norm(c.innerText || c.textContent || '');
+            return exact ? ct === target : ct.toLowerCase().includes(lower);
+          });
+          if (!hasChildMatch) {
+            if (!all) return el;
+            matches.push(el);
+          }
+        }
+      }
+      return all ? matches : null;
+    }
+    let css = s;
+    if (s.startsWith('css=')) {
+      css = s.slice(4);
+    } else if (s.startsWith('id=')) {
+      const id = s.slice(3).replace(/^["']|["']$/g, '');
+      css = `[id=${JSON.stringify(id)}]`;
+    } else if (s.startsWith('data-testid=')) {
+      const val = s.slice(12).replace(/^["']|["']$/g, '');
+      css = `[data-testid=${JSON.stringify(val)}]`;
+    }
+    return all ? Array.from(root.querySelectorAll(css)) : root.querySelector(css);
+  };
+"#;
+
+/// Queries `document` for a selector (CSS, `xpath=`, `text=`, `id=`, `data-testid=`), returning
+/// either the first DOM Element (or `null`) when `all == false`, or an Array of Elements when `all == true`.
+pub fn build_query_selector_js(selector: &str, all: bool) -> String {
+    let sel_json = json!(selector);
+    let all_str = if all { "true" } else { "false" };
+    format!(
+        "(() => {{\n{QUERY_SELECTOR_HELPER_JS}\n  return __prQuerySel(document, {sel_json}, {all_str});\n}})()"
+    )
+}
+
+/// Returns a `function() { ... }` declaration for `CallOnHandle` that queries `this` (a parent
+/// DOM Element) for `selector`, returning either the first matching Element (or `null`) or an Array.
+pub fn build_query_selector_on_this_fn(selector: &str, all: bool) -> String {
+    let sel_json = json!(selector);
+    let all_str = if all { "true" } else { "false" };
+    format!(
+        "function() {{\n{QUERY_SELECTOR_HELPER_JS}\n  return __prQuerySel(this, {sel_json}, {all_str});\n}}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

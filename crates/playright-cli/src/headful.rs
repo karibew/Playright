@@ -5,13 +5,14 @@ use std::time::Duration;
 use globset::Glob;
 use playright_cdp::{
     build_hibernation_init_script, discover_chrome_binary_for_mode, ChromiumEngine,
-    ChromiumLaunchConfig,
+    ChromiumLaunchConfig, IgnoreDefaultArgs,
 };
 use playright_daemon::auth::{load_profile, save_profile};
 use playright_daemon::config::RuntimePaths;
 use playright_daemon::recorder::{compile_exported_test, ActionLogEntry, RecordedActionKind};
 use playright_daemon::retention;
 use playright_engine::{BrowserEngine, ContextOptions, EnginePage, OriginStorageSnapshot};
+use playright_protocol::ViewportConfig;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -40,6 +41,13 @@ pub async fn run_auth_login(
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 128,
             gpu: !headless_test,
+            extra_args: Vec::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            devtools: false,
+            env: BTreeMap::new(),
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: None,
         },
         1,
     )
@@ -225,14 +233,24 @@ struct RecordedDomEvent {
     url: Option<String>,
 }
 
-pub async fn run_record(
-    paths: &RuntimePaths,
-    url: &str,
-    output: Option<&str>,
-    as_profile: Option<&str>,
-    test_name: Option<&str>,
-    headless_test: bool,
-) -> anyhow::Result<()> {
+pub struct RecordOpts<'a> {
+    pub url: &'a str,
+    pub output: Option<&'a str>,
+    pub as_profile: Option<&'a str>,
+    pub test_name: Option<&'a str>,
+    pub viewport: Option<ViewportConfig>,
+    pub headless_test: bool,
+}
+
+pub async fn run_record(paths: &RuntimePaths, opts: RecordOpts<'_>) -> anyhow::Result<()> {
+    let RecordOpts {
+        url,
+        output,
+        as_profile,
+        test_name,
+        viewport,
+        headless_test,
+    } = opts;
     paths.ensure_dirs()?;
     let bin = discover_chrome_binary_for_mode(&paths.runtime_dir, "auto", headless_test)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -250,6 +268,13 @@ pub async fn run_record(
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 128,
             gpu: !headless_test,
+            extra_args: Vec::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            devtools: false,
+            env: BTreeMap::new(),
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: None,
         },
         1,
     )
@@ -259,7 +284,7 @@ pub async fn run_record(
     let res: anyhow::Result<()> = async {
         let ctx = engine
             .claim_context(ContextOptions {
-                viewport: Default::default(),
+                viewport: viewport.unwrap_or_default(),
                 extra_headers: BTreeMap::new(),
                 ignore_https_errors: false,
                 is_mobile: false,

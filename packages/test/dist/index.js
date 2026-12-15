@@ -1,8 +1,8 @@
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs5 from "node:fs";
+import fs7 from "node:fs";
 import { STATUS_CODES } from "node:http";
-import path5 from "node:path";
+import path7 from "node:path";
 
 // src/ipc.ts
 import net from "node:net";
@@ -106,6 +106,25 @@ async function runHooks(hooks, phase) {
   }
 }
 var DEADLINE_SLACK_MS = 250;
+var SLOW_MO_COMMANDS = new Set([
+  "open",
+  "navigate_history",
+  "navigate_frame",
+  "set_content",
+  "locator_action",
+  "press",
+  "keyboard_down",
+  "keyboard_up",
+  "keyboard_type",
+  "keyboard_insert_text",
+  "mouse_move",
+  "mouse_down",
+  "mouse_up",
+  "mouse_click_at",
+  "mouse_wheel",
+  "bring_to_front",
+  "set_viewport"
+]);
 
 class DaemonSocketClient {
   socketPath;
@@ -220,6 +239,14 @@ class DaemonSocketClient {
     }
   }
   sessionHooks = new Map;
+  sessionSlowMo = new Map;
+  setSessionSlowMo(sessionId, slowMoMs) {
+    if (typeof slowMoMs === "number" && Number.isFinite(slowMoMs) && slowMoMs > 0) {
+      this.sessionSlowMo.set(sessionId, slowMoMs);
+    } else {
+      this.sessionSlowMo.delete(sessionId);
+    }
+  }
   setSessionHook(sessionId, hook, key = "default") {
     let hooks = this.sessionHooks.get(sessionId);
     if (hook) {
@@ -234,15 +261,25 @@ class DaemonSocketClient {
   }
   async send(sessionId, cmdType, args, opts) {
     const hooks = this.sessionHooks.get(sessionId);
-    if (!hooks || hooks.size === 0)
-      return this.sendRaw(sessionId, cmdType, args, opts);
-    const list = [...hooks.values()];
-    await runHooks(list, "before");
-    try {
-      return await this.sendRaw(sessionId, cmdType, args, opts);
-    } finally {
-      await runHooks(list, "after");
+    let resp;
+    if (!hooks || hooks.size === 0) {
+      resp = await this.sendRaw(sessionId, cmdType, args, opts);
+    } else {
+      const list = [...hooks.values()];
+      await runHooks(list, "before");
+      try {
+        resp = await this.sendRaw(sessionId, cmdType, args, opts);
+      } finally {
+        await runHooks(list, "after");
+      }
     }
+    if (!opts?.privileged && SLOW_MO_COMMANDS.has(cmdType)) {
+      const slowMo = this.sessionSlowMo.get(sessionId);
+      if (slowMo && slowMo > 0) {
+        await abortableDelay(slowMo);
+      }
+    }
+    return resp;
   }
   async sendRaw(sessionId, cmdType, args, opts) {
     if (this.closed) {
@@ -330,38 +367,95 @@ function state() {
     g.__playrightApiCalls = {
       calls: new AsyncLocalStorage,
       scopes: new AsyncLocalStorage,
-      current: null
+      current: null,
+      observers: new Set,
+      nextCallSeq: 1
     };
+  } else {
+    const existing = g.__playrightApiCalls;
+    if (!existing.observers)
+      existing.observers = new Set;
+    if (typeof existing.nextCallSeq !== "number")
+      existing.nextCallSeq = 1;
   }
   return g.__playrightApiCalls;
+}
+function addApiCallObserver(observer) {
+  state().observers.add(observer);
+}
+function removeApiCallObserver(observer) {
+  state().observers.delete(observer);
 }
 function isThenable(v) {
   return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
 }
-function trackApiCall(name, describeLocator, fn) {
+function trackApiCall(name, describeLocator, fn, target, args) {
   const st = state();
   const scope = st.scopes.getStore();
-  if (!scope || st.calls.getStore())
+  const hasObservers = st.observers.size > 0;
+  if (!scope && !hasObservers || st.calls.getStore())
     return fn();
   const call = { name, stack: "" };
+  const startTime = performance.now();
+  let callEvent = null;
+  if (hasObservers) {
+    let locatorDesc;
+    try {
+      locatorDesc = describeLocator?.();
+    } catch {}
+    callEvent = {
+      callId: `call@${st.nextCallSeq++}`,
+      name,
+      locator: locatorDesc,
+      args,
+      stack: new Error().stack ?? "",
+      target,
+      startTime
+    };
+  }
   const out = st.calls.run(call, fn);
   if (!isThenable(out))
     return out;
-  call.stack = new Error().stack ?? "";
-  try {
-    call.locator = describeLocator?.();
-  } catch {}
-  scope.pending.add(call);
+  call.stack = callEvent ? callEvent.stack : new Error().stack ?? "";
+  if (callEvent) {
+    call.locator = callEvent.locator;
+  } else {
+    try {
+      call.locator = describeLocator?.();
+    } catch {}
+  }
+  if (scope)
+    scope.pending.add(call);
+  if (callEvent && st.observers.size > 0) {
+    for (const obs of st.observers) {
+      try {
+        obs.onBefore?.(callEvent);
+      } catch {}
+    }
+  }
   const tracked = (async () => {
+    let caughtError = undefined;
+    let hadError = false;
     try {
       return await out;
     } catch (err) {
+      hadError = true;
+      caughtError = err;
       if (err instanceof Error && !isTestAbortedError(err) && Object.isExtensible(err) && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
         Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
       }
       throw err;
     } finally {
-      scope.pending.delete(call);
+      if (scope)
+        scope.pending.delete(call);
+      if (callEvent && st.observers.size > 0) {
+        const endTime = performance.now();
+        for (const obs of st.observers) {
+          try {
+            obs.onAfter?.(callEvent, endTime, hadError ? caughtError : undefined);
+          } catch {}
+        }
+      }
     }
   })();
   return tracked;
@@ -378,7 +472,7 @@ function instrumentApi(proto, prefix, describe, skip = []) {
     Object.defineProperty(proto, key, {
       ...desc,
       value: function(...args) {
-        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args), this, args);
       }
     });
   }
@@ -1787,8 +1881,8 @@ function parseAriaTemplate(text) {
 }
 
 // src/locator.ts
-import fs from "node:fs/promises";
-import path from "node:path";
+import fs2 from "node:fs/promises";
+import path2 from "node:path";
 
 // src/selectors.ts
 var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
@@ -1805,11 +1899,1186 @@ var selectors = {
   }
 };
 
+// src/handles.ts
+import fs from "node:fs/promises";
+import path from "node:path";
+var HANDLE_BRAND = Symbol.for("playright.JSHandleImpl");
+function normalizeFnSource(src) {
+  const trimmed = src.trim();
+  if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("async ")) {
+    return `async function ${trimmed.slice(6)}`;
+  }
+  return `function ${trimmed}`;
+}
+function isJSHandleLike(val) {
+  return val instanceof RemoteJSHandleImpl || typeof val === "object" && val !== null && val[HANDLE_BRAND] === true;
+}
+function containsJSHandle(val, seen = new Set) {
+  if (isJSHandleLike(val))
+    return true;
+  if (!val || typeof val !== "object")
+    return false;
+  if (seen.has(val))
+    return false;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    return val.some((item) => containsJSHandle(item, seen));
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto === Object.prototype || proto === null) {
+    for (const v of Object.values(val)) {
+      if (containsJSHandle(v, seen))
+        return true;
+    }
+  }
+  return false;
+}
+function decodeUnserializable(raw) {
+  switch (raw) {
+    case "NaN":
+      return Number.NaN;
+    case "Infinity":
+      return Number.POSITIVE_INFINITY;
+    case "-Infinity":
+      return Number.NEGATIVE_INFINITY;
+    case "-0":
+      return -0;
+    default:
+      if (raw.endsWith("n")) {
+        try {
+          return BigInt(raw.slice(0, -1));
+        } catch {
+          return raw;
+        }
+      }
+      return raw;
+  }
+}
+function unwrapReturnByValue(payload) {
+  if (payload && typeof payload === "object") {
+    const rec = payload;
+    if (rec.undefined) {
+      return;
+    }
+    if (typeof rec.unserializable_value === "string") {
+      return decodeUnserializable(rec.unserializable_value);
+    }
+    if ("value" in rec) {
+      return rec.value;
+    }
+  }
+  return payload;
+}
+function marshalSingleArg(arg) {
+  if (arg === undefined) {
+    return { wireArgs: [], needsHydration: false };
+  }
+  if (isJSHandleLike(arg)) {
+    arg.assertNotDisposed();
+    if (arg.handleId !== null) {
+      return {
+        wireArgs: [{ kind: "handle", handle_id: arg.handleId }],
+        needsHydration: false
+      };
+    }
+    return {
+      wireArgs: arg.localValue === undefined ? [{ kind: "undefined" }] : [{ kind: "value", value: arg.localValue }],
+      needsHydration: false
+    };
+  }
+  if (!containsJSHandle(arg)) {
+    return {
+      wireArgs: [{ kind: "value", value: arg }],
+      needsHydration: false
+    };
+  }
+  const handleArgs = [];
+  const walk = (v) => {
+    if (isJSHandleLike(v)) {
+      v.assertNotDisposed();
+      if (v.handleId !== null) {
+        const idx = handleArgs.length;
+        handleArgs.push({ kind: "handle", handle_id: v.handleId });
+        return { __pr_href: idx };
+      }
+      return v.localValue;
+    }
+    if (Array.isArray(v)) {
+      return v.map(walk);
+    }
+    if (v && typeof v === "object") {
+      const proto = Object.getPrototypeOf(v);
+      if (proto === Object.prototype || proto === null) {
+        const out = {};
+        for (const [k, item] of Object.entries(v)) {
+          out[k] = walk(item);
+        }
+        return out;
+      }
+    }
+    return v;
+  };
+  const tree = walk(arg);
+  return {
+    wireArgs: [{ kind: "value", value: tree }, ...handleArgs],
+    needsHydration: true,
+    tree
+  };
+}
+var HYDRATE_HELPER_SRC = `const __prHydrate = (v, handles) => {
+  if (!v || typeof v !== 'object') return v;
+  if ('__pr_href' in v && Object.keys(v).length === 1) return handles[v.__pr_href];
+  if (Array.isArray(v)) return v.map((x) => __prHydrate(x, handles));
+  const out = {};
+  for (const [k, val] of Object.entries(v)) out[k] = __prHydrate(val, handles);
+  return out;
+};`;
+function buildFnSource(fn) {
+  return typeof fn === "function" ? normalizeFnSource(fn.toString()) : fn;
+}
+var MIME_BY_EXT = {
+  txt: "text/plain",
+  html: "text/html",
+  htm: "text/html",
+  css: "text/css",
+  csv: "text/csv",
+  js: "text/javascript",
+  mjs: "text/javascript",
+  json: "application/json",
+  xml: "application/xml",
+  pdf: "application/pdf",
+  zip: "application/zip",
+  gz: "application/gzip",
+  md: "text/markdown",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  ico: "image/vnd.microsoft.icon",
+  bmp: "image/bmp",
+  avif: "image/avif"
+};
+function guessMimeType(name) {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+var ELEMENT_VISIBILITY_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  const style = window.getComputedStyle(this);
+  if (!style || style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none') {
+    return false;
+  }
+  const rect = this.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}`;
+var ELEMENT_ENABLED_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  if (this.disabled === true) return false;
+  if (this.getAttribute && this.getAttribute('aria-disabled') === 'true') return false;
+  let parent = this.parentElement;
+  while (parent) {
+    if (parent.tagName === 'FIELDSET' && parent.disabled) {
+      const legend = parent.querySelector(':scope > legend');
+      if (!legend || !legend.contains(this)) return false;
+    }
+    parent = parent.parentElement;
+  }
+  return true;
+}`;
+var ELEMENT_EDITABLE_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  const tag = this.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (this.disabled || this.readOnly) return false;
+    if (tag === 'INPUT') {
+      const t = (this.type || 'text').toLowerCase();
+      if (['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'hidden'].includes(t)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (this.isContentEditable) return true;
+  return false;
+}`;
+var ELEMENT_CHECKED_FN = `function() {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
+    return Boolean(this.checked);
+  }
+  const role = (this.getAttribute && this.getAttribute('role')) || '';
+  if (role === 'checkbox' || role === 'radio' || role === 'switch') {
+    return this.getAttribute('aria-checked') === 'true';
+  }
+  throw new Error('Not a checkbox or radio button');
+}`;
+var ELEMENT_FILL_FN = `function(value) {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  const tag = this.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (this.disabled) throw new Error('Element is disabled');
+    if (this.readOnly) throw new Error('Element is readonly');
+    this.focus();
+    const proto = tag === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(this, value);
+    else this.value = value;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+  if (this.isContentEditable) {
+    this.focus();
+    this.textContent = value;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    return;
+  }
+  throw new Error('Element is not an <input>, <textarea> or [contenteditable] element');
+}`;
+var ELEMENT_SELECT_OPTION_FN = `function(specs, values) {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  if (this.tagName !== 'SELECT') throw new Error('Element is not a <select> element');
+  const options = Array.from(this.options || []);
+  const selected = [];
+  const toMatch = [];
+  for (const v of values) toMatch.push({ value: v });
+  for (const s of specs) toMatch.push(s);
+  const matched = new Set();
+  for (const spec of toMatch) {
+    let found = null;
+    if (spec.index !== undefined && spec.index !== null) {
+      found = options[spec.index] || null;
+    } else if (spec.value !== undefined && spec.value !== null) {
+      found = options.find((o) => o.value === spec.value) || null;
+    } else if (spec.label !== undefined && spec.label !== null) {
+      found = options.find((o) => o.label === spec.label || (o.textContent || '').trim() === spec.label) || null;
+    }
+    if (found) matched.add(found);
+  }
+  let picked = false;
+  for (const opt of options) {
+    if (this.multiple) {
+      opt.selected = matched.has(opt);
+    } else if (matched.has(opt) && !picked) {
+      opt.selected = true;
+      picked = true;
+    } else {
+      opt.selected = false;
+    }
+  }
+  for (const opt of options) {
+    if (opt.selected) selected.push(opt.value);
+  }
+  this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return selected;
+}`;
+var ELEMENT_SET_INPUT_FILES_FN = `function(payloads) {
+  let input = this;
+  if (!input || !input.isConnected) return 'Element is not attached to the DOM';
+  if (input.nodeName !== 'INPUT') {
+    const label = input.closest && input.closest('label');
+    if (label && label.control) input = label.control;
+  }
+  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
+  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
+  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
+  const dt = new DataTransfer();
+  for (const p of payloads) {
+    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return null;
+}`;
+
+class RemoteJSHandleImpl {
+  [HANDLE_BRAND] = true;
+  host;
+  fallbackPage;
+  handleId;
+  frameId;
+  localValue;
+  localUnserializable;
+  unserializableValue;
+  preview;
+  disposed = false;
+  constructor(opts) {
+    this.host = opts.host ?? null;
+    this.fallbackPage = opts.fallbackPage ?? null;
+    this.handleId = opts.handleId ?? null;
+    this.frameId = opts.frameId ?? null;
+    this.localValue = opts.localValue;
+    this.localUnserializable = !!opts.localUnserializable;
+    this.unserializableValue = opts.unserializableValue ?? null;
+    this.preview = opts.preview ?? (this.localUnserializable ? "JSHandle@object" : `JSHandle@${String(this.localValue)}`);
+  }
+  assertNotDisposed() {
+    if (this.disposed) {
+      throw new Error("JSHandle is disposed!");
+    }
+  }
+  async jsonValue() {
+    this.assertNotDisposed();
+    if (this.unserializableValue !== null) {
+      return decodeUnserializable(this.unserializableValue);
+    }
+    if (this.handleId === null) {
+      if (this.localUnserializable) {
+        throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
+      }
+      return this.localValue;
+    }
+    if (!this.host) {
+      throw new Error("JSHandle.jsonValue: missing handle host");
+    }
+    const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+      handle_id: this.handleId,
+      function_declaration: "function() { return this; }",
+      args: [],
+      return_by_value: true,
+      await_promise: false
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  }
+  async dispose() {
+    if (this.disposed)
+      return;
+    this.disposed = true;
+    if (this.handleId !== null && this.host) {
+      await this.host.client.send(this.host.sessionId, "release_handle", { handle_id: this.handleId }).catch(() => {});
+    }
+  }
+  async evaluate(fn, arg) {
+    this.assertNotDisposed();
+    const fnSrc = buildFnSource(fn);
+    if (this.handleId !== null && this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: functionDeclaration,
+        args: wireArgs,
+        return_by_value: true,
+        await_promise: true
+      });
+      await this.host.syncUrlBestEffort();
+      return unwrapReturnByValue(resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
+    }
+    if (this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
+      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
+      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
+        expression,
+        args: [selfArg, ...wireArgs],
+        return_by_value: true,
+        await_promise: true,
+        frame_id: this.frameId ?? undefined
+      });
+      return unwrapReturnByValue(resp.data?.payload);
+    }
+    if (this.fallbackPage) {
+      const serializedArgs = arg !== undefined ? `${JSON.stringify(this.localValue)}, ${JSON.stringify(arg)}` : JSON.stringify(this.localValue);
+      return this.fallbackPage.evaluate(`() => ((${fnSrc})(${serializedArgs}))`);
+    }
+    throw new Error("JSHandle.evaluate: handle has no page host");
+  }
+  async evaluateHandle(fn, arg) {
+    this.assertNotDisposed();
+    const fnSrc = buildFnSource(fn);
+    if (this.handleId !== null && this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: functionDeclaration,
+        args: wireArgs,
+        return_by_value: false,
+        await_promise: true
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.evaluateHandle: value is not JSON-serializable");
+    }
+    if (this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
+      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
+      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
+        expression,
+        args: [selfArg, ...wireArgs],
+        return_by_value: false,
+        await_promise: true,
+        frame_id: this.frameId ?? undefined
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    const val = await this.evaluate(fn, arg);
+    return new RemoteJSHandleImpl({
+      fallbackPage: this.fallbackPage,
+      localValue: val
+    });
+  }
+  async getProperty(propertyName) {
+    this.assertNotDisposed();
+    if (this.handleId !== null && this.host) {
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: "function(k) { return this == null ? undefined : this[k]; }",
+        args: [{ kind: "value", value: propertyName }],
+        return_by_value: false,
+        await_promise: false
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
+    }
+    const propVal = this.localValue !== null && this.localValue !== undefined ? this.localValue[propertyName] : undefined;
+    return new RemoteJSHandleImpl({
+      host: this.host,
+      fallbackPage: this.fallbackPage,
+      localValue: propVal
+    });
+  }
+  async getProperties() {
+    this.assertNotDisposed();
+    if (this.handleId !== null && this.host) {
+      const resp = await this.host.client.send(this.host.sessionId, "get_handle_properties", {
+        handle_id: this.handleId
+      });
+      const entries = resp.data?.payload ?? [];
+      const map2 = new Map;
+      for (const entry of entries) {
+        map2.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
+      }
+      return map2;
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
+    }
+    const map = new Map;
+    if (this.localValue !== null && typeof this.localValue === "object") {
+      for (const [k, v] of Object.entries(this.localValue)) {
+        map.set(k, new RemoteJSHandleImpl({
+          host: this.host,
+          fallbackPage: this.fallbackPage,
+          localValue: v
+        }));
+      }
+    }
+    return map;
+  }
+  asElement() {
+    return null;
+  }
+  toString() {
+    if (this.disposed)
+      return "JSHandle@disposed";
+    return this.preview;
+  }
+}
+
+class ElementHandleImpl extends RemoteJSHandleImpl {
+  requireHost(method) {
+    this.assertNotDisposed();
+    if (!this.host || !this.handleId) {
+      throw new Error(`elementHandle.${method}: ElementHandle is not bound to a remote element`);
+    }
+    return { host: this.host, handleId: this.handleId };
+  }
+  asElement() {
+    return this;
+  }
+  async callSelf(fnDecl, args = [], awaitPromise = false) {
+    const { host, handleId } = this.requireHost("call");
+    const resp = await host.client.send(host.sessionId, "call_on_handle", {
+      handle_id: handleId,
+      function_declaration: fnDecl,
+      args,
+      return_by_value: true,
+      await_promise: awaitPromise
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  }
+  async $(selector) {
+    const { host, handleId } = this.requireHost("$");
+    return queryHandleOnHost(host, selector, { parentHandleId: handleId });
+  }
+  async $$(selector) {
+    const { host, handleId } = this.requireHost("$$");
+    return queryHandlesOnHost(host, selector, { parentHandleId: handleId });
+  }
+  async $eval(selector, pageFunction, arg) {
+    const { host, handleId } = this.requireHost("$eval");
+    return dollarEvalOnHost(host, selector, pageFunction, arg, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
+  }
+  async $$eval(selector, pageFunction, arg) {
+    const { host, handleId } = this.requireHost("$$eval");
+    return doubleDollarEvalOnHost(host, selector, pageFunction, arg, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
+  }
+  async waitForSelector(selector, options) {
+    const { host, handleId } = this.requireHost("waitForSelector");
+    return waitForSelectorOnHost(host, selector, options, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
+  }
+  async scrollIntoViewIfNeeded(_options) {
+    this.requireHost("scrollIntoViewIfNeeded");
+    await this.callSelf(`function() {
+        if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+        const r = this.getBoundingClientRect();
+        const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+        if (!inView) this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      }`);
+  }
+  async ancestorFrameOffset() {
+    if (!this.frameId || this.frameId === "main") {
+      return { x: 0, y: 0 };
+    }
+    const owner = await this.ownerFrame();
+    if (!owner || !owner.parentFrame()) {
+      return { x: 0, y: 0 };
+    }
+    let ox = 0;
+    let oy = 0;
+    let cur = owner;
+    while (cur && cur.parentFrame()) {
+      const parent = cur.parentFrame();
+      const fname = cur.name();
+      const furl = cur.url();
+      let found = null;
+      try {
+        const iframes = await parent.$$("iframe, frame");
+        try {
+          for (const el of iframes) {
+            const matches = await el.evaluate((node, spec) => {
+              const n = node.getAttribute("name") || "";
+              const id = node.id || "";
+              const src = node.getAttribute("src") || "";
+              if (spec.name && (n === spec.name || id === spec.name))
+                return true;
+              if (spec.url && src && (spec.url === src || spec.url.endsWith(src)))
+                return true;
+              try {
+                if (spec.url && node.contentWindow?.location?.href === spec.url)
+                  return true;
+              } catch {}
+              return false;
+            }, { name: fname, url: furl });
+            if (matches) {
+              const r = await el.evaluate((node) => {
+                const rect = node.getBoundingClientRect();
+                const cs = window.getComputedStyle(node);
+                const bl = parseFloat(cs.borderLeftWidth) || 0;
+                const bt = parseFloat(cs.borderTopWidth) || 0;
+                const pl = parseFloat(cs.paddingLeft) || 0;
+                const pt = parseFloat(cs.paddingTop) || 0;
+                return { x: rect.x + bl + pl, y: rect.y + bt + pt };
+              });
+              found = r;
+              break;
+            }
+          }
+        } finally {
+          await Promise.all(iframes.map((el) => el.dispose().catch(() => {})));
+        }
+      } catch {}
+      if (found) {
+        ox += found.x;
+        oy += found.y;
+      }
+      cur = parent;
+    }
+    return { x: ox, y: oy };
+  }
+  async boundingBox() {
+    this.requireHost("boundingBox");
+    const local = await this.callSelf(`function() {
+        if (!this.isConnected) return null;
+        const r = this.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return null;
+        let ox = 0;
+        let oy = 0;
+        let reachedTop = true;
+        try {
+          let win = this.ownerDocument && this.ownerDocument.defaultView ? this.ownerDocument.defaultView : window;
+          while (win && win !== win.top) {
+            const fe = win.frameElement;
+            if (!fe) { reachedTop = false; break; }
+            const fr = fe.getBoundingClientRect();
+            const cs = win.parent.getComputedStyle(fe);
+            ox += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            oy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+            win = win.parent;
+          }
+        } catch {
+          reachedTop = false;
+        }
+        return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, reachedTop };
+      }`);
+    if (!local)
+      return null;
+    if (!local.reachedTop) {
+      const extra = await this.ancestorFrameOffset();
+      return {
+        x: local.x + extra.x,
+        y: local.y + extra.y,
+        width: local.width,
+        height: local.height
+      };
+    }
+    return { x: local.x, y: local.y, width: local.width, height: local.height };
+  }
+  async clickPoint(method, options) {
+    const { host } = this.requireHost(method);
+    const timeout = options?.timeout ?? host.defaultTimeout();
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    while (true) {
+      if (!options?.force) {
+        const visible = await this.isVisible();
+        const enabled = await this.isEnabled();
+        if (visible && enabled) {
+          await this.scrollIntoViewIfNeeded();
+          const box = await this.boundingBox();
+          if (box && box.width > 0 && box.height > 0) {
+            return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          }
+        }
+      } else {
+        await this.scrollIntoViewIfNeeded();
+        const box = await this.boundingBox();
+        if (box) {
+          return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async withModifiers(modifiers, fn) {
+    const page = this.host.page();
+    const mods = modifiers ?? [];
+    for (const m of mods) {
+      await page.keyboard.down(m);
+    }
+    try {
+      await fn();
+    } finally {
+      for (let i = mods.length - 1;i >= 0; i--) {
+        await page.keyboard.up(mods[i]);
+      }
+    }
+  }
+  async click(options) {
+    const { host } = this.requireHost("click");
+    const pt = await this.clickPoint("click", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.click(pt.x, pt.y, {
+        button: options?.button ?? "left",
+        clickCount: options?.clickCount ?? 1
+      });
+    });
+    await host.syncUrlBestEffort();
+  }
+  async dblclick(options) {
+    const { host } = this.requireHost("dblclick");
+    const pt = await this.clickPoint("dblclick", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.dblclick(pt.x, pt.y, {
+        button: options?.button ?? "left"
+      });
+    });
+    await host.syncUrlBestEffort();
+  }
+  async hover(options) {
+    const { host } = this.requireHost("hover");
+    const pt = await this.clickPoint("hover", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.move(pt.x, pt.y);
+    });
+  }
+  async fill(value, _options) {
+    this.requireHost("fill");
+    await this.callSelf(ELEMENT_FILL_FN, [{ kind: "value", value }]);
+  }
+  async focus() {
+    this.requireHost("focus");
+    await this.callSelf(`function() {
+      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+      this.focus();
+    }`);
+  }
+  async blur() {
+    this.requireHost("blur");
+    await this.callSelf(`function() {
+      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+      this.blur();
+    }`);
+  }
+  async type(text, options) {
+    const { host } = this.requireHost("type");
+    await this.focus();
+    await host.page().keyboard.type(text, { delay: options?.delay });
+  }
+  async press(key, options) {
+    const { host } = this.requireHost("press");
+    await this.focus();
+    await host.page().keyboard.press(key);
+    if (!options?.noWaitAfter) {
+      await host.syncUrlBestEffort();
+    }
+  }
+  async check(options) {
+    this.requireHost("check");
+    if (await this.isChecked())
+      return;
+    await this.click({ force: options?.force, timeout: options?.timeout });
+    if (!await this.isChecked()) {
+      await this.callSelf(`function() {
+        if (this.tagName === 'INPUT') {
+          this.checked = true;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }`);
+    }
+  }
+  async uncheck(options) {
+    this.requireHost("uncheck");
+    if (!await this.isChecked())
+      return;
+    await this.click({ force: options?.force, timeout: options?.timeout });
+    if (await this.isChecked()) {
+      await this.callSelf(`function() {
+        if (this.tagName === 'INPUT') {
+          this.checked = false;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }`);
+    }
+  }
+  async selectOption(values, _options) {
+    this.requireHost("selectOption");
+    const rawArr = Array.isArray(values) ? values : [values];
+    const stringValues = [];
+    const specs = [];
+    for (const item of rawArr) {
+      if (typeof item === "string") {
+        stringValues.push(item);
+      } else if (isJSHandleLike(item)) {
+        const val = await item.getAttribute("value");
+        if (val !== null)
+          stringValues.push(val);
+      } else if (item && typeof item === "object") {
+        specs.push({ value: item.value, label: item.label, index: item.index });
+      }
+    }
+    return this.callSelf(ELEMENT_SELECT_OPTION_FN, [
+      { kind: "value", value: specs },
+      { kind: "value", value: stringValues }
+    ]);
+  }
+  async setInputFiles(files, _options) {
+    this.requireHost("setInputFiles");
+    const list = Array.isArray(files) ? files : [files];
+    const payloads = [];
+    for (const item of list) {
+      if (typeof item === "string") {
+        const resolved = path.resolve(item);
+        const bytes = await fs.readFile(resolved);
+        const name = path.basename(resolved);
+        payloads.push({
+          name,
+          mimeType: guessMimeType(name),
+          buffer: bytes.toString("base64")
+        });
+      } else if (item && typeof item === "object" && typeof item.name === "string") {
+        payloads.push({
+          name: item.name,
+          mimeType: item.mimeType || guessMimeType(item.name),
+          buffer: Buffer.from(item.buffer).toString("base64")
+        });
+      } else {
+        throw new Error("elementHandle.setInputFiles expects file path(s) or FilePayload(s)");
+      }
+    }
+    const errMsg = await this.callSelf(ELEMENT_SET_INPUT_FILES_FN, [
+      { kind: "value", value: payloads }
+    ]);
+    if (errMsg) {
+      throw new Error(`elementHandle.setInputFiles: ${errMsg}`);
+    }
+  }
+  async screenshot(options) {
+    const { host } = this.requireHost("screenshot");
+    await this.scrollIntoViewIfNeeded();
+    const box = await this.boundingBox();
+    if (!box || box.width <= 0 || box.height <= 0) {
+      throw new Error("elementHandle.screenshot: Element is not visible");
+    }
+    return host.page().screenshot({
+      ...options,
+      clip: box
+    });
+  }
+  async textContent() {
+    this.requireHost("textContent");
+    return this.callSelf("function() { return this.textContent; }");
+  }
+  async innerText() {
+    this.requireHost("innerText");
+    return this.callSelf('function() { return this.innerText ?? ""; }');
+  }
+  async innerHTML() {
+    this.requireHost("innerHTML");
+    return this.callSelf('function() { return this.innerHTML ?? ""; }');
+  }
+  async getAttribute(name) {
+    this.requireHost("getAttribute");
+    return this.callSelf("function(n) { return this.getAttribute(n); }", [
+      { kind: "value", value: name }
+    ]);
+  }
+  async inputValue(_options) {
+    this.requireHost("inputValue");
+    return this.callSelf(`function() {
+      const tag = this.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        throw new Error('Node is not an <input>, <textarea> or <select> element');
+      }
+      return String(this.value ?? '');
+    }`);
+  }
+  async isVisible() {
+    this.requireHost("isVisible");
+    return Boolean(await this.callSelf(ELEMENT_VISIBILITY_FN));
+  }
+  async isHidden() {
+    return !await this.isVisible();
+  }
+  async isEnabled() {
+    this.requireHost("isEnabled");
+    return Boolean(await this.callSelf(ELEMENT_ENABLED_FN));
+  }
+  async isDisabled() {
+    return !await this.isEnabled();
+  }
+  async isChecked() {
+    this.requireHost("isChecked");
+    return Boolean(await this.callSelf(ELEMENT_CHECKED_FN));
+  }
+  async isEditable() {
+    this.requireHost("isEditable");
+    return Boolean(await this.callSelf(ELEMENT_EDITABLE_FN));
+  }
+  async waitForElementState(state2, options) {
+    const { host } = this.requireHost("waitForElementState");
+    const timeout = options?.timeout ?? host.defaultTimeout();
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    let lastBox = null;
+    while (true) {
+      let satisfied = false;
+      try {
+        switch (state2) {
+          case "visible":
+            satisfied = await this.isVisible();
+            break;
+          case "hidden":
+            satisfied = await this.isHidden();
+            break;
+          case "enabled":
+            satisfied = await this.isEnabled();
+            break;
+          case "disabled":
+            satisfied = await this.isDisabled();
+            break;
+          case "editable":
+            satisfied = await this.isEditable();
+            break;
+          case "stable": {
+            const box = await this.boundingBox();
+            if (box && lastBox && Math.abs(box.x - lastBox.x) < 0.5 && Math.abs(box.y - lastBox.y) < 0.5 && Math.abs(box.width - lastBox.width) < 0.5 && Math.abs(box.height - lastBox.height) < 0.5) {
+              satisfied = true;
+            }
+            lastBox = box;
+            break;
+          }
+          default:
+            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state2)}`);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
+        if (state2 === "hidden")
+          return;
+        throw err;
+      }
+      if (satisfied)
+        return;
+      if (Date.now() >= deadline) {
+        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state2}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async contentFrame() {
+    const { host } = this.requireHost("contentFrame");
+    const info = await this.callSelf(`function() {
+        if (!this || !this.isConnected) return null;
+        if (this.tagName !== 'IFRAME' && this.tagName !== 'FRAME') return null;
+        let src = this.getAttribute('src') || '';
+        try {
+          if (this.contentWindow && this.contentWindow.location && this.contentWindow.location.href) {
+            src = this.contentWindow.location.href;
+          }
+        } catch {}
+        return { name: this.getAttribute('name') || '', id: this.id || '', src };
+      }`);
+    if (!info)
+      return null;
+    return host.resolveContentFrame(info);
+  }
+  async ownerFrame() {
+    const { host } = this.requireHost("ownerFrame");
+    return host.resolveFrameById(this.frameId);
+  }
+}
+function createHandleFromDescriptor(host, desc) {
+  if (!desc) {
+    return new RemoteJSHandleImpl({
+      host,
+      handleId: null,
+      localValue: undefined,
+      preview: "JSHandle@undefined"
+    });
+  }
+  if (desc.is_element && desc.handle_id) {
+    return new ElementHandleImpl({
+      host,
+      handleId: desc.handle_id,
+      frameId: desc.frame_id ?? null,
+      preview: desc.preview
+    });
+  }
+  return new RemoteJSHandleImpl({
+    host,
+    handleId: desc.handle_id ?? null,
+    frameId: desc.frame_id ?? null,
+    localValue: desc.value,
+    unserializableValue: desc.unserializable_value ?? null,
+    preview: desc.preview
+  });
+}
+async function evalWithHandlesOnHost(host, fn, arg, frameId) {
+  await host.waitDialogReady();
+  const fnSrc = buildFnSource(fn);
+  const { wireArgs, needsHydration } = marshalSingleArg(arg);
+  let expression;
+  let args;
+  if (typeof fn === "string" && arg === undefined) {
+    expression = fn;
+    args = [];
+  } else if (needsHydration) {
+    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    args = wireArgs;
+  } else if (wireArgs.length > 0) {
+    expression = fnSrc;
+    args = wireArgs;
+  } else {
+    expression = `(${fnSrc})()`;
+    args = [];
+  }
+  const resp = await host.client.send(host.sessionId, "eval_handle", {
+    expression,
+    args,
+    return_by_value: true,
+    await_promise: true,
+    frame_id: frameId || undefined,
+    timeout_ms: host.defaultTimeout() || undefined
+  });
+  await host.syncUrlBestEffort();
+  return unwrapReturnByValue(resp.data?.payload);
+}
+async function evalHandleOnHost(host, fn, arg, frameId) {
+  await host.waitDialogReady();
+  const fnSrc = buildFnSource(fn);
+  const { wireArgs, needsHydration } = marshalSingleArg(arg);
+  let expression;
+  let args;
+  if (typeof fn === "string" && arg === undefined) {
+    expression = fn;
+    args = [];
+  } else if (needsHydration) {
+    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    args = wireArgs;
+  } else if (wireArgs.length > 0) {
+    expression = fnSrc;
+    args = wireArgs;
+  } else {
+    expression = `(${fnSrc})()`;
+    args = [];
+  }
+  const resp = await host.client.send(host.sessionId, "eval_handle", {
+    expression,
+    args,
+    return_by_value: false,
+    await_promise: true,
+    frame_id: frameId || undefined,
+    timeout_ms: host.defaultTimeout() || undefined
+  });
+  return createHandleFromDescriptor(host, resp.data?.payload);
+}
+async function queryHandleOnHost(host, selector, opts) {
+  const resp = await host.client.send(host.sessionId, "query_handle", {
+    selector,
+    parent_handle_id: opts?.parentHandleId,
+    frame_id: opts?.frameId || undefined,
+    locator: opts?.locator
+  });
+  const desc = resp.data?.payload;
+  if (!desc || !desc.handle_id || !desc.is_element) {
+    return null;
+  }
+  return createHandleFromDescriptor(host, desc).asElement();
+}
+async function queryHandlesOnHost(host, selector, opts) {
+  const resp = await host.client.send(host.sessionId, "query_handles", {
+    selector,
+    parent_handle_id: opts?.parentHandleId,
+    frame_id: opts?.frameId || undefined,
+    locator: opts?.locator
+  });
+  const list = resp.data?.payload ?? [];
+  const out = [];
+  for (const desc of list) {
+    if (desc && desc.handle_id && desc.is_element) {
+      const el = createHandleFromDescriptor(host, desc).asElement();
+      if (el)
+        out.push(el);
+    }
+  }
+  return out;
+}
+async function dollarEvalOnHost(host, selector, pageFunction, arg, opts) {
+  const handle = await queryHandleOnHost(host, selector, opts);
+  if (!handle) {
+    throw new Error(`Failed to find element matching selector "${selector}"`);
+  }
+  try {
+    return await handle.evaluate(pageFunction, arg);
+  } finally {
+    await handle.dispose();
+  }
+}
+async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
+  const handles = await queryHandlesOnHost(host, selector, opts);
+  try {
+    const fnSrc = buildFnSource(pageFunction);
+    const { wireArgs: extraArgs, needsHydration } = marshalSingleArg(arg);
+    const elemArgs = handles.map((h) => ({
+      kind: "handle",
+      handle_id: h.handleId
+    }));
+    const count = elemArgs.length;
+    let expression;
+    let args;
+    if (needsHydration) {
+      expression = `(...__all) => { ${HYDRATE_HELPER_SRC} const __els = __all.slice(0, ${count}); const __tree = __all[${count}]; const __hs = __all.slice(${count + 1}); return (${fnSrc})(__els, __prHydrate(__tree, __hs)); }`;
+      args = [...elemArgs, ...extraArgs];
+    } else if (extraArgs.length > 0) {
+      expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
+      args = [...elemArgs, ...extraArgs];
+    } else if (elemArgs.length === 0) {
+      expression = `(${fnSrc})([])`;
+      args = [];
+    } else {
+      expression = `(...__els) => (${fnSrc})(__els)`;
+      args = elemArgs;
+    }
+    const resp = await host.client.send(host.sessionId, "eval_handle", {
+      expression,
+      args,
+      return_by_value: true,
+      await_promise: true,
+      frame_id: opts?.frameId || undefined,
+      timeout_ms: host.defaultTimeout() || undefined
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  } finally {
+    await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
+  }
+}
+async function waitForSelectorOnHost(host, selector, options, opts) {
+  const state2 = options?.state ?? "visible";
+  if (state2 !== "attached" && state2 !== "detached" && state2 !== "visible" && state2 !== "hidden") {
+    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+  }
+  const rawTimeout = options?.timeout ?? host.defaultTimeout();
+  const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
+  const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeout;
+  while (true) {
+    try {
+      const handle = await queryHandleOnHost(host, selector, opts);
+      if (state2 === "detached") {
+        if (!handle)
+          return null;
+        await handle.dispose();
+      } else if (state2 === "hidden") {
+        if (!handle)
+          return null;
+        const hidden = await handle.isHidden();
+        await handle.dispose();
+        if (hidden)
+          return null;
+      } else if (state2 === "attached") {
+        if (handle)
+          return handle;
+      } else {
+        if (handle) {
+          if (await handle.isVisible())
+            return handle;
+          await handle.dispose();
+        }
+      }
+    } catch (err) {
+      if (isTestAbortedError(err))
+        throw err;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state2}`);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 // src/locator.ts
 function buildScreenshotQuery(options) {
   let type = options?.type ?? "png";
   if (!options?.type && options?.path) {
-    const ext = path.extname(options.path).toLowerCase();
+    const ext = path2.extname(options.path).toLowerCase();
     if (ext === ".jpg" || ext === ".jpeg") {
       type = "jpeg";
     }
@@ -1898,7 +3167,7 @@ var SET_INPUT_FILES_FN = `(input, payloads) => {
   input.dispatchEvent(new Event('change', { bubbles: true }));
   return null;
 }`;
-var MIME_BY_EXT = {
+var MIME_BY_EXT2 = {
   txt: "text/plain",
   html: "text/html",
   htm: "text/html",
@@ -1932,9 +3201,9 @@ var MIME_BY_EXT = {
   xls: "application/vnd.ms-excel",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 };
-function guessMimeType(name) {
+function guessMimeType2(name) {
   const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+  return MIME_BY_EXT2[ext] ?? "application/octet-stream";
 }
 var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
 function isLocatorLike(val) {
@@ -1964,10 +3233,11 @@ class LocatorImpl {
   beforeAction;
   onUrlUpdate;
   handlerHooks;
+  handleHost;
   get defaultTimeout() {
     return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
   }
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks) {
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks, handleHost) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
@@ -1976,9 +3246,10 @@ class LocatorImpl {
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
     this.handlerHooks = handlerHooks;
+    this.handleHost = handleHost;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks, this.handleHost);
   }
   locator(selector, options) {
     let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
@@ -2183,10 +3454,106 @@ class LocatorImpl {
     return this.runEvaluate("evaluate", fn, arg, 0, true);
   }
   async evaluate(fn, arg, options) {
+    if (arg !== undefined && containsJSHandle(arg) && this.handleHost) {
+      const handle = await this.elementHandle(options);
+      if (!handle) {
+        throw new Error(`${this.describe()}.evaluate: Element not found`);
+      }
+      try {
+        return await handle.evaluate(fn, arg);
+      } finally {
+        await handle.dispose();
+      }
+    }
     return this.runEvaluate("evaluate", fn, arg, options?.timeout);
   }
   async evaluateAll(fn, arg) {
     return this.runEvaluate("evaluate_all", fn, arg, 0);
+  }
+  async evaluateHandle(fn, arg, options) {
+    const handle = await this.elementHandle(options);
+    if (!handle) {
+      throw new Error(`${this.describe()}.evaluateHandle: Element not found`);
+    }
+    try {
+      return await handle.evaluateHandle(fn, arg);
+    } finally {
+      await handle.dispose();
+    }
+  }
+  async resolveFrameChainForHandle() {
+    if (!this.handleHost)
+      return null;
+    const steps = this.chain.steps;
+    const hasEnterFrame = steps.some((s) => s.kind === "enter_frame");
+    if (!hasEnterFrame) {
+      return { frameId: undefined, locator: this.chain };
+    }
+    let currentFrameId;
+    let segment = [];
+    for (const step of steps) {
+      if (step.kind === "enter_frame") {
+        const iframeEl = await queryHandleOnHost(this.handleHost, "", {
+          frameId: currentFrameId,
+          locator: { steps: segment }
+        });
+        if (!iframeEl)
+          return null;
+        try {
+          const cf = await iframeEl.contentFrame();
+          const fid = cf?.frameId;
+          if (!fid)
+            return null;
+          currentFrameId = fid;
+        } finally {
+          await iframeEl.dispose().catch(() => {});
+        }
+        segment = [];
+      } else {
+        segment.push(step);
+      }
+    }
+    return { frameId: currentFrameId, locator: { steps: segment } };
+  }
+  async elementHandle(options) {
+    if (!this.handleHost) {
+      throw new Error("locator.elementHandle: missing handle host");
+    }
+    const hasEnterFrame = this.chain.steps.some((s) => s.kind === "enter_frame");
+    if (!hasEnterFrame) {
+      await this.waitFor({ state: "attached", timeout: options?.timeout });
+      return queryHandleOnHost(this.handleHost, "", { locator: this.chain });
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeoutMs;
+    while (true) {
+      const resolved = await this.resolveFrameChainForHandle();
+      if (resolved) {
+        const el = await queryHandleOnHost(this.handleHost, "", {
+          frameId: resolved.frameId,
+          locator: resolved.locator
+        });
+        if (el)
+          return el;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async elementHandles() {
+    if (!this.handleHost) {
+      throw new Error("locator.elementHandles: missing handle host");
+    }
+    const resolved = await this.resolveFrameChainForHandle();
+    if (!resolved)
+      return [];
+    return queryHandlesOnHost(this.handleHost, "", {
+      frameId: resolved.frameId,
+      locator: resolved.locator
+    });
   }
   async click(options) {
     await this.runAction({
@@ -2290,7 +3657,7 @@ class LocatorImpl {
         }
         return {
           name: f.name,
-          mimeType: f.mimeType || guessMimeType(f.name),
+          mimeType: f.mimeType || guessMimeType2(f.name),
           buffer: Buffer.from(f.buffer).toString("base64")
         };
       });
@@ -2311,7 +3678,7 @@ class LocatorImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setInputFiles requires non-empty file path string(s)");
       }
-      return path.resolve(f);
+      return path2.resolve(f);
     });
     await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
   }
@@ -2412,8 +3779,8 @@ class LocatorImpl {
     const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, buf);
+      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
+      await fs2.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -2475,7 +3842,7 @@ class FrameLocatorImpl {
     this.frameOwner = frameOwner;
   }
   entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks);
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks, this.frameOwner.handleHost);
   }
   locator(selector, options) {
     return this.entered().locator(selector, options);
@@ -2530,9 +3897,9 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fsSync from "node:fs";
-import fs4 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 import https from "node:https";
-import path4 from "node:path";
+import path6 from "node:path";
 import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
@@ -2666,6 +4033,143 @@ class CDPSessionImpl {
       return;
     this.detached = true;
     this.host.client.setSessionHook(this.host.sessionId, null, this.hookKey);
+    this.loopClient.close();
+    this.drainClient.close();
+  }
+}
+
+class BrowserCDPSessionImpl {
+  host;
+  id;
+  loopClient;
+  drainClient;
+  listeners = new Map;
+  delivered = 0;
+  detached = false;
+  static async attach(host) {
+    const resp = await host.client.send("default", "browser_cdp_session_attach", {
+      engine: host.engine
+    });
+    const id = resp.data?.payload?.cdp_session_id;
+    if (!id)
+      throw new Error("newBrowserCDPSession: playrightd returned no CDP session id");
+    return new BrowserCDPSessionImpl(host, id);
+  }
+  constructor(host, id) {
+    this.host = host;
+    this.id = id;
+    this.loopClient = new DaemonSocketClient(host.socketPath);
+    this.drainClient = new DaemonSocketClient(host.socketPath);
+    this.runLoop();
+  }
+  async send(method, params) {
+    if (this.detached) {
+      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
+    }
+    const resp = await this.host.client.send("default", "browser_cdp_session_send", {
+      engine: this.host.engine,
+      cdp_session_id: this.id,
+      method,
+      params: params ?? {}
+    });
+    await this.read(this.drainClient, 0).catch(() => {
+      return;
+    });
+    return resp.data?.payload ?? {};
+  }
+  on(event, listener) {
+    return this.add(event, listener, false);
+  }
+  addListener(event, listener) {
+    return this.add(event, listener, false);
+  }
+  once(event, listener) {
+    return this.add(event, listener, true);
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return this;
+    const i = list.findIndex((l) => l.fn === listener);
+    if (i >= 0)
+      list.splice(i, 1);
+    if (list.length === 0)
+      this.listeners.delete(event);
+    return this;
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined)
+      this.listeners.clear();
+    else
+      this.listeners.delete(event);
+    return this;
+  }
+  async detach() {
+    if (this.detached)
+      return;
+    this.stop();
+    await this.host.client.send("default", "browser_cdp_session_detach", {
+      engine: this.host.engine,
+      cdp_session_id: this.id
+    }, { privileged: true });
+  }
+  add(event, fn, once) {
+    let list = this.listeners.get(event);
+    if (!list)
+      this.listeners.set(event, list = []);
+    list.push({ fn, once });
+    return this;
+  }
+  async runLoop() {
+    while (!this.detached) {
+      try {
+        await this.read(this.loopClient, POLL_WAIT_MS);
+      } catch {
+        break;
+      }
+    }
+    this.stop();
+  }
+  async read(client, timeoutMs) {
+    if (this.detached)
+      return;
+    const resp = await client.send("default", "browser_cdp_session_poll", {
+      engine: this.host.engine,
+      cdp_session_id: this.id,
+      after_seq: this.delivered,
+      timeout_ms: timeoutMs
+    });
+    const payload = resp.data?.payload;
+    for (const ev of payload?.events ?? []) {
+      if (this.detached)
+        return;
+      if (ev.seq <= this.delivered)
+        continue;
+      this.delivered = ev.seq;
+      this.emit(ev.method, ev.params);
+    }
+    if (payload?.detached)
+      this.stop();
+  }
+  emit(event, params) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return;
+    for (const l of [...list]) {
+      if (l.once)
+        this.off(event, l.fn);
+      try {
+        l.fn(params);
+      } catch {}
+    }
+  }
+  stop() {
+    if (this.detached)
+      return;
+    this.detached = true;
     this.loopClient.close();
     this.drainClient.close();
   }
@@ -3476,9 +4980,9 @@ function parseTime(time) {
 }
 
 // src/download.ts
-import fs2 from "node:fs/promises";
+import fs3 from "node:fs/promises";
 import { createReadStream } from "node:fs";
-import path2 from "node:path";
+import path3 from "node:path";
 async function readDownloadEvents(client, sessionId) {
   const resp = await client.send(sessionId, "get_downloads", { since_seq: 0 }, { privileged: true });
   const list = resp.data?.payload ?? [];
@@ -3556,8 +5060,8 @@ class DownloadImpl {
   }
   async saveAs(destination) {
     const source = await this.path();
-    await fs2.mkdir(path2.dirname(path2.resolve(destination)), { recursive: true });
-    await fs2.copyFile(source, destination);
+    await fs3.mkdir(path3.dirname(path3.resolve(destination)), { recursive: true });
+    await fs3.copyFile(source, destination);
   }
   async failure() {
     const f = await this.finished();
@@ -3572,7 +5076,7 @@ class DownloadImpl {
   async delete() {
     const f = await this.finished();
     if (f.path)
-      await fs2.rm(f.path, { force: true });
+      await fs3.rm(f.path, { force: true });
   }
   async cancel() {
     if (this.final)
@@ -3671,12 +5175,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path4 = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path4 = path4 ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -3685,7 +5189,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path4 ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -3779,8 +5283,8 @@ class CookieJar {
 
 // src/har.ts
 import { createHash, randomUUID } from "node:crypto";
-import fs3 from "node:fs/promises";
-import path3 from "node:path";
+import fs4 from "node:fs/promises";
+import path4 from "node:path";
 import zlib from "node:zlib";
 var CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -4175,14 +5679,14 @@ function getHeaderValue(headers, name) {
   return;
 }
 async function atomicWriteFile(targetPath, data) {
-  const dir = path3.dirname(targetPath);
-  await fs3.mkdir(dir, { recursive: true });
-  const tmpPath = path3.join(dir, `${path3.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
+  const dir = path4.dirname(targetPath);
+  await fs4.mkdir(dir, { recursive: true });
+  const tmpPath = path4.join(dir, `${path4.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
   try {
-    await fs3.writeFile(tmpPath, data);
-    await fs3.rename(tmpPath, targetPath);
+    await fs4.writeFile(tmpPath, data);
+    await fs4.rename(tmpPath, targetPath);
   } catch (err) {
-    await fs3.unlink(tmpPath).catch(() => {
+    await fs4.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -4254,15 +5758,15 @@ class HarRouter {
   usedIndices = new Set;
   constructor(harPath, entries, zipFiles, notFound) {
     this.harPath = harPath;
-    this.harDir = path3.dirname(harPath);
+    this.harDir = path4.dirname(harPath);
     this.entries = entries;
     this.parsedUrls = entries.map((e) => parseUrlForMatch(e.request?.url ?? ""));
     this.zipFiles = zipFiles;
     this.notFound = notFound;
   }
   static async create(harFilePath, options) {
-    const resolved = path3.resolve(harFilePath);
-    const raw = await fs3.readFile(resolved);
+    const resolved = path4.resolve(harFilePath);
+    const raw = await fs4.readFile(resolved);
     let zipFiles = null;
     let harJson;
     const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
@@ -4387,12 +5891,12 @@ class HarRouter {
         }
         return fromZip;
       }
-      const diskPath = path3.resolve(this.harDir, safeFile);
-      const baseWithSep = this.harDir.endsWith(path3.sep) ? this.harDir : this.harDir + path3.sep;
+      const diskPath = path4.resolve(this.harDir, safeFile);
+      const baseWithSep = this.harDir.endsWith(path4.sep) ? this.harDir : this.harDir + path4.sep;
       if (!diskPath.startsWith(baseWithSep)) {
         throw new Error(`Invalid HAR external file path: ${content._file}`);
       }
-      return await fs3.readFile(diskPath);
+      return await fs4.readFile(diskPath);
     }
     if (typeof content.text === "string") {
       if (content.encoding === "base64") {
@@ -4457,14 +5961,14 @@ class HarRecorder {
   pendingCaptures = new Set;
   flushPromise = null;
   constructor(config) {
-    this.targetPath = path3.resolve(config.path);
+    this.targetPath = path4.resolve(config.path);
     this.mode = config.mode;
     this.contentMode = config.content;
     this.urlFilter = config.urlFilter;
     this.browserName = config.browserName ?? "chromium";
   }
   static fromRecordHarOptions(options, baseDir, browserName) {
-    const resolvedPath = baseDir ? path3.resolve(baseDir, options.path) : path3.resolve(options.path);
+    const resolvedPath = baseDir ? path4.resolve(baseDir, options.path) : path4.resolve(options.path);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options.omitContent ? "omit" : options.content ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -4476,7 +5980,7 @@ class HarRecorder {
     });
   }
   static fromRouteUpdateOptions(harPath, options, browserName) {
-    const resolvedPath = path3.resolve(harPath);
+    const resolvedPath = path4.resolve(harPath);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options?.updateContent ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -4673,13 +6177,864 @@ class HarRecorder {
       const zipBuf = createZipArchive(zipEntries);
       await atomicWriteFile(this.targetPath, zipBuf);
     } else {
-      const dir = path3.dirname(this.targetPath);
-      await fs3.mkdir(dir, { recursive: true });
+      const dir = path4.dirname(this.targetPath);
+      await fs4.mkdir(dir, { recursive: true });
       for (const [name, data] of attachedFiles.entries()) {
-        await atomicWriteFile(path3.join(dir, name), data);
+        await atomicWriteFile(path4.join(dir, name), data);
       }
       await atomicWriteFile(this.targetPath, harJson);
     }
+  }
+}
+
+// src/tracing.ts
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import fs5 from "node:fs/promises";
+import path5 from "node:path";
+var CAPTURE_METHODS = new Set([
+  "page.goto",
+  "page.reload",
+  "page.goBack",
+  "page.goForward",
+  "page.setContent",
+  "page.setViewportSize",
+  "page.fill",
+  "page.dragAndDrop",
+  "locator.click",
+  "locator.dblclick",
+  "locator.fill",
+  "locator.clear",
+  "locator.press",
+  "locator.pressSequentially",
+  "locator.selectOption",
+  "locator.check",
+  "locator.uncheck",
+  "locator.setChecked",
+  "locator.hover",
+  "locator.tap",
+  "locator.dragTo",
+  "locator.setInputFiles",
+  "frame.goto"
+]);
+var MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
+var MAX_SNAPSHOT_HTML_BYTES = 512 * 1024;
+var MAX_TRACE_SCREENSHOTS = 100;
+var MAX_TRACE_SNAPSHOTS = 100;
+var MAX_TRACE_RESOURCE_BYTES = 64 * 1024 * 1024;
+var CAPTURE_THROTTLE_MS = 100;
+var CAPTURE_FLUSH_TIMEOUT_MS = 2500;
+var SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "proxy-authorization",
+  "x-api-key"
+]);
+var SENSITIVE_QUERY_KEYS = new Set([
+  "token",
+  "code",
+  "secret",
+  "password",
+  "key",
+  "api_key",
+  "apikey",
+  "access_token"
+]);
+var SENSITIVE_INPUT_RE = /password|passwd|secret|token|otp|pin|passcode|api[_-]?key|cvv|ssn/i;
+function redactUrl(rawUrl) {
+  if (!rawUrl || !rawUrl.includes("?"))
+    return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    let changed = false;
+    for (const key of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        u.searchParams.set(key, "REDACTED");
+        changed = true;
+      }
+    }
+    return changed ? u.toString() : rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+function addChunkResource(chunk, key, data) {
+  if (chunk.resources.has(key))
+    return true;
+  if (chunk.resourceBytes + data.length > MAX_TRACE_RESOURCE_BYTES)
+    return false;
+  chunk.resources.set(key, data);
+  chunk.resourceBytes += data.length;
+  return true;
+}
+var VOID_HTML_TAGS = new Set([
+  "AREA",
+  "BASE",
+  "BR",
+  "COL",
+  "EMBED",
+  "HR",
+  "IMG",
+  "INPUT",
+  "LINK",
+  "META",
+  "PARAM",
+  "SOURCE",
+  "TRACK",
+  "WBR"
+]);
+function htmlToSnapshotTuple(html) {
+  const root = ["HTML", {}];
+  const stack = [root];
+  const tagRe = /<!--[\s\S]*?-->|<\/([A-Za-z][A-Za-z0-9:-]*)\s*>|<([A-Za-z][A-Za-z0-9:-]*)((?:\s+[^<>'"=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/g;
+  const attrRe = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const MAX_NODES = 2000;
+  let nodes = 0;
+  let lastIdx = 0;
+  let match;
+  let sawHtmlRoot = false;
+  while ((match = tagRe.exec(html)) !== null && nodes < MAX_NODES) {
+    if (match.index > lastIdx) {
+      const text = html.slice(lastIdx, match.index);
+      if (text.trim()) {
+        stack[stack.length - 1].push(text.length > 2000 ? text.slice(0, 2000) : text);
+      }
+    }
+    lastIdx = tagRe.lastIndex;
+    const full = match[0];
+    if (full.startsWith("<!--"))
+      continue;
+    const closeTag = match[1];
+    if (closeTag) {
+      const upper = closeTag.toUpperCase();
+      for (let i = stack.length - 1;i >= 1; i--) {
+        if (stack[i][0] === upper) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const openTag = match[2]?.toUpperCase();
+    if (!openTag)
+      continue;
+    const rawAttrs = match[3] ?? "";
+    const selfClosing = match[4] === "/" || VOID_HTML_TAGS.has(openTag);
+    const attrs = {};
+    if (rawAttrs) {
+      attrRe.lastIndex = 0;
+      let am;
+      while ((am = attrRe.exec(rawAttrs)) !== null) {
+        const k = am[1];
+        if (!k || k === "/")
+          continue;
+        attrs[k] = am[2] ?? am[3] ?? am[4] ?? "";
+      }
+    }
+    if (openTag === "HTML" && !sawHtmlRoot) {
+      sawHtmlRoot = true;
+      root[1] = attrs;
+      continue;
+    }
+    const node = [openTag, attrs];
+    stack[stack.length - 1].push(node);
+    nodes++;
+    if (!selfClosing && stack.length < 64) {
+      stack.push(node);
+    }
+  }
+  if (lastIdx < html.length && nodes < MAX_NODES) {
+    const tail = html.slice(lastIdx);
+    if (tail.trim()) {
+      stack[stack.length - 1].push(tail.length > 2000 ? tail.slice(0, 2000) : tail);
+    }
+  }
+  if (root.length <= 2) {
+    return ["HTML", {}, html];
+  }
+  return root;
+}
+function sha1Hex(data) {
+  return createHash2("sha1").update(data).digest("hex");
+}
+function detectImageExt(buf) {
+  if (buf.length >= 4 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71) {
+    return "png";
+  }
+  if (buf.length >= 12 && buf[0] === 82 && buf[1] === 73 && buf[2] === 70 && buf[3] === 70 && buf[8] === 87 && buf[9] === 69 && buf[10] === 66 && buf[11] === 80) {
+    return "webp";
+  }
+  return "jpeg";
+}
+function parseStackFrames(stack) {
+  if (!stack)
+    return [];
+  const frames = [];
+  for (const rawLine of stack.split(`
+`)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("at "))
+      continue;
+    if (line.includes("node:internal/") || line.includes("/packages/test/src/") || line.includes("/packages/test/dist/")) {
+      continue;
+    }
+    let fnName;
+    let locPart = line.slice(3).trim();
+    const parenIdx = locPart.lastIndexOf("(");
+    if (parenIdx >= 0 && locPart.endsWith(")")) {
+      fnName = locPart.slice(0, parenIdx).trim() || undefined;
+      locPart = locPart.slice(parenIdx + 1, -1).trim();
+    }
+    if (locPart.startsWith("file://")) {
+      try {
+        locPart = new URL(locPart).pathname;
+      } catch {}
+    }
+    const m = locPart.match(/^(.*?):(\d+):(\d+)$/);
+    if (!m)
+      continue;
+    const filePath = m[1].split("?")[0];
+    if (!filePath || filePath.startsWith("node:"))
+      continue;
+    frames.push({
+      file: filePath,
+      line: Number(m[2]),
+      column: Number(m[3]),
+      ...fnName ? { function: fnName } : {}
+    });
+    if (frames.length >= 15)
+      break;
+  }
+  return frames;
+}
+function splitApiName(apiName) {
+  const dot = apiName.indexOf(".");
+  if (dot < 0)
+    return { cls: "Tracing", method: apiName };
+  const prefix = apiName.slice(0, dot);
+  const method = apiName.slice(dot + 1);
+  const cls = prefix.length > 0 ? prefix[0].toUpperCase() + prefix.slice(1) : "Page";
+  return { cls, method };
+}
+function sanitizeParamValue(val, depth = 0) {
+  if (val === null || val === undefined)
+    return val;
+  if (typeof val === "boolean" || typeof val === "number")
+    return val;
+  if (typeof val === "string") {
+    return val.length > 500 ? `${val.slice(0, 500)}…` : val;
+  }
+  if (val instanceof RegExp)
+    return val.toString();
+  if (typeof val === "function")
+    return "[Function]";
+  if (Buffer.isBuffer(val) || ArrayBuffer.isView(val)) {
+    return `[Buffer ${val.byteLength} bytes]`;
+  }
+  if (depth >= 2)
+    return "[Object]";
+  if (Array.isArray(val)) {
+    return val.slice(0, 10).map((item) => sanitizeParamValue(item, depth + 1));
+  }
+  if (typeof val === "object") {
+    const out = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(val)) {
+      if (count >= 12)
+        break;
+      if (v === undefined || typeof v === "function")
+        continue;
+      out[k] = sanitizeParamValue(v, depth + 1);
+      count++;
+    }
+    return out;
+  }
+  return String(val);
+}
+function buildActionParams(ev) {
+  const params = {};
+  if (ev.locator) {
+    params.selector = ev.locator;
+  }
+  const args = ev.args;
+  if (!args || args.length === 0)
+    return params;
+  const { method } = splitApiName(ev.name);
+  if (method === "goto" && typeof args[0] === "string") {
+    params.url = redactUrl(args[0]);
+    if (args[1] && typeof args[1] === "object") {
+      Object.assign(params, sanitizeParamValue(args[1]));
+    }
+    return params;
+  }
+  if ((method === "fill" || method === "pressSequentially") && typeof args[0] === "string") {
+    if (ev.name === "page.fill" && typeof args[1] === "string") {
+      params.selector = args[0];
+      params.value = SENSITIVE_INPUT_RE.test(args[0]) ? "[REDACTED]" : sanitizeParamValue(args[1]);
+    } else {
+      const targetDesc = ev.locator ?? "";
+      params.value = SENSITIVE_INPUT_RE.test(targetDesc) ? "[REDACTED]" : sanitizeParamValue(args[0]);
+    }
+    return params;
+  }
+  if (method === "press" && typeof args[0] === "string") {
+    params.key = args[0];
+    return params;
+  }
+  if (method === "waitForTimeout" && typeof args[0] === "number") {
+    params.timeout = args[0];
+    return params;
+  }
+  if (method === "setViewportSize" && args[0] && typeof args[0] === "object") {
+    params.viewport = sanitizeParamValue(args[0]);
+    return params;
+  }
+  if (method === "evaluate") {
+    params.expression = typeof args[0] === "function" ? sanitizeParamValue(args[0].toString()) : sanitizeParamValue(args[0]);
+    return params;
+  }
+  if (args.length === 1 && typeof args[0] === "object" && args[0] !== null && !Array.isArray(args[0]) && !(args[0] instanceof RegExp)) {
+    Object.assign(params, sanitizeParamValue(args[0]));
+  } else if (args.length > 0) {
+    const cleaned = args.slice(0, 4).map((a) => sanitizeParamValue(a)).filter((a) => a !== undefined);
+    if (cleaned.length > 0)
+      params.args = cleaned;
+  }
+  return params;
+}
+function serializeError(err) {
+  if (err instanceof Error) {
+    return {
+      name: err.name || "Error",
+      message: err.message || String(err),
+      ...err.stack ? { stack: err.stack } : {}
+    };
+  }
+  return {
+    name: "Error",
+    message: String(err)
+  };
+}
+function headersRecordToArray(record) {
+  return Object.entries(record).map(([name, value]) => ({
+    name,
+    value: SENSITIVE_HEADER_NAMES.has(name.toLowerCase()) ? "[REDACTED]" : String(value)
+  }));
+}
+function parseQueryParams(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const out = [];
+    u.searchParams.forEach((value, name) => {
+      out.push({
+        name,
+        value: SENSITIVE_QUERY_KEYS.has(name.toLowerCase()) ? "[REDACTED]" : value
+      });
+    });
+    return out;
+  } catch {
+    return [];
+  }
+}
+async function atomicWriteFile2(targetPath, data) {
+  const resolved = path5.resolve(targetPath);
+  const dir = path5.dirname(resolved);
+  await fs5.mkdir(dir, { recursive: true });
+  const tmpPath = path5.join(dir, `${path5.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
+  try {
+    await fs5.writeFile(tmpPath, data);
+    await fs5.rename(tmpPath, resolved);
+  } catch (err) {
+    await fs5.unlink(tmpPath).catch(() => {
+      return;
+    });
+    throw err;
+  }
+}
+
+class TracingImpl {
+  host;
+  started = false;
+  captureScreenshots = false;
+  captureSnapshots = false;
+  captureSources = false;
+  chunk = null;
+  groupSeq = 1;
+  unsubscribeContextEvents = null;
+  pendingCaptures = new Set;
+  activeCallIds = new Map;
+  apiObserver = {
+    onBefore: (ev) => {
+      this.handleApiBefore(ev);
+    },
+    onAfter: (ev, endTime, error) => {
+      this.handleApiAfter(ev, endTime, error);
+    }
+  };
+  constructor(host) {
+    this.host = host;
+  }
+  isActive() {
+    return this.started;
+  }
+  async start(options) {
+    if (this.started) {
+      throw new Error("Tracing has been already started");
+    }
+    this.started = true;
+    this.captureScreenshots = Boolean(options?.screenshots);
+    this.captureSnapshots = Boolean(options?.snapshots);
+    this.captureSources = Boolean(options?.sources);
+    this.subscribeAll();
+    this.beginChunk({ name: options?.name, title: options?.title });
+  }
+  async startChunk(options) {
+    if (!this.started) {
+      throw new Error("Must start tracing before starting a new chunk");
+    }
+    this.beginChunk(options);
+  }
+  async stopChunk(options) {
+    if (!this.started) {
+      throw new Error("Tracing is not started");
+    }
+    const chunk = this.chunk;
+    if (!chunk) {
+      return;
+    }
+    if (options?.path) {
+      await this.flushAndWriteChunk(chunk, options.path);
+    }
+    this.chunk = null;
+    this.activeCallIds.clear();
+  }
+  async stop(options) {
+    if (!this.started) {
+      return;
+    }
+    try {
+      if (this.chunk && options?.path) {
+        await this.flushAndWriteChunk(this.chunk, options.path);
+      }
+    } finally {
+      this.chunk = null;
+      this.activeCallIds.clear();
+      this.started = false;
+      this.unsubscribeAll();
+    }
+  }
+  async group(name, options) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const callId = `group@${this.groupSeq++}`;
+    const parentId = chunk.groupStack.length > 0 ? chunk.groupStack[chunk.groupStack.length - 1] : undefined;
+    const stack = options?.location ? [
+      {
+        file: options.location.file,
+        line: options.location.line ?? 1,
+        column: options.location.column ?? 1
+      }
+    ] : parseStackFrames(new Error().stack);
+    if (this.captureSources) {
+      for (const f of stack)
+        chunk.sourceFiles.add(f.file);
+    }
+    chunk.groupStack.push(callId);
+    chunk.traceEvents.push({
+      type: "before",
+      callId,
+      ...parentId ? { parentId } : {},
+      startTime: performance.now(),
+      class: "Tracing",
+      method: "tracingGroup",
+      apiName: name,
+      title: name,
+      params: {},
+      ...stack.length > 0 ? { stack } : {}
+    });
+  }
+  async groupEnd() {
+    const chunk = this.chunk;
+    if (!this.started || !chunk || chunk.groupStack.length === 0)
+      return;
+    const callId = chunk.groupStack.pop();
+    chunk.traceEvents.push({
+      type: "after",
+      callId,
+      endTime: performance.now()
+    });
+  }
+  dispose() {
+    this.chunk = null;
+    this.activeCallIds.clear();
+    this.started = false;
+    this.unsubscribeAll();
+  }
+  beginChunk(options) {
+    const pages = this.host.pagesForTrace();
+    const viewport = pages[0]?.viewportSize() ?? { width: 1280, height: 720 };
+    const wallTime = Date.now();
+    const monotonicTime = performance.now();
+    const headerEvent = {
+      type: "context-options",
+      version: 7,
+      origin: "library",
+      browserName: this.host.engineName,
+      platform: process.platform,
+      wallTime,
+      monotonicTime,
+      sdkLanguage: "javascript",
+      ...options?.title ? { title: options.title } : {},
+      options: {
+        viewport
+      }
+    };
+    this.chunk = {
+      name: options?.name,
+      title: options?.title,
+      wallTime,
+      monotonicTime,
+      traceEvents: [headerEvent],
+      networkEvents: [],
+      resources: new Map,
+      resourceBytes: 0,
+      sourceFiles: new Set,
+      groupStack: [],
+      screenshotCount: 0,
+      snapshotCount: 0,
+      lastCaptureAt: 0
+    };
+    this.activeCallIds.clear();
+  }
+  subscribeAll() {
+    addApiCallObserver(this.apiObserver);
+    this.unsubscribeContextEvents = this.host.subscribeTraceEvents({
+      onConsole: (msg) => this.recordConsole(msg),
+      onPageError: (err) => this.recordPageError(err),
+      onResponse: (res) => this.recordResponse(res),
+      onRequestFailed: (req) => this.recordRequestFailed(req)
+    });
+  }
+  unsubscribeAll() {
+    removeApiCallObserver(this.apiObserver);
+    if (this.unsubscribeContextEvents) {
+      this.unsubscribeContextEvents();
+      this.unsubscribeContextEvents = null;
+    }
+  }
+  handleApiBefore(ev) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    if (ev.target !== undefined && !this.host.ownsTarget(ev.target))
+      return;
+    const { cls, method } = splitApiName(ev.name);
+    const parentId = chunk.groupStack.length > 0 ? chunk.groupStack[chunk.groupStack.length - 1] : undefined;
+    const stack = parseStackFrames(ev.stack);
+    if (this.captureSources) {
+      for (const f of stack)
+        chunk.sourceFiles.add(f.file);
+    }
+    const pageId = this.host.pageIdForTarget(ev.target) ?? this.defaultPageId();
+    const params = buildActionParams(ev);
+    this.activeCallIds.set(ev.callId, { pageId, apiName: ev.name });
+    chunk.traceEvents.push({
+      type: "before",
+      callId: ev.callId,
+      ...parentId ? { parentId } : {},
+      startTime: ev.startTime,
+      class: cls,
+      method,
+      apiName: ev.name,
+      params,
+      ...pageId ? { pageId } : {},
+      ...stack.length > 0 ? { stack } : {}
+    });
+  }
+  handleApiAfter(ev, endTime, error) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const tracked = this.activeCallIds.get(ev.callId);
+    if (!tracked)
+      return;
+    this.activeCallIds.delete(ev.callId);
+    const afterEvent = {
+      type: "after",
+      callId: ev.callId,
+      endTime
+    };
+    if (error !== undefined) {
+      afterEvent.error = serializeError(error);
+    }
+    chunk.traceEvents.push(afterEvent);
+    const shouldCapture = (this.captureScreenshots || this.captureSnapshots) && (CAPTURE_METHODS.has(ev.name) || error !== undefined);
+    if (shouldCapture) {
+      const now = performance.now();
+      if (error !== undefined || now - chunk.lastCaptureAt >= CAPTURE_THROTTLE_MS) {
+        chunk.lastCaptureAt = now;
+        this.scheduleCapture(chunk, ev.callId, tracked.pageId);
+      }
+    }
+  }
+  defaultPageId() {
+    const pages = this.host.pagesForTrace();
+    return pages.length > 0 ? `page@${pages[0].sessionId}` : "page@1";
+  }
+  pickPage(pageId) {
+    const pages = this.host.pagesForTrace().filter((p) => !p.isClosed());
+    if (pages.length === 0)
+      return null;
+    if (pageId) {
+      const matched = pages.find((p) => `page@${p.sessionId}` === pageId);
+      if (matched)
+        return matched;
+    }
+    return pages[0];
+  }
+  scheduleCapture(chunk, callId, pageId) {
+    const task = this.captureStateForChunk(chunk, callId, pageId).catch(() => {
+      return;
+    });
+    this.pendingCaptures.add(task);
+    task.finally(() => {
+      this.pendingCaptures.delete(task);
+    });
+  }
+  async captureStateForChunk(chunk, callId, pageId) {
+    if (this.chunk !== chunk)
+      return;
+    const page = this.pickPage(pageId);
+    if (!page || page.isClosed())
+      return;
+    const resolvedPageId = `page@${page.sessionId}`;
+    const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    if (this.captureScreenshots && chunk.screenshotCount < MAX_TRACE_SCREENSHOTS) {
+      const imgBuf = await page.captureTraceScreenshot().catch(() => null);
+      if (imgBuf && imgBuf.length > 0 && this.chunk === chunk) {
+        const ext = detectImageExt(imgBuf);
+        const sha1 = `${sha1Hex(imgBuf)}.${ext}`;
+        if (addChunkResource(chunk, `resources/${sha1}`, imgBuf)) {
+          chunk.screenshotCount++;
+          chunk.traceEvents.push({
+            type: "screencast-frame",
+            pageId: resolvedPageId,
+            sha1,
+            width: viewport.width,
+            height: viewport.height,
+            timestamp: performance.now(),
+            frameSwapWallTime: Date.now()
+          });
+        }
+      }
+    }
+    if (this.captureSnapshots && chunk.snapshotCount < MAX_TRACE_SNAPSHOTS) {
+      const html = await page.captureTraceHtml().catch(() => null);
+      if (typeof html === "string" && this.chunk === chunk) {
+        const trimmed = html.length > MAX_SNAPSHOT_HTML_BYTES ? html.slice(0, MAX_SNAPSHOT_HTML_BYTES) : html;
+        chunk.snapshotCount++;
+        chunk.traceEvents.push({
+          type: "frame-snapshot",
+          snapshot: {
+            callId,
+            snapshotName: `after@${callId}`,
+            pageId: resolvedPageId,
+            frameId: `frame@${page.sessionId}`,
+            frameUrl: redactUrl(page.url()),
+            doctype: "html",
+            html: htmlToSnapshotTuple(trimmed),
+            viewport,
+            timestamp: performance.now(),
+            resourceOverrides: []
+          }
+        });
+      }
+    }
+  }
+  recordConsole(msg) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const loc = msg.location();
+    chunk.traceEvents.push({
+      type: "console",
+      time: performance.now(),
+      messageType: msg.type(),
+      text: msg.text(),
+      location: {
+        url: redactUrl(loc?.url ?? ""),
+        lineNumber: loc?.lineNumber ?? 0,
+        columnNumber: loc?.columnNumber ?? 0
+      },
+      pageId: this.defaultPageId()
+    });
+  }
+  recordPageError(err) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    chunk.traceEvents.push({
+      type: "event",
+      time: performance.now(),
+      class: "Page",
+      method: "pageError",
+      params: {
+        error: {
+          error: serializeError(err)
+        }
+      },
+      pageId: this.defaultPageId()
+    });
+  }
+  recordResponse(res) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const req = res.request();
+    const reqHeaders = headersRecordToArray(req.headers());
+    const resHeaders = headersRecordToArray(res.headers());
+    const mimeType = resHeaders.find((h) => h.name.toLowerCase() === "content-type")?.value?.split(";")[0]?.trim() || "application/octet-stream";
+    const contentLengthHeader = resHeaders.find((h) => h.name.toLowerCase() === "content-length")?.value;
+    const size = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) || 0 : 0;
+    chunk.networkEvents.push({
+      type: "resource-snapshot",
+      snapshot: {
+        pageref: this.defaultPageId(),
+        startedDateTime: new Date().toISOString(),
+        time: 0,
+        request: {
+          method: req.method(),
+          url: redactUrl(req.url()),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: reqHeaders,
+          queryString: parseQueryParams(req.url()),
+          headersSize: -1,
+          bodySize: req.postData() ? Buffer.byteLength(req.postData(), "utf8") : 0
+        },
+        response: {
+          status: res.status(),
+          statusText: res.statusText(),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: resHeaders,
+          content: {
+            size,
+            mimeType
+          },
+          redirectURL: redactUrl(resHeaders.find((h) => h.name.toLowerCase() === "location")?.value ?? ""),
+          headersSize: -1,
+          bodySize: size
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+        _monotonicTime: performance.now()
+      }
+    });
+  }
+  recordRequestFailed(req) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const reqHeaders = headersRecordToArray(req.headers());
+    const failureText = req.failure()?.errorText ?? "net::ERR_FAILED";
+    chunk.networkEvents.push({
+      type: "resource-snapshot",
+      snapshot: {
+        pageref: this.defaultPageId(),
+        startedDateTime: new Date().toISOString(),
+        time: 0,
+        request: {
+          method: req.method(),
+          url: redactUrl(req.url()),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: reqHeaders,
+          queryString: parseQueryParams(req.url()),
+          headersSize: -1,
+          bodySize: req.postData() ? Buffer.byteLength(req.postData(), "utf8") : 0
+        },
+        response: {
+          status: -1,
+          statusText: "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [],
+          content: {
+            size: -1,
+            mimeType: "x-unknown"
+          },
+          redirectURL: "",
+          headersSize: -1,
+          bodySize: -1,
+          _failureText: failureText
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+        _monotonicTime: performance.now()
+      }
+    });
+  }
+  async flushAndWriteChunk(chunk, targetPath) {
+    for (const p of this.host.pagesForTrace()) {
+      if (!p.isClosed()) {
+        await p.flushTelemetryForTrace().catch(() => {
+          return;
+        });
+      }
+    }
+    if (this.pendingCaptures.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingCaptures]),
+        new Promise((r) => setTimeout(r, CAPTURE_FLUSH_TIMEOUT_MS))
+      ]);
+    }
+    const needsFallbackScreenshot = this.captureScreenshots && chunk.screenshotCount === 0;
+    const needsFallbackSnapshot = this.captureSnapshots && chunk.snapshotCount === 0;
+    if (needsFallbackScreenshot || needsFallbackSnapshot) {
+      await Promise.race([
+        this.captureStateForChunk(chunk, "final@0", this.defaultPageId()).catch(() => {
+          return;
+        }),
+        new Promise((r) => setTimeout(r, CAPTURE_FLUSH_TIMEOUT_MS))
+      ]);
+    }
+    while (chunk.groupStack.length > 0) {
+      const callId = chunk.groupStack.pop();
+      chunk.traceEvents.push({
+        type: "after",
+        callId,
+        endTime: performance.now()
+      });
+    }
+    if (this.captureSources && chunk.sourceFiles.size > 0) {
+      for (const filePath of chunk.sourceFiles) {
+        try {
+          const stat = await fs5.stat(filePath);
+          if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES)
+            continue;
+          const content = await fs5.readFile(filePath);
+          const key = `resources/src@${sha1Hex(filePath)}.txt`;
+          addChunkResource(chunk, key, content);
+        } catch {}
+      }
+    }
+    const traceNdjson = chunk.traceEvents.map((ev) => JSON.stringify(ev)).join(`
+`) + `
+`;
+    const networkNdjson = chunk.networkEvents.length > 0 ? chunk.networkEvents.map((ev) => JSON.stringify(ev)).join(`
+`) + `
+` : "";
+    const files = [
+      { name: "trace.trace", data: Buffer.from(traceNdjson, "utf8") },
+      { name: "trace.network", data: Buffer.from(networkNdjson, "utf8") }
+    ];
+    for (const [resName, data] of chunk.resources.entries()) {
+      files.push({ name: resName, data });
+    }
+    const zipBuf = createZipArchive(files);
+    await atomicWriteFile2(targetPath, zipBuf);
   }
 }
 
@@ -4690,7 +7045,7 @@ var FRAME_CONTENT_JS = `(() => {
   const prefix = dt ? new XMLSerializer().serializeToString(dt) + '\\n' : '';
   return prefix + (document.documentElement ? document.documentElement.outerHTML : '');
 })()`;
-function normalizeFnSource(src) {
+function normalizeFnSource2(src) {
   const trimmed = src.trim();
   if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
     return trimmed;
@@ -4763,10 +7118,13 @@ class FrameImpl {
   }
   async evaluate(pageFunction, arg) {
     this.assertAttached("evaluate");
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost(this.tree.host.handleHost(), pageFunction, arg, this.isMain ? undefined : this.frameId);
+    }
     if (this.isMain && !this.frameId) {
       return await this.page().evaluate(pageFunction, arg);
     }
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const wrapBox = typeof pageFunction === "function" || arg !== undefined || !/[;{}]/.test(rawExpr);
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const rawPayload = await this.tree.host.evalInFrame(this.frameId, expression, true, this.tree.host.defaultTimeout());
@@ -4779,6 +7137,40 @@ class FrameImpl {
       }
     }
     return rawPayload;
+  }
+  async evaluateHandle(pageFunction, arg) {
+    this.assertAttached("evaluateHandle");
+    return evalHandleOnHost(this.tree.host.handleHost(), pageFunction, arg, this.isMain ? undefined : this.frameId);
+  }
+  async $(selector) {
+    this.assertAttached("$");
+    return queryHandleOnHost(this.tree.host.handleHost(), selector, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async $$(selector) {
+    this.assertAttached("$$");
+    return queryHandlesOnHost(this.tree.host.handleHost(), selector, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async $eval(selector, pageFunction, arg) {
+    this.assertAttached("$eval");
+    return dollarEvalOnHost(this.tree.host.handleHost(), selector, pageFunction, arg, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async $$eval(selector, pageFunction, arg) {
+    this.assertAttached("$$eval");
+    return doubleDollarEvalOnHost(this.tree.host.handleHost(), selector, pageFunction, arg, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async waitForSelector(selector, options) {
+    this.assertAttached("waitForSelector");
+    return waitForSelectorOnHost(this.tree.host.handleHost(), selector, options, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
   }
   async goto(url, options) {
     this.assertAttached("goto");
@@ -6292,7 +8684,7 @@ function sameUrlMatcher(a, b) {
     return a.source === b.source && a.flags === b.flags;
   return a === b;
 }
-function normalizeFnSource2(raw) {
+function normalizeFnSource3(raw) {
   const trimmed = raw.trim();
   if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed) || /^(?:async\s*)?\([^)]*\)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed) || /^\(/.test(trimmed)) {
     return trimmed;
@@ -6309,7 +8701,7 @@ function normalizeFnSource2(raw) {
 }
 async function resolveInitScriptSource(script, arg) {
   if (typeof script === "function") {
-    return `(${normalizeFnSource2(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
+    return `(${normalizeFnSource3(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
   }
   if (arg !== undefined) {
     throw new Error("addInitScript only accepts an argument when script is a function");
@@ -6322,7 +8714,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs4.readFile(path4.resolve(script.path), "utf8");
+      return await fs6.readFile(path6.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -6335,74 +8727,15 @@ function isNavInterruptedError(err) {
   return msg.includes("Execution context was destroyed") || msg.includes("Cannot find context") || msg.includes("Inspected target navigated or closed") || msg.includes("navigation committed during JS evaluation") || msg.includes("WebContent process terminated");
 }
 
-class JSHandleImpl {
-  page;
-  value;
-  unserializable;
-  preview;
-  disposed = false;
+class JSHandleImpl extends RemoteJSHandleImpl {
   constructor(page, value, unserializable = false, preview) {
-    this.page = page;
-    this.value = value;
-    this.unserializable = unserializable;
-    this.preview = preview;
-  }
-  assertNotDisposed() {
-    if (this.disposed) {
-      throw new Error("JSHandle is disposed!");
-    }
-  }
-  async jsonValue() {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
-    }
-    return this.value;
-  }
-  async dispose() {
-    this.disposed = true;
-  }
-  async evaluate(fn, arg) {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
-    }
-    const serializedArgs = arg !== undefined ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}` : JSON.stringify(this.value);
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource2(fn.toString())})(${serializedArgs})` : `(${fn})(${serializedArgs})`;
-    return this.page.evaluate(`() => (${rawExpr})`, 0);
-  }
-  async getProperty(propertyName) {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
-    }
-    const propVal = this.value !== null && this.value !== undefined ? this.value[propertyName] : undefined;
-    return new JSHandleImpl(this.page, propVal);
-  }
-  async getProperties() {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
-    }
-    const map = new Map;
-    if (this.value !== null && typeof this.value === "object") {
-      for (const [k, v] of Object.entries(this.value)) {
-        map.set(k, new JSHandleImpl(this.page, v));
-      }
-    }
-    return map;
-  }
-  asElement() {
-    return null;
-  }
-  toString() {
-    if (this.disposed)
-      return "JSHandle@disposed";
-    if (this.preview !== undefined)
-      return this.preview;
-    if (this.unserializable)
-      return "JSHandle@object";
-    return `JSHandle@${String(this.value)}`;
+    super({
+      fallbackPage: page,
+      handleId: null,
+      localValue: value,
+      localUnserializable: unserializable,
+      preview
+    });
   }
 }
 function isPageLike(val) {
@@ -6476,7 +8809,7 @@ class DialogImpl {
   }
 }
 function guessFileMimeType(name) {
-  const ext = path4.extname(name).toLowerCase();
+  const ext = path6.extname(name).toLowerCase();
   switch (ext) {
     case ".txt":
       return "text/plain";
@@ -6565,7 +8898,7 @@ class FileChooserImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setFiles requires non-empty file path string(s)");
       }
-      return path4.resolve(f);
+      return path6.resolve(f);
     });
     await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
       chooser_id: this.chooserId,
@@ -6604,7 +8937,7 @@ class WorkerImpl {
       throw new Error("worker.evaluate: Worker has been closed");
     }
     const wrapBox = typeof pageFunction === "function";
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval_in_worker", {
       worker_id: this.workerId,
@@ -6721,7 +9054,7 @@ class VideoImpl {
   finalizedPromise;
   targetPath;
   constructor(targetPath) {
-    this.targetPath = path4.resolve(targetPath);
+    this.targetPath = path6.resolve(targetPath);
     this.finalizedPromise = new Promise((resolve, reject) => {
       this.resolveFinalized = resolve;
       this.rejectFinalized = reject;
@@ -6731,7 +9064,7 @@ class VideoImpl {
   markFinalized(actualPath) {
     if (this.finalizedPath !== null)
       return;
-    this.finalizedPath = path4.resolve(actualPath);
+    this.finalizedPath = path6.resolve(actualPath);
     this.resolveFinalized(this.finalizedPath);
   }
   markFailed(err) {
@@ -6747,9 +9080,9 @@ class VideoImpl {
   }
   async saveAs(targetPath) {
     const src = await this.finalizedPromise;
-    const dest = path4.resolve(targetPath);
-    await fs4.mkdir(path4.dirname(dest), { recursive: true });
-    await fs4.copyFile(src, dest);
+    const dest = path6.resolve(targetPath);
+    await fs6.mkdir(path6.dirname(dest), { recursive: true });
+    await fs6.copyFile(src, dest);
   }
   async delete() {
     const src = await this.finalizedPromise;
@@ -6757,7 +9090,7 @@ class VideoImpl {
       return;
     this.deleted = true;
     try {
-      await fs4.unlink(src);
+      await fs6.unlink(src);
     } catch (err) {
       if (err?.code !== "ENOENT") {
         throw err;
@@ -6851,8 +9184,12 @@ class PageImpl {
       baseURL: options.baseURL,
       actionTimeout: options.actionTimeout,
       navigationTimeout: options.navigationTimeout,
-      settleMode: options.settleMode
+      settleMode: options.settleMode,
+      slowMo: options.slowMo
     };
+    if (options.slowMo && options.slowMo > 0) {
+      this.client.setSessionSlowMo(sessionId, options.slowMo);
+    }
     this.baseURL = options.baseURL;
     this.initialActionTimeout = options.actionTimeout;
     this.initialNavigationTimeout = options.navigationTimeout;
@@ -7023,9 +9360,59 @@ class PageImpl {
         });
       },
       matchesUrl: matchesUrlPattern,
-      defaultTimeout: () => this.defaultTimeout
+      defaultTimeout: () => this.defaultTimeout,
+      handleHost: () => this.handleHost()
     });
     return this.frameTree;
+  }
+  cachedHandleHost = null;
+  handleHost() {
+    this.cachedHandleHost ??= {
+      client: this.client,
+      sessionId: this.sessionId,
+      page: () => this,
+      defaultTimeout: () => this.defaultTimeout,
+      waitDialogReady: () => this.waitDialogReady(),
+      syncUrlBestEffort: async () => {
+        try {
+          const uResp = await this.client.send(this.sessionId, "locator_query", {
+            query: { query: "page_url" }
+          });
+          if (uResp.data?.payload) {
+            this.currentUrl = String(uResp.data.payload);
+          }
+        } catch {}
+      },
+      resolveFrameById: (frameId) => {
+        const tree = this.frameTreeOf();
+        if (!frameId || frameId === "main" || frameId === tree.main.frameId) {
+          return tree.main;
+        }
+        return tree.frames().find((f) => f.frameId === frameId) ?? tree.main;
+      },
+      resolveContentFrame: async (info) => {
+        const tree = this.frameTreeOf();
+        await tree.refresh().catch(() => {});
+        const frames = tree.frames().filter((f) => f !== tree.main);
+        if (info.name) {
+          const byName = frames.find((f) => f.name() === info.name);
+          if (byName)
+            return byName;
+        }
+        if (info.id) {
+          const byId = frames.find((f) => f.name() === info.id);
+          if (byId)
+            return byId;
+        }
+        if (info.src) {
+          const byUrl = frames.find((f) => f.url() === info.src || f.url().endsWith(info.src));
+          if (byUrl)
+            return byUrl;
+        }
+        return frames.length === 1 ? frames[0] : null;
+      }
+    };
+    return this.cachedHandleHost;
   }
   async refreshFramesAfterNavigation() {
     const refresh = this.frameTreeOf().refresh().catch(() => {});
@@ -7915,9 +10302,12 @@ class PageImpl {
     return viewportOf(this.viewport);
   }
   async evaluate(fn, arg) {
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost(this.handleHost(), fn, arg);
+    }
     await this.waitDialogReady();
     const wrapBox = typeof fn === "function" || arg !== undefined;
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource2(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource3(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval", { expression });
     try {
@@ -7939,6 +10329,24 @@ class PageImpl {
     }
     return rawPayload;
   }
+  async evaluateHandle(pageFunction, arg) {
+    return evalHandleOnHost(this.handleHost(), pageFunction, arg);
+  }
+  async $(selector) {
+    return queryHandleOnHost(this.handleHost(), selector);
+  }
+  async $$(selector) {
+    return queryHandlesOnHost(this.handleHost(), selector);
+  }
+  async $eval(selector, pageFunction, arg) {
+    return dollarEvalOnHost(this.handleHost(), selector, pageFunction, arg);
+  }
+  async $$eval(selector, pageFunction, arg) {
+    return doubleDollarEvalOnHost(this.handleHost(), selector, pageFunction, arg);
+  }
+  async waitForSelector(selector, options) {
+    return waitForSelectorOnHost(this.handleHost(), selector, options);
+  }
   async waitForFunction(pageFunction, arg, options) {
     const polling = options?.polling ?? "raf";
     if (polling !== "raf") {
@@ -7951,7 +10359,7 @@ class PageImpl {
     const timeoutLabel = Math.max(0, rawTimeout);
     const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
     const intervalMs = polling === "raf" ? 16 : polling;
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const expression = `(async () => {
   const __v = await (
 ${rawExpr}
@@ -8220,8 +10628,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path4.resolve(options.path);
-      const raw = await fs4.readFile(absPath, "utf8");
+      const absPath = path6.resolve(options.path);
+      const raw = await fs6.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -8260,8 +10668,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path4.resolve(options.path);
-      const raw = await fs4.readFile(absPath, "utf8");
+      const absPath = path6.resolve(options.path);
+      const raw = await fs6.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -8312,6 +10720,166 @@ ${rawExpr}
   }
   async waitForTimeout(timeout) {
     await abortableDelay(timeout);
+  }
+  async pause() {
+    if (this.closed)
+      return;
+    const pwDebugRaw = process.env.PWDEBUG?.trim();
+    const pwDebug = Boolean(pwDebugRaw && pwDebugRaw !== "0" && pwDebugRaw.toLowerCase() !== "false");
+    const pauseFile = process.env.PLAYRIGHT_PAUSE_FILE?.trim() || "";
+    const isHeaded = process.env.PLAYRIGHT_HEADED === "1";
+    const hasTty = Boolean(process.stdin && process.stdin.isTTY);
+    const isCi = Boolean(process.env.CI && process.env.CI !== "0" && process.env.CI.toLowerCase() !== "false");
+    const shouldPause = pwDebug || Boolean(pauseFile) || isHeaded && hasTty && !isCi;
+    if (!shouldPause) {
+      process.stderr.write(`[playright] page.pause() skipped in non-interactive headless mode (run with --debug or PWDEBUG=1 to pause)
+`);
+      return;
+    }
+    const url = this.url();
+    const hints = [];
+    if (hasTty)
+      hints.push("press ENTER in this terminal");
+    if (isHeaded)
+      hints.push('click "Resume" in the browser');
+    if (pauseFile)
+      hints.push(`create "${pauseFile}"`);
+    const hintText = hints.length > 0 ? hints.join(", or ") : "press Ctrl+C to abort";
+    process.stderr.write(`[playright] Paused at ${url} — ${hintText} to resume.
+`);
+    if (pauseFile && fsSync.existsSync(pauseFile)) {
+      process.stderr.write(`[playright] Resuming execution (resume signal file present).
+`);
+      return;
+    }
+    let bannerInjected = false;
+    if (isHeaded || pwDebug) {
+      try {
+        bannerInjected = await this.evaluate(`(() => {
+            window.__playrightPauseResumed = false;
+            const existing = document.getElementById('__playright_pause_banner__');
+            if (existing) existing.remove();
+            if (!document.body) return false;
+            const bar = document.createElement('div');
+            bar.id = '__playright_pause_banner__';
+            bar.setAttribute(
+              'style',
+              'position:fixed;top:12px;right:12px;z-index:2147483647;display:flex;align-items:center;gap:10px;' +
+              'padding:8px 12px;border-radius:999px;background:#0b1120;color:#f8fafc;' +
+              'border:1px solid #10b981;box-shadow:0 8px 24px rgba(0,0,0,0.45);' +
+              'font:600 12px/1 ui-sans-serif,-apple-system,BlinkMacSystemFont,sans-serif;'
+            );
+            const label = document.createElement('span');
+            label.textContent = 'PlayRight Paused';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Resume';
+            btn.setAttribute(
+              'style',
+              'cursor:pointer;border:none;border-radius:999px;padding:5px 12px;' +
+              'background:#10b981;color:#042f2e;font:700 12px/1 ui-sans-serif,sans-serif;'
+            );
+            btn.addEventListener('click', () => {
+              window.__playrightPauseResumed = true;
+              bar.remove();
+            });
+            bar.appendChild(label);
+            bar.appendChild(btn);
+            document.body.appendChild(bar);
+            return true;
+          })()`);
+      } catch {
+        bannerInjected = false;
+      }
+    }
+    if (!hasTty && !pauseFile && !bannerInjected) {
+      process.stderr.write(`[playright] page.pause() skipped: no interactive resume channel available (no TTY, no PLAYRIGHT_PAUSE_FILE, and browser banner unavailable)
+`);
+      return;
+    }
+    let fileTimer = null;
+    let bannerTimer = null;
+    let onStdinData = null;
+    let stdinResumed = false;
+    const cleanup = () => {
+      if (fileTimer) {
+        clearInterval(fileTimer);
+        fileTimer = null;
+      }
+      if (bannerTimer) {
+        clearInterval(bannerTimer);
+        bannerTimer = null;
+      }
+      if (onStdinData && process.stdin) {
+        process.stdin.off("data", onStdinData);
+        onStdinData = null;
+      }
+      if (stdinResumed && process.stdin) {
+        process.stdin.pause();
+        stdinResumed = false;
+      }
+    };
+    try {
+      await raceTestAbort(new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done)
+            return;
+          done = true;
+          cleanup();
+          resolve();
+        };
+        if (pauseFile) {
+          fileTimer = setInterval(() => {
+            if (this.closed || fsSync.existsSync(pauseFile)) {
+              finish();
+            }
+          }, 50);
+        }
+        if (hasTty && process.stdin) {
+          onStdinData = (chunk) => {
+            const s = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+            if (s.includes(`
+`) || s.includes("\r")) {
+              finish();
+            }
+          };
+          process.stdin.on("data", onStdinData);
+          process.stdin.resume();
+          stdinResumed = true;
+        }
+        if (bannerInjected) {
+          let checking = false;
+          bannerTimer = setInterval(() => {
+            if (done || checking)
+              return;
+            if (this.closed) {
+              finish();
+              return;
+            }
+            checking = true;
+            this.evaluate("Boolean(window.__playrightPauseResumed)").then((resumed) => {
+              if (resumed)
+                finish();
+            }).catch(() => {
+              if (this.closed)
+                finish();
+            }).finally(() => {
+              checking = false;
+            });
+          }, 250);
+        }
+      }));
+    } finally {
+      cleanup();
+      if (bannerInjected && !this.closed) {
+        await this.evaluate(`(() => { const el = document.getElementById('__playright_pause_banner__'); if (el) el.remove(); })()`).catch(() => {
+          return;
+        });
+      }
+      process.stderr.write(`[playright] Resuming execution.
+`);
+    }
   }
   async waitForLoadState(state2 = "load", options) {
     await this.waitDialogReady();
@@ -8806,6 +11374,7 @@ ${rawExpr}
   }
   async cleanup() {
     onPageUrl(this.sessionId, null);
+    this.client.setSessionSlowMo(this.sessionId, undefined);
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
     this.popupLoopActive = false;
@@ -8984,10 +11553,50 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, bytes);
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, bytes);
     }
     return bytes;
+  }
+  async captureTraceScreenshot() {
+    if (this.closed)
+      return null;
+    try {
+      const query = buildScreenshotQuery({ type: "jpeg", quality: 60 });
+      const resp = await this.client.send(this.sessionId, "locator_query", {
+        query,
+        timeout_ms: 2000
+      });
+      const res = resp.data?.payload;
+      return res?.base64 ? Buffer.from(res.base64, "base64") : null;
+    } catch {
+      return null;
+    }
+  }
+  async captureTraceHtml() {
+    if (this.closed)
+      return null;
+    try {
+      const resp = await this.client.send(this.sessionId, "locator_query", {
+        query: { query: "page_content" },
+        timeout_ms: 2000
+      });
+      return typeof resp.data?.payload === "string" ? resp.data.payload : String(resp.data?.payload ?? "");
+    } catch {
+      return null;
+    }
+  }
+  async flushTelemetryForTrace() {
+    if (this.closed)
+      return;
+    await this.flushNetworkNow().catch(() => {
+      return;
+    });
+    if (this.consoleClient) {
+      await this.flushConsole().catch(() => {
+        return;
+      });
+    }
   }
   async pdf(options) {
     const dim = (v) => v === undefined ? undefined : typeof v === "number" ? `${v}px` : v;
@@ -9034,8 +11643,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, buf);
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -9383,7 +11992,7 @@ ${rawExpr}
   rootLocator() {
     return new LocatorImpl(this.client, this.sessionId, [], () => this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
       this.currentUrl = u;
-    }, this.locatorHandlerHooks);
+    }, this.locatorHandlerHooks, this.handleHost());
   }
   frameLocator(selector) {
     return new FrameLocatorImpl(this.locator(selector));
@@ -9441,6 +12050,7 @@ class BrowserContextImpl {
   contextWsInitScriptAdded = false;
   contextBindings = new Map;
   clockImpl = null;
+  tracingImpl = null;
   defaultTimeoutOverride;
   defaultNavigationTimeoutOverride;
   engineName = "chromium";
@@ -9465,6 +12075,60 @@ class BrowserContextImpl {
       });
     }
     return this.clockImpl;
+  }
+  get tracing() {
+    if (!this.tracingImpl) {
+      this.tracingImpl = new TracingImpl({
+        engineName: this.engineName,
+        pagesForTrace: () => this.openPages,
+        ownsTarget: (target) => {
+          if (target === this || target === this.request)
+            return true;
+          if (target && typeof target === "object") {
+            const sid = target.sessionId;
+            if (typeof sid === "string") {
+              return this.openPages.some((p) => p.sessionId === sid);
+            }
+            const pageFn = target.page;
+            if (typeof pageFn === "function") {
+              const p = pageFn.call(target);
+              return this.openPages.includes(p);
+            }
+          }
+          return false;
+        },
+        pageIdForTarget: (target) => {
+          if (target && typeof target === "object") {
+            const sid = target.sessionId;
+            if (typeof sid === "string")
+              return `page@${sid}`;
+            const pageFn = target.page;
+            if (typeof pageFn === "function") {
+              const p = pageFn.call(target);
+              if (p && typeof p.sessionId === "string")
+                return `page@${p.sessionId}`;
+            }
+          }
+          return;
+        },
+        subscribeTraceEvents: (handlers) => {
+          this.on("console", handlers.onConsole);
+          this.on("pageerror", handlers.onPageError);
+          this.on("response", handlers.onResponse);
+          this.on("requestfailed", handlers.onRequestFailed);
+          return () => {
+            this.off("console", handlers.onConsole);
+            this.off("pageerror", handlers.onPageError);
+            this.off("response", handlers.onResponse);
+            this.off("requestfailed", handlers.onRequestFailed);
+          };
+        }
+      });
+    }
+    return this.tracingImpl;
+  }
+  isTracingActive() {
+    return this.tracingImpl?.isActive() ?? false;
   }
   closeHook = null;
   closed = false;
@@ -10014,10 +12678,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs4.chmod(options.path, 384);
+        await fs6.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -10068,6 +12732,7 @@ class BrowserContextImpl {
       }
     }
     this.closed = true;
+    this.tracingImpl?.dispose();
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
       sw.markClosed();
@@ -10176,10 +12841,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs6.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs4.chmod(options.path, 384);
+        await fs6.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -10469,7 +13134,10 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "flushHarRecorders",
   "cleanup",
   "finalizeVideo",
-  "videoHandle"
+  "videoHandle",
+  "captureTraceScreenshot",
+  "captureTraceHtml",
+  "flushTelemetryForTrace"
 ]);
 instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "attachChildSession",
@@ -10477,7 +13145,8 @@ instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "syncServiceWorkers",
   "flushServiceWorkers",
   "videos",
-  "startHarRecording"
+  "startHarRecording",
+  "isTracingActive"
 ]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 instrumentApi(VideoImpl.prototype, "video", undefined, [
@@ -10944,7 +13613,7 @@ function resolveAriaSnapshotPath(name, ctx) {
       throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
     }
     const last = rawSegments[rawSegments.length - 1];
-    if (!path5.extname(last)) {
+    if (!path7.extname(last)) {
       rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
     }
     segments = rawSegments;
@@ -10957,11 +13626,11 @@ function resolveAriaSnapshotPath(name, ctx) {
   if (typeof ctx?.testInfo.snapshotPath === "function") {
     return ctx.testInfo.snapshotPath(...segments);
   }
-  const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
-  const specDir = path5.dirname(specFile);
-  const specBase = path5.basename(specFile);
+  const specFile = ctx?.testInfo.file ?? path7.join(process.cwd(), "default.spec.ts");
+  const specDir = path7.dirname(specFile);
+  const specBase = path7.basename(specFile);
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-  return path5.join(specDir, snapshotDir, specBase, ...segments);
+  return path7.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -11192,10 +13861,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
-        fs5.writeFileSync(snapshotPath, normalized, "utf8");
+        fs7.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
+        fs7.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs5.existsSync(snapshotPath)) {
+      if (!fs7.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -11214,7 +13883,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs5.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs7.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -11406,8 +14075,8 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path5.dirname(specFile);
-  const specBase = path5.basename(specFile);
+  const specDir = path7.dirname(specFile);
+  const specBase = path7.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -11417,15 +14086,15 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
-    baselinePath = path5.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    baselinePath = path7.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
     if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
       const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path5.sep);
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path7.sep);
       const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-      playwrightBaselinePath = path5.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+      playwrightBaselinePath = path7.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
-  const artifactDir = ctx?.testInfo.outputDir ?? path5.join(process.cwd(), "test-results", safeName);
+  const artifactDir = ctx?.testInfo.outputDir ?? path7.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -11821,28 +14490,28 @@ Matcher error: received value must be a string or Buffer
       if (typeof ctx?.testInfo.snapshotPath === "function") {
         snapshotPath = ctx.testInfo.snapshotPath(...segments);
       } else {
-        const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
-        const specDir = path5.dirname(specFile);
-        const specBase = path5.basename(specFile);
+        const specFile = ctx?.testInfo.file ?? path7.join(process.cwd(), "default.spec.ts");
+        const specDir = path7.dirname(specFile);
+        const specBase = path7.basename(specFile);
         const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-        snapshotPath = path5.join(specDir, snapshotDir, specBase, ...segments);
+        snapshotPath = path7.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs5.existsSync(snapshotPath)) {
-        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
-        fs5.writeFileSync(snapshotPath, actualBuf);
+      if (!fs7.existsSync(snapshotPath)) {
+        fs7.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
+        fs7.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs5.readFileSync(snapshotPath);
+      const expectedBuf = fs7.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs5.writeFileSync(snapshotPath, actualBuf);
+        fs7.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {

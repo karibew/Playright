@@ -10,6 +10,8 @@ mod session_id;
 mod setup_cmd;
 mod test_runner;
 mod top;
+mod trace_viewer;
+mod ui_mode;
 mod watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -355,6 +357,18 @@ enum Subcommands {
         /// Shard tests and execute only the selected shard (1-based "index/total", e.g. 1/3)
         #[arg(long, value_name = "CURRENT/TOTAL")]
         shard: Option<String>,
+        /// Run tests in interactive debug mode (1 worker, headed browser, no timeouts, PWDEBUG=1)
+        #[arg(long)]
+        debug: bool,
+        /// Open interactive UI Mode web dashboard to browse and run tests
+        #[arg(long)]
+        ui: bool,
+        /// Host to bind the UI Mode server to
+        #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
+        ui_host: String,
+        /// Port to bind the UI Mode server to (0 picks an available port)
+        #[arg(long, default_value_t = 0, value_name = "PORT")]
+        ui_port: u16,
     },
     /// Merge blob reports from sharded test runs into a single report
     MergeReports {
@@ -381,6 +395,20 @@ enum Subcommands {
         #[arg(long, env = "PLAYWRIGHT_HTML_PORT", default_value_t = 9323)]
         port: u16,
         /// Do not automatically open the report in the default browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Open a Playwright/PlayRight trace.zip archive in a local Trace Viewer
+    ShowTrace {
+        /// Path to the trace.zip archive
+        trace_path: std::path::PathBuf,
+        /// Host to bind the local HTTP server to
+        #[arg(long, default_value = trace_viewer::DEFAULT_SHOW_TRACE_HOST)]
+        host: String,
+        /// Port to bind the local HTTP server to (falls back to an ephemeral port if in use)
+        #[arg(long, default_value_t = trace_viewer::DEFAULT_SHOW_TRACE_PORT)]
+        port: u16,
+        /// Do not automatically open the trace viewer in the default browser
         #[arg(long)]
         no_open: bool,
     },
@@ -419,6 +447,31 @@ enum Subcommands {
         output: Option<String>,
         #[arg(long = "as")]
         as_profile: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, hide = true)]
+        headless_test: bool,
+    },
+    /// Open a browser and record actions into a @crewkit/playright spec (Playwright-compatible alias for `record`)
+    Codegen {
+        /// Optional starting URL (defaults to about:blank)
+        url: Option<String>,
+        /// Output file path for the generated spec (prints to stdout if omitted)
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<String>,
+        /// Browser to use for recording (`chromium` or `webkit`)
+        #[arg(short = 'b', long, value_name = "BROWSER")]
+        browser: Option<String>,
+        /// Viewport size, e.g. `1280,720` or `1280x720`
+        #[arg(long, value_name = "WxH")]
+        viewport_size: Option<String>,
+        /// Target language/runner (default: `playwright-test` / `typescript`)
+        #[arg(long, value_name = "LANG")]
+        target: Option<String>,
+        /// Load a saved auth profile before recording
+        #[arg(long = "as")]
+        as_profile: Option<String>,
+        /// Name for the generated test
         #[arg(long)]
         name: Option<String>,
         #[arg(long, hide = true)]
@@ -764,7 +817,17 @@ fn main() {
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     setup_cmd::SETUP_QUIET.store(cli.quiet || cli.json, std::sync::atomic::Ordering::Relaxed);
-    if cli.headed {
+    let is_debug_test = matches!(
+        cli.command,
+        Subcommands::Test {
+            debug: true,
+            list: false,
+            ui: false,
+            ..
+        }
+    );
+    let effective_headed = cli.headed || is_debug_test;
+    if effective_headed {
         std::env::set_var("PLAYRIGHT_HEADED", "1");
     }
     let paths = RuntimePaths::resolve()?;
@@ -796,11 +859,16 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::Upgrade { .. }
             | Subcommands::Doctor
             | Subcommands::MergeReports { .. }
+            | Subcommands::ShowReport { .. }
+            | Subcommands::ShowTrace { .. }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
             }
             | Subcommands::Record { .. }
+            | Subcommands::Codegen { .. }
+            | Subcommands::Test { list: true, .. }
+            | Subcommands::Test { ui: true, .. }
             | Subcommands::Auth {
                 action: AuthSubcommand::Login { .. }
             }
@@ -808,7 +876,7 @@ async fn real_main() -> anyhow::Result<()> {
                 action: DaemonSubcommand::Stop | DaemonSubcommand::Logs | DaemonSubcommand::Run { .. }
             }
     );
-    if cli.headed && uses_daemon {
+    if effective_headed && uses_daemon {
         ensure_daemon_headed_mode(&paths, cli.quiet || cli.json).await?;
     }
 
@@ -944,11 +1012,47 @@ async fn real_main() -> anyhow::Result<()> {
         let resolved_out = output.as_deref().map(resolve_caller_path).transpose()?;
         return headful::run_record(
             &paths,
-            &url,
-            resolved_out.as_deref(),
-            as_profile.as_deref(),
-            name.as_deref(),
-            headless_test,
+            headful::RecordOpts {
+                url: &url,
+                output: resolved_out.as_deref(),
+                as_profile: as_profile.as_deref(),
+                test_name: name.as_deref(),
+                viewport: None,
+                headless_test,
+            },
+        )
+        .await;
+    }
+
+    if let Subcommands::Codegen {
+        url,
+        output,
+        browser,
+        viewport_size,
+        target,
+        as_profile,
+        name,
+        headless_test,
+    } = cli.command
+    {
+        validate_codegen_browser(browser.as_deref())?;
+        validate_codegen_target(target.as_deref())?;
+        let viewport = viewport_size
+            .as_deref()
+            .map(parse_viewport_size)
+            .transpose()?;
+        let start_url = url.unwrap_or_else(|| "about:blank".to_string());
+        let resolved_out = output.as_deref().map(resolve_caller_path).transpose()?;
+        return headful::run_record(
+            &paths,
+            headful::RecordOpts {
+                url: &start_url,
+                output: resolved_out.as_deref(),
+                as_profile: as_profile.as_deref(),
+                test_name: name.as_deref(),
+                viewport,
+                headless_test,
+            },
         )
         .await;
     }
@@ -975,6 +1079,10 @@ async fn real_main() -> anyhow::Result<()> {
         last_failed,
         only_changed,
         shard,
+        debug,
+        ui,
+        ui_host,
+        ui_port,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -982,6 +1090,28 @@ async fn real_main() -> anyhow::Result<()> {
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
             _ => None,
         };
+        if ui {
+            let code = ui_mode::run_ui_mode(
+                &paths,
+                ui_mode::UiModeOpts {
+                    host: ui_host,
+                    port: ui_port,
+                    targets,
+                    config,
+                    grep,
+                    grep_invert,
+                    project,
+                    engine_override,
+                    headed: cli.headed,
+                    update_snapshots,
+                },
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         let max_failures = if fail_fast { Some(1) } else { max_failures };
         let code = test_runner::run_test_command(
             &paths,
@@ -1009,6 +1139,7 @@ async fn real_main() -> anyhow::Result<()> {
                 last_failed,
                 only_changed,
                 shard,
+                debug,
             },
         )
         .await?;
@@ -1051,6 +1182,22 @@ async fn real_main() -> anyhow::Result<()> {
     {
         return html_reporter::run_show_report(html_reporter::ShowReportOpts {
             report_dir,
+            host,
+            port,
+            no_open,
+        })
+        .await;
+    }
+
+    if let Subcommands::ShowTrace {
+        trace_path,
+        host,
+        port,
+        no_open,
+    } = cli.command
+    {
+        return trace_viewer::run_show_trace(trace_viewer::ShowTraceOpts {
+            trace_path,
             host,
             port,
             no_open,
@@ -1388,8 +1535,10 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Test { .. }
         | Subcommands::MergeReports { .. }
         | Subcommands::ShowReport { .. }
+        | Subcommands::ShowTrace { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
+        | Subcommands::Codegen { .. }
         | Subcommands::Init { .. }
         | Subcommands::Codemod { .. }
         | Subcommands::Migrate { .. } => {
@@ -1541,4 +1690,138 @@ fn parse_viewport(s: &str) -> anyhow::Result<ViewportConfig> {
         height,
         device_scale_factor: dpr,
     })
+}
+
+fn parse_viewport_size(s: &str) -> anyhow::Result<ViewportConfig> {
+    let vp = if let Some((w_str, h_str)) = s.split_once(',') {
+        let width: u32 = w_str
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --viewport-size '{s}', expected WxH or W,H (e.g. 1280x720 or 1280,720)"))?;
+        let height: u32 = h_str
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --viewport-size '{s}', expected WxH or W,H (e.g. 1280x720 or 1280,720)"))?;
+        ViewportConfig {
+            width,
+            height,
+            device_scale_factor: 1.0,
+        }
+    } else {
+        parse_viewport(s)?
+    };
+    if vp.width == 0 || vp.height == 0 {
+        anyhow::bail!("invalid --viewport-size '{s}': width and height must be > 0");
+    }
+    Ok(vp)
+}
+
+fn validate_codegen_browser(browser: Option<&str>) -> anyhow::Result<()> {
+    let Some(raw) = browser else {
+        return Ok(());
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chromium" | "chrome" => Ok(()),
+        "webkit" => anyhow::bail!(
+            "playright codegen currently supports `--browser chromium` for interactive recording (webkit recording is not yet supported)"
+        ),
+        other => anyhow::bail!(
+            "unsupported --browser '{other}' for codegen (expected 'chromium' or 'webkit')"
+        ),
+    }
+}
+
+fn validate_codegen_target(target: Option<&str>) -> anyhow::Result<()> {
+    let Some(raw) = target else {
+        return Ok(());
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "playwright-test" | "playright-test" | "typescript" | "ts" | "javascript" | "js" => Ok(()),
+        other => anyhow::bail!(
+            "unsupported --target '{other}': playright codegen emits @crewkit/playright TypeScript specs (use 'playwright-test' or 'typescript')"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_test_debug_and_ui_flags() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "test",
+            "--debug",
+            "--ui",
+            "--ui-host",
+            "127.0.0.1",
+            "--ui-port",
+            "9444",
+        ])
+        .expect("parse test --debug --ui");
+        match parsed.command {
+            Subcommands::Test {
+                debug,
+                ui,
+                ui_host,
+                ui_port,
+                ..
+            } => {
+                assert!(debug);
+                assert!(ui);
+                assert_eq!(ui_host, "127.0.0.1");
+                assert_eq!(ui_port, 9444);
+            }
+            _ => panic!("expected Subcommands::Test"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_codegen_flags_and_viewport_sizes() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "codegen",
+            "https://example.com",
+            "-o",
+            "tests/recorded.spec.ts",
+            "--browser",
+            "chromium",
+            "--viewport-size",
+            "1280,720",
+            "--target",
+            "playwright-test",
+        ])
+        .expect("parse codegen");
+        match parsed.command {
+            Subcommands::Codegen {
+                url,
+                output,
+                browser,
+                viewport_size,
+                target,
+                ..
+            } => {
+                assert_eq!(url.as_deref(), Some("https://example.com"));
+                assert_eq!(output.as_deref(), Some("tests/recorded.spec.ts"));
+                assert_eq!(browser.as_deref(), Some("chromium"));
+                assert_eq!(viewport_size.as_deref(), Some("1280,720"));
+                assert_eq!(target.as_deref(), Some("playwright-test"));
+            }
+            _ => panic!("expected Subcommands::Codegen"),
+        }
+
+        let vp_comma = parse_viewport_size("1280,720").expect("comma viewport");
+        assert_eq!(vp_comma.width, 1280);
+        assert_eq!(vp_comma.height, 720);
+        let vp_x = parse_viewport_size("1440x900").expect("WxH viewport");
+        assert_eq!(vp_x.width, 1440);
+        assert_eq!(vp_x.height, 900);
+        assert!(parse_viewport_size("0x720").is_err());
+
+        assert!(validate_codegen_browser(Some("chromium")).is_ok());
+        assert!(validate_codegen_browser(Some("webkit")).is_err());
+        assert!(validate_codegen_target(Some("playwright-test")).is_ok());
+        assert!(validate_codegen_target(Some("python")).is_err());
+    }
 }

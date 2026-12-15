@@ -3,14 +3,22 @@ import path from 'node:path';
 import { isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { getTestIdAttribute } from './selectors.ts';
+import {
+  containsJSHandle,
+  queryHandleOnHost,
+  queryHandlesOnHost,
+  type HandleHost,
+} from './handles.ts';
 import type {
   AriaRole,
   ByRoleOptions,
   ClickOptions,
+  ElementHandle,
   HoverOptions,
   FilePayload,
   ForceTimeoutOptions,
   FrameLocator,
+  JSHandle,
   Locator,
   LocatorChainPayload,
   LocatorFilterOptions,
@@ -203,6 +211,7 @@ export class LocatorImpl implements Locator {
   readonly beforeAction?: () => Promise<void>;
   readonly onUrlUpdate?: (url: string) => void;
   readonly handlerHooks?: LocatorHandlerHooks;
+  readonly handleHost?: HandleHost;
 
   get defaultTimeout(): number {
     return typeof this.defaultTimeoutProvider === 'function'
@@ -218,7 +227,8 @@ export class LocatorImpl implements Locator {
     settleMode = 'navigation',
     beforeAction?: () => Promise<void>,
     onUrlUpdate?: (url: string) => void,
-    handlerHooks?: LocatorHandlerHooks
+    handlerHooks?: LocatorHandlerHooks,
+    handleHost?: HandleHost
   ) {
     this.client = client;
     this.sessionId = sessionId;
@@ -228,6 +238,7 @@ export class LocatorImpl implements Locator {
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
     this.handlerHooks = handlerHooks;
+    this.handleHost = handleHost;
   }
 
   private append(step: LocatorStepPayload): LocatorImpl {
@@ -239,7 +250,8 @@ export class LocatorImpl implements Locator {
       this.settleMode,
       this.beforeAction,
       this.onUrlUpdate,
-      this.handlerHooks
+      this.handlerHooks,
+      this.handleHost
     );
   }
 
@@ -526,6 +538,17 @@ export class LocatorImpl implements Locator {
     arg?: Arg,
     options?: TimeoutOption
   ): Promise<R> {
+    if (arg !== undefined && containsJSHandle(arg) && this.handleHost) {
+      const handle = await this.elementHandle(options);
+      if (!handle) {
+        throw new Error(`${this.describe()}.evaluate: Element not found`);
+      }
+      try {
+        return await handle.evaluate<R, Arg>(fn, arg);
+      } finally {
+        await handle.dispose();
+      }
+    }
     return this.runEvaluate<R>('evaluate', fn, arg, options?.timeout);
   }
 
@@ -534,6 +557,99 @@ export class LocatorImpl implements Locator {
     arg?: Arg
   ): Promise<R> {
     return this.runEvaluate<R>('evaluate_all', fn, arg, 0);
+  }
+
+  async evaluateHandle<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: TimeoutOption
+  ): Promise<JSHandle<Awaited<R>>> {
+    const handle = await this.elementHandle(options);
+    if (!handle) {
+      throw new Error(`${this.describe()}.evaluateHandle: Element not found`);
+    }
+    try {
+      return await handle.evaluateHandle<R, Arg>(fn, arg as Arg);
+    } finally {
+      await handle.dispose();
+    }
+  }
+
+  private async resolveFrameChainForHandle(): Promise<{
+    frameId?: string;
+    locator: LocatorChainPayload;
+  } | null> {
+    if (!this.handleHost) return null;
+    const steps = this.chain.steps;
+    const hasEnterFrame = steps.some((s) => s.kind === 'enter_frame');
+    if (!hasEnterFrame) {
+      return { frameId: undefined, locator: this.chain };
+    }
+    let currentFrameId: string | undefined;
+    let segment: LocatorStepPayload[] = [];
+    for (const step of steps) {
+      if (step.kind === 'enter_frame') {
+        const iframeEl = await queryHandleOnHost(this.handleHost, '', {
+          frameId: currentFrameId,
+          locator: { steps: segment },
+        });
+        if (!iframeEl) return null;
+        try {
+          const cf = await iframeEl.contentFrame();
+          const fid = (cf as { frameId?: string } | null)?.frameId;
+          if (!fid) return null;
+          currentFrameId = fid;
+        } finally {
+          await iframeEl.dispose().catch(() => {});
+        }
+        segment = [];
+      } else {
+        segment.push(step);
+      }
+    }
+    return { frameId: currentFrameId, locator: { steps: segment } };
+  }
+
+  async elementHandle(options?: TimeoutOption): Promise<ElementHandle | null> {
+    if (!this.handleHost) {
+      throw new Error('locator.elementHandle: missing handle host');
+    }
+    const hasEnterFrame = this.chain.steps.some((s) => s.kind === 'enter_frame');
+    if (!hasEnterFrame) {
+      await this.waitFor({ state: 'attached', timeout: options?.timeout });
+      return queryHandleOnHost(this.handleHost, '', { locator: this.chain });
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeoutMs;
+    while (true) {
+      const resolved = await this.resolveFrameChainForHandle();
+      if (resolved) {
+        const el = await queryHandleOnHost(this.handleHost, '', {
+          frameId: resolved.frameId,
+          locator: resolved.locator,
+        });
+        if (el) return el;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`
+        );
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  async elementHandles(): Promise<ElementHandle[]> {
+    if (!this.handleHost) {
+      throw new Error('locator.elementHandles: missing handle host');
+    }
+    const resolved = await this.resolveFrameChainForHandle();
+    if (!resolved) return [];
+    return queryHandlesOnHost(this.handleHost, '', {
+      frameId: resolved.frameId,
+      locator: resolved.locator,
+    });
   }
 
   async click(options?: ClickOptions): Promise<void> {
@@ -961,7 +1077,8 @@ export class FrameLocatorImpl implements FrameLocator {
       this.frameOwner.settleMode,
       this.frameOwner.beforeAction,
       this.frameOwner.onUrlUpdate,
-      this.frameOwner.handlerHooks
+      this.frameOwner.handlerHooks,
+      this.frameOwner.handleHost
     );
   }
 

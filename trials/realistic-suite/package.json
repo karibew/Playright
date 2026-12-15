@@ -1,0 +1,16 @@
+{
+  "name": "acme-tasks-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Acme Tasks web app and its Playwright end-to-end suite",
+  "scripts": {
+    "start": "node server/server.mjs",
+    "test": "playwright test",
+    "test:chromium": "playwright test --project=chromium",
+    "test:webkit": "playwright test --project=webkit",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

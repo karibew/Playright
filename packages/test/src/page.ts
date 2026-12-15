@@ -8,6 +8,19 @@ import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
 import { HarRecorder, HarRouter } from './har.ts';
+import { TracingImpl } from './tracing.ts';
+import {
+  containsJSHandle,
+  dollarEvalOnHost,
+  doubleDollarEvalOnHost,
+  evalHandleOnHost,
+  evalWithHandlesOnHost,
+  queryHandleOnHost,
+  queryHandlesOnHost,
+  RemoteJSHandleImpl,
+  waitForSelectorOnHost,
+  type HandleHost,
+} from './handles.ts';
 import {
   FrameTree,
   type DaemonFrameSnapshot,
@@ -55,6 +68,7 @@ import type {
   Dialog,
   Download,
   DialogType,
+  ElementHandle,
   EmulateMediaOptions,
   ExposeBindingOptions,
   FileChooser,
@@ -81,10 +95,12 @@ import type {
   StorageState,
   StorageStateOptions,
   TimeoutOption,
+  Tracing,
   Video,
   ViewportSize,
   WaitForEventOptions,
   WaitForFunctionOptions,
+  WaitForSelectorOptions,
   WebSocketRoute,
   Worker,
 } from './types.ts';
@@ -317,92 +333,15 @@ type EvaluateHost = {
   ): Promise<R>;
 };
 
-export class JSHandleImpl<T = unknown> implements JSHandle<T> {
-  private readonly page: EvaluateHost;
-  private readonly value: T;
-  private readonly unserializable: boolean;
-  private readonly preview?: string;
-  private disposed = false;
-
+export class JSHandleImpl<T = unknown> extends RemoteJSHandleImpl<T> {
   constructor(page: EvaluateHost, value: T, unserializable = false, preview?: string) {
-    this.page = page;
-    this.value = value;
-    this.unserializable = unserializable;
-    this.preview = preview;
-  }
-
-  private assertNotDisposed(): void {
-    if (this.disposed) {
-      throw new Error('JSHandle is disposed!');
-    }
-  }
-
-  async jsonValue(): Promise<T> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.jsonValue: value is not JSON-serializable');
-    }
-    return this.value;
-  }
-
-  async dispose(): Promise<void> {
-    this.disposed = true;
-  }
-
-  async evaluate<R, Arg = unknown>(
-    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
-    arg?: Arg
-  ): Promise<R> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.evaluate: value is not JSON-serializable');
-    }
-    const serializedArgs =
-      arg !== undefined
-        ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}`
-        : JSON.stringify(this.value);
-    const rawExpr =
-      typeof fn === 'function'
-        ? `(${normalizeFnSource(fn.toString())})(${serializedArgs})`
-        : `(${fn})(${serializedArgs})`;
-    return this.page.evaluate<R>(`() => (${rawExpr})`, 0);
-  }
-
-  async getProperty(propertyName: string): Promise<JSHandle<unknown>> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.getProperty: value is not JSON-serializable');
-    }
-    const propVal =
-      this.value !== null && this.value !== undefined
-        ? (this.value as Record<string, unknown>)[propertyName]
-        : undefined;
-    return new JSHandleImpl(this.page, propVal);
-  }
-
-  async getProperties(): Promise<Map<string, JSHandle<unknown>>> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.getProperties: value is not JSON-serializable');
-    }
-    const map = new Map<string, JSHandle<unknown>>();
-    if (this.value !== null && typeof this.value === 'object') {
-      for (const [k, v] of Object.entries(this.value as Record<string, unknown>)) {
-        map.set(k, new JSHandleImpl(this.page, v));
-      }
-    }
-    return map;
-  }
-
-  asElement(): null {
-    return null;
-  }
-
-  toString(): string {
-    if (this.disposed) return 'JSHandle@disposed';
-    if (this.preview !== undefined) return this.preview;
-    if (this.unserializable) return 'JSHandle@object';
-    return `JSHandle@${String(this.value)}`;
+    super({
+      fallbackPage: page,
+      handleId: null,
+      localValue: value,
+      localUnserializable: unserializable,
+      preview,
+    });
   }
 }
 
@@ -883,6 +822,8 @@ export interface PageInitOptions {
   opener?: PageImpl | null;
   /** Target `.webm` video file path when video recording is active for this page. */
   videoPath?: string | null;
+  /** Per-action slowMo delay in milliseconds (`launchOptions.slowMo`). */
+  slowMo?: number;
 }
 
 /** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
@@ -1012,7 +953,11 @@ export class PageImpl implements Page {
       actionTimeout: options.actionTimeout,
       navigationTimeout: options.navigationTimeout,
       settleMode: options.settleMode,
+      slowMo: options.slowMo,
     };
+    if (options.slowMo && options.slowMo > 0) {
+      this.client.setSessionSlowMo(sessionId, options.slowMo);
+    }
     this.baseURL = options.baseURL;
     this.initialActionTimeout = options.actionTimeout;
     this.initialNavigationTimeout = options.navigationTimeout;
@@ -1206,8 +1151,59 @@ export class PageImpl implements Page {
       },
       matchesUrl: matchesUrlPattern,
       defaultTimeout: () => this.defaultTimeout,
+      handleHost: () => this.handleHost(),
     });
     return this.frameTree;
+  }
+
+  private cachedHandleHost: HandleHost | null = null;
+
+  private handleHost(): HandleHost {
+    this.cachedHandleHost ??= {
+      client: this.client,
+      sessionId: this.sessionId,
+      page: () => this,
+      defaultTimeout: () => this.defaultTimeout,
+      waitDialogReady: () => this.waitDialogReady(),
+      syncUrlBestEffort: async () => {
+        try {
+          const uResp = await this.client.send(this.sessionId, 'locator_query', {
+            query: { query: 'page_url' },
+          });
+          if (uResp.data?.payload) {
+            this.currentUrl = String(uResp.data.payload);
+          }
+        } catch {
+          // Best-effort URL sync
+        }
+      },
+      resolveFrameById: (frameId) => {
+        const tree = this.frameTreeOf();
+        if (!frameId || frameId === 'main' || frameId === tree.main.frameId) {
+          return tree.main;
+        }
+        return tree.frames().find((f) => (f as { frameId?: string }).frameId === frameId) ?? tree.main;
+      },
+      resolveContentFrame: async (info) => {
+        const tree = this.frameTreeOf();
+        await tree.refresh().catch(() => {});
+        const frames = tree.frames().filter((f) => f !== tree.main);
+        if (info.name) {
+          const byName = frames.find((f) => f.name() === info.name);
+          if (byName) return byName;
+        }
+        if (info.id) {
+          const byId = frames.find((f) => f.name() === info.id);
+          if (byId) return byId;
+        }
+        if (info.src) {
+          const byUrl = frames.find((f) => f.url() === info.src || f.url().endsWith(info.src!));
+          if (byUrl) return byUrl;
+        }
+        return frames.length === 1 ? frames[0] : null;
+      },
+    };
+    return this.cachedHandleHost;
   }
 
   /**
@@ -2330,6 +2326,9 @@ export class PageImpl implements Page {
     fn: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R> {
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost<R, Arg>(this.handleHost(), fn, arg);
+    }
     await this.waitDialogReady();
     const wrapBox = typeof fn === 'function' || arg !== undefined;
     const rawExpr =
@@ -2362,6 +2361,44 @@ export class PageImpl implements Page {
       }
     }
     return rawPayload as R;
+  }
+
+  async evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>> {
+    return evalHandleOnHost<R, Arg>(this.handleHost(), pageFunction, arg);
+  }
+
+  async $(selector: string): Promise<ElementHandle | null> {
+    return queryHandleOnHost(this.handleHost(), selector);
+  }
+
+  async $$(selector: string): Promise<ElementHandle[]> {
+    return queryHandlesOnHost(this.handleHost(), selector);
+  }
+
+  async $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    return dollarEvalOnHost<R, Arg>(this.handleHost(), selector, pageFunction, arg);
+  }
+
+  async $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    return doubleDollarEvalOnHost<R, Arg>(this.handleHost(), selector, pageFunction, arg);
+  }
+
+  async waitForSelector(
+    selector: string,
+    options?: WaitForSelectorOptions
+  ): Promise<ElementHandle | null> {
+    return waitForSelectorOnHost(this.handleHost(), selector, options);
   }
 
   waitForFunction<R, Arg>(
@@ -2904,6 +2941,179 @@ ${rawExpr}
 
   async waitForTimeout(timeout: number): Promise<void> {
     await abortableDelay(timeout);
+  }
+
+  async pause(): Promise<void> {
+    if (this.closed) return;
+    const pwDebugRaw = process.env.PWDEBUG?.trim();
+    const pwDebug = Boolean(
+      pwDebugRaw && pwDebugRaw !== '0' && pwDebugRaw.toLowerCase() !== 'false'
+    );
+    const pauseFile = process.env.PLAYRIGHT_PAUSE_FILE?.trim() || '';
+    const isHeaded = process.env.PLAYRIGHT_HEADED === '1';
+    const hasTty = Boolean(process.stdin && process.stdin.isTTY);
+    const isCi = Boolean(
+      process.env.CI && process.env.CI !== '0' && process.env.CI.toLowerCase() !== 'false'
+    );
+
+    const shouldPause = pwDebug || Boolean(pauseFile) || (isHeaded && hasTty && !isCi);
+    if (!shouldPause) {
+      process.stderr.write(
+        '[playright] page.pause() skipped in non-interactive headless mode (run with --debug or PWDEBUG=1 to pause)\n'
+      );
+      return;
+    }
+
+    const url = this.url();
+    const hints: string[] = [];
+    if (hasTty) hints.push('press ENTER in this terminal');
+    if (isHeaded) hints.push('click "Resume" in the browser');
+    if (pauseFile) hints.push(`create "${pauseFile}"`);
+    const hintText = hints.length > 0 ? hints.join(', or ') : 'press Ctrl+C to abort';
+    process.stderr.write(`[playright] Paused at ${url} — ${hintText} to resume.\n`);
+
+    if (pauseFile && fsSync.existsSync(pauseFile)) {
+      process.stderr.write('[playright] Resuming execution (resume signal file present).\n');
+      return;
+    }
+
+    let bannerInjected = false;
+    if (isHeaded || pwDebug) {
+      try {
+        bannerInjected = await this.evaluate<boolean>(
+          `(() => {
+            window.__playrightPauseResumed = false;
+            const existing = document.getElementById('__playright_pause_banner__');
+            if (existing) existing.remove();
+            if (!document.body) return false;
+            const bar = document.createElement('div');
+            bar.id = '__playright_pause_banner__';
+            bar.setAttribute(
+              'style',
+              'position:fixed;top:12px;right:12px;z-index:2147483647;display:flex;align-items:center;gap:10px;' +
+              'padding:8px 12px;border-radius:999px;background:#0b1120;color:#f8fafc;' +
+              'border:1px solid #10b981;box-shadow:0 8px 24px rgba(0,0,0,0.45);' +
+              'font:600 12px/1 ui-sans-serif,-apple-system,BlinkMacSystemFont,sans-serif;'
+            );
+            const label = document.createElement('span');
+            label.textContent = 'PlayRight Paused';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Resume';
+            btn.setAttribute(
+              'style',
+              'cursor:pointer;border:none;border-radius:999px;padding:5px 12px;' +
+              'background:#10b981;color:#042f2e;font:700 12px/1 ui-sans-serif,sans-serif;'
+            );
+            btn.addEventListener('click', () => {
+              window.__playrightPauseResumed = true;
+              bar.remove();
+            });
+            bar.appendChild(label);
+            bar.appendChild(btn);
+            document.body.appendChild(bar);
+            return true;
+          })()`
+        );
+      } catch {
+        bannerInjected = false;
+      }
+    }
+
+    if (!hasTty && !pauseFile && !bannerInjected) {
+      process.stderr.write(
+        '[playright] page.pause() skipped: no interactive resume channel available (no TTY, no PLAYRIGHT_PAUSE_FILE, and browser banner unavailable)\n'
+      );
+      return;
+    }
+
+    let fileTimer: ReturnType<typeof setInterval> | null = null;
+    let bannerTimer: ReturnType<typeof setInterval> | null = null;
+    let onStdinData: ((chunk: Buffer | string) => void) | null = null;
+    let stdinResumed = false;
+
+    const cleanup = () => {
+      if (fileTimer) {
+        clearInterval(fileTimer);
+        fileTimer = null;
+      }
+      if (bannerTimer) {
+        clearInterval(bannerTimer);
+        bannerTimer = null;
+      }
+      if (onStdinData && process.stdin) {
+        process.stdin.off('data', onStdinData);
+        onStdinData = null;
+      }
+      if (stdinResumed && process.stdin) {
+        process.stdin.pause();
+        stdinResumed = false;
+      }
+    };
+
+    try {
+      await raceTestAbort(
+        new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            cleanup();
+            resolve();
+          };
+
+          if (pauseFile) {
+            fileTimer = setInterval(() => {
+              if (this.closed || fsSync.existsSync(pauseFile)) {
+                finish();
+              }
+            }, 50);
+          }
+
+          if (hasTty && process.stdin) {
+            onStdinData = (chunk: Buffer | string) => {
+              const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+              if (s.includes('\n') || s.includes('\r')) {
+                finish();
+              }
+            };
+            process.stdin.on('data', onStdinData);
+            process.stdin.resume();
+            stdinResumed = true;
+          }
+
+          if (bannerInjected) {
+            let checking = false;
+            bannerTimer = setInterval(() => {
+              if (done || checking) return;
+              if (this.closed) {
+                finish();
+                return;
+              }
+              checking = true;
+              this.evaluate<boolean>('Boolean(window.__playrightPauseResumed)')
+                .then((resumed) => {
+                  if (resumed) finish();
+                })
+                .catch(() => {
+                  if (this.closed) finish();
+                })
+                .finally(() => {
+                  checking = false;
+                });
+            }, 250);
+          }
+        })
+      );
+    } finally {
+      cleanup();
+      if (bannerInjected && !this.closed) {
+        await this.evaluate(
+          `(() => { const el = document.getElementById('__playright_pause_banner__'); if (el) el.remove(); })()`
+        ).catch(() => undefined);
+      }
+      process.stderr.write('[playright] Resuming execution.\n');
+    }
   }
 
   async waitForLoadState(state: LoadState = 'load', options?: TimeoutOption): Promise<void> {
@@ -3501,6 +3711,7 @@ ${rawExpr}
 
   async cleanup(): Promise<void> {
     onPageUrl(this.sessionId, null);
+    this.client.setSessionSlowMo(this.sessionId, undefined);
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
     this.popupLoopActive = false;
@@ -3691,6 +3902,47 @@ ${rawExpr}
       await fs.writeFile(options.path, bytes);
     }
     return bytes;
+  }
+
+  /** Internal: captures a JPEG screenshot for tracing without triggering API call instrumentation. */
+  async captureTraceScreenshot(): Promise<Buffer | null> {
+    if (this.closed) return null;
+    try {
+      const query = buildScreenshotQuery({ type: 'jpeg', quality: 60 });
+      const resp = await this.client.send(this.sessionId, 'locator_query', {
+        query,
+        timeout_ms: 2000,
+      });
+      const res = resp.data?.payload as { base64?: string } | undefined;
+      return res?.base64 ? Buffer.from(res.base64, 'base64') : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Internal: captures document HTML for tracing without triggering API call instrumentation. */
+  async captureTraceHtml(): Promise<string | null> {
+    if (this.closed) return null;
+    try {
+      const resp = await this.client.send(this.sessionId, 'locator_query', {
+        query: { query: 'page_content' },
+        timeout_ms: 2000,
+      });
+      return typeof resp.data?.payload === 'string'
+        ? resp.data.payload
+        : String(resp.data?.payload ?? '');
+    } catch {
+      return null;
+    }
+  }
+
+  /** Internal: flushes pending network and console telemetry for tracing. */
+  async flushTelemetryForTrace(): Promise<void> {
+    if (this.closed) return;
+    await this.flushNetworkNow().catch(() => undefined);
+    if (this.consoleClient) {
+      await this.flushConsole().catch(() => undefined);
+    }
   }
 
   async pdf(options?: PdfOptions): Promise<BinaryBuffer> {
@@ -4222,7 +4474,8 @@ ${rawExpr}
       (u) => {
         this.currentUrl = u;
       },
-      this.locatorHandlerHooks
+      this.locatorHandlerHooks,
+      this.handleHost()
     );
   }
 
@@ -4305,6 +4558,7 @@ export class BrowserContextImpl implements BrowserContext {
     }
   > = new Map();
   private clockImpl: ClockImpl | null = null;
+  private tracingImpl: TracingImpl | null = null;
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
   /** The engine this context runs on (`browserName`). */
@@ -4338,6 +4592,60 @@ export class BrowserContextImpl implements BrowserContext {
       });
     }
     return this.clockImpl;
+  }
+
+  get tracing(): Tracing {
+    if (!this.tracingImpl) {
+      this.tracingImpl = new TracingImpl({
+        engineName: this.engineName,
+        pagesForTrace: () => this.openPages,
+        ownsTarget: (target: unknown) => {
+          if (target === this || target === this.request) return true;
+          if (target && typeof target === 'object') {
+            const sid = (target as { sessionId?: unknown }).sessionId;
+            if (typeof sid === 'string') {
+              return this.openPages.some((p) => p.sessionId === sid);
+            }
+            const pageFn = (target as { page?: unknown }).page;
+            if (typeof pageFn === 'function') {
+              const p = (pageFn as () => unknown).call(target);
+              return this.openPages.includes(p as PageImpl);
+            }
+          }
+          return false;
+        },
+        pageIdForTarget: (target: unknown) => {
+          if (target && typeof target === 'object') {
+            const sid = (target as { sessionId?: unknown }).sessionId;
+            if (typeof sid === 'string') return `page@${sid}`;
+            const pageFn = (target as { page?: unknown }).page;
+            if (typeof pageFn === 'function') {
+              const p = (pageFn as () => unknown).call(target) as PageImpl | undefined;
+              if (p && typeof p.sessionId === 'string') return `page@${p.sessionId}`;
+            }
+          }
+          return undefined;
+        },
+        subscribeTraceEvents: (handlers) => {
+          this.on('console', handlers.onConsole);
+          this.on('pageerror', handlers.onPageError);
+          this.on('response', handlers.onResponse);
+          this.on('requestfailed', handlers.onRequestFailed);
+          return () => {
+            this.off('console', handlers.onConsole);
+            this.off('pageerror', handlers.onPageError);
+            this.off('response', handlers.onResponse);
+            this.off('requestfailed', handlers.onRequestFailed);
+          };
+        },
+      });
+    }
+    return this.tracingImpl;
+  }
+
+  /** Internal: whether `context.tracing` is currently recording. */
+  isTracingActive(): boolean {
+    return this.tracingImpl?.isActive() ?? false;
   }
   private closeHook: (() => Promise<void>) | null = null;
   private closed = false;
@@ -5150,6 +5458,7 @@ export class BrowserContextImpl implements BrowserContext {
       }
     }
     this.closed = true;
+    this.tracingImpl?.dispose();
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
       sw.markClosed();
@@ -5632,6 +5941,9 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'cleanup',
   'finalizeVideo',
   'videoHandle',
+  'captureTraceScreenshot',
+  'captureTraceHtml',
+  'flushTelemetryForTrace',
 ]);
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'attachChildSession',
@@ -5640,6 +5952,7 @@ instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'flushServiceWorkers',
   'videos',
   'startHarRecording',
+  'isTracingActive',
 ]);
 instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');
 instrumentApi(VideoImpl.prototype, 'video', undefined, [

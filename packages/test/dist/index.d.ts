@@ -89,6 +89,12 @@ export type AriaRole =
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
+  /** Browser distribution channel (e.g. `'chrome'`, `'chrome-beta'`, `'msedge'`). */
+  channel?: BrowserChannel | (string & {});
+  /** Whether to run browser in headless mode. */
+  headless?: boolean;
+  /** Browser launch options (`slowMo`, `args`, `executablePath`, `channel`, `headless`, `devtools`, `env`, `timeout`, `ignoreDefaultArgs`, `proxy`). */
+  launchOptions?: LaunchOptions;
   as?: string;
   viewport?: { width: number; height: number };
   deviceScaleFactor?: number;
@@ -132,10 +138,78 @@ export interface PlayRightUseOptions {
   settleMode?: 'navigation' | 'smart' | 'load' | 'none';
   screenshot?: 'off' | 'on' | 'only-on-failure';
   snapshotDir?: string;
-  /** Accepted for Playwright config compatibility; traces are not recorded. */
-  trace?: string | Record<string, unknown>;
+  /** Whether to record a Playwright-compatible trace (`trace.zip`) for each test. */
+  trace?: TraceOptions;
   /** Whether to record video for each test. */
   video?: VideoOptions;
+}
+
+export type TraceMode =
+  | 'off'
+  | 'on'
+  | 'retain-on-failure'
+  | 'on-first-retry'
+  | 'on-all-retries'
+  | 'retain-on-first-failure';
+
+export type TraceOptions =
+  | TraceMode
+  | {
+      mode: TraceMode;
+      screenshots?: boolean;
+      snapshots?: boolean;
+      sources?: boolean;
+      attachments?: boolean;
+    };
+
+export interface TracingStartOptions {
+  /** Optional trace name (used for default chunk naming). */
+  name?: string;
+  /** Trace name to be shown in the Trace Viewer. */
+  title?: string;
+  /** Whether to capture screenshots during tracing (used to build a timeline preview). */
+  screenshots?: boolean;
+  /** Whether to capture DOM snapshots and network activity during tracing. */
+  snapshots?: boolean;
+  /** Whether to include source files for trace actions. */
+  sources?: boolean;
+}
+
+export interface TracingStartChunkOptions {
+  /** Optional chunk name. */
+  name?: string;
+  /** Trace name to be shown in the Trace Viewer. */
+  title?: string;
+}
+
+export interface TracingStopOptions {
+  /** Export trace into the file with the given path. */
+  path?: string;
+}
+
+export interface TracingGroupOptions {
+  /** Specifies a custom location for the group to be shown in the trace viewer. */
+  location?: {
+    file: string;
+    line?: number;
+    column?: number;
+  };
+}
+
+/** API for collecting and saving Playwright-compatible traces (`context.tracing`). */
+export interface Tracing {
+  /** Start tracing. */
+  start(options?: TracingStartOptions): Promise<void>;
+  /** Start a new trace chunk. */
+  startChunk(options?: TracingStartChunkOptions): Promise<void>;
+  /** Stop the current trace chunk and optionally save it to `options.path`. */
+  stopChunk(options?: TracingStopOptions): Promise<void>;
+  /** Stop tracing and optionally save the trace archive to `options.path`. */
+  stop(options?: TracingStopOptions): Promise<void>;
+  /** Creates a new group within the trace, assigning any subsequent API calls to this group until `groupEnd()`. */
+  group(name: string, options?: TracingGroupOptions): Promise<void>;
+  /** Closes the last group created by `group()`. */
+  groupEnd(): Promise<void>;
 }
 
 export type VideoMode =
@@ -359,7 +433,14 @@ export interface WaitForFunctionOptions {
   timeout?: number;
 }
 
-/** A handle to a value resolved in the page (returned by `page.waitForFunction`). */
+export interface WaitForSelectorOptions extends TimeoutOption {
+  state?: 'attached' | 'detached' | 'visible' | 'hidden';
+  strict?: boolean;
+}
+
+export type ElementState = 'visible' | 'hidden' | 'stable' | 'enabled' | 'disabled' | 'editable';
+
+/** A handle to an in-page JavaScript object or primitive value. */
 export interface JSHandle<T = unknown> {
   /** Returns a JSON representation of the resolved value. */
   jsonValue(): Promise<T>;
@@ -370,14 +451,77 @@ export interface JSHandle<T = unknown> {
     fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R>;
+  /** Evaluates `fn(value, arg)` in the page and returns the result as a `JSHandle`. */
+  evaluateHandle<R, Arg = unknown>(
+    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
   /** Returns a single property of the handled object as a new handle. */
   getProperty(propertyName: string): Promise<JSHandle<unknown>>;
   /** Returns a map of own enumerable properties of the handled object. */
   getProperties(): Promise<Map<string, JSHandle<unknown>>>;
-  /** Always `null` (element handles are not exposed). */
-  asElement(): null;
+  /** Returns an `ElementHandle` if this handle points to a DOM Element, otherwise `null`. */
+  asElement(): ElementHandle | null;
   /** Returns a string representation of the handle. */
   toString(): string;
+}
+
+/** A handle to an in-page DOM element. */
+export interface ElementHandle<T = any> extends JSHandle<T> {
+  $(selector: string): Promise<ElementHandle | null>;
+  $$(selector: string): Promise<ElementHandle[]>;
+  $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  waitForSelector(selector: string, options?: WaitForSelectorOptions): Promise<ElementHandle | null>;
+  click(options?: ClickOptions): Promise<void>;
+  dblclick(options?: ClickOptions): Promise<void>;
+  fill(value: string, options?: TimeoutOption): Promise<void>;
+  type(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
+  press(key: string, options?: PressOptions): Promise<void>;
+  hover(options?: HoverOptions): Promise<void>;
+  focus(): Promise<void>;
+  blur(): Promise<void>;
+  check(options?: ForceTimeoutOptions): Promise<void>;
+  uncheck(options?: ForceTimeoutOptions): Promise<void>;
+  selectOption(
+    values:
+      | string
+      | string[]
+      | ElementHandle
+      | ElementHandle[]
+      | SelectOptionInput
+      | SelectOptionInput[],
+    options?: TimeoutOption
+  ): Promise<string[]>;
+  setInputFiles(
+    files: string | FilePayload | Array<string | FilePayload>,
+    options?: TimeoutOption
+  ): Promise<void>;
+  scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void>;
+  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  textContent(): Promise<string | null>;
+  innerText(): Promise<string>;
+  innerHTML(): Promise<string>;
+  getAttribute(name: string): Promise<string | null>;
+  inputValue(options?: TimeoutOption): Promise<string>;
+  isVisible(): Promise<boolean>;
+  isHidden(): Promise<boolean>;
+  isEnabled(): Promise<boolean>;
+  isDisabled(): Promise<boolean>;
+  isChecked(): Promise<boolean>;
+  isEditable(): Promise<boolean>;
+  waitForElementState(state: ElementState, options?: TimeoutOption): Promise<void>;
+  contentFrame(): Promise<Frame | null>;
+  ownerFrame(): Promise<Frame | null>;
 }
 
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
@@ -603,6 +747,16 @@ export interface Locator {
     fn: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R>;
+  /** Runs `fn(element, arg)` in the page on the single matching element and returns a `JSHandle`. */
+  evaluateHandle<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: TimeoutOption
+  ): Promise<JSHandle<Awaited<R>>>;
+  /** Resolves to the `ElementHandle` for the single matching element (waits until attached). */
+  elementHandle(options?: TimeoutOption): Promise<ElementHandle | null>;
+  /** Resolves to `ElementHandle`s for all matching elements (no waiting). */
+  elementHandles(): Promise<ElementHandle[]>;
 }
 
 export interface FrameLocator {
@@ -635,6 +789,23 @@ export interface Frame {
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R>;
+  evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
+  $(selector: string): Promise<ElementHandle | null>;
+  $$(selector: string): Promise<ElementHandle[]>;
+  $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  waitForSelector(selector: string, options?: WaitForSelectorOptions): Promise<ElementHandle | null>;
   goto(
     url: string,
     options?: {
@@ -1032,6 +1203,23 @@ export interface Page {
   /** The page's viewport size, or `null` when it has none. */
   viewportSize(): ViewportSize | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
+  evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
+  $(selector: string): Promise<ElementHandle | null>;
+  $$(selector: string): Promise<ElementHandle[]>;
+  $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  waitForSelector(selector: string, options?: WaitForSelectorOptions): Promise<ElementHandle | null>;
   waitForFunction<R, Arg>(
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg: Arg,
@@ -1072,6 +1260,12 @@ export interface Page {
     options?: TimeoutOption
   ): Promise<void>;
   waitForTimeout(timeout: number): Promise<void>;
+  /**
+   * Pauses script execution when running with `PWDEBUG=1`, `playright test --debug`,
+   * `PLAYRIGHT_PAUSE_FILE`, or interactively in headed mode. In non-interactive headless
+   * mode without `PWDEBUG`, logs a notice and returns immediately.
+   */
+  pause(): Promise<void>;
   waitForLoadState(state?: LoadState, options?: TimeoutOption): Promise<void>;
   emulateMedia(options?: EmulateMediaOptions): Promise<void>;
   waitForResponse(
@@ -1237,6 +1431,8 @@ export interface BrowserContext {
   readonly request: APIRequestContext;
   /** Fake time for this context's pages. */
   readonly clock: Clock;
+  /** Tracing controller for recording Playwright-compatible `trace.zip` archives. */
+  readonly tracing: Tracing;
   /** Routes the requests of every page of the context, pages opened later included. */
   route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   /** Serves matching requests from a HAR file for every page of the context, or records when `options.update` is true. */
@@ -1519,6 +1715,19 @@ export interface Browser {
   browserType(): { name(): 'chromium' | 'webkit' };
   version(): string;
   isConnected(): boolean;
+  /**
+   * Creates a browser-level Chrome DevTools Protocol session (`sessionId: undefined`).
+   * Chromium only; rejects with `UnsupportedByEngine` on WebKit.
+   */
+  newBrowserCDPSession(): Promise<CDPSession>;
+  /**
+   * Starts Chromium tracing (`Tracing.start`). Chromium only; rejects with `UnsupportedByEngine` on WebKit.
+   */
+  startTracing(page?: Page, options?: BrowserTracingOptions): Promise<void>;
+  /**
+   * Stops Chromium tracing (`Tracing.end`), writes to `options.path` if provided, and returns the JSON trace buffer.
+   */
+  stopTracing(): Promise<Buffer>;
 }
 
 export interface Selectors {

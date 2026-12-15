@@ -18,9 +18,10 @@ pub fn next_url_seq() -> u64 {
     URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 use playright_protocol::{
-    EngineKind, ErrorCode, GeolocationSpec, HttpCredentialsSpec, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
-    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, GeolocationSpec, HandleArg, HandlePropertyEntry, HttpCredentialsSpec,
+    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
+    PageAssertionKind, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
+    TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -491,6 +492,51 @@ pub trait BrowserEngine: Send + Sync {
     async fn health_check(&self) -> Result<EngineHealth, EngineError>;
     async fn claim_context(&self, opts: ContextOptions) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn shutdown(&self) -> Result<(), EngineError>;
+
+    /// `browser.newBrowserCDPSession()`: opens a browser-level raw CDP session (`sessionId: None`).
+    /// Chromium only; other engines reject with `ErrorCode::UnsupportedByEngine`.
+    async fn browser_cdp_session_attach(&self) -> Result<String, EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Sends a browser-level CDP command (`sessionId: None`) on an attached browser CDP session.
+    async fn browser_cdp_session_send(
+        &self,
+        _cdp_session_id: &str,
+        _method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Polls browser-level CDP events (`sessionId: None`) after `after_seq`, waiting up to `timeout_ms`.
+    async fn browser_cdp_session_poll(
+        &self,
+        _cdp_session_id: &str,
+        _after_seq: u64,
+        _timeout_ms: u64,
+    ) -> Result<(Vec<serde_json::Value>, bool), EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Detaches a browser-level CDP session.
+    async fn browser_cdp_session_detach(&self, _cdp_session_id: &str) -> Result<(), EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// `browser.startTracing()`: starts CDP browser tracing (`Tracing.start`). Chromium only.
+    async fn browser_start_tracing(
+        &self,
+        _screenshots: bool,
+        _categories: Option<Vec<String>>,
+    ) -> Result<(), EngineError> {
+        Err(browser_tracing_unsupported())
+    }
+
+    /// `browser.stopTracing()`: stops CDP browser tracing (`Tracing.end`) and returns JSON trace bytes.
+    async fn browser_stop_tracing(&self) -> Result<Vec<u8>, EngineError> {
+        Err(browser_tracing_unsupported())
+    }
 }
 
 #[async_trait]
@@ -1083,12 +1129,105 @@ pub trait EnginePage: Send + Sync {
             false,
         ))
     }
+
+    /// Evaluates a JS expression or function (with optional handle/value arguments) and returns
+    /// either a `RemoteHandleDescriptor` JSON value (`return_by_value == false`) or
+    /// `{ "value": <json>, "undefined": bool }` (`return_by_value == true`).
+    async fn eval_handle(
+        &self,
+        _expression: &str,
+        _args: &[HandleArg],
+        _return_by_value: bool,
+        _await_promise: bool,
+        _frame_id: Option<&str>,
+        _timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "evaluateHandle() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Invokes `function_declaration` with `this` bound to `handle_id` and `args` as arguments.
+    /// Returns either a `RemoteHandleDescriptor` JSON value (`return_by_value == false`) or
+    /// `{ "value": <json>, "undefined": bool }` (`return_by_value == true`).
+    async fn call_on_handle(
+        &self,
+        _handle_id: &str,
+        _function_declaration: &str,
+        _args: &[HandleArg],
+        _return_by_value: bool,
+        _await_promise: bool,
+        _timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "JSHandle.evaluate() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Returns own enumerable properties of `handle_id` as `Vec<HandlePropertyEntry>`.
+    async fn get_handle_properties(
+        &self,
+        _handle_id: &str,
+    ) -> Result<Vec<HandlePropertyEntry>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "JSHandle.getProperties() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Releases a previously allocated remote handle.
+    async fn release_handle(&self, _handle_id: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Queries a single DOM element as a `RemoteHandleDescriptor` (or `None` if not found).
+    async fn query_handle(
+        &self,
+        _selector: &str,
+        _parent_handle_id: Option<&str>,
+        _frame_id: Option<&str>,
+        _locator: Option<&LocatorChain>,
+    ) -> Result<Option<RemoteHandleDescriptor>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.$() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Queries all matching DOM elements as `Vec<RemoteHandleDescriptor>`.
+    async fn query_handles(
+        &self,
+        _selector: &str,
+        _parent_handle_id: Option<&str>,
+        _frame_id: Option<&str>,
+        _locator: Option<&LocatorChain>,
+    ) -> Result<Vec<RemoteHandleDescriptor>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.$$() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
 }
 
 fn cdp_sessions_unsupported() -> EngineError {
     EngineError::coded(
         ErrorCode::UnsupportedByEngine,
         "CDP sessions are only available on Chromium".to_string(),
+        false,
+    )
+}
+
+fn browser_tracing_unsupported() -> EngineError {
+    EngineError::coded(
+        ErrorCode::UnsupportedByEngine,
+        "browser tracing (startTracing/stopTracing) is only available on Chromium".to_string(),
         false,
     )
 }

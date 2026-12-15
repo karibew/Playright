@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Report builder</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main>
+    <h2>Build a report</h2>
+    <form id="report-form" novalidate>
+      <div class="field">
+        <label for="report-name">Report name</label>
+        <input id="report-name" name="reportName" placeholder="e.g. Weekly status">
+      </div>
+      <div class="field">
+        <label for="period">Period</label>
+        <select id="period" name="period">
+          <option value="7d">Last 7 days</option>
+          <option value="30d">Last 30 days</option>
+          <option value="quarter">This quarter</option>
+        </select>
+      </div>
+      <div class="field">
+        <label><input type="checkbox" id="include-archived" name="includeArchived"> Include archived projects</label>
+      </div>
+      <button class="primary" type="submit">Generate report</button>
+    </form>
+    <output id="report-result" role="status" for="report-name period"></output>
+
+    <h3>Legend</h3>
+    <ul class="legend" aria-label="Chart legend">
+      <li><span class="swatch" style="background:#16a34a"></span>Completed</li>
+      <li><span class="swatch" style="background:#2563eb"></span>Open</li>
+    </ul>
+    <iframe src="/reports/chart" title="Chart preview" height="220"></iframe>
+  </main>
+  <script>
+    const form = document.getElementById('report-form');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = form.elements.reportName.value.trim() || 'Untitled report';
+      const period = form.elements.period.selectedOptions[0].textContent.toLowerCase();
+      const archived = form.elements.includeArchived.checked ? ', including archived projects' : '';
+      document.getElementById('report-result').textContent = `Report “${name}” generated for the ${period}${archived}.`;
+    });
+  </script>
+</body>
+</html>

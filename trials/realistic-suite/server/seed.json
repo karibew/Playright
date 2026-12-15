@@ -1,0 +1,64 @@
+{
+  "users": [
+    { "id": "u1", "email": "alice@acme.test", "password": "correct-horse", "name": "Alice Martin" },
+    { "id": "u2", "email": "bob@acme.test", "password": "battery-staple", "name": "Bob Chen" }
+  ],
+  "sprint": { "name": "Sprint 42", "endsOn": "2026-03-20" },
+  "projects": [
+    {
+      "id": 1, "name": "Website redesign", "owner": "Alice Martin", "status": "active", "priority": "high",
+      "due": "2026-02-14", "tags": ["design", "web"],
+      "description": "Refresh the marketing site with the new brand guidelines.",
+      "tasks": [
+        { "id": 1, "title": "Audit current pages", "done": true },
+        { "id": 2, "title": "Draft new navigation", "done": false },
+        { "id": 3, "title": "Build component library", "done": false }
+      ]
+    },
+    {
+      "id": 2, "name": "Mobile app launch", "owner": "Bob Chen", "status": "planned", "priority": "medium",
+      "due": "2026-04-01", "tags": ["mobile"],
+      "description": "Ship the first public version of the iOS and Android apps.",
+      "tasks": [
+        { "id": 1, "title": "Prepare store listings", "done": false },
+        { "id": 2, "title": "Beta feedback triage", "done": false }
+      ]
+    },
+    {
+      "id": 3, "name": "Billing migration", "owner": "Alice Martin", "status": "on-hold", "priority": "high",
+      "due": "2026-01-20", "tags": ["backend", "payments"],
+      "description": "Move invoicing to the new payment provider.",
+      "tasks": [
+        { "id": 1, "title": "Map invoice fields", "done": true },
+        { "id": 2, "title": "Dry-run migration", "done": false }
+      ]
+    },
+    {
+      "id": 4, "name": "Customer onboarding", "owner": "Carla Diaz", "status": "active", "priority": "low",
+      "due": "2026-03-05", "tags": ["support"],
+      "description": "Guided onboarding emails and in-app checklist.",
+      "tasks": [
+        { "id": 1, "title": "Write welcome email", "done": true },
+        { "id": 2, "title": "Design checklist widget", "done": true },
+        { "id": 3, "title": "Measure activation", "done": false }
+      ]
+    },
+    {
+      "id": 5, "name": "Data warehouse", "owner": "Bob Chen", "status": "done", "priority": "medium",
+      "due": "2025-11-30", "tags": ["backend", "data"],
+      "description": "Nightly exports to the analytics warehouse.",
+      "tasks": [
+        { "id": 1, "title": "Schema design", "done": true }
+      ]
+    },
+    {
+      "id": 6, "name": "Accessibility audit", "owner": "Carla Diaz", "status": "active", "priority": "medium",
+      "due": "2026-02-28", "tags": ["web"],
+      "description": "WCAG 2.2 AA review of the web app.",
+      "tasks": [
+        { "id": 1, "title": "Keyboard navigation pass", "done": false },
+        { "id": 2, "title": "Screen reader pass", "done": false }
+      ]
+    }
+  ]
+}

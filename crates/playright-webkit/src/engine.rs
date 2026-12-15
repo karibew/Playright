@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +12,9 @@ use playright_engine::dom_js::{
 };
 use playright_engine::locator_js::{
     build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_locator_js, build_resolve_strict_locator_js, build_resolve_strict_locator_sync_js,
-    extract_resilient_selector_fn_js,
+    build_query_chain_all_js, build_query_chain_first_js, build_query_locator_js,
+    build_query_selector_js, build_query_selector_on_this_fn, build_resolve_strict_locator_js,
+    build_resolve_strict_locator_sync_js, extract_resilient_selector_fn_js,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
@@ -24,9 +25,10 @@ use playright_engine::{
     SettleStateSnapshot,
 };
 use playright_protocol::{
-    EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, InterceptedDialogPayload,
-    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, HandleArg, HandlePropertyEntry,
+    InterceptedDialogPayload, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
+    LocatorQueryKind, MouseButton, PageAssertionKind, RemoteHandleDescriptor, RouteResolution,
+    SelectOptionSpec, TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -284,6 +286,8 @@ impl EngineContext for WebKitContext {
             route_sink: Arc::clone(&self.route_sink),
             javascript_enabled: self.javascript_enabled,
             proxy: Arc::clone(&self.proxy),
+            handles: Mutex::new(WebKitHandleRegistry::default()),
+            handle_registry_key: next_wk_handle_registry_key(&self.page_id),
         }))
     }
 
@@ -697,6 +701,29 @@ pub struct WebKitPage {
     route_sink: Arc<Mutex<PageRouteSink>>,
     javascript_enabled: bool,
     proxy: Arc<ContextProxy>,
+    /// Bounded tracking map of live remote handles (`handle_id` -> `frame_id`), cap 2048.
+    handles: Mutex<WebKitHandleRegistry>,
+    /// Per-page unguessable symbol key for the in-page handle registry (`configurable: false, writable: false`).
+    handle_registry_key: String,
+}
+
+static WK_HANDLE_KEY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_wk_handle_registry_key(page_id: &str) -> String {
+    let seq = WK_HANDLE_KEY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("__pr_hreg_{}_{}_{}_{}", std::process::id(), page_id, seq, nanos)
+}
+
+const WK_MAX_TRACKED_HANDLES: usize = 2048;
+
+#[derive(Default)]
+struct WebKitHandleRegistry {
+    handles: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
 }
 
 /// Fills `__PR_LOCALE__` / `__PR_TZ__` in one pass over the template, so a value that happens to
@@ -1078,6 +1105,7 @@ impl EnginePage for WebKitPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -1197,6 +1225,7 @@ impl EnginePage for WebKitPage {
     }
 
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -1211,6 +1240,7 @@ impl EnginePage for WebKitPage {
     }
 
     async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -1225,6 +1255,7 @@ impl EnginePage for WebKitPage {
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -3132,6 +3163,404 @@ impl EnginePage for WebKitPage {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    async fn eval_handle(
+        &self,
+        expression: &str,
+        args: &[HandleArg],
+        return_by_value: bool,
+        await_promise: bool,
+        frame_id: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let target_frame = frame_id.filter(|f| !f.is_empty());
+        let frame_json = json!(target_frame);
+        let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".to_string());
+        let await_kw = if await_promise { "await " } else { "" };
+        let invoke = if args.is_empty() {
+            format!("const __val = {await_kw}({expression});")
+        } else {
+            format!(
+                "const __resolved = __prResolveArgs({args_json});\n\
+                 const __fn = ({expression});\n\
+                 const __val = {await_kw}__fn(...__resolved);"
+            )
+        };
+        let finish = if return_by_value {
+            "return __prSerializeReturn(__val);".to_string()
+        } else {
+            format!("return JSON.stringify(__prAlloc(__val, {frame_json}));")
+        };
+        let runtime = self.wk_handle_runtime_js();
+        let script = format!(
+            "(async () => {{\n{runtime}\n{invoke}\n{finish}\n}})()"
+        );
+        let parsed = self
+            .run_wk_handle_js(&script, true, target_frame, timeout_ms)
+            .await?;
+        if !return_by_value {
+            if let Some(hid) = parsed["handle_id"].as_str() {
+                self.track_wk_handle(hid.to_string(), target_frame.map(String::from))
+                    .await;
+            }
+        }
+        Ok(parsed)
+    }
+
+    async fn call_on_handle(
+        &self,
+        handle_id: &str,
+        function_declaration: &str,
+        args: &[HandleArg],
+        return_by_value: bool,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let owner_frame = self.lookup_wk_handle_frame(handle_id).await;
+        let frame_json = json!(owner_frame.as_deref());
+        let hid_json = json!(handle_id);
+        let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".to_string());
+        let await_kw = if await_promise { "await " } else { "" };
+        let finish = if return_by_value {
+            "return __prSerializeReturn(__val);".to_string()
+        } else {
+            format!("return JSON.stringify(__prAlloc(__val, {frame_json}));")
+        };
+        let runtime = self.wk_handle_runtime_js();
+        let script = format!(
+            "(async () => {{\n\
+             {runtime}\n\
+             if (!__prReg.map.has({hid_json})) {{\n\
+               throw new Error('JSHandle is disposed or from another execution context');\n\
+             }}\n\
+             const __target = __prReg.map.get({hid_json});\n\
+             const __resolved = __prResolveArgs({args_json});\n\
+             const __fn = ({function_declaration});\n\
+             const __val = {await_kw}__fn.apply(__target, __resolved);\n\
+             {finish}\n\
+             }})()"
+        );
+        let parsed = self
+            .run_wk_handle_js(&script, true, owner_frame.as_deref(), timeout_ms)
+            .await?;
+        if !return_by_value {
+            if let Some(hid) = parsed["handle_id"].as_str() {
+                self.track_wk_handle(hid.to_string(), owner_frame).await;
+            }
+        }
+        Ok(parsed)
+    }
+
+    async fn get_handle_properties(
+        &self,
+        handle_id: &str,
+    ) -> Result<Vec<HandlePropertyEntry>, EngineError> {
+        let owner_frame = self.lookup_wk_handle_frame(handle_id).await;
+        let frame_json = json!(owner_frame.as_deref());
+        let hid_json = json!(handle_id);
+        let runtime = self.wk_handle_runtime_js();
+        let script = format!(
+            "(() => {{\n\
+             {runtime}\n\
+             if (!__prReg.map.has({hid_json})) {{\n\
+               throw new Error('JSHandle is disposed or from another execution context');\n\
+             }}\n\
+             const __target = __prReg.map.get({hid_json});\n\
+             const __out = [];\n\
+             if (__target !== null && (typeof __target === 'object' || typeof __target === 'function')) {{\n\
+               for (const __k of Object.keys(__target)) {{\n\
+                 __out.push({{ name: __k, descriptor: __prAlloc(__target[__k], {frame_json}) }});\n\
+               }}\n\
+             }}\n\
+             return JSON.stringify(__out);\n\
+             }})()"
+        );
+        let parsed = self
+            .run_wk_handle_js(&script, false, owner_frame.as_deref(), Some(10_000))
+            .await?;
+        let entries: Vec<HandlePropertyEntry> = serde_json::from_value(parsed).map_err(|e| {
+            EngineError::Internal(format!("failed to decode WebKit handle properties: {e}"))
+        })?;
+        for entry in &entries {
+            if let Some(hid) = entry.descriptor.handle_id.as_ref() {
+                self.track_wk_handle(hid.clone(), owner_frame.clone()).await;
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn release_handle(&self, handle_id: &str) -> Result<(), EngineError> {
+        let owner_frame = {
+            let mut reg = self.handles.lock().await;
+            reg.order.retain(|id| id != handle_id);
+            reg.handles.remove(handle_id).flatten()
+        };
+        let hid_json = json!(handle_id);
+        let key_json = json!(&self.handle_registry_key);
+        let script = format!(
+            "(() => {{\n\
+             const sym = Symbol.for({key_json});\n\
+             const reg = globalThis[sym];\n\
+             if (reg && reg.map) reg.map.delete({hid_json});\n\
+             return 'ok';\n\
+             }})()"
+        );
+        let _ = self
+            .eval_in_frame(
+                owner_frame.as_deref().unwrap_or("main"),
+                &script,
+                false,
+                Some(2_000),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn query_handle(
+        &self,
+        selector: &str,
+        parent_handle_id: Option<&str>,
+        frame_id: Option<&str>,
+        locator: Option<&LocatorChain>,
+    ) -> Result<Option<RemoteHandleDescriptor>, EngineError> {
+        let val = if let Some(chain) = locator {
+            let expr = build_query_chain_first_js(chain);
+            self.eval_handle(&expr, &[], false, false, frame_id, Some(10_000))
+                .await?
+        } else if let Some(parent_id) = parent_handle_id {
+            let fn_decl = build_query_selector_on_this_fn(selector, false);
+            self.call_on_handle(parent_id, &fn_decl, &[], false, false, Some(10_000))
+                .await?
+        } else {
+            let expr = build_query_selector_js(selector, false);
+            self.eval_handle(&expr, &[], false, false, frame_id, Some(10_000))
+                .await?
+        };
+        let desc: RemoteHandleDescriptor = serde_json::from_value(val).map_err(|e| {
+            EngineError::Internal(format!("failed to decode WebKit handle descriptor: {e}"))
+        })?;
+        if desc.handle_id.is_none()
+            || !desc.is_element
+            || desc.subtype.as_deref() == Some("null")
+            || desc.js_type == "undefined"
+        {
+            if let Some(hid) = desc.handle_id.as_deref() {
+                let _ = self.release_handle(hid).await;
+            }
+            return Ok(None);
+        }
+        Ok(Some(desc))
+    }
+
+    async fn query_handles(
+        &self,
+        selector: &str,
+        parent_handle_id: Option<&str>,
+        frame_id: Option<&str>,
+        locator: Option<&LocatorChain>,
+    ) -> Result<Vec<RemoteHandleDescriptor>, EngineError> {
+        let (target_frame, body) = if let Some(chain) = locator {
+            let expr = build_query_chain_all_js(chain);
+            (
+                frame_id.filter(|f| !f.is_empty()).map(String::from),
+                format!("const __list = ({expr});"),
+            )
+        } else if let Some(parent_id) = parent_handle_id {
+            let owner = self.lookup_wk_handle_frame(parent_id).await;
+            let fn_decl = build_query_selector_on_this_fn(selector, true);
+            let pid_json = json!(parent_id);
+            (
+                owner,
+                format!(
+                    "if (!__prReg.map.has({pid_json})) throw new Error('JSHandle is disposed or from another execution context');\n\
+                     const __parent = __prReg.map.get({pid_json});\n\
+                     const __list = ({fn_decl}).call(__parent);"
+                ),
+            )
+        } else {
+            let expr = build_query_selector_js(selector, true);
+            (
+                frame_id.filter(|f| !f.is_empty()).map(String::from),
+                format!("const __list = ({expr});"),
+            )
+        };
+        let frame_json = json!(target_frame.as_deref());
+        let runtime = self.wk_handle_runtime_js();
+        let script = format!(
+            "(() => {{\n\
+             {runtime}\n\
+             {body}\n\
+             const __out = [];\n\
+             if (Array.isArray(__list)) {{\n\
+               for (const __el of __list) {{\n\
+                 if (__el && __el.nodeType === 1) {{\n\
+                   __out.push(__prAlloc(__el, {frame_json}));\n\
+                 }}\n\
+               }}\n\
+             }}\n\
+             return JSON.stringify(__out);\n\
+             }})()"
+        );
+        let parsed = self
+            .run_wk_handle_js(&script, false, target_frame.as_deref(), Some(10_000))
+            .await?;
+        let descs: Vec<RemoteHandleDescriptor> = serde_json::from_value(parsed).map_err(|e| {
+            EngineError::Internal(format!("failed to decode WebKit handle list: {e}"))
+        })?;
+        for d in &descs {
+            if let Some(hid) = d.handle_id.as_ref() {
+                self.track_wk_handle(hid.clone(), target_frame.clone()).await;
+            }
+        }
+        Ok(descs)
+    }
+}
+
+const WK_HANDLE_RUNTIME_BODY_JS: &str = r#"
+const __prSerializeReturn = (val) => {
+  if (val === undefined) return JSON.stringify({ value: null, undefined: true });
+  if (typeof val === 'number') {
+    if (Object.is(val, -0)) return JSON.stringify({ value: null, undefined: false, unserializable_value: '-0' });
+    if (Number.isNaN(val)) return JSON.stringify({ value: null, undefined: false, unserializable_value: 'NaN' });
+    if (val === Infinity) return JSON.stringify({ value: null, undefined: false, unserializable_value: 'Infinity' });
+    if (val === -Infinity) return JSON.stringify({ value: null, undefined: false, unserializable_value: '-Infinity' });
+  }
+  if (typeof val === 'bigint') {
+    return JSON.stringify({ value: null, undefined: false, unserializable_value: val.toString() + 'n' });
+  }
+  return JSON.stringify({ value: val, undefined: false });
+};
+const __prAlloc = (val, frameId) => {
+  const t = typeof val;
+  if (val === null) {
+    return { handle_id: null, is_element: false, js_type: 'object', subtype: 'null', preview: 'JSHandle@null', value: null, frame_id: frameId ?? null };
+  }
+  if (val === undefined) {
+    return { handle_id: null, is_element: false, js_type: 'undefined', preview: 'JSHandle@undefined', frame_id: frameId ?? null };
+  }
+  if (t === 'number') {
+    if (Object.is(val, -0)) return { handle_id: null, is_element: false, js_type: 'number', preview: 'JSHandle@-0', unserializable_value: '-0', frame_id: frameId ?? null };
+    if (Number.isNaN(val)) return { handle_id: null, is_element: false, js_type: 'number', preview: 'JSHandle@NaN', unserializable_value: 'NaN', frame_id: frameId ?? null };
+    if (val === Infinity) return { handle_id: null, is_element: false, js_type: 'number', preview: 'JSHandle@Infinity', unserializable_value: 'Infinity', frame_id: frameId ?? null };
+    if (val === -Infinity) return { handle_id: null, is_element: false, js_type: 'number', preview: 'JSHandle@-Infinity', unserializable_value: '-Infinity', frame_id: frameId ?? null };
+    return { handle_id: null, is_element: false, js_type: 'number', preview: 'JSHandle@' + String(val), value: val, frame_id: frameId ?? null };
+  }
+  if (t === 'boolean' || t === 'string') {
+    return { handle_id: null, is_element: false, js_type: t, preview: 'JSHandle@' + String(val), value: val, frame_id: frameId ?? null };
+  }
+  if (t === 'bigint') {
+    const s = val.toString() + 'n';
+    return { handle_id: null, is_element: false, js_type: 'bigint', preview: 'JSHandle@' + s, unserializable_value: s, frame_id: frameId ?? null };
+  }
+  while (__prReg.map.size >= __prReg.max) {
+    const oldest = __prReg.map.keys().next().value;
+    __prReg.map.delete(oldest);
+  }
+  const id = 'wk-h-' + (++__prReg.seq) + '-' + Math.random().toString(36).slice(2, 8);
+  __prReg.map.set(id, val);
+  const isEl = t === 'object' && val !== null && val.nodeType === 1;
+  const subtype = isEl || (t === 'object' && typeof val.nodeType === 'number')
+    ? 'node'
+    : Array.isArray(val) ? 'array'
+    : val instanceof RegExp ? 'regexp'
+    : val instanceof Date ? 'date'
+    : val instanceof Map ? 'map'
+    : val instanceof Set ? 'set'
+    : val instanceof Error ? 'error'
+    : null;
+  let preview;
+  if (isEl) {
+    preview = 'JSHandle@' + String(val.localName || val.tagName || 'node').toLowerCase() + (val.id ? '#' + val.id : '');
+  } else if (Array.isArray(val)) {
+    preview = 'JSHandle@Array(' + val.length + ')';
+  } else if (t === 'function') {
+    preview = 'JSHandle@function';
+  } else {
+    const ctor = val && val.constructor && val.constructor.name ? val.constructor.name : t;
+    preview = 'JSHandle@' + ctor;
+  }
+  return { handle_id: id, is_element: isEl, js_type: t, subtype, preview, frame_id: frameId ?? null };
+};
+const __prResolveArgs = (specs) => specs.map((spec) => {
+  if (spec.kind === 'undefined') return undefined;
+  if (spec.kind === 'handle') {
+    if (!__prReg.map.has(spec.handle_id)) {
+      throw new Error('JSHandle is disposed or from another execution context');
+    }
+    return __prReg.map.get(spec.handle_id);
+  }
+  return spec.value;
+});
+"#;
+
+impl WebKitPage {
+    fn wk_handle_runtime_js(&self) -> String {
+        let key_json = json!(&self.handle_registry_key);
+        format!(
+            "const __prReg = (() => {{\n\
+             const sym = Symbol.for({key_json});\n\
+             if (!globalThis[sym]) {{\n\
+               Object.defineProperty(globalThis, sym, {{\n\
+                 value: {{ map: new Map(), seq: 0, max: 2048 }},\n\
+                 enumerable: false,\n\
+                 configurable: false,\n\
+                 writable: false,\n\
+               }});\n\
+             }}\n\
+             return globalThis[sym];\n\
+             }})();\n\
+             {WK_HANDLE_RUNTIME_BODY_JS}"
+        )
+    }
+
+    async fn run_wk_handle_js(
+        &self,
+        script: &str,
+        await_promise: bool,
+        frame_id: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        let target = frame_id.filter(|f| !f.is_empty()).unwrap_or("main");
+        let raw = self
+            .eval_in_frame(target, script, await_promise, timeout_ms)
+            .await?;
+        if let Some(s) = raw.as_str() {
+            serde_json::from_str(s).map_err(|e| {
+                EngineError::coded(
+                    ErrorCode::ScriptEvaluationError,
+                    format!("failed to decode WebKit handle result: {e}"),
+                    false,
+                )
+            })
+        } else {
+            Ok(raw)
+        }
+    }
+
+    async fn track_wk_handle(&self, handle_id: String, frame_id: Option<String>) {
+        let mut reg = self.handles.lock().await;
+        if !reg.handles.contains_key(&handle_id) {
+            while reg.handles.len() >= WK_MAX_TRACKED_HANDLES {
+                let Some(old_id) = reg.order.pop_front() else {
+                    break;
+                };
+                reg.handles.remove(&old_id);
+            }
+            reg.order.push_back(handle_id.clone());
+        }
+        reg.handles.insert(handle_id, frame_id);
+    }
+
+    async fn lookup_wk_handle_frame(&self, handle_id: &str) -> Option<String> {
+        let reg = self.handles.lock().await;
+        reg.handles.get(handle_id).cloned().flatten()
+    }
+
+    async fn clear_tracked_handles(&self) {
+        let mut reg = self.handles.lock().await;
+        reg.handles.clear();
+        reg.order.clear();
     }
 }
 

@@ -253,6 +253,27 @@ async function runHooks(hooks: SessionHook[], phase: 'before' | 'after'): Promis
 /** Slack left to the test timer so it, not a capped daemon wait, reports the timeout. */
 const DEADLINE_SLACK_MS = 250;
 
+/** User-facing page/locator action commands delayed by `launchOptions.slowMo`. */
+const SLOW_MO_COMMANDS = new Set([
+  'open',
+  'navigate_history',
+  'navigate_frame',
+  'set_content',
+  'locator_action',
+  'press',
+  'keyboard_down',
+  'keyboard_up',
+  'keyboard_type',
+  'keyboard_insert_text',
+  'mouse_move',
+  'mouse_down',
+  'mouse_up',
+  'mouse_click_at',
+  'mouse_wheel',
+  'bring_to_front',
+  'set_viewport',
+]);
+
 export class DaemonSocketClient {
   private socketPath: string;
   private socket: net.Socket | null = null;
@@ -383,6 +404,16 @@ export class DaemonSocketClient {
    * command produced before the caller's next line runs).
    */
   private sessionHooks = new Map<string, Map<string, SessionHook>>();
+  private sessionSlowMo = new Map<string, number>();
+
+  /** Configures per-session `launchOptions.slowMo` delay (ms) applied after each action. */
+  setSessionSlowMo(sessionId: string, slowMoMs: number | undefined): void {
+    if (typeof slowMoMs === 'number' && Number.isFinite(slowMoMs) && slowMoMs > 0) {
+      this.sessionSlowMo.set(sessionId, slowMoMs);
+    } else {
+      this.sessionSlowMo.delete(sessionId);
+    }
+  }
 
   /** Sets (or with `null`, removes) the hook `key` of a session; a session may have several. */
   setSessionHook(sessionId: string, hook: SessionHook | null, key = 'default'): void {
@@ -407,14 +438,25 @@ export class DaemonSocketClient {
     opts?: { privileged?: boolean }
   ): Promise<RpcResponseEnvelope> {
     const hooks = this.sessionHooks.get(sessionId);
-    if (!hooks || hooks.size === 0) return this.sendRaw(sessionId, cmdType, args, opts);
-    const list = [...hooks.values()];
-    await runHooks(list, 'before');
-    try {
-      return await this.sendRaw(sessionId, cmdType, args, opts);
-    } finally {
-      await runHooks(list, 'after');
+    let resp: RpcResponseEnvelope;
+    if (!hooks || hooks.size === 0) {
+      resp = await this.sendRaw(sessionId, cmdType, args, opts);
+    } else {
+      const list = [...hooks.values()];
+      await runHooks(list, 'before');
+      try {
+        resp = await this.sendRaw(sessionId, cmdType, args, opts);
+      } finally {
+        await runHooks(list, 'after');
+      }
     }
+    if (!opts?.privileged && SLOW_MO_COMMANDS.has(cmdType)) {
+      const slowMo = this.sessionSlowMo.get(sessionId);
+      if (slowMo && slowMo > 0) {
+        await abortableDelay(slowMo);
+      }
+    }
+    return resp;
   }
 
   private async sendRaw(

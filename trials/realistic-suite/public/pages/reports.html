@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reports · Acme Tasks</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main id="main-content">
+    <h1>Reports</h1>
+    <p>Build a report for your team. The builder below is embedded from the reporting module.</p>
+    <iframe id="report-builder" name="report-builder" src="/reports/frame" title="Report builder" height="560"></iframe>
+  </main>
+  <script type="module">
+    import { initShell } from '/assets/app.js';
+    await initShell();
+  </script>
+</body>
+</html>
