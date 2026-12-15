@@ -282,3 +282,87 @@ test('login', async ({ page }) => {
         "expected double-quoted replacement, got:\n{patched}"
     );
 }
+
+#[test]
+fn fix_apply_rejects_outside_workspace_paths_and_symlinks() {
+    let outer = TempWorkspace::new("sec-outer");
+    let outside_src = "  await page.getByRole('button', { name: 'Submit' }).click();\n";
+    let outside_path = outer.write("outside.spec.ts", outside_src);
+
+    let ws_dir = outer.0.join("workspace");
+    fs::create_dir_all(ws_dir.join("tests")).expect("create workspace/tests");
+    let inside_src = "  await page.getByRole('button', { name: 'Submit' }).click();\n";
+    let inside_path = ws_dir.join("tests/real.spec.ts");
+    fs::write(&inside_path, inside_src).expect("write inside spec");
+
+    #[allow(unused_mut)]
+    let mut entries = vec![
+        json!({
+            "file": "../outside.spec.ts",
+            "line": 1,
+            "original_locator": "getByRole('button', { name: 'Submit' })",
+            "suggestions": [{
+                "locator_expr": "getByRole('button', { name: 'Pwned' })",
+                "confidence": 0.99,
+                "reason": "test"
+            }]
+        }),
+        json!({
+            "file": outside_path.to_string_lossy(),
+            "line": 1,
+            "original_locator": "getByRole('button', { name: 'Submit' })",
+            "suggestions": [{
+                "locator_expr": "getByRole('button', { name: 'Pwned' })",
+                "confidence": 0.99,
+                "reason": "test"
+            }]
+        }),
+    ];
+
+    #[cfg(unix)]
+    {
+        let link_path = ws_dir.join("tests/link.spec.ts");
+        std::os::unix::fs::symlink(&inside_path, &link_path).expect("create symlink");
+        entries.push(json!({
+            "file": "tests/link.spec.ts",
+            "line": 1,
+            "original_locator": "getByRole('button', { name: 'Submit' })",
+            "suggestions": [{
+                "locator_expr": "getByRole('button', { name: 'Pwned' })",
+                "confidence": 0.99,
+                "reason": "test"
+            }]
+        }));
+    }
+
+    let heal_path = ws_dir.join("test-results/.playright-heal.json");
+    fs::create_dir_all(heal_path.parent().unwrap()).expect("create test-results");
+    fs::write(
+        &heal_path,
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "entries": entries
+        }))
+        .unwrap(),
+    )
+    .expect("write heal report");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_playright"))
+        .current_dir(&ws_dir)
+        .env("PLAYRIGHT_RUNTIME_DIR", outer.0.join(".rt"))
+        .env("PLAYRIGHT_SKIP_BROWSER_DOWNLOAD", "1")
+        .args(["fix", "--apply", "--json"])
+        .output()
+        .expect("run playright fix --apply --json");
+    assert!(
+        out.status.success(),
+        "playright fix failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("parse JSON");
+    assert_eq!(payload["applied_count"], 0);
+    assert_eq!(payload["skipped_count"], entries.len());
+    assert_eq!(fs::read_to_string(&outside_path).unwrap(), outside_src);
+    assert_eq!(fs::read_to_string(&inside_path).unwrap(), inside_src);
+}

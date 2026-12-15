@@ -177,18 +177,22 @@ pub(crate) fn build_heal_report(results: &[TestResultEvent]) -> HealReport {
         };
         if replace {
             let title = if r.title_path.is_empty() {
-                (!r.title.is_empty()).then(|| r.title.clone())
+                (!r.title.is_empty()).then(|| crate::format::redact_url_secrets(&r.title))
             } else {
-                Some(r.title_path.join(" > "))
+                Some(crate::format::redact_url_secrets(&r.title_path.join(" > ")))
             };
+            let redacted_suggestions: Vec<HealSuggestion> = suggestions
+                .into_iter()
+                .map(redact_suggestion)
+                .collect();
             dedup.insert(
                 key,
                 HealEntry {
                     file,
                     line,
                     test_title: title,
-                    original_locator: original_locator.clone(),
-                    suggestions,
+                    original_locator: crate::format::redact_url_secrets(original_locator),
+                    suggestions: redacted_suggestions,
                 },
             );
         }
@@ -239,7 +243,18 @@ pub(crate) fn rank_suggestions(
 
     let mut seen: HashSet<String> = HashSet::new();
     ranked.retain(|s| seen.insert(s.locator_expr.clone()));
-    ranked
+    ranked.into_iter().map(redact_suggestion).collect()
+}
+
+fn redact_suggestion(s: HealSuggestion) -> HealSuggestion {
+    HealSuggestion {
+        locator_expr: crate::format::redact_url_secrets(&s.locator_expr),
+        confidence: s.confidence,
+        reason: crate::format::redact_url_secrets(&s.reason),
+        role: s.role,
+        name: s.name.map(|n| crate::format::redact_url_secrets(&n)),
+        test_id: s.test_id.map(|t| crate::format::redact_url_secrets(&t)),
+    }
 }
 
 fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<HealSuggestion> {
@@ -890,6 +905,7 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
     }
     let should_apply = opts.apply && !opts.dry_run;
     let cwd = std::env::current_dir()?;
+    let cwd_canon = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
     let (report_path, filter_path) = resolve_report_and_filter(&cwd, opts.path.as_deref())?;
     let report = load_heal_report(&report_path)?;
 
@@ -945,7 +961,25 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
             continue;
         };
 
-        let resolved_file = resolve_entry_file(&cwd, &entry.file);
+        let resolved_file = match validate_workspace_spec_path(&cwd_canon, &entry.file) {
+            Ok(p) => p,
+            Err(skip_reason) => {
+                skipped_count += 1;
+                fixes.push(FixItemOutput {
+                    file: entry.file.clone(),
+                    line: entry.line,
+                    status: "skipped".to_string(),
+                    original_locator: entry.original_locator.clone(),
+                    suggested_locator: Some(suggestion.locator_expr.clone()),
+                    confidence: Some(suggestion.confidence),
+                    reason: Some(suggestion.reason.clone()),
+                    before_line: None,
+                    after_line: None,
+                    skip_reason: Some(skip_reason),
+                });
+                continue;
+            }
+        };
         if !file_cache.contains_key(&resolved_file) {
             match fs::read_to_string(&resolved_file) {
                 Ok(content) => {
@@ -1113,6 +1147,26 @@ fn resolve_entry_file(cwd: &Path, raw: &str) -> PathBuf {
     } else {
         cwd.join(p)
     }
+}
+
+/// Validates that `raw` points to a regular (non-symlink) file strictly inside `cwd_canon`,
+/// preventing path traversal or symlink overwrite from crafted heal reports.
+fn validate_workspace_spec_path(cwd_canon: &Path, raw: &str) -> Result<PathBuf, String> {
+    let candidate = resolve_entry_file(cwd_canon, raw);
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|err| format!("could not inspect spec file: {err}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("refusing to modify symlinked file".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err("target path is not a regular file".to_string());
+    }
+    let canon = fs::canonicalize(&candidate)
+        .map_err(|err| format!("could not resolve spec file path: {err}"))?;
+    if !canon.starts_with(cwd_canon) {
+        return Err("refusing to modify file outside workspace root".to_string());
+    }
+    Ok(canon)
 }
 
 fn display_rel_path(cwd: &Path, raw: &str) -> String {
@@ -1318,5 +1372,88 @@ mod tests {
         assert_eq!(eol, "\r\n");
         assert!(trailing);
         assert_eq!(join_lines_preserving_style(&lines, eol, trailing), crlf);
+    }
+
+    #[test]
+    fn redacts_url_secrets_in_heal_report_and_suggestions() {
+        let matches = vec![near(
+            1,
+            "link",
+            "Open https://alice:s3cr3t@api.example.com/cb?token=tok_live_123",
+            None,
+        )];
+        let ranked = rank_suggestions(
+            "getByRole(\"link\", { name: \"Open https://alice:s3cr3t@api.example.com/cb?token=old_tok\" })",
+            &matches,
+        );
+        assert!(!ranked.is_empty());
+        assert!(!ranked[0].locator_expr.contains("s3cr3t"));
+        assert!(!ranked[0].locator_expr.contains("tok_live_123"));
+        assert!(!ranked[0].reason.contains("s3cr3t"));
+        assert!(!ranked[0].reason.contains("tok_live_123"));
+
+        let mut ev = TestResultEvent {
+            event_type: "test_result".to_string(),
+            file: "/repo/tests/a.spec.ts".to_string(),
+            line: 10,
+            title: "visits https://user:pw@example.com?api_key=secret999".to_string(),
+            title_path: vec!["visits https://user:pw@example.com?api_key=secret999".to_string()],
+            project_name: "chromium".to_string(),
+            engine: "chromium".to_string(),
+            status: "failed".to_string(),
+            retry: 0,
+            duration_ms: 10,
+            error_message: Some("Element not found".to_string()),
+            error_location: Some("/repo/tests/a.spec.ts:12:5".to_string()),
+            locator: Some("getByText(\"https://user:pw@example.com?token=abc123\")".to_string()),
+            expected: None,
+            actual: None,
+            near_matches: Some(matches),
+            heal_suggestions: Vec::new(),
+            failure_som_path: None,
+            diff_paths: None,
+            telemetry_events: Vec::new(),
+            attachments: Vec::new(),
+            repeat_each_index: 0,
+        };
+        enrich_test_results(std::slice::from_mut(&mut ev));
+        let report = build_heal_report(&[ev]);
+        let serialized = serde_json::to_string(&report).expect("serialize heal report");
+        assert!(!serialized.contains("s3cr3t"));
+        assert!(!serialized.contains("tok_live_123"));
+        assert!(!serialized.contains("secret999"));
+        assert!(!serialized.contains("abc123"));
+        assert!(!serialized.contains("user:pw"));
+    }
+
+    #[test]
+    fn rejects_outside_workspace_paths_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "pr-fix-sec-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ws = base.join("workspace");
+        let outside = base.join("outside.spec.ts");
+        let inside = ws.join("inside.spec.ts");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::write(&outside, "outside").expect("write outside");
+        fs::write(&inside, "inside").expect("write inside");
+        let ws_canon = fs::canonicalize(&ws).expect("canon ws");
+
+        assert!(validate_workspace_spec_path(&ws_canon, "inside.spec.ts").is_ok());
+        assert!(validate_workspace_spec_path(&ws_canon, "../outside.spec.ts").is_err());
+        assert!(validate_workspace_spec_path(&ws_canon, &outside.to_string_lossy()).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("link.spec.ts");
+            std::os::unix::fs::symlink(&inside, &link).expect("create symlink");
+            let err = validate_workspace_spec_path(&ws_canon, "link.spec.ts")
+                .expect_err("symlink must be rejected");
+            assert!(err.contains("symlink"), "got {err}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
