@@ -64,6 +64,8 @@ pub struct TestCmdOpts {
     pub mock_mode: Option<String>,
     /// `--mock-dir`: override directory for `.mock.json` vaults.
     pub mock_dir: Option<PathBuf>,
+    /// `--matrix`: cross-viewport × theme × engine matrix spec (e.g. `desktop,mobile x light,dark x chromium,webkit`).
+    pub matrix: Option<String>,
 }
 
 /// Validate the comma-separated `--audit` CLI flag early so typos fail fast before spawning workers.
@@ -79,6 +81,480 @@ pub fn validate_audit_flag(raw: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Safety cap on total expanded matrix cells to prevent accidental process storms.
+const MAX_MATRIX_CELLS: usize = 64;
+
+/// Metadata for a single cell in a `--matrix` test run (LOT-02).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MatrixCellMeta {
+    /// Canonical cell identifier, e.g. `"desktop-light-chromium"` or `"1440x900-dark-webkit"`.
+    pub(crate) id: String,
+    /// Viewport preset or `"<W>x<H>"` label, e.g. `"desktop"`, `"tablet"`, `"mobile"`, `"1440x900"`.
+    pub(crate) viewport: String,
+    /// Viewport width in CSS pixels.
+    pub(crate) width: u32,
+    /// Viewport height in CSS pixels.
+    pub(crate) height: u32,
+    /// Color scheme (`"light"`, `"dark"`, or `"no-preference"`).
+    pub(crate) theme: String,
+    /// Browser engine (`"chromium"`, `"webkit"`, or `"ios-safari"`).
+    pub(crate) engine: String,
+    /// Whether mobile emulation is enabled for this cell.
+    pub(crate) is_mobile: bool,
+    /// Whether touch emulation is enabled for this cell.
+    pub(crate) has_touch: bool,
+    /// Device scale factor (e.g. 1, 2, 3).
+    pub(crate) device_scale_factor: u32,
+    /// Original config project name if expanded from a configured project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatrixViewport {
+    label: String,
+    width: u32,
+    height: u32,
+    is_mobile: bool,
+    has_touch: bool,
+    device_scale_factor: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedMatrixSpec {
+    pub(crate) cells: Vec<MatrixCellMeta>,
+    pub(crate) warnings: Vec<String>,
+}
+
+fn engine_kind_str(e: EngineKind) -> &'static str {
+    match e {
+        EngineKind::Chromium => "chromium",
+        EngineKind::WebKit => "webkit",
+        EngineKind::IosSafari => "ios-safari",
+    }
+}
+
+fn engine_kind_from_str(s: &str) -> EngineKind {
+    match s {
+        "webkit" => EngineKind::WebKit,
+        "ios-safari" | "ios" => EngineKind::IosSafari,
+        _ => EngineKind::Chromium,
+    }
+}
+
+fn sanitize_matrix_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "cell".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn desktop_viewport() -> MatrixViewport {
+    MatrixViewport {
+        label: "desktop".to_string(),
+        width: 1280,
+        height: 720,
+        is_mobile: false,
+        has_touch: false,
+        device_scale_factor: 1,
+    }
+}
+
+fn tablet_viewport() -> MatrixViewport {
+    MatrixViewport {
+        label: "tablet".to_string(),
+        width: 768,
+        height: 1024,
+        is_mobile: true,
+        has_touch: true,
+        device_scale_factor: 2,
+    }
+}
+
+fn mobile_viewport() -> MatrixViewport {
+    MatrixViewport {
+        label: "mobile".to_string(),
+        width: 390,
+        height: 844,
+        is_mobile: true,
+        has_touch: true,
+        device_scale_factor: 3,
+    }
+}
+
+fn parse_matrix_viewport(tok: &str) -> Option<MatrixViewport> {
+    let lower = tok.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "desktop" => return Some(desktop_viewport()),
+        "tablet" => return Some(tablet_viewport()),
+        "mobile" => return Some(mobile_viewport()),
+        _ => {}
+    }
+    let (w_str, h_str) = lower.split_once('x')?;
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let width: u32 = w_str.parse().ok()?;
+    let height: u32 = h_str.parse().ok()?;
+    if !(100..=7680).contains(&width) || !(100..=4320).contains(&height) {
+        return None;
+    }
+    let is_mobile = width <= 500;
+    Some(MatrixViewport {
+        label: format!("{width}x{height}"),
+        width,
+        height,
+        is_mobile,
+        has_touch: is_mobile,
+        device_scale_factor: if is_mobile { 2 } else { 1 },
+    })
+}
+
+fn parse_matrix_theme(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "light" => Some("light"),
+        "dark" => Some("dark"),
+        "no-preference" | "nopreference" => Some("no-preference"),
+        _ => None,
+    }
+}
+
+fn parse_matrix_engine(tok: &str) -> Option<EngineKind> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "chromium" | "chrome" => Some(EngineKind::Chromium),
+        "webkit" | "safari" => Some(EngineKind::WebKit),
+        "ios-safari" | "ios" => Some(EngineKind::IosSafari),
+        _ => None,
+    }
+}
+
+fn split_matrix_groups(raw: &str) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for segment in raw.split([';', '×']) {
+        let mut current = String::new();
+        for word in segment.split_whitespace() {
+            if word.eq_ignore_ascii_case("x") {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    groups.push(trimmed.to_string());
+                }
+                current.clear();
+                continue;
+            }
+            if word.contains('=') && !current.trim().is_empty() {
+                groups.push(current.trim().to_string());
+                current.clear();
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            groups.push(trimmed.to_string());
+        }
+    }
+    groups
+}
+
+fn push_unique<T: PartialEq>(vec: &mut Vec<T>, item: T) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+/// Validate the `--matrix[=<spec>]` CLI flag early so typos fail fast before spawning workers.
+pub fn validate_matrix_flag(
+    raw: &str,
+    engine_override: Option<EngineKind>,
+) -> anyhow::Result<()> {
+    parse_matrix_spec(raw, engine_override, cfg!(target_os = "macos")).map(|_| ())
+}
+
+/// Parse and expand a `--matrix` specification into concrete matrix cells.
+pub(crate) fn parse_matrix_spec(
+    raw: &str,
+    engine_override: Option<EngineKind>,
+    is_macos: bool,
+) -> anyhow::Result<ParsedMatrixSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "empty --matrix specification; omit the value for the default matrix or pass e.g. --matrix=\"desktop,mobile x light,dark x chromium,webkit\""
+        );
+    }
+
+    let mut viewports: Vec<MatrixViewport> = Vec::new();
+    let mut themes: Vec<String> = Vec::new();
+    let mut engines: Vec<EngineKind> = Vec::new();
+    let mut explicit_engines = false;
+
+    if trimmed.eq_ignore_ascii_case("default") {
+        viewports.push(desktop_viewport());
+        viewports.push(mobile_viewport());
+        themes.push("light".to_string());
+        themes.push("dark".to_string());
+        if let Some(ov) = engine_override {
+            engines.push(ov);
+        } else {
+            engines.push(EngineKind::Chromium);
+            engines.push(EngineKind::WebKit);
+        }
+    } else {
+        let groups = split_matrix_groups(trimmed);
+        if groups.is_empty() {
+            anyhow::bail!("empty --matrix specification");
+        }
+        for group in groups {
+            if let Some((raw_key, raw_vals)) = group.split_once('=') {
+                let key = raw_key.trim().to_ascii_lowercase();
+                let vals: Vec<&str> = raw_vals
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if vals.is_empty() {
+                    anyhow::bail!("empty value list for --matrix dimension `{key}`");
+                }
+                match key.as_str() {
+                    "viewport" | "viewports" | "vp" => {
+                        for tok in vals {
+                            let vp = parse_matrix_viewport(tok).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Invalid --matrix viewport `{tok}`. Valid: desktop, tablet, mobile, or <W>x<H> (100..=7680 x 100..=4320)"
+                                )
+                            })?;
+                            push_unique(&mut viewports, vp);
+                        }
+                    }
+                    "theme" | "themes" | "colorscheme" | "color-scheme" | "color_scheme" => {
+                        for tok in vals {
+                            let theme = parse_matrix_theme(tok).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Invalid --matrix theme `{tok}`. Valid: light, dark, no-preference"
+                                )
+                            })?;
+                            push_unique(&mut themes, theme.to_string());
+                        }
+                    }
+                    "engine" | "engines" | "browser" | "browsers" => {
+                        explicit_engines = true;
+                        for tok in vals {
+                            let eng = parse_matrix_engine(tok).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Invalid --matrix engine `{tok}`. Valid: chromium, webkit, ios-safari"
+                                )
+                            })?;
+                            push_unique(&mut engines, eng);
+                        }
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "Unknown --matrix dimension `{other}`. Valid dimensions: viewport, theme, engine"
+                        );
+                    }
+                }
+            } else {
+                let vals: Vec<&str> = group
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if vals.is_empty() {
+                    continue;
+                }
+                let mut group_dim: Option<&'static str> = None;
+                for tok in vals {
+                    if let Some(vp) = parse_matrix_viewport(tok) {
+                        if group_dim.replace("viewport").is_some_and(|prev| prev != "viewport") {
+                            anyhow::bail!(
+                                "Mixed dimensions in --matrix group `{group}`; separate dimensions with ` x ` or `;`"
+                            );
+                        }
+                        push_unique(&mut viewports, vp);
+                    } else if let Some(theme) = parse_matrix_theme(tok) {
+                        if group_dim.replace("theme").is_some_and(|prev| prev != "theme") {
+                            anyhow::bail!(
+                                "Mixed dimensions in --matrix group `{group}`; separate dimensions with ` x ` or `;`"
+                            );
+                        }
+                        push_unique(&mut themes, theme.to_string());
+                    } else if let Some(eng) = parse_matrix_engine(tok) {
+                        if group_dim.replace("engine").is_some_and(|prev| prev != "engine") {
+                            anyhow::bail!(
+                                "Mixed dimensions in --matrix group `{group}`; separate dimensions with ` x ` or `;`"
+                            );
+                        }
+                        explicit_engines = true;
+                        push_unique(&mut engines, eng);
+                    } else {
+                        anyhow::bail!(
+                            "Unknown --matrix value `{tok}`. Valid viewports: desktop, tablet, mobile, <W>x<H>; themes: light, dark, no-preference; engines: chromium, webkit, ios-safari"
+                        );
+                    }
+                }
+            }
+        }
+
+        if viewports.is_empty() {
+            viewports.push(desktop_viewport());
+        }
+        if themes.is_empty() {
+            themes.push("light".to_string());
+        }
+        if engines.is_empty() {
+            engines.push(engine_override.unwrap_or(EngineKind::Chromium));
+        } else if let Some(ov) = engine_override
+            .filter(|&ov| explicit_engines && (engines.len() != 1 || engines[0] != ov))
+        {
+            anyhow::bail!(
+                "--engine {} conflicts with explicit engine axis in --matrix; omit --engine or select a single matching engine",
+                engine_kind_str(ov)
+            );
+        }
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut runnable_engines: Vec<EngineKind> = Vec::new();
+    for eng in engines {
+        if !is_macos && matches!(eng, EngineKind::WebKit | EngineKind::IosSafari) {
+            warnings.push(format!(
+                "[playright] matrix: skipping {} on {} (requires macOS)",
+                engine_kind_str(eng),
+                std::env::consts::OS
+            ));
+            continue;
+        }
+        runnable_engines.push(eng);
+    }
+    if runnable_engines.is_empty() {
+        anyhow::bail!(
+            "--matrix produced 0 runnable cells on {} (webkit/ios-safari require macOS)",
+            std::env::consts::OS
+        );
+    }
+
+    let total = viewports
+        .len()
+        .saturating_mul(themes.len())
+        .saturating_mul(runnable_engines.len());
+    if total > MAX_MATRIX_CELLS {
+        anyhow::bail!(
+            "--matrix expanded to {total} cells, exceeding safety limit of {MAX_MATRIX_CELLS}; narrow one or more dimensions"
+        );
+    }
+
+    let mut cells = Vec::with_capacity(total);
+    for vp in &viewports {
+        for theme in &themes {
+            for &eng in &runnable_engines {
+                let eng_str = engine_kind_str(eng).to_string();
+                let id = sanitize_matrix_segment(&format!("{}-{}-{}", vp.label, theme, eng_str));
+                cells.push(MatrixCellMeta {
+                    id,
+                    viewport: vp.label.clone(),
+                    width: vp.width,
+                    height: vp.height,
+                    theme: theme.clone(),
+                    engine: eng_str,
+                    is_mobile: vp.is_mobile,
+                    has_touch: vp.has_touch,
+                    device_scale_factor: vp.device_scale_factor,
+                    base_project: None,
+                });
+            }
+        }
+    }
+
+    Ok(ParsedMatrixSpec { cells, warnings })
+}
+
+fn merge_matrix_use(base_use: Option<&serde_json::Value>, cell: &MatrixCellMeta) -> serde_json::Value {
+    let mut map = match base_use {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    map.insert(
+        "viewport".to_string(),
+        serde_json::json!({ "width": cell.width, "height": cell.height }),
+    );
+    map.insert(
+        "colorScheme".to_string(),
+        serde_json::Value::String(cell.theme.clone()),
+    );
+    map.insert(
+        "engine".to_string(),
+        serde_json::Value::String(cell.engine.clone()),
+    );
+    map.insert("isMobile".to_string(), serde_json::Value::Bool(cell.is_mobile));
+    map.insert("hasTouch".to_string(), serde_json::Value::Bool(cell.has_touch));
+    map.insert(
+        "deviceScaleFactor".to_string(),
+        serde_json::Value::Number(serde_json::Number::from(cell.device_scale_factor)),
+    );
+    serde_json::Value::Object(map)
+}
+
+fn expand_project_runs_for_matrix(
+    runs: Vec<ProjectRun>,
+    cells: &[MatrixCellMeta],
+) -> (Vec<ProjectRun>, HashMap<String, MatrixCellMeta>) {
+    let dep_targets: HashSet<String> = runs
+        .iter()
+        .flat_map(|r| r.dependencies.iter().cloned())
+        .collect();
+    let mut expanded = Vec::with_capacity(runs.len() * cells.len().max(1));
+    let mut cell_map: HashMap<String, MatrixCellMeta> = HashMap::new();
+
+    for run in runs {
+        if run.name.as_ref().is_some_and(|n| dep_targets.contains(n)) {
+            expanded.push(run);
+            continue;
+        }
+        for cell in cells {
+            let base_project = run.name.clone().filter(|n| !n.is_empty());
+            let synth_name = match &base_project {
+                Some(base) => format!("{}-{}", sanitize_matrix_segment(base), cell.id),
+                None => cell.id.clone(),
+            };
+            let mut cell_meta = cell.clone();
+            cell_meta.base_project = base_project;
+            let merged_use = merge_matrix_use(run.r#use.as_ref(), &cell_meta);
+            let eng_kind = engine_kind_from_str(&cell_meta.engine);
+            cell_map.insert(synth_name.clone(), cell_meta.clone());
+            expanded.push(ProjectRun {
+                name: Some(synth_name),
+                r#use: Some(merged_use),
+                dependencies: run.dependencies.clone(),
+                files: run.files.clone(),
+                all_files: run.all_files.clone(),
+                unfiltered: run.unfiltered,
+                fully_parallel: run.fully_parallel,
+                matrix_cell: Some(cell_meta),
+                engine_override: Some(eng_kind),
+            });
+        }
+    }
+
+    (expanded, cell_map)
 }
 
 fn apply_debug_mode_overrides(opts: &mut TestCmdOpts, extra_env: &mut HashMap<String, String>) {
@@ -548,6 +1024,10 @@ struct ProjectRun {
     unfiltered: bool,
     /// Run tests within a spec file concurrently across available workers.
     fully_parallel: bool,
+    /// Matrix cell metadata when expanded via `--matrix` (LOT-02).
+    matrix_cell: Option<MatrixCellMeta>,
+    /// Per-project engine override (used by `--matrix` cells).
+    engine_override: Option<EngineKind>,
 }
 
 /// 1-based shard selector (`current` in `1..=total`).
@@ -809,6 +1289,9 @@ struct WorkerJobPayload {
     /// Resolved config metadata (user `config.metadata` merged with `captureGitInfo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Matrix cell metadata when run under `--matrix` (LOT-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matrix_cell: Option<MatrixCellMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1447,6 +1930,16 @@ pub(crate) struct DiffPathsMeta {
 
 pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> anyhow::Result<i32> {
     let cli_shard = opts.shard.as_deref().map(parse_shard_arg).transpose()?;
+    let parsed_matrix = opts
+        .matrix
+        .as_deref()
+        .map(|raw| parse_matrix_spec(raw, opts.engine_override, cfg!(target_os = "macos")))
+        .transpose()?;
+    if let Some(ref pm) = parsed_matrix {
+        for warning in &pm.warnings {
+            eprintln!("{warning}");
+        }
+    }
 
     // The runner owns globalSetup and workers. The daemon owns webServer groups.
     crate::reaper::start();
@@ -1788,6 +2281,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             all_files: Vec::new(),
             unfiltered: false,
             fully_parallel: cfg_meta.fully_parallel.unwrap_or(false),
+            matrix_cell: None,
+            engine_override: None,
         }]
     } else {
         ordered_projects
@@ -1806,9 +2301,17 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 dependencies: p.dependencies,
                 unfiltered: false,
                 fully_parallel: p.fully_parallel.or(cfg_meta.fully_parallel).unwrap_or(false),
+                matrix_cell: None,
+                engine_override: None,
             })
             .collect()
     };
+    let mut matrix_cells_by_project: HashMap<String, MatrixCellMeta> = HashMap::new();
+    if let Some(ref pm) = parsed_matrix {
+        let (expanded, cell_map) = expand_project_runs_for_matrix(project_runs, &pm.cells);
+        project_runs = expanded;
+        matrix_cells_by_project = cell_map;
+    }
     // `--last-failed`: narrow projects and files to tests that failed on the previous run.
     let mut last_failed_by_project: HashMap<String, Vec<IncludeTestKey>> = HashMap::new();
     if opts.last_failed {
@@ -1956,6 +2459,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         repeat_each_index: 0,
         timeout_ms: opts.timeout_ms,
         metadata: (!resolved_metadata.is_empty()).then(|| resolved_metadata.clone()),
+        matrix_cell: None,
     };
 
     let has_text_or_line_filter = opts.grep.is_some()
@@ -1987,6 +2491,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 spec_files: run.files.clone(),
                 project_name: run.name.clone(),
                 project_use: run.r#use.clone(),
+                engine_override: run.engine_override.or(job_template.engine_override),
+                matrix_cell: run.matrix_cell.clone(),
                 include_tests: if run.unfiltered {
                     Vec::new()
                 } else {
@@ -2105,15 +2611,20 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
         }))
     });
-    let repeat_each_of = |name: Option<&str>| -> usize {
-        let configured = name
+    let repeat_each_of = |run: &ProjectRun| -> usize {
+        let lookup_name = run
+            .matrix_cell
+            .as_ref()
+            .and_then(|m| m.base_project.as_deref())
+            .or(run.name.as_deref());
+        let configured = lookup_name
             .and_then(|n| cfg_meta.projects.as_deref()?.iter().find(|p| p.name == n)?.repeat_each)
             .or(cfg_meta.repeat_each);
-        let cli = if name.is_some_and(|n| depended_on.contains(n)) { None } else { opts.repeat_each };
+        let cli = if run.name.as_deref().is_some_and(|n| depended_on.contains(n)) { None } else { opts.repeat_each };
         // 0 runs each test once, as in Playwright.
         cli.or(configured).unwrap_or(1).max(1)
     };
-    let project_repeats: Vec<usize> = project_runs.iter().map(|p| repeat_each_of(p.name.as_deref())).collect();
+    let project_repeats: Vec<usize> = project_runs.iter().map(repeat_each_of).collect();
     let max_repeat = project_repeats.iter().copied().max().unwrap_or(1);
 
     let any_parallel = cfg_meta.fully_parallel.unwrap_or(false)
@@ -2205,6 +2716,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 line_filter: single_line,
                 project_name: run.name.clone(),
                 project_use: run.r#use.clone(),
+                engine_override: run.engine_override.or(job_template.engine_override),
+                matrix_cell: run.matrix_cell.clone(),
                 include_tests: if run.unfiltered {
                     Vec::new()
                 } else {
@@ -2242,6 +2755,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                         line_filter: single_line,
                         project_name: run.name.clone(),
                         project_use: run.r#use.clone(),
+                        engine_override: run.engine_override.or(job_template.engine_override),
+                        matrix_cell: run.matrix_cell.clone(),
                         include_tests: if run.unfiltered {
                             Vec::new()
                         } else {
@@ -2280,6 +2795,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                         line_filter: single_line,
                         project_name: run.name.clone(),
                         project_use: run.r#use.clone(),
+                        engine_override: run.engine_override.or(job_template.engine_override),
+                        matrix_cell: run.matrix_cell.clone(),
                         include_tests: if run.unfiltered {
                             Vec::new()
                         } else {
@@ -2386,8 +2903,12 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     crate::fix_cmd::enrich_test_results(&mut all_results);
     save_last_run(&results_dir, &all_results, stop.is_stopped());
     crate::fix_cmd::save_heal_report(&results_dir, &all_results);
-    let visual_diff_count =
-        crate::visual_review::save_visual_manifest(&results_dir, &cwd, &all_results);
+    let visual_diff_count = crate::visual_review::save_visual_manifest_with_matrix(
+        &results_dir,
+        &cwd,
+        &all_results,
+        &matrix_cells_by_project,
+    );
     crate::flakes_cmd::record_run_history(&cwd, &all_results);
     crate::impact::record_impact_map(&cwd, opts.impact_map.as_deref(), &all_results);
 
@@ -3003,6 +3524,9 @@ async fn resolve_dependency_closure(
                 let job = WorkerJobPayload {
                     spec_files: p.files.clone(),
                     project_name: Some(name.clone()),
+                    project_use: p.r#use.clone(),
+                    engine_override: p.engine_override.or(job_template.engine_override),
+                    matrix_cell: p.matrix_cell.clone(),
                     include_tests: last_failed_for(last_failed_by_project, Some(name)),
                     collect_only: true,
                     ..job_template.clone()
@@ -6041,6 +6565,8 @@ mod tests {
             all_files: files.iter().map(|s| s.to_string()).collect(),
             unfiltered: false,
             fully_parallel: false,
+            matrix_cell: None,
+            engine_override: None,
         };
 
         // Two independent projects with 1 file each across 2 shards: each shard gets 1 project.
@@ -6234,6 +6760,7 @@ mod tests {
             impact_map: None,
             mock_mode: Some("replay".to_string()),
             mock_dir: Some(PathBuf::from(".playright/mocks")),
+            matrix: None,
         };
         let mut env = HashMap::new();
         apply_debug_mode_overrides(&mut opts, &mut env);
@@ -6254,5 +6781,161 @@ mod tests {
         assert!(validate_audit_flag("a11y,perf,security").is_ok());
         assert!(validate_audit_flag("all").is_ok());
         assert!(validate_audit_flag("a1ly").is_err());
+    }
+
+    #[test]
+    fn parse_matrix_default_macos_and_linux_graceful_skip() {
+        let mac = parse_matrix_spec("default", None, true).expect("default matrix on macOS");
+        assert!(mac.warnings.is_empty());
+        assert_eq!(mac.cells.len(), 8);
+        let ids: Vec<&str> = mac.cells.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "desktop-light-chromium",
+                "desktop-light-webkit",
+                "desktop-dark-chromium",
+                "desktop-dark-webkit",
+                "mobile-light-chromium",
+                "mobile-light-webkit",
+                "mobile-dark-chromium",
+                "mobile-dark-webkit",
+            ]
+        );
+        assert_eq!(mac.cells[0].width, 1280);
+        assert_eq!(mac.cells[0].height, 720);
+        assert!(!mac.cells[0].is_mobile);
+        assert_eq!(mac.cells[4].width, 390);
+        assert_eq!(mac.cells[4].height, 844);
+        assert!(mac.cells[4].is_mobile);
+        assert!(mac.cells[4].has_touch);
+        assert_eq!(mac.cells[4].device_scale_factor, 3);
+
+        // Non-macOS gracefully skips webkit with a warning and keeps the 4 chromium cells.
+        let linux = parse_matrix_spec("default", None, false).expect("default matrix on non-macOS");
+        assert_eq!(linux.cells.len(), 4);
+        assert!(linux.cells.iter().all(|c| c.engine == "chromium"));
+        assert_eq!(linux.warnings.len(), 1);
+        assert!(linux.warnings[0].contains("skipping webkit"));
+
+        // Webkit-only matrix on non-macOS fails cleanly with 0 runnable cells.
+        let err = parse_matrix_spec("desktop x light x webkit", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0 runnable cells"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_matrix_custom_cross_product_key_value_and_validation() {
+        // Cross-product with presets, custom WxH, Unicode ×, and deduplication.
+        let parsed = parse_matrix_spec(
+            "desktop,tablet,1440x900,desktop × light,dark,no-preference × chromium",
+            None,
+            true,
+        )
+        .expect("custom cross product");
+        assert_eq!(parsed.cells.len(), 9);
+        assert_eq!(parsed.cells[3].viewport, "tablet");
+        assert_eq!(parsed.cells[3].width, 768);
+        assert_eq!(parsed.cells[3].height, 1024);
+        assert!(parsed.cells[3].is_mobile);
+        assert_eq!(parsed.cells[6].viewport, "1440x900");
+        assert_eq!(parsed.cells[6].width, 1440);
+        assert_eq!(parsed.cells[6].height, 900);
+        assert!(!parsed.cells[6].is_mobile);
+        assert_eq!(parsed.cells[8].id, "1440x900-no-preference-chromium");
+
+        // Key=value syntax with custom mobile viewport.
+        let kv = parse_matrix_spec(
+            "viewport=375x667;theme=dark;engine=chromium",
+            None,
+            false,
+        )
+        .expect("key=value syntax");
+        assert_eq!(kv.cells.len(), 1);
+        assert_eq!(kv.cells[0].id, "375x667-dark-chromium");
+        assert!(kv.cells[0].is_mobile);
+        assert_eq!(kv.cells[0].device_scale_factor, 2);
+
+        // --engine narrows default or engine-less matrix; conflicts with explicit mismatching engine.
+        let narrowed = parse_matrix_spec("default", Some(EngineKind::Chromium), true)
+            .expect("default narrowed by --engine");
+        assert_eq!(narrowed.cells.len(), 4);
+        assert!(narrowed.cells.iter().all(|c| c.engine == "chromium"));
+
+        let conflict = parse_matrix_spec(
+            "desktop x light x webkit",
+            Some(EngineKind::Chromium),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(conflict.contains("conflicts with explicit engine axis"));
+
+        // Invalid specs fail fast.
+        assert!(parse_matrix_spec("", None, true).is_err());
+        assert!(parse_matrix_spec("desktop,dark", None, true).is_err());
+        assert!(parse_matrix_spec("50x50 x light", None, true).is_err());
+        assert!(parse_matrix_spec("foo=bar", None, true).is_err());
+    }
+
+    #[test]
+    fn expand_project_runs_for_matrix_preserves_dependencies_and_merges_use() {
+        let cells = parse_matrix_spec("desktop,mobile x light,dark x chromium", None, true)
+            .expect("4-cell matrix")
+            .cells;
+        let runs = vec![
+            ProjectRun {
+                name: Some("setup".to_string()),
+                r#use: Some(serde_json::json!({ "baseURL": "http://localhost:3000" })),
+                dependencies: Vec::new(),
+                files: vec!["auth.setup.ts".to_string()],
+                all_files: vec!["auth.setup.ts".to_string()],
+                unfiltered: false,
+                fully_parallel: false,
+                matrix_cell: None,
+                engine_override: None,
+            },
+            ProjectRun {
+                name: Some("app".to_string()),
+                r#use: Some(serde_json::json!({ "baseURL": "http://localhost:3000", "colorScheme": "light" })),
+                dependencies: vec!["setup".to_string()],
+                files: vec!["home.spec.ts".to_string()],
+                all_files: vec!["home.spec.ts".to_string()],
+                unfiltered: false,
+                fully_parallel: true,
+                matrix_cell: None,
+                engine_override: None,
+            },
+        ];
+
+        let (expanded, cell_map) = expand_project_runs_for_matrix(runs, &cells);
+        // 1 unexpanded setup + 4 expanded app cells = 5 runs.
+        assert_eq!(expanded.len(), 5);
+        assert_eq!(expanded[0].name.as_deref(), Some("setup"));
+        assert!(expanded[0].matrix_cell.is_none());
+
+        assert_eq!(expanded[1].name.as_deref(), Some("app-desktop-light-chromium"));
+        assert_eq!(expanded[1].dependencies, vec!["setup".to_string()]);
+        assert_eq!(expanded[1].engine_override, Some(EngineKind::Chromium));
+        let m1 = expanded[1].matrix_cell.as_ref().expect("matrix_cell");
+        assert_eq!(m1.base_project.as_deref(), Some("app"));
+
+        let use_dark_mobile = expanded[4].r#use.as_ref().expect("merged use");
+        assert_eq!(use_dark_mobile["baseURL"], "http://localhost:3000");
+        assert_eq!(use_dark_mobile["colorScheme"], "dark");
+        assert_eq!(use_dark_mobile["viewport"]["width"], 390);
+        assert_eq!(use_dark_mobile["viewport"]["height"], 844);
+        assert_eq!(use_dark_mobile["isMobile"], true);
+        assert_eq!(use_dark_mobile["hasTouch"], true);
+        assert_eq!(use_dark_mobile["deviceScaleFactor"], 3);
+
+        // Manifest lookup map contains all 4 synthesized project names (and not setup).
+        assert_eq!(cell_map.len(), 4);
+        assert!(!cell_map.contains_key("setup"));
+        assert_eq!(
+            cell_map["app-mobile-dark-chromium"].base_project.as_deref(),
+            Some("app")
+        );
     }
 }

@@ -1794,9 +1794,35 @@ export interface APIRequestNewContextOptions {
   timeout?: number;
 }
 
+/** Metadata describing the active matrix cell when running under `playright test --matrix`. */
+export interface MatrixCellInfo {
+  /** Unique cell identifier (e.g. `'desktop-light-chromium'`). */
+  id: string;
+  /** Viewport preset name or `<width>x<height>` label (e.g. `'desktop'`, `'mobile'`, `'1440x900'`). */
+  viewport: string;
+  /** Viewport width in CSS pixels. */
+  width: number;
+  /** Viewport height in CSS pixels. */
+  height: number;
+  /** Emulated color scheme for this cell. */
+  theme: 'light' | 'dark' | 'no-preference';
+  /** Browser engine for this cell. */
+  engine: EngineName;
+  /** Whether mobile viewport semantics are enabled for this cell. */
+  isMobile: boolean;
+  /** Whether touch events are enabled for this cell. */
+  hasTouch: boolean;
+  /** Device pixel ratio for this cell. */
+  deviceScaleFactor: number;
+  /** Original configured project name when expanding a project from `playright.config`. */
+  baseProject?: string | null;
+}
+
 /** Second argument of `beforeAll` / `afterAll` hooks (Playwright's `WorkerInfo`). */
 export interface WorkerInfo {
   project: { name: string; use: PlayRightUseOptions };
+  /** Active matrix cell metadata when running under `--matrix`. */
+  matrixCell?: MatrixCellInfo;
   workerIndex: number;
   parallelIndex: number;
   config: PlayRightConfig;
@@ -1810,6 +1836,8 @@ export interface TestInfo {
   retry: number;
   projectName: string;
   project: { name: string; use: PlayRightUseOptions };
+  /** Active matrix cell metadata when running under `--matrix`. */
+  matrixCell?: MatrixCellInfo;
   /** Unique index of the worker process running the test. */
   workerIndex: number;
   /** The worker's slot, between 0 and `workers - 1`. */
@@ -1901,6 +1929,7 @@ export interface BuiltinFixtures {
   extraHTTPHeaders: Record<string, string> | undefined;
   ignoreHTTPSErrors: boolean | undefined;
   viewport: { width: number; height: number } | null | undefined;
+  deviceScaleFactor: number | undefined;
   locale: string | undefined;
   timezoneId: string | undefined;
   colorScheme: 'light' | 'dark' | 'no-preference' | undefined;

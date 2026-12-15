@@ -17334,6 +17334,32 @@ function emitEvent(ev) {
 function sanitizeForFilePath(s) {
   return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
 }
+function matrixCellUseOverrides(cell) {
+  if (!cell)
+    return {};
+  return {
+    viewport: { width: cell.width, height: cell.height },
+    colorScheme: cell.theme,
+    engine: cell.engine,
+    isMobile: cell.isMobile,
+    hasTouch: cell.hasTouch,
+    deviceScaleFactor: cell.deviceScaleFactor
+  };
+}
+function buildMatrixSnapshotPath(opts) {
+  const baseDir = path9.join(path9.dirname(opts.absFile), opts.snapshotDir, path9.basename(opts.absFile));
+  const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter((s) => Boolean(s) && s !== "." && s !== "..");
+  if (flat.length === 0)
+    return baseDir;
+  const safeProject = sanitizeForFilePath(opts.projectName).replace(/^-+|-+$/g, "") || "matrix";
+  const dirs = flat.slice(0, -1).map((s) => sanitizeForFilePath(s).replace(/^-+|-+$/g, "")).filter(Boolean);
+  const last = flat[flat.length - 1];
+  const rawExt = path9.extname(last);
+  const safeExt = /^\.[a-zA-Z0-9]+$/.test(rawExt) ? rawExt : "";
+  const stem = safeExt ? last.slice(0, -safeExt.length) : last;
+  const safeStem = sanitizeForFilePath(stem).replace(/^-+|-+$/g, "") || "snapshot";
+  return path9.join(baseDir, ...dirs, `${safeProject}-${safeStem}${safeExt}`);
+}
 function expandSnapshotPathTemplate(opts) {
   const relFile = path9.relative(opts.testDir, opts.absFile);
   const testFileDir = path9.dirname(relFile);
@@ -18031,7 +18057,8 @@ function toRegexList(val) {
   return Array.isArray(val) ? val : [val];
 }
 function selectTests(job, config, reg, absFile, rawFile) {
-  const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
+  const projectCfg = baseProjectName ? config.projects?.find((p) => p.name === baseProjectName) : undefined;
   const grepList = job.grep ? [new RegExp(job.grep)] : toRegexList(projectCfg?.grep ?? config.grep);
   const grepInvertList = job.grepInvert ? [new RegExp(job.grepInvert)] : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
   const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
@@ -18066,7 +18093,8 @@ async function collectTests(job, config) {
   const counts = {};
   const listed = [];
   const units = [];
-  const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
+  const projectCfg = baseProjectName ? config.projects?.find((p) => p.name === baseProjectName) : undefined;
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
     const absFile = path9.resolve(file);
@@ -18146,6 +18174,13 @@ async function main() {
   const job = JSON.parse(rawJob);
   process.env.TEST_WORKER_INDEX = String(job.workerIndex ?? 0);
   process.env.TEST_PARALLEL_INDEX = String(job.parallelIndex ?? 0);
+  if (job.matrixCell) {
+    process.env.PLAYRIGHT_MATRIX_CELL = job.matrixCell.id;
+    process.env.PLAYRIGHT_MATRIX_VIEWPORT = job.matrixCell.viewport;
+    process.env.PLAYRIGHT_MATRIX_THEME = job.matrixCell.theme;
+    process.env.PLAYRIGHT_MATRIX_ENGINE = job.matrixCell.engine;
+  }
+  const matrixUse = matrixCellUseOverrides(job.matrixCell);
   let config = {};
   if (job.configPath) {
     const mod = await import(pathToFileURL(job.configPath).href);
@@ -18206,7 +18241,7 @@ async function main() {
       try {
         await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
       } catch (loadErr) {
-        const engine = job.engineOverride ?? job.projectUse?.engine ?? config.use?.engine ?? "chromium";
+        const engine = job.engineOverride ?? job.matrixCell?.engine ?? job.projectUse?.engine ?? config.use?.engine ?? "chromium";
         emitEvent({
           type: "test_result",
           file: absFile,
@@ -18235,7 +18270,11 @@ async function main() {
         emitEvent({ type: "file_done", file });
         continue;
       }
-      const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
+      const fileUse = {
+        ...config.use ?? {},
+        ...job.projectUse ?? {},
+        ...matrixUse
+      };
       const fileConfigDir = job.configPath ? path9.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
@@ -18272,6 +18311,7 @@ async function main() {
         extraHTTPHeaders: fileUse.extraHTTPHeaders,
         ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
         viewport: fileUse.viewport,
+        deviceScaleFactor: fileUse.deviceScaleFactor,
         locale: fileUse.locale,
         timezoneId: fileUse.timezoneId,
         colorScheme: fileUse.colorScheme,
@@ -18285,6 +18325,7 @@ async function main() {
       };
       const workerInfo = {
         project: { name: job.projectName ?? "", use: { ...fileUse } },
+        ...job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {},
         workerIndex: job.workerIndex ?? 0,
         parallelIndex: job.parallelIndex ?? 0,
         config
@@ -18349,12 +18390,13 @@ async function main() {
           const useOpts = {
             ...config.use ?? {},
             ...job.projectUse ?? {},
-            ...t.useOptions
+            ...t.useOptions,
+            ...matrixUse
           };
           if (serverOrigin && useOpts.baseURL) {
             useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
           }
-          const engine = job.engineOverride ?? useOpts.engine ?? "chromium";
+          const engine = job.engineOverride ?? job.matrixCell?.engine ?? useOpts.engine ?? "chromium";
           const projectName = job.projectName ?? engine;
           if (t.skip || t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId)) {
             emitEvent({
@@ -18492,7 +18534,8 @@ async function main() {
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
             const outputDir = path9.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
-            const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
+            const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
+            const projectCfg = baseProjectName ? config.projects?.find((p) => p.name === baseProjectName) : undefined;
             const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
             const resolvedTestDir = config.testDir ? path9.resolve(fileConfigDir, config.testDir) : fileConfigDir;
             const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
@@ -18505,6 +18548,7 @@ async function main() {
               retry: attempt,
               projectName,
               project: { name: projectName, use: { ...useOpts } },
+              ...job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {},
               workerIndex: job.workerIndex ?? 0,
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
@@ -18516,6 +18560,11 @@ async function main() {
                 absFile,
                 projectName,
                 titlePath: t.titlePath,
+                segments
+              }) : job.matrixCell ? buildMatrixSnapshotPath({
+                absFile,
+                snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
+                projectName,
                 segments
               }) : path9.join(path9.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path9.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
@@ -18557,7 +18606,7 @@ async function main() {
               updateSnapshots: job.updateSnapshots,
               defaultExpectTimeout: config.expect?.timeout ?? 5000,
               snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
-              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate),
+              hasSnapshotPathTemplate: Boolean(snapshotPathTemplate || job.matrixCell),
               defaultVisualOpts: config.expect?.toMatchScreenshot,
               defaultToPass: config.expect?.toPass,
               lastFailedLocator: undefined,
