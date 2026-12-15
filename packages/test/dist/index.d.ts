@@ -1380,8 +1380,6 @@ export interface APIRequestNewContextOptions {
   extraHTTPHeaders?: Record<string, string>;
   ignoreHTTPSErrors?: boolean;
   storageState?: string | StorageState;
-  /** Record a HAR archive of network traffic for the context. */
-  recordHar?: RecordHarOptions;
   timeout?: number;
 }
 
@@ -1427,8 +1425,6 @@ export interface TestInfo {
 export interface NewContextOptions {
   baseURL?: string;
   storageState?: string | StorageState;
-  /** Record a HAR archive of network traffic for the context. */
-  recordHar?: RecordHarOptions;
   extraHTTPHeaders?: Record<string, string>;
   ignoreHTTPSErrors?: boolean;
   viewport?: { width: number; height: number } | null;
