@@ -1510,7 +1510,7 @@ pub fn build_resolve_selector_js(
 /// Frames are bounded by a 34ms timer so a throttled or frozen `requestAnimationFrame` can never
 /// hang the probe. `force` skips the stability wait and the hit-test; `lenient` keeps the hit-test
 /// but accepts an element that is still moving (ambient bobbing/pulsing animations).
-pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient) {
+pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient, skipFrameWait) {
   const el = this;
   if (!el || !el.isConnected) return { status: 'not_found' };
 
@@ -1567,7 +1567,8 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient) {
   };
 
   // `force` acts on the element as it is right now: no frame is awaited at all.
-  if (!force) await nextFrame();
+  // `skipFrameWait` is set when page scripts are disabled (in-page rAF/setTimeout won't fire).
+  if (!force && !skipFrameWait) await nextFrame();
   const r1 = topRectOf(el);
   if (r1.width <= 0 || r1.height <= 0) return { status: 'not_visible' };
   const elWin = el.ownerDocument?.defaultView || window;
@@ -1579,7 +1580,7 @@ pub const CHECK_ACTIONABILITY_FN_JS: &str = r#"async function(force, lenient) {
   }
 
   let r2 = r1;
-  if (!force) {
+  if (!force && !skipFrameWait) {
     await nextFrame();
     r2 = topRectOf(el);
     // 1.0 CSS px tolerance: sub-pixel shimmer from fractional transforms / DPR rounding is not motion.

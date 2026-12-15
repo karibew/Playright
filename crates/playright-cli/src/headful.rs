@@ -56,6 +56,7 @@ pub async fn run_auth_login(
                 has_touch: false,
                 user_agent: None,
                 http_credentials: None,
+                javascript_enabled: true,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -265,6 +266,7 @@ pub async fn run_record(
                 has_touch: false,
                 user_agent: None,
                 http_credentials: None,
+                javascript_enabled: true,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;

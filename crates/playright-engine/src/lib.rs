@@ -48,6 +48,10 @@ pub struct EngineHealth {
     pub prewarmed_count: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextOptions {
     pub viewport: ViewportConfig,
@@ -62,6 +66,8 @@ pub struct ContextOptions {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub http_credentials: Option<HttpCredentialsSpec>,
+    #[serde(default = "default_true")]
+    pub javascript_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -929,6 +935,44 @@ pub trait EnginePage: Send + Sync {
         ))
     }
 
+    /// `page.exposeFunction` / `page.exposeBinding`: registers a Promise-returning `window[name]`
+    /// function that forwards calls back to the SDK.
+    async fn expose_binding(&self, _name: &str) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "exposeBinding() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Wait up to `timeout_ms` for an exposed binding invocation on this page.
+    async fn poll_exposed_binding(
+        &self,
+        _timeout_ms: u64,
+    ) -> Result<Option<playright_protocol::ExposedBindingCallPayload>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "exposeBinding() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Settle the Promise for a previously polled exposed binding invocation (`call_id`).
+    async fn resolve_exposed_binding(
+        &self,
+        _call_id: &str,
+        _result: Option<serde_json::Value>,
+        _has_result: bool,
+        _error: Option<&str>,
+        _error_stack: Option<&str>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "exposeBinding() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
     /// Brings the page to the front (activates the tab).
     async fn bring_to_front(&self) -> Result<(), EngineError> {
         Err(EngineError::coded(
@@ -960,6 +1004,56 @@ pub trait EnginePage: Send + Sync {
         Err(EngineError::coded(
             ErrorCode::UnsupportedByEngine,
             "worker.evaluate() is only supported on Chromium".to_string(),
+            false,
+        ))
+    }
+
+    /// Lists all live frames of the page (main frame + same-origin + cross-origin iframes).
+    async fn list_frames(&self) -> Result<Vec<playright_protocol::FrameInfo>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Evaluates a JavaScript expression inside a specific frame (including cross-origin iframes).
+    async fn eval_in_frame(
+        &self,
+        _frame_id: &str,
+        _expression: &str,
+        _await_promise: bool,
+        _timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "frame.evaluate() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Navigates a specific frame to `url` and waits until `wait_until` (`load` | `domcontentloaded` | `commit` | `networkidle`).
+    /// Returns the final URL of the frame.
+    async fn navigate_frame(
+        &self,
+        _frame_id: &str,
+        _url: &str,
+        _wait_until: Option<&str>,
+        _timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "frame.goto() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Waits for a specific frame to reach `state` (`load` | `domcontentloaded` | `networkidle`).
+    async fn wait_for_frame_load_state(
+        &self,
+        _frame_id: &str,
+        _state: &str,
+        _timeout_ms: Option<u64>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "frame.waitForLoadState() is not supported by this engine".to_string(),
             false,
         ))
     }

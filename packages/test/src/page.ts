@@ -6,7 +6,12 @@ import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
-import { FrameTree, type UrlMatcher } from './frame.ts';
+import {
+  FrameTree,
+  type DaemonFrameSnapshot,
+  type FrameLifecycleEvent,
+  type UrlMatcher,
+} from './frame.ts';
 import {
   abortableDelay,
   DaemonSocketClient,
@@ -33,6 +38,7 @@ import type {
   Clock,
   Frame,
   AriaRole,
+  BindingSource,
   BrowserContext,
   ByRoleOptions,
   CDPSession,
@@ -42,6 +48,7 @@ import type {
   Download,
   DialogType,
   EmulateMediaOptions,
+  ExposeBindingOptions,
   FileChooser,
   FilePayload,
   ForceTimeoutOptions,
@@ -302,12 +309,14 @@ export class JSHandleImpl<T = unknown> implements JSHandle<T> {
   private readonly page: EvaluateHost;
   private readonly value: T;
   private readonly unserializable: boolean;
+  private readonly preview?: string;
   private disposed = false;
 
-  constructor(page: EvaluateHost, value: T, unserializable = false) {
+  constructor(page: EvaluateHost, value: T, unserializable = false, preview?: string) {
     this.page = page;
     this.value = value;
     this.unserializable = unserializable;
+    this.preview = preview;
   }
 
   private assertNotDisposed(): void {
@@ -379,6 +388,7 @@ export class JSHandleImpl<T = unknown> implements JSHandle<T> {
 
   toString(): string {
     if (this.disposed) return 'JSHandle@disposed';
+    if (this.preview !== undefined) return this.preview;
     if (this.unserializable) return 'JSHandle@object';
     return `JSHandle@${String(this.value)}`;
   }
@@ -877,6 +887,18 @@ export class PageImpl implements Page {
   private fileChooserLoopActive = false;
   private fileChooserEnablePromise: Promise<void> | null = null;
   private fileChooserWaiters: Array<(fileChooser: FileChooser) => Promise<void> | void> = [];
+  private exposedBindings: Map<
+    string,
+    {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      callback: (source: BindingSource, ...args: any[]) => any;
+      needsHandle: boolean;
+      fromContext: boolean;
+    }
+  > = new Map();
+  private bindingPollClient: DaemonSocketClient | null = null;
+  private bindingControlClient: DaemonSocketClient | null = null;
+  private bindingLoopActive = false;
   private workerClient: DaemonSocketClient | null = null;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
   private workerTimer: ReturnType<typeof setInterval> | null = null;
@@ -1074,8 +1096,39 @@ export class PageImpl implements Page {
   private frameTreeOf(): FrameTree {
     this.frameTree ??= new FrameTree({
       page: () => this,
-      evaluate: (script) => this.evaluate(script),
+      listFrames: async () => {
+        const resp = await this.client.send(this.sessionId, 'list_frames');
+        const list = resp.data?.payload;
+        return Array.isArray(list) ? (list as DaemonFrameSnapshot[]) : [];
+      },
+      evalInFrame: async (frameId, expression, awaitPromise, timeoutMs) => {
+        const resp = await this.client.send(this.sessionId, 'eval_in_frame', {
+          frame_id: frameId,
+          expression,
+          await_promise: awaitPromise,
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        });
+        return resp.data?.payload;
+      },
+      navigateFrame: async (frameId, url, waitUntil, timeoutMs) => {
+        const resp = await this.client.send(this.sessionId, 'navigate_frame', {
+          frame_id: frameId,
+          url,
+          ...(waitUntil !== undefined ? { wait_until: waitUntil } : {}),
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        });
+        const payload = resp.data?.payload as { url?: string } | undefined;
+        return { url: typeof payload?.url === 'string' ? payload.url : url };
+      },
+      waitForFrameLoadState: async (frameId, state, timeoutMs) => {
+        await this.client.send(this.sessionId, 'wait_for_frame_load_state', {
+          frame_id: frameId,
+          state,
+          ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        });
+      },
       matchesUrl: matchesUrlPattern,
+      defaultTimeout: () => this.defaultTimeout,
     });
     return this.frameTree;
   }
@@ -1546,6 +1599,13 @@ export class PageImpl implements Page {
   private networkPump: Promise<void> = Promise.resolve();
   private networkTimer: ReturnType<typeof setInterval> | null = null;
   private networkFlushing = false;
+  // --- page.on('frameattached' | 'framenavigated' | 'framedetached') --------------------
+  private frameClient: DaemonSocketClient | null = null;
+  private frameSeq = 0;
+  private frameReady: Promise<void> = Promise.resolve();
+  private framePump: Promise<void> = Promise.resolve();
+  private frameTimer: ReturnType<typeof setInterval> | null = null;
+  private frameFlushing = false;
   private downloadFeed: DownloadFeed | null = null;
 
   private hasDownloadConsumers(): boolean {
@@ -1565,9 +1625,18 @@ export class PageImpl implements Page {
     this.downloadFeed = null;
   }
 
-  private async readConsole(
-    feed: DaemonSocketClient
-  ): Promise<Array<{ seq: number; kind: { type: string; message?: string; level?: string } }>> {
+  private async readConsole(feed: DaemonSocketClient): Promise<
+    Array<{
+      seq: number;
+      kind: {
+        type: string;
+        message?: string;
+        level?: string;
+        args?: Array<{ value?: unknown; preview?: string; unserializable?: boolean }>;
+        location?: { url?: string; line_number?: number; column_number?: number };
+      };
+    }>
+  > {
     const resp = await feed.send(
       this.sessionId,
       'get_console',
@@ -1576,7 +1645,13 @@ export class PageImpl implements Page {
     );
     const list = (resp.data?.payload ?? []) as Array<{
       seq: number;
-      kind: { type: string; message?: string; level?: string };
+      kind: {
+        type: string;
+        message?: string;
+        level?: string;
+        args?: Array<{ value?: unknown; preview?: string; unserializable?: boolean }>;
+        location?: { url?: string; line_number?: number; column_number?: number };
+      };
     }>;
     return [...list].sort((a, b) => a.seq - b.seq);
   }
@@ -1585,7 +1660,8 @@ export class PageImpl implements Page {
     const hasConsole = this.consoleClient !== null;
     const hasNetwork = this.networkClient !== null;
     const hasWorkers = this.workerClient !== null;
-    if (!hasConsole && !hasNetwork && !hasWorkers) {
+    const hasFrames = this.frameClient !== null;
+    if (!hasConsole && !hasNetwork && !hasWorkers && !hasFrames) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
@@ -1593,11 +1669,13 @@ export class PageImpl implements Page {
       before: async () => {
         if (this.consoleClient) await this.consoleReady;
         if (this.networkClient) await this.networkReady;
+        if (this.frameClient) await this.frameReady;
       },
       after: async () => {
         if (this.consoleClient) await this.flushConsole();
         if (this.networkClient) await this.flushNetwork();
         if (this.workerClient) await this.flushWorkers();
+        if (this.frameClient) await this.flushFrames();
       },
     });
   }
@@ -1658,11 +1736,21 @@ export class PageImpl implements Page {
                 ? ev.kind.level || 'log'
                 : null;
         if (type) {
+          const rawArgs = Array.isArray(ev.kind.args) ? ev.kind.args : [];
+          const argHandles: JSHandle[] = rawArgs.map(
+            (a) => new JSHandleImpl(this, a.value, Boolean(a.unserializable), a.preview)
+          );
+          const loc = ev.kind.location;
+          const location = {
+            url: typeof loc?.url === 'string' ? loc.url : '',
+            lineNumber: typeof loc?.line_number === 'number' ? loc.line_number : 0,
+            columnNumber: typeof loc?.column_number === 'number' ? loc.column_number : 0,
+          };
           const message: ConsoleMessage = {
             type: () => type,
             text: () => text,
-            args: () => [],
-            location: () => ({ url: '', lineNumber: 0, columnNumber: 0 }),
+            args: () => argHandles,
+            location: () => ({ ...location }),
             page: () => this,
           };
           this.emit('console', message);
@@ -1798,6 +1886,102 @@ export class PageImpl implements Page {
     feed?.close();
   }
 
+  private async readFrameEvents(
+    feed: DaemonSocketClient,
+    sinceSeq: number
+  ): Promise<Array<{ seq: number; kind: FrameLifecycleEvent }>> {
+    const resp = await feed.send(
+      this.sessionId,
+      'get_frame_events',
+      { since_seq: sinceSeq },
+      { privileged: true }
+    );
+    const list = (resp.data?.payload ?? []) as Array<{
+      seq: number;
+      kind: FrameLifecycleEvent;
+    }>;
+    return [...list].sort((a, b) => a.seq - b.seq);
+  }
+
+  private ensureFrameFeed(fromStart = false): void {
+    if (this.frameClient || this.closed) return;
+    const feed = new DaemonSocketClient(this.socketPath);
+    this.frameClient = feed;
+    this.frameReady = fromStart
+      ? Promise.resolve()
+      : this.readFrameEvents(feed, this.frameSeq)
+          .then(async (list) => {
+            const tree = this.frameTreeOf();
+            for (const ev of list) {
+              this.frameSeq = Math.max(this.frameSeq, ev.seq);
+              tree.applyEvent(ev.kind);
+            }
+            // Seed from daemon snapshot via the dedicated feed socket (never `this.client`,
+            // whose `before` hook awaits `this.frameReady` and would deadlock) so frames
+            // attached before any ring eviction are present when `framedetached` arrives.
+            const snapResp = await feed
+              .send(this.sessionId, 'list_frames', {}, { privileged: true })
+              .catch(() => null);
+            const snap = snapResp?.data?.payload;
+            if (Array.isArray(snap) && snap.length > 0) {
+              tree.applySnapshot(snap as DaemonFrameSnapshot[]);
+            }
+          })
+          .catch(() => undefined);
+    this.syncSessionHook();
+    this.frameTimer = setInterval(() => {
+      if (!this.frameFlushing) void this.flushFrames();
+    }, 100);
+    (this.frameTimer as { unref?: () => void }).unref?.();
+    if (fromStart) {
+      void this.flushFrames();
+    }
+  }
+
+  private flushFrames(): Promise<void> {
+    const run = async () => {
+      const feed = this.frameClient;
+      if (!feed || this.closed) return;
+      this.frameFlushing = true;
+      try {
+        await this.frameReady;
+        await this.deliverFrames(feed);
+      } finally {
+        this.frameFlushing = false;
+      }
+    };
+    this.framePump = this.framePump.then(run, run).catch(() => undefined);
+    return this.framePump;
+  }
+
+  private async deliverFrames(feed: DaemonSocketClient): Promise<void> {
+    const list = await this.readFrameEvents(feed, this.frameSeq);
+    const tree = this.frameTreeOf();
+    for (const ev of list) {
+      if (ev.seq <= this.frameSeq) continue;
+      this.frameSeq = ev.seq;
+      const emitted = tree.applyEvent(ev.kind);
+      if (emitted) {
+        this.emit(emitted.event, emitted.frame);
+      }
+    }
+  }
+
+  private hasFrameListeners(): boolean {
+    return ['frameattached', 'framenavigated', 'framedetached'].some(
+      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
+    );
+  }
+
+  private stopFrameFeed(): void {
+    if (this.frameTimer) clearInterval(this.frameTimer);
+    this.frameTimer = null;
+    const feed = this.frameClient;
+    this.frameClient = null;
+    this.syncSessionHook();
+    feed?.close();
+  }
+
   private emit(event: string, ...args: unknown[]): void {
     const onceFns = [...(this.onceListeners.get(event) ?? [])];
     if (onceFns.length > 0) {
@@ -1813,6 +1997,14 @@ export class PageImpl implements Page {
         !this.hasNetworkListeners()
       ) {
         this.stopNetworkFeed();
+      }
+      if (
+        (event === 'frameattached' ||
+          event === 'framenavigated' ||
+          event === 'framedetached') &&
+        !this.hasFrameListeners()
+      ) {
+        this.stopFrameFeed();
       }
     }
     const persistentFns = [...(this.listeners.get(event) ?? [])];
@@ -2217,6 +2409,248 @@ ${rawExpr}
       script: resolved,
       page_only: true,
     });
+  }
+
+  hasExposedBinding(name: string): boolean {
+    return this.exposedBindings.has(name);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void> {
+    if (typeof callback !== 'function') {
+      throw new Error('page.exposeFunction: callback must be a function');
+    }
+    await this.exposeBinding(name, (_source, ...args) => callback(...args));
+  }
+
+  async exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
+  ): Promise<void> {
+    if (!name || typeof name !== 'string') {
+      throw new Error('page.exposeBinding: name must be a non-empty string');
+    }
+    if (typeof callback !== 'function') {
+      throw new Error('page.exposeBinding: callback must be a function');
+    }
+    if (this.exposedBindings.has(name)) {
+      throw new Error(`Function "${name}" has been already registered`);
+    }
+    if (this.browserContext?.hasExposedBinding(name)) {
+      throw new Error(`Function "${name}" has been already registered in the browser context`);
+    }
+    await this.registerExposedBinding(name, callback, !!options?.handle, false);
+  }
+
+  async registerExposedBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    needsHandle: boolean,
+    fromContext: boolean
+  ): Promise<void> {
+    this.exposedBindings.set(name, { callback, needsHandle, fromContext });
+    try {
+      await this.client.send(this.sessionId, 'expose_binding', { name });
+    } catch (err) {
+      this.exposedBindings.delete(name);
+      throw err;
+    }
+    this.ensureBindingLoop();
+  }
+
+  unregisterExposedBindingLocal(name: string): void {
+    this.exposedBindings.delete(name);
+  }
+
+  private getOrCreateBindingControlClient(): DaemonSocketClient {
+    if (!this.bindingControlClient) {
+      this.bindingControlClient = new DaemonSocketClient(this.socketPath);
+    }
+    return this.bindingControlClient;
+  }
+
+  private ensureBindingLoop(): void {
+    if (!this.bindingLoopActive && !this.closed) {
+      this.bindingLoopActive = true;
+      const pollClient = new DaemonSocketClient(this.socketPath);
+      this.bindingPollClient = pollClient;
+      void this.runBindingLoop(pollClient);
+    }
+  }
+
+  private stopBindingLoop(): void {
+    this.bindingLoopActive = false;
+    const bp = this.bindingPollClient;
+    this.bindingPollClient = null;
+    bp?.close();
+    const bc = this.bindingControlClient;
+    this.bindingControlClient = null;
+    bc?.close();
+  }
+
+  private async runBindingLoop(pollClient: DaemonSocketClient): Promise<void> {
+    while (
+      this.bindingLoopActive &&
+      !this.closed &&
+      this.bindingPollClient === pollClient
+    ) {
+      try {
+        const resp = await pollClient.send(this.sessionId, 'poll_exposed_binding', {
+          timeout_ms: 400,
+        });
+        if (
+          !this.bindingLoopActive ||
+          this.closed ||
+          this.bindingPollClient !== pollClient
+        ) {
+          break;
+        }
+        const payload = resp.data?.payload as
+          | {
+              call_id: string;
+              name: string;
+              args?: unknown[];
+              is_main_frame?: boolean;
+              frame_url?: string | null;
+              frame_name?: string | null;
+            }
+          | null
+          | undefined;
+        if (!payload || !payload.call_id) continue;
+        void this.handleExposedBindingCall(payload);
+      } catch (err) {
+        if (
+          !this.bindingLoopActive ||
+          this.closed ||
+          this.bindingPollClient !== pollClient
+        ) {
+          break;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/SessionNotFound|closed|aborted|ECONNREFUSED|ENOENT/i.test(msg)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+    if (this.bindingPollClient === pollClient) {
+      this.bindingLoopActive = false;
+      this.bindingPollClient = null;
+    }
+    pollClient.close();
+  }
+
+  private async resolveBindingFrame(
+    isMainFrame: boolean,
+    frameUrl: string | null | undefined,
+    frameName: string | null | undefined
+  ): Promise<Frame> {
+    if (isMainFrame) return this.mainFrame();
+    const matchIn = (all: Frame[]): Frame | undefined => {
+      if (frameName) {
+        const byName = all.find((f) => f !== this.mainFrame() && f.name() === frameName);
+        if (byName) return byName;
+      }
+      if (frameUrl) {
+        const byUrl = all.find((f) => f !== this.mainFrame() && f.url() === frameUrl);
+        if (byUrl) return byUrl;
+      }
+      return undefined;
+    };
+    const cached = matchIn(this.frames());
+    if (cached) return cached;
+    await this.frameTreeOf().refresh().catch(() => undefined);
+    return matchIn(this.frames()) ?? this.mainFrame();
+  }
+
+  private async handleExposedBindingCall(payload: {
+    call_id: string;
+    name: string;
+    args?: unknown[];
+    is_main_frame?: boolean;
+    frame_url?: string | null;
+    frame_name?: string | null;
+  }): Promise<void> {
+    const ctrl = this.getOrCreateBindingControlClient();
+    const entry = this.exposedBindings.get(payload.name);
+    if (!entry) {
+      await ctrl
+        .send(this.sessionId, 'resolve_exposed_binding', {
+          call_id: payload.call_id,
+          has_result: false,
+          error: `Function "${payload.name}" is not registered`,
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const rawArgs = Array.isArray(payload.args) ? payload.args : [];
+    const decodedArgs = rawArgs.map((v) => {
+      if (
+        v !== null &&
+        typeof v === 'object' &&
+        !Array.isArray(v) &&
+        (v as Record<string, unknown>).__pr_undef === true &&
+        Object.keys(v as Record<string, unknown>).length === 1
+      ) {
+        return undefined;
+      }
+      return v;
+    });
+
+    const frame = await this.resolveBindingFrame(
+      payload.is_main_frame !== false,
+      payload.frame_url,
+      payload.frame_name
+    );
+    const source: BindingSource = {
+      context: this.browserContext,
+      page: this,
+      frame,
+    };
+
+    try {
+      let result: unknown;
+      if (entry.needsHandle) {
+        if (decodedArgs.length > 1) {
+          throw new Error(
+            `exposeBindingHandle supports a single argument, ${decodedArgs.length} received`
+          );
+        }
+        const handle = new JSHandleImpl(this, decodedArgs[0]);
+        result = await Promise.resolve(entry.callback(source, handle));
+      } else {
+        result = await Promise.resolve(entry.callback(source, ...decodedArgs));
+      }
+      if (result === undefined) {
+        await ctrl
+          .send(this.sessionId, 'resolve_exposed_binding', {
+            call_id: payload.call_id,
+            has_result: false,
+          })
+          .catch(() => undefined);
+      } else {
+        await ctrl.send(this.sessionId, 'resolve_exposed_binding', {
+          call_id: payload.call_id,
+          has_result: true,
+          result,
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? err.stack : undefined;
+      await ctrl
+        .send(this.sessionId, 'resolve_exposed_binding', {
+          call_id: payload.call_id,
+          has_result: false,
+          error: message,
+          ...(stack ? { error_stack: stack } : {}),
+        })
+        .catch(() => undefined);
+    }
   }
 
   async addScriptTag(options: AddScriptTagOptions): Promise<void> {
@@ -2960,6 +3394,7 @@ ${rawExpr}
     const fcp = this.fileChooserPollClient;
     this.fileChooserPollClient = null;
     fcp?.close();
+    this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
       w.markClosed();
@@ -2967,6 +3402,7 @@ ${rawExpr}
     this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
+    this.stopFrameFeed();
     this.stopDownloadFeed();
     const pc = this.popupClient;
     this.popupClient = null;
@@ -2981,6 +3417,7 @@ ${rawExpr}
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopFileChooserLoop();
+    this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
       w.markClosed();
@@ -2988,6 +3425,7 @@ ${rawExpr}
     this.knownWorkers.clear();
     this.stopConsoleFeed();
     this.stopNetworkFeed();
+    this.stopFrameFeed();
     this.stopDownloadFeed();
     this.browserContext?.unregisterPage(this);
     this.emit('close');
@@ -3085,6 +3523,9 @@ ${rawExpr}
   on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   on(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event) ?? [];
@@ -3107,6 +3548,12 @@ ${rawExpr}
       event === 'requestfailed'
     ) {
       this.ensureNetworkFeed();
+    } else if (
+      event === 'frameattached' ||
+      event === 'framenavigated' ||
+      event === 'framedetached'
+    ) {
+      this.ensureFrameFeed();
     } else if (event === 'download') {
       this.ensureDownloadFeed();
     }
@@ -3123,6 +3570,9 @@ ${rawExpr}
   once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.onceListeners.get(event) ?? [];
@@ -3145,6 +3595,12 @@ ${rawExpr}
       event === 'requestfailed'
     ) {
       this.ensureNetworkFeed();
+    } else if (
+      event === 'frameattached' ||
+      event === 'framenavigated' ||
+      event === 'framedetached'
+    ) {
+      this.ensureFrameFeed();
     } else if (event === 'download') {
       this.ensureDownloadFeed();
     }
@@ -3161,6 +3617,9 @@ ${rawExpr}
   off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   off(event: string, listener: (...args: any[]) => unknown): void {
     const list = this.listeners.get(event);
@@ -3188,6 +3647,14 @@ ${rawExpr}
       !this.hasNetworkListeners()
     ) {
       this.stopNetworkFeed();
+    }
+    if (
+      (event === 'frameattached' ||
+        event === 'framenavigated' ||
+        event === 'framedetached') &&
+      !this.hasFrameListeners()
+    ) {
+      this.stopFrameFeed();
     }
     if (event === 'download' && !this.hasDownloadConsumers()) {
       this.stopDownloadFeed();
@@ -3232,6 +3699,18 @@ ${rawExpr}
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(
+    event: 'frameattached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framenavigated',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framedetached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   async waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<any>): Promise<any> {
     const predicate =
@@ -3591,6 +4070,14 @@ export class BrowserContextImpl implements BrowserContext {
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
+  private contextBindings: Map<
+    string,
+    {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      callback: (source: BindingSource, ...args: any[]) => any;
+      needsHandle: boolean;
+    }
+  > = new Map();
   private clockImpl: ClockImpl | null = null;
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
@@ -3723,6 +4210,9 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
+    for (const [name, entry] of this.contextBindings) {
+      await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
+    }
     this.attachAllForwardersToPage(child, true);
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
@@ -4249,6 +4739,57 @@ export class BrowserContextImpl implements BrowserContext {
     );
   }
 
+  hasExposedBinding(name: string): boolean {
+    return this.contextBindings.has(name);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void> {
+    if (typeof callback !== 'function') {
+      throw new Error('browserContext.exposeFunction: callback must be a function');
+    }
+    await this.exposeBinding(name, (_source, ...args) => callback(...args));
+  }
+
+  async exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
+  ): Promise<void> {
+    if (!name || typeof name !== 'string') {
+      throw new Error('browserContext.exposeBinding: name must be a non-empty string');
+    }
+    if (typeof callback !== 'function') {
+      throw new Error('browserContext.exposeBinding: callback must be a function');
+    }
+    if (this.contextBindings.has(name)) {
+      throw new Error(`Function "${name}" has been already registered`);
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed() && p.hasExposedBinding(name)) {
+        throw new Error(`Function "${name}" has been already registered in one of the pages`);
+      }
+    }
+    const needsHandle = !!options?.handle;
+    this.contextBindings.set(name, { callback, needsHandle });
+    const registeredPages: PageImpl[] = [];
+    try {
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          await p.registerExposedBinding(name, callback, needsHandle, true);
+          registeredPages.push(p);
+        }
+      }
+    } catch (err) {
+      this.contextBindings.delete(name);
+      for (const p of registeredPages) {
+        p.unregisterExposedBindingLocal(name);
+      }
+      throw err;
+    }
+  }
+
   async storageState(options?: StorageStateOptions): Promise<StorageState> {
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
@@ -4757,6 +5298,9 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'readNetwork',
   'flushNetwork',
   'deliverNetwork',
+  'readFrameEvents',
+  'flushFrames',
+  'deliverFrames',
   'syncTelemetryWatermark',
   'runRouteLoop',
   'syncFetchPatterns',

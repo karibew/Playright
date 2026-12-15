@@ -91,6 +91,10 @@ interface WorkerJob {
   collectOnly?: boolean;
   /** When true together with `collectOnly`, also emit full test descriptors for `--list`. */
   listOnly?: boolean;
+  /** When true together with `collectOnly`, emit per-file execution units for parallel scheduling. */
+  collectUnits?: boolean;
+  /** When non-empty, only run tests whose registration `id` is in this list. */
+  onlyTestIds?: number[];
   /** Which repetition of its tests this worker runs (`--repeat-each`). */
   repeatEachIndex?: number;
   /** CLI `--timeout` override (ms), superseding `config.timeout`. */
@@ -244,6 +248,7 @@ async function leaseBrowserContext(
       is_mobile: !!useOpts.isMobile,
       has_touch: !!useOpts.hasTouch,
       http_credentials: useOpts.httpCredentials ?? undefined,
+      javascript_enabled: useOpts.javaScriptEnabled ?? true,
     },
     { privileged: true }
   );
@@ -457,6 +462,7 @@ const CONTEXT_OPTION_KEYS = [
   'isMobile',
   'hasTouch',
   'httpCredentials',
+  'javaScriptEnabled',
 ] as const;
 
 function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
@@ -534,12 +540,6 @@ async function runWithFixtures(
   onTimeout: (err: TestAbortedError) => void,
   useOptions: Record<string, unknown>
 ): Promise<void> {
-  // Running such a test with scripts on would check nothing it means to check: fail it.
-  if (useOptions.javaScriptEnabled === false) {
-    throw new Error(
-      '`use.javaScriptEnabled: false` is not supported: PlayRight cannot run a page with JavaScript disabled.'
-    );
-  }
   const { ordered: keys, optionPrefix } = selectFixtures(t);
   const createBrowserFixtures = builtin.__createBrowserFixtures as
     | ((options: Record<string, unknown>) => Promise<Record<string, unknown>>)
@@ -826,8 +826,10 @@ function selectTests(
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
   const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
+  const onlyIds = job.onlyTestIds && job.onlyTestIds.length > 0 ? new Set(job.onlyTestIds) : null;
   return reg.tests.filter((t) => {
     if (hasOnly && !t.only) return false;
+    if (onlyIds && !onlyIds.has(t.id)) return false;
     if (
       excluded.some(
         (e) =>
@@ -868,6 +870,11 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
   process.on('unhandledRejection', () => {});
   const counts: Record<string, number> = {};
   const listed: Array<{ file: string; line: number; title: string; titlePath: string[]; projectName: string }> = [];
+  const units: Array<{ file: string; testIds: number[] }> = [];
+  const projectCfg = job.projectName
+    ? config.projects?.find((p) => p.name === job.projectName)
+    : undefined;
+  const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
     const reg = resetRegistry(absFile);
@@ -886,12 +893,45 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
           });
         }
       }
+      if (job.collectUnits) {
+        if (
+          (job.forbidOnly || config.forbidOnly) &&
+          (reg.hasOnly || reg.tests.some((t) => t.only))
+        ) {
+          units.push({ file, testIds: [] });
+        } else if (selected.length > 0) {
+          const groupByScope = new Map<number, { file: string; testIds: number[] }>();
+          for (const t of selected) {
+            const isParallel =
+              t.serialScopeId === undefined &&
+              (t.mode === 'parallel' || (t.mode === undefined && fullyParallel));
+            if (isParallel) {
+              units.push({ file, testIds: [t.id] });
+            } else {
+              const scopeKey = t.serialScopeId ?? t.modeScopeId ?? 1;
+              let group = groupByScope.get(scopeKey);
+              if (!group) {
+                group = { file, testIds: [] };
+                groupByScope.set(scopeKey, group);
+                units.push(group);
+              }
+              group.testIds.push(t.id);
+            }
+          }
+        }
+      }
     } catch {
       counts[file] = 1;
+      if (job.collectUnits) {
+        units.push({ file, testIds: [] });
+      }
     }
   }
   if (job.listOnly) {
     process.stdout.write(`\n__PR_COLLECT_TESTS__:${JSON.stringify(listed)}\n`);
+  }
+  if (job.collectUnits) {
+    process.stdout.write(`\n__PR_COLLECT_UNITS__:${JSON.stringify(units)}\n`);
   }
   process.stdout.write(`\n__PR_COLLECT__:${JSON.stringify(counts)}\n`);
 }
@@ -1530,6 +1570,7 @@ async function main(): Promise<void> {
                   isMobile: useOpts.isMobile,
                   hasTouch: useOpts.hasTouch,
                   httpCredentials: useOpts.httpCredentials,
+                  javaScriptEnabled: useOpts.javaScriptEnabled,
                 },
                 testInfo,
                 effectiveTimeout,

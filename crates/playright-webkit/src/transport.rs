@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use playright_engine::{EngineError, EngineRawEvent};
 use playright_protocol::{
-    ErrorCode, InterceptedDialogPayload, InterceptedRequestPayload, TelemetryEventKind,
+    ErrorCode, ExposedBindingCallPayload, InterceptedDialogPayload, InterceptedRequestPayload,
+    TelemetryEventKind,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,6 +23,8 @@ pub struct PageRouteSink {
     pub intercept_notify: Arc<Notify>,
     pub dialog_queue: VecDeque<InterceptedDialogPayload>,
     pub dialog_notify: Arc<Notify>,
+    pub binding_queue: VecDeque<ExposedBindingCallPayload>,
+    pub binding_notify: Arc<Notify>,
     /// Main-frame URL after the latest navigation, numbered (`EnginePage::committed_url`).
     /// Set by the reader before any later reply resolves.
     pub committed_url: Option<(String, u64)>,
@@ -34,6 +37,8 @@ impl PageRouteSink {
             intercept_notify: Arc::new(Notify::new()),
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
+            binding_queue: VecDeque::new(),
+            binding_notify: Arc::new(Notify::new()),
             committed_url: None,
         }
     }
@@ -432,6 +437,16 @@ async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Va
                 let mut guard = sink.routes.lock().await;
                 guard.dialog_queue.push_back(item);
                 guard.dialog_notify.notify_one();
+            }
+        }
+        "binding_called" => {
+            if let Ok(item) = serde_json::from_value::<ExposedBindingCallPayload>(payload.clone()) {
+                let mut guard = sink.routes.lock().await;
+                if guard.binding_queue.len() >= 2048 {
+                    guard.binding_queue.pop_front();
+                }
+                guard.binding_queue.push_back(item);
+                guard.binding_notify.notify_one();
             }
         }
         "target_crashed" => {

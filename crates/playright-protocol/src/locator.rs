@@ -513,7 +513,7 @@ pub struct HttpCredentialsSpec {
     pub send: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseContextOpts {
     #[serde(default)]
     pub engine: Option<EngineKind>,
@@ -543,6 +543,30 @@ pub struct LeaseContextOpts {
     pub has_touch: bool,
     #[serde(default)]
     pub http_credentials: Option<HttpCredentialsSpec>,
+    #[serde(default = "default_true")]
+    pub javascript_enabled: bool,
+}
+
+impl Default for LeaseContextOpts {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            viewport: None,
+            color_scheme: None,
+            locale: None,
+            timezone_id: None,
+            extra_headers: BTreeMap::new(),
+            as_profile: None,
+            ignore_https_errors: false,
+            offline: false,
+            geolocation: None,
+            user_agent: None,
+            is_mobile: false,
+            has_touch: false,
+            http_credentials: None,
+            javascript_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,6 +613,20 @@ pub struct FileChooserPayloadFile {
 pub struct WorkerTargetInfo {
     pub worker_id: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExposedBindingCallPayload {
+    pub call_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub is_main_frame: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,5 +844,20 @@ mod tests {
         assert_eq!(spec.indexed_db[0].stores[0].records[1].value, Some(serde_json::Value::Null));
         let back = serde_json::to_value(&spec).unwrap();
         assert_eq!(back, raw);
+    }
+
+    #[test]
+    fn exposed_binding_call_payload_serde_roundtrip() {
+        let payload = ExposedBindingCallPayload {
+            call_id: "cdp-bind-1".into(),
+            name: "add".into(),
+            args: vec![serde_json::json!(2), serde_json::json!(3)],
+            is_main_frame: true,
+            frame_url: Some("https://example.com/".into()),
+            frame_name: None,
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        let back: ExposedBindingCallPayload = serde_json::from_value(json).unwrap();
+        assert_eq!(back, payload);
     }
 }

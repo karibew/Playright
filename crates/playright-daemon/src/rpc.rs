@@ -2050,6 +2050,7 @@ async fn dispatch_command(
             entry.has_touch = opts.has_touch;
             entry.user_agent = opts.user_agent.clone();
             entry.http_credentials = opts.http_credentials.clone();
+            entry.javascript_enabled = opts.javascript_enabled;
             entry.sync_meta();
             let res = async {
                 let _ = state
@@ -3536,6 +3537,81 @@ async fn dispatch_command(
             };
             (res, None)
         }
+        Command::ExposeBinding { name } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = if let Some(page) = page_opt {
+                page.expose_binding(&name)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: format!("binding '{name}' exposed"),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let page_res = {
+                    let mut entry = arc.lock().await;
+                    state
+                        .ensure_session_hot(&mut entry, None, None, None, false)
+                        .await
+                        .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+                };
+                match page_res {
+                    Ok(page) => page
+                        .expose_binding(&name)
+                        .await
+                        .map(|()| ResponsePayload::Ack {
+                            message: format!("binding '{name}' exposed"),
+                        })
+                        .map_err(CodedAppError::from_engine),
+                    Err(e) => Err(e),
+                }
+            };
+            (res, None)
+        }
+        Command::PollExposedBinding { timeout_ms } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .poll_exposed_binding(timeout_ms)
+                    .await
+                    .map(|opt| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(opt).unwrap_or(serde_json::Value::Null),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
+            };
+            (res, None)
+        }
+        Command::ResolveExposedBinding {
+            call_id,
+            result,
+            has_result,
+            error,
+            error_stack,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let res = match page_opt {
+                Some(page) => page
+                    .resolve_exposed_binding(
+                        &call_id,
+                        result,
+                        has_result,
+                        error.as_deref(),
+                        error_stack.as_deref(),
+                    )
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "binding resolved".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::Ack {
+                    message: "session already closed".to_string(),
+                }),
+            };
+            (res, None)
+        }
         Command::BringToFront => {
             let arc = state.get_or_create_session(&session_id).await;
             let res = async {
@@ -3605,6 +3681,138 @@ async fn dispatch_command(
                     "session is not hot for worker.evaluate()",
                     false,
                 )),
+            };
+            (res, None)
+        }
+        Command::ListFrames => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .list_frames()
+                    .await
+                    .map(|frames| {
+                        ResponsePayload::QueryResult(
+                            serde_json::to_value(frames)
+                                .unwrap_or_else(|_| serde_json::json!([])),
+                        )
+                    })
+                    .map_err(CodedAppError::from_engine),
+                Err(e) => Err(e),
+            };
+            (res, None)
+        }
+        Command::GetFrameEvents { since_seq } => {
+            let Some(fast) = state.get_fast_session(&session_id).await else {
+                return (Ok(ResponsePayload::TelemetryList(Vec::new())), None);
+            };
+            let tel = fast.telemetry.lock().await;
+            let list: Vec<_> = tel
+                .events
+                .iter()
+                .filter(|ev| {
+                    ev.seq > since_seq
+                        && matches!(
+                            ev.kind,
+                            TelemetryEventKind::FrameAttached { .. }
+                                | TelemetryEventKind::FrameNavigated { .. }
+                                | TelemetryEventKind::FrameDetached { .. }
+                        )
+                })
+                .cloned()
+                .collect();
+            (Ok(ResponsePayload::TelemetryList(list)), None)
+        }
+        Command::EvalInFrame {
+            frame_id,
+            expression,
+            await_promise,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .eval_in_frame(&frame_id, &expression, await_promise, timeout_ms)
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine),
+                Err(e) => Err(e),
+            };
+            (res, None)
+        }
+        Command::NavigateFrame {
+            frame_id,
+            url,
+            wait_until,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .navigate_frame(&frame_id, &url, wait_until.as_deref(), timeout_ms)
+                    .await
+                    .map(|final_url| {
+                        ResponsePayload::QueryResult(serde_json::json!({ "url": final_url }))
+                    })
+                    .map_err(CodedAppError::from_engine),
+                Err(e) => Err(e),
+            };
+            (res, None)
+        }
+        Command::WaitForFrameLoadState {
+            frame_id,
+            state: load_state,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .wait_for_frame_load_state(&frame_id, &load_state, timeout_ms)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "frame load state reached".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                Err(e) => Err(e),
             };
             (res, None)
         }

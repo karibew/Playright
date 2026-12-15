@@ -1,80 +1,118 @@
-import type { AriaRole, ByRoleOptions, Frame, FrameLocator, Locator, LocatorFilterOptions, Page } from './types.ts';
+import type {
+  AriaRole,
+  ByRoleOptions,
+  Frame,
+  FrameLocator,
+  Locator,
+  LocatorFilterOptions,
+  Page,
+  Response,
+  TimeoutOption,
+} from './types.ts';
 import { instrumentApi } from './apiCall.ts';
+
+export interface DaemonFrameSnapshot {
+  frame_id: string;
+  parent_frame_id?: string | null;
+  name: string;
+  url: string;
+  is_main: boolean;
+  detached?: boolean;
+}
+
+export interface FrameLifecycleEvent {
+  type: 'frame_attached' | 'frame_navigated' | 'frame_detached';
+  frame_id: string;
+  parent_frame_id?: string | null;
+  name?: string;
+  url?: string;
+}
 
 /** What a frame tree needs from its page. */
 export interface FrameHost {
   page(): Page;
-  evaluate(script: string): Promise<unknown>;
+  listFrames(): Promise<DaemonFrameSnapshot[]>;
+  evalInFrame(
+    frameId: string,
+    expression: string,
+    awaitPromise: boolean,
+    timeoutMs?: number
+  ): Promise<unknown>;
+  navigateFrame(
+    frameId: string,
+    url: string,
+    waitUntil?: string,
+    timeoutMs?: number
+  ): Promise<{ url: string }>;
+  waitForFrameLoadState(frameId: string, state: string, timeoutMs?: number): Promise<void>;
   /** The page's URL matching (globs as in `page.route`). */
   matchesUrl(url: string, matcher: string | RegExp | ((url: URL) => boolean)): boolean;
+  defaultTimeout(): number;
 }
-
-interface FrameSnapshot {
-  parent: number;
-  path: number[];
-  name: string;
-  url: string;
-  title: string;
-}
-
-/**
- * Lists the frames reachable from the page's script: same-origin frames with their URL and
- * title; a cross-origin frame is listed with its `src` and has no children.
- */
-const FRAME_TREE_JS = `(() => {
-  const frames = [];
-  const walk = (win, parent, path) => {
-    let doc;
-    try { doc = win.document; } catch (_) { return; }
-    if (!doc) return;
-    const owners = Array.from(doc.querySelectorAll('iframe, frame'));
-    owners.forEach((el, i) => {
-      let child = null, url = el.getAttribute('src') || '', title = '';
-      try {
-        if (el.contentWindow && el.contentWindow.document) {
-          child = el.contentWindow;
-          url = child.location.href;
-          title = child.document.title;
-        }
-      } catch (_) { child = null; }
-      const index = frames.length;
-      frames.push({ parent, path: path.concat([i]), name: el.getAttribute('name') || el.id || '', url, title });
-      if (child) walk(child, index, path.concat([i]));
-    });
-  };
-  walk(window, -1, []);
-  return { url: location.href, title: document.title, frames };
-})()`;
 
 const FRAME_OWNERS = 'iframe, frame';
+
+const FRAME_CONTENT_JS = `(() => {
+  const dt = document.doctype;
+  const prefix = dt ? new XMLSerializer().serializeToString(dt) + '\\n' : '';
+  return prefix + (document.documentElement ? document.documentElement.outerHTML : '');
+})()`;
+
+/**
+ * Normalizes method-shorthand functions (`foo(x) { ... }`) to valid function expressions
+ * (`function foo(x) { ... }`) so `(${src})(arg)` parses cleanly.
+ */
+function normalizeFnSource(src: string): string {
+  const trimmed = src.trim();
+  if (
+    trimmed.startsWith('function') ||
+    trimmed.startsWith('async function') ||
+    trimmed.startsWith('(') ||
+    trimmed.startsWith('async (') ||
+    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('async ')) {
+    return `async function ${trimmed.slice(6)}`;
+  }
+  return `function ${trimmed}`;
+}
 
 /** What `route`, `unroute` and `frame({ url })` match a URL against, as in Playwright. */
 export type UrlMatcher = string | RegExp | ((url: URL) => boolean);
 
 export class FrameImpl implements Frame {
-  private snapshot: { url: string; name: string; title: string };
+  frameId: string;
+  private snapshot: { url: string; name: string };
   detached = false;
   childList: FrameImpl[] = [];
+  parent: FrameImpl | null;
+  readonly isMain: boolean;
 
   private readonly tree: FrameTree;
-  private readonly parent: FrameImpl | null;
-  /** `null` for the main frame. */
-  private readonly frameLocatorRef: FrameLocator | null;
 
   constructor(
     tree: FrameTree,
+    frameId: string,
     parent: FrameImpl | null,
-    frameLocatorRef: FrameLocator | null,
-    snapshot: { url: string; name: string; title: string }
+    isMain: boolean,
+    snapshot: { url: string; name: string }
   ) {
     this.tree = tree;
+    this.frameId = frameId;
     this.parent = parent;
-    this.frameLocatorRef = frameLocatorRef;
+    this.isMain = isMain;
     this.snapshot = snapshot;
   }
 
-  update(snapshot: { url: string; name: string; title: string }): void {
-    this.snapshot = snapshot;
+  update(snapshot: { url?: string; name?: string }): void {
+    if (snapshot.url !== undefined && (snapshot.url !== '' || this.snapshot.url === '')) {
+      this.snapshot.url = snapshot.url;
+    }
+    if (snapshot.name !== undefined && (snapshot.name !== '' || this.snapshot.name === '')) {
+      this.snapshot.name = snapshot.name;
+    }
   }
 
   page(): Page {
@@ -101,14 +139,111 @@ export class FrameImpl implements Frame {
     return this.detached;
   }
 
+  private assertAttached(action: string): void {
+    if (this.detached) {
+      throw new Error(`frame.${action}: Frame was detached`);
+    }
+  }
+
   async title(): Promise<string> {
-    if (!this.frameLocatorRef) return this.page().title();
-    await this.tree.refresh();
-    return this.snapshot.title;
+    this.assertAttached('title');
+    if (this.isMain) return this.page().title();
+    const res = await this.evaluate<string>('document.title');
+    return typeof res === 'string' ? res : '';
+  }
+
+  async content(): Promise<string> {
+    this.assertAttached('content');
+    if (this.isMain && !this.frameId) return this.page().content();
+    const res = await this.evaluate<string>(FRAME_CONTENT_JS);
+    return typeof res === 'string' ? res : '';
+  }
+
+  async evaluate<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    this.assertAttached('evaluate');
+    if (this.isMain && !this.frameId) {
+      return await this.page().evaluate<R, Arg>(pageFunction, arg as Arg);
+    }
+    const rawExpr =
+      typeof pageFunction === 'function'
+        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        : arg !== undefined
+          ? `(${pageFunction})(${JSON.stringify(arg)})`
+          : pageFunction;
+    const wrapBox =
+      typeof pageFunction === 'function' || arg !== undefined || !/[;{}]/.test(rawExpr);
+    const expression = wrapBox
+      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
+      : rawExpr;
+    const rawPayload = await this.tree.host.evalInFrame(
+      this.frameId,
+      expression,
+      true,
+      this.tree.host.defaultTimeout()
+    );
+    if (wrapBox && rawPayload && typeof rawPayload === 'object') {
+      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
+        return undefined as R;
+      }
+      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
+        return (rawPayload as { __pr_val: R }).__pr_val;
+      }
+    }
+    return rawPayload as R;
+  }
+
+  async goto(
+    url: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      referer?: string;
+    }
+  ): Promise<Response | null> {
+    this.assertAttached('goto');
+    if (this.isMain) {
+      return await this.page().goto(url, options);
+    }
+    const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
+    const res = await this.tree.host.navigateFrame(this.frameId, url, options?.waitUntil, timeout);
+    if (res && typeof res.url === 'string' && res.url) {
+      this.snapshot.url = res.url;
+    } else {
+      this.snapshot.url = url;
+    }
+    void this.tree.refresh().catch(() => {});
+    return null;
+  }
+
+  async waitForLoadState(
+    state: 'load' | 'domcontentloaded' | 'networkidle' = 'load',
+    options?: TimeoutOption
+  ): Promise<void> {
+    this.assertAttached('waitForLoadState');
+    if (this.isMain && !this.frameId) {
+      await this.page().waitForLoadState(state, options);
+      return;
+    }
+    const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
+    await this.tree.host.waitForFrameLoadState(this.frameId, state, timeout);
   }
 
   private scope(): Page | FrameLocator {
-    return this.frameLocatorRef ?? this.page();
+    if (this.isMain || !this.parent) {
+      return this.page();
+    }
+    const parentScope = this.parent.scope();
+    if (this.snapshot.name) {
+      const escaped = this.snapshot.name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return parentScope
+        .frameLocator(`iframe[name="${escaped}"], frame[name="${escaped}"], iframe[id="${escaped}"], frame[id="${escaped}"]`)
+        .first();
+    }
+    const idx = Math.max(0, this.parent.childList.indexOf(this));
+    return parentScope.frameLocator(FRAME_OWNERS).nth(idx);
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
@@ -149,26 +284,30 @@ export class FrameImpl implements Frame {
 }
 
 /**
- * The page's frame tree, as Playwright exposes it synchronously (`page.frames()`): a snapshot
- * that every call refreshes in the background, with stable `Frame` objects per position.
+ * The page's live frame tree, backed by daemon frame snapshots (`list_frames`) and live
+ * lifecycle events (`frame_attached`, `frame_navigated`, `frame_detached`).
+ * Preserves stable `Frame` object identity per daemon `frame_id`.
  */
 export class FrameTree {
   readonly main: FrameImpl;
-  private byPath = new Map<string, FrameImpl>();
+  private byId = new Map<string, FrameImpl>();
   private pending: Promise<void> | null = null;
 
   readonly host: FrameHost;
 
   constructor(host: FrameHost) {
     this.host = host;
-    this.main = new FrameImpl(this, null, null, { url: '', name: '', title: '' });
+    this.main = new FrameImpl(this, '', null, true, { url: '', name: '' });
   }
 
-  /** Frames from the last snapshot, main frame first; starts a new snapshot. */
+  /** Frames from the live tree, main frame first; triggers a background refresh. */
   frames(): Frame[] {
     void this.refresh().catch(() => {});
     const all: FrameImpl[] = [];
+    const seen = new Set<FrameImpl>();
     const visit = (f: FrameImpl) => {
+      if (seen.has(f)) return;
+      seen.add(f);
       all.push(f);
       f.childList.forEach(visit);
     };
@@ -189,12 +328,10 @@ export class FrameTree {
   refresh(): Promise<void> {
     this.pending ??= (async () => {
       try {
-        const snap = (await this.host.evaluate(FRAME_TREE_JS)) as {
-          url: string;
-          title: string;
-          frames: FrameSnapshot[];
-        };
-        this.apply(snap);
+        const snap = await this.host.listFrames();
+        if (Array.isArray(snap) && snap.length > 0) {
+          this.applySnapshot(snap);
+        }
       } finally {
         this.pending = null;
       }
@@ -202,37 +339,145 @@ export class FrameTree {
     return this.pending;
   }
 
-  private apply(snap: { url: string; title: string; frames: FrameSnapshot[] }): void {
-    this.main.update({ url: snap.url, name: '', title: snap.title });
-    const seen = new Set<string>();
-    const made: FrameImpl[] = [];
-    for (const f of snap.frames) {
-      const key = f.path.join('/');
-      seen.add(key);
-      const parent = f.parent < 0 ? this.main : made[f.parent];
-      let frame = this.byPath.get(key);
-      if (!frame || frame.parentFrame() !== parent) {
-        const owner = parent.frameLocator(FRAME_OWNERS).nth(f.path[f.path.length - 1]);
-        frame = new FrameImpl(this, parent, owner, f);
-        this.byPath.set(key, frame);
+  /**
+   * Applies one live daemon frame lifecycle event and returns the Playwright event to emit
+   * (or `null` if suppressed, e.g. duplicate attach or unknown detach).
+   */
+  applyEvent(
+    ev: FrameLifecycleEvent
+  ): { event: 'frameattached' | 'framenavigated' | 'framedetached'; frame: FrameImpl } | null {
+    const id = ev.frame_id;
+    if (!id) return null;
+
+    if (ev.type === 'frame_attached') {
+      const existing = this.byId.get(id);
+      if (existing) {
+        existing.update({ name: ev.name, url: ev.url });
+        return null;
+      }
+      const parent =
+        ev.parent_frame_id && this.byId.has(ev.parent_frame_id)
+          ? this.byId.get(ev.parent_frame_id)!
+          : this.main;
+      const frame = new FrameImpl(this, id, parent, false, {
+        url: ev.url ?? '',
+        name: ev.name ?? '',
+      });
+      this.byId.set(id, frame);
+      if (!parent.childList.includes(frame)) {
+        parent.childList.push(frame);
+      }
+      return { event: 'frameattached', frame };
+    }
+
+    if (ev.type === 'frame_navigated') {
+      const isMain =
+        !ev.parent_frame_id && (this.main.frameId === '' || this.main.frameId === id);
+      if (isMain) {
+        this.main.frameId = id;
+        this.byId.set(id, this.main);
+        this.main.update({ url: ev.url ?? '', name: ev.name ?? '' });
+        return { event: 'framenavigated', frame: this.main };
+      }
+      let frame = this.byId.get(id);
+      if (!frame) {
+        const parent =
+          ev.parent_frame_id && this.byId.has(ev.parent_frame_id)
+            ? this.byId.get(ev.parent_frame_id)!
+            : this.main;
+        frame = new FrameImpl(this, id, parent, false, {
+          url: ev.url ?? '',
+          name: ev.name ?? '',
+        });
+        this.byId.set(id, frame);
+        if (!parent.childList.includes(frame)) {
+          parent.childList.push(frame);
+        }
       } else {
-        frame.update(f);
+        frame.update({ url: ev.url, name: ev.name });
       }
-      made.push(frame);
+      return { event: 'framenavigated', frame };
     }
-    for (const [key, frame] of this.byPath) {
-      if (!seen.has(key)) {
+
+    if (ev.type === 'frame_detached') {
+      const frame = this.byId.get(id);
+      if (!frame || frame === this.main) return null;
+      const detachSubtree = (node: FrameImpl) => {
+        node.detached = true;
+        this.byId.delete(node.frameId);
+        const kids = node.childList;
+        node.childList = [];
+        for (const child of kids) {
+          detachSubtree(child);
+        }
+      };
+      detachSubtree(frame);
+      if (frame.parent) {
+        frame.parent.childList = frame.parent.childList.filter((c) => c !== frame);
+      }
+      return { event: 'framedetached', frame };
+    }
+
+    return null;
+  }
+
+  /** Reconciles the live tree with a daemon `list_frames` snapshot while preserving Frame identity. */
+  applySnapshot(snap: DaemonFrameSnapshot[]): void {
+    const seen = new Set<string>();
+    const mainSnap = snap.find((f) => f.is_main) ?? snap[0];
+    if (mainSnap) {
+      if (this.main.frameId && this.main.frameId !== mainSnap.frame_id) {
+        this.byId.delete(this.main.frameId);
+      }
+      this.main.frameId = mainSnap.frame_id;
+      this.main.update({ url: mainSnap.url, name: mainSnap.name });
+      this.byId.set(mainSnap.frame_id, this.main);
+      seen.add(mainSnap.frame_id);
+    }
+
+    // First pass: ensure every non-main frame exists in `byId`.
+    for (const item of snap) {
+      if (item.frame_id === this.main.frameId) continue;
+      seen.add(item.frame_id);
+      let frame = this.byId.get(item.frame_id);
+      if (!frame) {
+        frame = new FrameImpl(this, item.frame_id, this.main, false, {
+          url: item.url,
+          name: item.name,
+        });
+        this.byId.set(item.frame_id, frame);
+      } else {
+        frame.detached = false;
+        frame.update({ url: item.url, name: item.name });
+      }
+    }
+
+    // Mark missing frames as detached.
+    for (const [id, frame] of [...this.byId.entries()]) {
+      if (frame === this.main) continue;
+      if (!seen.has(id)) {
         frame.detached = true;
-        this.byPath.delete(key);
+        this.byId.delete(id);
       }
     }
-    for (const f of [this.main, ...made]) f.childList = [];
-    snap.frames.forEach((f, i) => {
-      const parent = f.parent < 0 ? this.main : made[f.parent];
-      parent.childList.push(made[i]);
-    });
+
+    // Second pass: rebuild parent -> childList links in snapshot order.
+    for (const frame of this.byId.values()) {
+      frame.childList = [];
+    }
+    for (const item of snap) {
+      if (item.frame_id === this.main.frameId) continue;
+      const frame = this.byId.get(item.frame_id);
+      if (!frame) continue;
+      const parent =
+        item.parent_frame_id && this.byId.has(item.parent_frame_id)
+          ? this.byId.get(item.parent_frame_id)!
+          : this.main;
+      frame.parent = parent;
+      parent.childList.push(frame);
+    }
   }
 }
 
-// A test timeout names the call it interrupted (`frame.waitForSelector`…).
+// A test timeout names the call it interrupted (`frame.waitForLoadState`…).
 instrumentApi(FrameImpl.prototype, 'frame');

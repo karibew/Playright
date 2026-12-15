@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec,
-    IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec, IndexedDbStoreSpec,
-    InterceptedDialogPayload, InterceptedFileChooserPayload, InterceptedRequestPayload,
-    LeaseContextOpts, LocatorActionKind, LocatorAssertionKind, LocatorChain, LocatorQueryKind,
-    LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec, PageAssertionKind, RouteResolution,
-    ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotImageType, ScreenshotScale,
-    SelectOptionSpec, StringMatcher, WorkerTargetInfo,
+    CookieInputSpec, ExposedBindingCallPayload, FileChooserPayloadFile, GeolocationSpec,
+    HttpCredentialsSpec, IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec,
+    IndexedDbStoreSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
+    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
+    LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
+    PageAssertionKind, RouteResolution, ScreenshotAnimations, ScreenshotCaret, ScreenshotClip,
+    ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -424,6 +424,27 @@ pub enum Command {
         #[serde(default)]
         payloads: Vec<FileChooserPayloadFile>,
     },
+    /// `page.exposeFunction` / `page.exposeBinding`: registers a Promise-returning `window[name]`
+    /// binding on the page (for the current document and all future documents/frames).
+    ExposeBinding {
+        name: String,
+    },
+    /// Wait up to `timeout_ms` for an exposed binding invocation on this page.
+    PollExposedBinding {
+        timeout_ms: u64,
+    },
+    /// Settle the page-side Promise for a previously polled exposed binding call (`call_id`).
+    ResolveExposedBinding {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default)]
+        has_result: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_stack: Option<String>,
+    },
     BringToFront,
     ListWorkers,
     ListServiceWorkers,
@@ -432,6 +453,40 @@ pub enum Command {
         expression: String,
         #[serde(default)]
         await_promise: bool,
+    },
+    /// Lists all live frames of the page (main frame, same-origin and cross-origin iframes).
+    ListFrames,
+    /// Frame lifecycle events (`frame_attached`, `frame_navigated`, `frame_detached`) recorded
+    /// after `since_seq`.
+    GetFrameEvents {
+        #[serde(default)]
+        since_seq: u64,
+    },
+    /// Evaluates a JavaScript expression inside a specific frame (including cross-origin iframes).
+    EvalInFrame {
+        frame_id: String,
+        expression: String,
+        #[serde(default)]
+        await_promise: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Navigates a specific frame (`frame.goto(url)`).
+    NavigateFrame {
+        frame_id: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_until: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Waits for a specific frame to reach a load state (`load`, `domcontentloaded`, `networkidle`).
+    WaitForFrameLoadState {
+        frame_id: String,
+        #[serde(default)]
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     ContextNewPage,
     WaitForPopup {
@@ -979,6 +1034,49 @@ pub struct NetworkDetail {
     pub frame_origin: Option<String>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn deserialize_some_json_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+/// Source location of a console call (`url`, 0-based `line_number` and `column_number`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleLocation {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub line_number: u32,
+    #[serde(default)]
+    pub column_number: u32,
+}
+
+/// A single argument passed to `console.*(...)`, serialized for `ConsoleMessage.args()`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleArg {
+    /// JSON value when the argument could be serialized (primitives, plain objects, arrays).
+    /// Absent for `undefined` or unserializable values (functions, symbols, DOM nodes, circular objects).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_some_json_value"
+    )]
+    pub value: Option<serde_json::Value>,
+    /// Human-readable preview/description (e.g. `"foo"`, `"42"`, `"undefined"`, `"Object"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// True when the value is not JSON-serializable (e.g. `Symbol`, function, circular object, DOM node).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unserializable: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TelemetryEventKind {
@@ -987,12 +1085,20 @@ pub enum TelemetryEventKind {
         /// Origin of the (sub)frame that reported it; absent for the main frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<ConsoleArg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<ConsoleLocation>,
     },
     ConsoleWarn {
         message: String,
         /// Origin of the (sub)frame that reported it; absent for the main frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<ConsoleArg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<ConsoleLocation>,
     },
     ConsoleInfo {
         level: String,
@@ -1000,6 +1106,10 @@ pub enum TelemetryEventKind {
         /// Origin of the (sub)frame that reported it; absent for the main frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<ConsoleArg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<ConsoleLocation>,
     },
     UncaughtError {
         message: String,
@@ -1067,6 +1177,45 @@ pub enum TelemetryEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// A subframe was attached to the page.
+    FrameAttached {
+        frame_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame_id: Option<String>,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        url: String,
+    },
+    /// A frame (main frame or subframe) navigated to a new URL.
+    FrameNavigated {
+        frame_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_frame_id: Option<String>,
+        #[serde(default)]
+        name: String,
+        url: String,
+    },
+    /// A subframe was detached (removed) from the page.
+    FrameDetached {
+        frame_id: String,
+    },
+}
+
+/// Snapshot metadata for one frame in a page's frame tree (main frame, same-origin or cross-origin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameInfo {
+    pub frame_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_frame_id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub detached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1344,5 +1493,85 @@ mod frame_origin_tests {
                 ..
             } if c == "null"
         ));
+    }
+
+    #[test]
+    fn console_args_and_location_roundtrip() {
+        let ev = TelemetryEventKind::ConsoleInfo {
+            level: "log".to_string(),
+            message: "hi 42 null undefined".to_string(),
+            frame_origin: None,
+            args: vec![
+                ConsoleArg {
+                    value: Some(serde_json::json!("hi")),
+                    preview: Some("hi".to_string()),
+                    unserializable: false,
+                },
+                ConsoleArg {
+                    value: Some(serde_json::json!({ "a": 1, "b": [2, 3] })),
+                    preview: Some("Object".to_string()),
+                    unserializable: false,
+                },
+                ConsoleArg {
+                    value: Some(serde_json::Value::Null),
+                    preview: Some("null".to_string()),
+                    unserializable: false,
+                },
+                ConsoleArg {
+                    value: None,
+                    preview: Some("undefined".to_string()),
+                    unserializable: false,
+                },
+                ConsoleArg {
+                    value: None,
+                    preview: Some("function fn() {}".to_string()),
+                    unserializable: true,
+                },
+            ],
+            location: Some(ConsoleLocation {
+                url: "http://127.0.0.1:8080/app.js".to_string(),
+                line_number: 12,
+                column_number: 4,
+            }),
+        };
+
+        // JSON round-trip preserves null vs undefined
+        let json_val = serde_json::to_value(&ev).unwrap();
+        let from_json: TelemetryEventKind = serde_json::from_value(json_val).unwrap();
+        match from_json {
+            TelemetryEventKind::ConsoleInfo { args, location, .. } => {
+                assert_eq!(args.len(), 5);
+                assert_eq!(args[0].value, Some(serde_json::json!("hi")));
+                assert_eq!(args[1].value, Some(serde_json::json!({ "a": 1, "b": [2, 3] })));
+                assert_eq!(args[2].value, Some(serde_json::Value::Null));
+                assert!(!args[2].unserializable);
+                assert_eq!(args[3].value, None);
+                assert!(!args[3].unserializable);
+                assert_eq!(args[4].value, None);
+                assert!(args[4].unserializable);
+                assert_eq!(
+                    location,
+                    Some(ConsoleLocation {
+                        url: "http://127.0.0.1:8080/app.js".to_string(),
+                        line_number: 12,
+                        column_number: 4,
+                    })
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // MessagePack round-trip
+        let mp = rmp_serde::to_vec_named(&ev).unwrap();
+        let from_mp: TelemetryEventKind = rmp_serde::from_slice(&mp).unwrap();
+        match from_mp {
+            TelemetryEventKind::ConsoleInfo { args, location, .. } => {
+                assert_eq!(args.len(), 5);
+                assert_eq!(args[2].value, Some(serde_json::Value::Null));
+                assert_eq!(args[3].value, None);
+                assert_eq!(location.unwrap().line_number, 12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

@@ -95,10 +95,7 @@ export interface PlayRightUseOptions {
   locale?: string;
   timezoneId?: string;
   colorScheme?: 'light' | 'dark' | 'no-preference';
-  /**
-   * Only `true` (the default) is supported: a test that sets `false` fails with an explicit
-   * message, because running it with scripts on would check nothing.
-   */
+  /** Whether or not to enable JavaScript in the context (defaults to `true`). */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
   /** Emulates network being offline (Chromium only). */
@@ -170,6 +167,8 @@ export interface PlayRightProject {
   snapshotDir?: string;
   /** Template controlling where `testInfo.snapshotPath()` and visual snapshots are stored (overrides `config.snapshotPathTemplate`). */
   snapshotPathTemplate?: string;
+  /** Run tests in files in parallel across workers (overrides `config.fullyParallel`). */
+  fullyParallel?: boolean;
   use?: PlayRightUseOptions;
 }
 
@@ -336,6 +335,8 @@ export interface JSHandle<T = unknown> {
   getProperties(): Promise<Map<string, JSHandle<unknown>>>;
   /** Always `null` (element handles are not exposed). */
   asElement(): null;
+  /** Returns a string representation of the handle. */
+  toString(): string;
 }
 
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
@@ -579,7 +580,7 @@ export interface FrameLocator {
   nth(index: number): FrameLocator;
 }
 
-/** A frame of the page (Playwright's `Frame`, the parts that work through locators). */
+/** A frame of the page (Playwright's `Frame`, covering main, same-origin, and cross-origin frames). */
 export interface Frame {
   page(): Page;
   url(): string;
@@ -589,6 +590,23 @@ export interface Frame {
   parentFrame(): Frame | null;
   childFrames(): Frame[];
   isDetached(): boolean;
+  evaluate<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  goto(
+    url: string,
+    options?: {
+      timeout?: number;
+      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      referer?: string;
+    }
+  ): Promise<Response | null>;
+  waitForLoadState(
+    state?: 'load' | 'domcontentloaded' | 'networkidle',
+    options?: TimeoutOption
+  ): Promise<void>;
+  content(): Promise<string>;
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   frameLocator(selector: string): FrameLocator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
@@ -607,9 +625,9 @@ export interface ConsoleMessage {
   /** `'log'`, `'info'`, `'debug'`, `'warning'`, `'error'`, or another console method (`'dir'`, `'table'`, `'trace'`, `'assert'`…). */
   type(): string;
   text(): string;
-  /** Always empty: argument handles are not available. */
-  args(): unknown[];
-  /** Source location is not recorded: the URL is empty and the positions are 0. */
+  /** List of arguments passed to a `console` function call as JSHandles. */
+  args(): JSHandle[];
+  /** Source location of the console call (`url`, 0-based `lineNumber` and `columnNumber`). */
   location(): { url: string; lineNumber: number; columnNumber: number };
   page(): Page;
 }
@@ -703,6 +721,16 @@ export interface AddCookieInput {
 export interface StorageStateOptions {
   path?: string;
   indexedDB?: boolean;
+}
+
+export interface BindingSource {
+  context: BrowserContext;
+  page: Page;
+  frame: Frame;
+}
+
+export interface ExposeBindingOptions {
+  handle?: boolean;
 }
 
 export interface StorageStateIndexedDBIndex {
@@ -935,6 +963,19 @@ export interface Page {
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
   ): Promise<void>;
+  /** Adds a function called `name` on the `window` object of every frame in this page. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void>;
+  /**
+   * Adds a function called `name` on the `window` object of every frame in this page, passing
+   * `{ context, page, frame }` as the first argument to `callback`.
+   */
+  exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
+  ): Promise<void>;
   /** Injects a `<script>` tag into the page from a URL, local file path, or raw content. */
   addScriptTag(options: AddScriptTagOptions): Promise<void>;
   /** Injects a `<link rel="stylesheet">` or `<style>` tag into the page from a URL, local file path, or raw content. */
@@ -981,6 +1022,9 @@ export interface Page {
   on(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  on(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  on(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   once(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
@@ -993,6 +1037,9 @@ export interface Page {
   once(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  once(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  once(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
   off(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
@@ -1005,6 +1052,9 @@ export interface Page {
   off(event: 'response', listener: (response: Response) => void | Promise<void>): void;
   off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
   off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  off(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  off(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
@@ -1021,6 +1071,18 @@ export interface Page {
   waitForEvent(event: 'response', options?: TimeoutOption): Promise<Response>;
   waitForEvent(event: 'requestfinished', options?: TimeoutOption): Promise<Request>;
   waitForEvent(event: 'requestfailed', options?: TimeoutOption): Promise<Request>;
+  waitForEvent(
+    event: 'frameattached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framenavigated',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
+  waitForEvent(
+    event: 'framedetached',
+    optionsOrPredicate?: WaitForEventOptions<Frame>
+  ): Promise<Frame>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
   /** Brings page to front (activates tab). Chromium only. */
   bringToFront(): Promise<void>;
@@ -1047,7 +1109,7 @@ export interface Page {
   /** The context's fake clock. */
   readonly clock: Clock;
   mainFrame(): Frame;
-  /** Frames from the last snapshot (refreshed on each call); same-origin frames only. */
+  /** Live frames of the page (main frame, same-origin and cross-origin iframes). */
   frames(): Frame[];
   frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null;
 
@@ -1179,6 +1241,19 @@ export interface BrowserContext {
   addInitScript<Arg = unknown>(
     script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
     arg?: Arg
+  ): Promise<void>;
+  /** Adds a function called `name` on the `window` object of every frame of every page in this context. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void>;
+  /**
+   * Adds a function called `name` on the `window` object of every frame of every page in this
+   * context, passing `{ context, page, frame }` as the first argument to `callback`.
+   */
+  exposeBinding(
+    name: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    callback: (source: BindingSource, ...args: any[]) => any,
+    options?: ExposeBindingOptions
   ): Promise<void>;
   /** Changes the default timeout (ms) for actions and waits on this context and its pages (`0` disables). */
   setDefaultTimeout(timeout: number): void;
@@ -1331,6 +1406,7 @@ export interface NewContextOptions {
   isMobile?: boolean;
   hasTouch?: boolean;
   httpCredentials?: HttpCredentials;
+  javaScriptEnabled?: boolean;
 }
 
 export interface Browser {
@@ -1374,6 +1450,7 @@ export interface BuiltinFixtures {
   isMobile: boolean | undefined;
   hasTouch: boolean | undefined;
   httpCredentials: HttpCredentials | undefined;
+  javaScriptEnabled: boolean | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
@@ -1763,7 +1840,7 @@ export interface DescribeFn {
   fixme(title: string, fn: () => void): void;
   /** Tests of the group run in order; after a failure the rest of the group is skipped. */
   serial: DescribeFn;
-  /** Accepted for compatibility: tests of a file always run in order here. */
+  /** Tests of the group may run in parallel across workers. */
   parallel: DescribeFn;
   configure(options: { mode?: 'default' | 'parallel' | 'serial'; retries?: number; timeout?: number }): void;
 }
