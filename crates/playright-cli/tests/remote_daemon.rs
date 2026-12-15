@@ -116,12 +116,17 @@ fn non_loopback_bind_requires_allow_remote_bind_and_ssh_rejects_dash_host() {
 
     let ssh_out = fx
         .bin_cmd(&fx.client_rt)
-        .args(["daemon", "connect", "-oProxyCommand=id"])
+        .args(["daemon", "connect", "--", "-oProxyCommand=id"])
         .output()
         .unwrap();
     assert!(
         !ssh_out.status.success(),
-        "expected dash-prefixed SSH target to be rejected"
+        "expected dash-prefixed SSH target to be rejected by parse_ssh_destination"
+    );
+    let ssh_stderr = String::from_utf8_lossy(&ssh_out.stderr);
+    assert!(
+        ssh_stderr.contains("starting with '-'"),
+        "expected parser guard error for dash-prefixed SSH host, got: {ssh_stderr}"
     );
 }
 

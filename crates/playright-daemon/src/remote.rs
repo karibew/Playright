@@ -136,17 +136,19 @@ fn write_private_file(path: &Path, content: &str) -> anyhow::Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        // Remove any pre-existing file (including symlinks or loose-perm files) before creating
+        // exclusively with 0600 + O_NOFOLLOW so secrets are never written with loose permissions.
+        let _ = std::fs::remove_file(path);
         let mut file = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         file.write_all(content.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     {

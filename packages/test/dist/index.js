@@ -127,6 +127,7 @@ var SLOW_MO_COMMANDS = new Set([
   "set_viewport"
 ]);
 var REMOTE_AUTH_TIMEOUT_MS = 1e4;
+var MAX_FRAME_BYTES = 64 * 1024 * 1024;
 function parseRemoteEndpoint(raw) {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("tcp://")) {
@@ -145,6 +146,9 @@ function parseRemoteEndpoint(raw) {
     }
     host = rest.slice(1, closeIdx);
     portStr = rest.slice(closeIdx + 2);
+    if (!host || !net.isIPv6(host)) {
+      throw new Error(`Invalid IPv6 address '${host}' in PLAYRIGHT_REMOTE '${trimmed}'`);
+    }
   } else {
     const colonIdx = rest.lastIndexOf(":");
     if (colonIdx <= 0) {
@@ -187,6 +191,7 @@ function resolveRemoteTcpConfig() {
 class DaemonSocketClient {
   socketPath;
   socket = null;
+  connectingSock = null;
   buffer = Buffer.alloc(0);
   nextReqId = 1;
   pending = new Map;
@@ -235,6 +240,14 @@ class DaemonSocketClient {
       if (remote) {
         const remoteCfg = remote;
         const sock2 = net.createConnection({ host: remoteCfg.host, port: remoteCfg.port }, () => {
+          if (this.closed) {
+            sock2.destroy();
+            if (!settled) {
+              settled = true;
+              reject(new Error("DaemonSocketClient closed"));
+            }
+            return;
+          }
           sock2.setNoDelay(true);
           const timer = setTimeout(() => {
             if (this.authPending?.sock === sock2) {
@@ -269,7 +282,11 @@ class DaemonSocketClient {
           header.writeUInt32LE(authBytes.length, 1);
           sock2.write(Buffer.concat([header, authBytes]));
         });
+        this.connectingSock = sock2;
         sock2.on("error", (err) => {
+          if (this.connectingSock === sock2) {
+            this.connectingSock = null;
+          }
           if (this.authPending?.sock === sock2) {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
@@ -283,6 +300,9 @@ class DaemonSocketClient {
         });
         sock2.on("data", (chunk) => this.onData(chunk));
         sock2.on("close", () => {
+          if (this.connectingSock === sock2) {
+            this.connectingSock = null;
+          }
           if (this.authPending?.sock === sock2) {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
@@ -301,12 +321,25 @@ class DaemonSocketClient {
         return;
       }
       const sock = net.createConnection({ path: this.socketPath }, () => {
+        if (this.closed) {
+          sock.destroy();
+          if (!settled) {
+            settled = true;
+            reject(new Error("DaemonSocketClient closed"));
+          }
+          return;
+        }
         sock.write(Buffer.from([74]));
+        this.connectingSock = null;
         this.socket = sock;
         settled = true;
         resolve();
       });
+      this.connectingSock = sock;
       sock.on("error", (err) => {
+        if (this.connectingSock === sock) {
+          this.connectingSock = null;
+        }
         if (!settled) {
           settled = true;
           reject(err);
@@ -315,6 +348,9 @@ class DaemonSocketClient {
       });
       sock.on("data", (chunk) => this.onData(chunk));
       sock.on("close", () => {
+        if (this.connectingSock === sock) {
+          this.connectingSock = null;
+        }
         this.buffer = Buffer.alloc(0);
         if (this.socket === sock) {
           this.socket = null;
@@ -335,6 +371,21 @@ class DaemonSocketClient {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 4) {
       const frameLen = this.buffer.readUInt32LE(0);
+      if (frameLen > MAX_FRAME_BYTES) {
+        const err = new Error(`playrightd frame length ${frameLen} exceeds maximum allowed ${MAX_FRAME_BYTES}`);
+        this.buffer = Buffer.alloc(0);
+        if (this.authPending) {
+          clearTimeout(this.authPending.timer);
+          const pendingAuth = this.authPending;
+          this.authPending = null;
+          pendingAuth.sock.destroy();
+          pendingAuth.reject(err);
+        } else if (this.socket && !this.socket.destroyed) {
+          this.socket.destroy();
+        }
+        this.rejectAllPending(err);
+        return;
+      }
       if (this.buffer.length < 4 + frameLen)
         break;
       const payload = this.buffer.subarray(4, 4 + frameLen).toString("utf8");
@@ -352,6 +403,9 @@ class DaemonSocketClient {
           return;
         }
         if (authResp.ok === true) {
+          if (this.connectingSock === pendingAuth.sock) {
+            this.connectingSock = null;
+          }
           this.socket = pendingAuth.sock;
           pendingAuth.resolve();
           continue;
@@ -511,6 +565,10 @@ ${frames}`;
       pendingAuth.sock.destroy();
       pendingAuth.reject(new Error("DaemonSocketClient closed"));
     }
+    if (this.connectingSock && !this.connectingSock.destroyed) {
+      this.connectingSock.destroy();
+    }
+    this.connectingSock = null;
     this.buffer = Buffer.alloc(0);
     this.rejectAllPending(new Error("DaemonSocketClient closed"));
     if (this.socket && !this.socket.destroyed) {

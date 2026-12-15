@@ -26,6 +26,7 @@ use crate::session::{sweeper_loop, DaemonState};
 pub struct DaemonRunOptions {
     pub listen: Option<String>,
     pub allow_remote_bind: bool,
+    pub detached: bool,
 }
 
 pub async fn run_daemon() -> anyhow::Result<()> {
@@ -126,17 +127,20 @@ pub async fn run_daemon_with_options(opts: DaemonRunOptions) -> anyhow::Result<(
     let mut generated_token = false;
 
     if let Some(rcfg) = remote_listen {
-        let (token, was_generated, token_path) =
-            remote::resolve_or_create_bearer_token(&paths.runtime_dir)?;
+        // Bind TCP listener BEFORE writing token/addr files so bind failures leave no stale files.
         let bound = TcpListener::bind(rcfg.addr).await?;
         let actual_addr = bound.local_addr()?;
+        let (token, was_generated, token_path) =
+            remote::resolve_or_create_bearer_token(&paths.runtime_dir)?;
         remote::write_addr_file(&paths.runtime_dir, actual_addr)?;
-        eprintln!("[playrightd] remote TCP listening on tcp://{actual_addr}");
-        if let (true, Some(tp)) = (was_generated, token_path.as_ref()) {
-            eprintln!(
-                "[playrightd] remote bearer token (0600 saved to {}): {token}",
-                tp.display()
-            );
+        if !opts.detached {
+            eprintln!("[playrightd] remote TCP listening on tcp://{actual_addr}");
+            if let (true, Some(tp)) = (was_generated, token_path.as_ref()) {
+                eprintln!(
+                    "[playrightd] remote bearer token (0600 saved to {}): {token}",
+                    tp.display()
+                );
+            }
         }
         info!(
             "playrightd remote TCP listening on tcp://{actual_addr} (auth=bearer, max_conns={})",

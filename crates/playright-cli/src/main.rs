@@ -888,9 +888,15 @@ async fn real_main() -> anyhow::Result<()> {
         }
     }
     if let Some(ref token_file) = cli.remote_token_file {
-        let token = crate::client::read_token_file(token_file)?;
-        std::env::set_var("PLAYRIGHT_REMOTE_TOKEN_FILE", token_file);
-        std::env::set_var("PLAYRIGHT_REMOTE_TOKEN", token);
+        let abs_token_file = if token_file.is_absolute() {
+            token_file.clone()
+        } else {
+            std::env::current_dir()?.join(token_file)
+        };
+        let resolved_token_file = std::fs::canonicalize(&abs_token_file).unwrap_or(abs_token_file);
+        // Validate token file is readable and non-empty without copying the secret into env vars.
+        let _ = crate::client::read_token_file(&resolved_token_file)?;
+        std::env::set_var("PLAYRIGHT_REMOTE_TOKEN_FILE", &resolved_token_file);
     }
     setup_cmd::SETUP_QUIET.store(cli.quiet || cli.json, std::sync::atomic::Ordering::Relaxed);
     let is_debug_test = matches!(
@@ -1736,6 +1742,7 @@ async fn handle_daemon_cmd(
                 playright_daemon::DaemonRunOptions {
                     listen,
                     allow_remote_bind,
+                    detached,
                 },
             )
             .await;
@@ -1754,8 +1761,10 @@ async fn handle_daemon_cmd(
                     "cannot start a remote daemon locally; run `playright daemon start --listen <host:port>` on the remote host"
                 );
             }
-            let mut generated_token_info: Option<(String, std::path::PathBuf)> = None;
             let has_listen = listen.is_some();
+            let had_env_token = std::env::var("PLAYRIGHT_DAEMON_TOKEN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
             if let Some(ref listen_addr) = listen {
                 playright_daemon::remote::validate_tcp_bind_addr(listen_addr, allow_remote_bind)?;
                 if is_daemon_instance_locked(paths) {
@@ -1764,15 +1773,9 @@ async fn handle_daemon_cmd(
                     );
                 }
                 paths.ensure_dirs()?;
-                let (token, was_generated, token_path) =
-                    playright_daemon::remote::resolve_or_create_bearer_token(&paths.runtime_dir)?;
                 std::env::set_var("PLAYRIGHT_DAEMON_LISTEN", listen_addr);
                 if allow_remote_bind {
                     std::env::set_var("PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND", "1");
-                }
-                std::env::set_var("PLAYRIGHT_DAEMON_TOKEN", &token);
-                if let (true, Some(tp)) = (was_generated, token_path) {
-                    generated_token_info = Some((token, tp));
                 }
             }
             let _ = connect(paths, true).await?;
@@ -1794,11 +1797,16 @@ async fn handle_daemon_cmd(
                 if let Some(addr) = bound_addr {
                     eprintln!("[playrightd] remote TCP listening on tcp://{addr}");
                 }
-                if let Some((token, tp)) = generated_token_info {
-                    eprintln!(
-                        "[playrightd] remote bearer token (0600 saved to {}): {token}",
-                        tp.display()
-                    );
+                if !had_env_token {
+                    let token_file = paths
+                        .runtime_dir
+                        .join(playright_daemon::remote::REMOTE_TOKEN_FILE);
+                    if let Ok(token) = crate::client::read_token_file(&token_file) {
+                        eprintln!(
+                            "[playrightd] remote bearer token (0600 saved to {}): {token}",
+                            token_file.display()
+                        );
+                    }
                 }
             }
             let resp = send_command(paths, "default", Command::Status, false).await?;
@@ -1918,13 +1926,21 @@ async fn handle_daemon_connect(
         cmd.arg("-p").arg(ssh_port.to_string());
     }
     cmd.arg("--").arg(&ssh_target.destination);
-    cmd.stdin(std::process::Stdio::inherit())
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to launch ssh for port-forward: {e}"))?;
+
+    // Briefly verify ssh did not fail immediately (e.g. bad host/port or local bind conflict)
+    // before printing the export line.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    if let Some(status) = child.try_wait()? {
+        anyhow::bail!("ssh port-forward exited with status {status}");
+    }
 
     let remote_url = format!("tcp://127.0.0.1:{effective_local_port}");
     if json {
