@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-14
+
+### Fixed
+- **Drop-in `@playwright/test` resolution under Bun**: inject a Bun `--preload` (`Bun.plugin` `build.module`) hook so `@playwright/test`, `@playright/test`, and `@crewkit/playright` resolve to PlayRight's SDK before any local `node_modules/@playwright/test` installed in the repository.
+- **WebKit nested iframe `parentFrame()`**: track `parentDocId`/`parentUrl` in `frameTrackerScript` and resolve real parent frame IDs in `swift/playright-webkit/main.swift` so depth ≥ 2 nested iframes report their true parent frame instead of `"main"`.
+
 ## [0.3.16] - 2026-12-14
 
 ### Added
