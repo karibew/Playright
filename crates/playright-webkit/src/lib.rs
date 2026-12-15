@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod engine;
+pub mod ios_driver;
+pub mod ios_simulator;
 #[cfg(target_os = "macos")]
 mod proxy;
 #[cfg(target_os = "macos")]
@@ -14,6 +16,11 @@ use playright_protocol::ErrorCode;
 
 #[cfg(target_os = "macos")]
 pub use engine::WebKitEngine;
+pub use ios_driver::IosSafariDriver;
+pub use ios_simulator::{
+    boot_simulator, list_ios_simulators, open_url_in_simulator, parse_simctl_devices_json,
+    screenshot_simulator, select_simulator, shutdown_simulator, IosSimulatorDevice,
+};
 
 pub fn resolve_webkit_helper_binary() -> Result<PathBuf, EngineError> {
     if let Ok(env_bin) = std::env::var("PLAYRIGHT_WEBKIT_BIN") {

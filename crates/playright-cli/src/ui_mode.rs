@@ -800,6 +800,7 @@ fn build_run_args(opts: &UiModeOpts, req: &RunRequestBody) -> Vec<String> {
         args.push(match eng {
             EngineKind::Chromium => "chromium".to_string(),
             EngineKind::WebKit => "webkit".to_string(),
+            EngineKind::IosSafari => "ios-safari".to_string(),
         });
     }
     args.push("test".to_string());

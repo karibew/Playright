@@ -43,6 +43,7 @@ import type {
   Browser,
   BrowserTracingOptions,
   CDPSession,
+  EngineName,
   NewContextOptions,
   Page,
   PlayRightConfig,
@@ -65,7 +66,7 @@ interface WorkerJob {
   lineFilters?: Record<string, number> | null;
   projectName?: string | null;
   projectUse?: PlayRightUseOptions | null;
-  engineOverride?: 'chromium' | 'webkit' | null;
+  engineOverride?: EngineName | null;
   updateSnapshots: boolean;
   retries: number;
   forbidOnly?: boolean;
@@ -351,7 +352,7 @@ function shouldRetainTrace(mode: TraceMode, retry: number, attemptFailed: boolea
 async function leaseBrowserContext(
   client: DaemonSocketClient,
   socketPath: string,
-  engine: 'chromium' | 'webkit',
+  engine: EngineName,
   useOpts: PlayRightUseOptions,
   configDir: string,
   recordVideo?: RecordVideoOptions
@@ -477,7 +478,7 @@ async function leaseBrowserContext(
 function makeBrowser(args: {
   client: DaemonSocketClient;
   socketPath: string;
-  engine: 'chromium' | 'webkit';
+  engine: EngineName;
   configDir: string;
   baseUse: () => PlayRightUseOptions;
   mainContext: () => BrowserContextImpl | null;
@@ -1696,7 +1697,7 @@ async function main(): Promise<void> {
             if (useOpts.testIdAttribute) {
               selectors.setTestIdAttribute(useOpts.testIdAttribute);
             }
-            if (engine === 'webkit' && useOpts.locale && !warnedWebkitLocale) {
+            if ((engine === 'webkit' || engine === 'ios-safari') && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error(
                 '[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, ' +

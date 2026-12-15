@@ -10,6 +10,7 @@ import {
 import { createZipArchive } from './har.ts';
 import type {
   ConsoleMessage,
+  EngineName,
   Request,
   Response,
   Tracing,
@@ -31,7 +32,7 @@ export interface TracingPageHandle {
 }
 
 export interface TracingContextHost {
-  engineName: 'chromium' | 'webkit';
+  engineName: EngineName;
   pagesForTrace(): TracingPageHandle[];
   ownsTarget(target: unknown): boolean;
   pageIdForTarget(target: unknown): string | undefined;

@@ -22,7 +22,7 @@ use playright_protocol::{
     RpcError, ScrollDirection, SessionSummary, TabLifecycleState, TelemetryDelta, TelemetryEvent,
     TelemetryEventKind, ViewportConfig,
 };
-use playright_webkit::WebKitEngine;
+use playright_webkit::{IosSafariDriver, WebKitEngine};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -421,8 +421,10 @@ pub struct DaemonState {
     pub chromium_engine: Arc<RwLock<Option<Arc<ChromiumEngine>>>>,
     pub chromium_profile_dir: Mutex<Option<PathBuf>>,
     pub webkit_engine: Arc<RwLock<Option<Arc<WebKitEngine>>>>,
+    pub ios_safari_engine: Arc<RwLock<Option<Arc<IosSafariDriver>>>>,
     pub chromium_epoch: AtomicU64,
     pub webkit_epoch: AtomicU64,
+    pub ios_safari_epoch: AtomicU64,
     pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
     pub fast_sessions: Arc<RwLock<HashMap<String, SessionFastHandle>>>,
     pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
@@ -574,8 +576,10 @@ impl DaemonState {
             chromium_engine: Arc::new(RwLock::new(None)),
             chromium_profile_dir: Mutex::new(None),
             webkit_engine: Arc::new(RwLock::new(None)),
+            ios_safari_engine: Arc::new(RwLock::new(None)),
             chromium_epoch: AtomicU64::new(1),
             webkit_epoch: AtomicU64::new(1),
+            ios_safari_epoch: AtomicU64::new(1),
             sessions: Arc::new(Mutex::new(initial_sessions)),
             fast_sessions: Arc::new(RwLock::new(initial_fast)),
             route_pages: Arc::new(RwLock::new(HashMap::new())),
@@ -592,6 +596,7 @@ impl DaemonState {
         match kind {
             EngineKind::Chromium => self.chromium_epoch.load(Ordering::Acquire),
             EngineKind::WebKit => self.webkit_epoch.load(Ordering::Acquire),
+            EngineKind::IosSafari => self.ios_safari_epoch.load(Ordering::Acquire),
         }
     }
 
@@ -605,6 +610,10 @@ impl DaemonState {
                 None => false,
             },
             EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
+                Some(eng) => eng.helper_pid().is_some(),
+                None => false,
+            },
+            EngineKind::IosSafari => match self.ios_safari_engine.read().await.as_ref() {
                 Some(eng) => eng.helper_pid().is_some(),
                 None => false,
             },
@@ -625,6 +634,10 @@ impl DaemonState {
             }
             EngineKind::WebKit => {
                 let (eng, epoch) = self.ensure_webkit_engine_with_epoch().await?;
+                Ok((eng as Arc<dyn BrowserEngine>, epoch))
+            }
+            EngineKind::IosSafari => {
+                let (eng, epoch) = self.ensure_ios_safari_engine_with_epoch().await?;
                 Ok((eng as Arc<dyn BrowserEngine>, epoch))
             }
         }
@@ -717,6 +730,10 @@ impl DaemonState {
             }
             EngineKind::WebKit => {
                 let eng = self.ensure_webkit_engine().await?;
+                Ok(eng as Arc<dyn BrowserEngine>)
+            }
+            EngineKind::IosSafari => {
+                let eng = self.ensure_ios_safari_engine().await?;
                 Ok(eng as Arc<dyn BrowserEngine>)
             }
         }
@@ -860,6 +877,49 @@ impl DaemonState {
         Ok((eng, self.engine_epoch_for(EngineKind::WebKit)))
     }
 
+    pub async fn ensure_ios_safari_engine(&self) -> Result<Arc<IosSafariDriver>, CodedAppError> {
+        Ok(self.ensure_ios_safari_engine_with_epoch().await?.0)
+    }
+
+    async fn ensure_ios_safari_engine_with_epoch(
+        &self,
+    ) -> Result<(Arc<IosSafariDriver>, u64), CodedAppError> {
+        {
+            let guard = self.ios_safari_engine.read().await;
+            if let Some(eng) = guard.as_ref() {
+                if let Ok(h) = eng.health_check().await {
+                    if h.alive {
+                        return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::IosSafari)));
+                    }
+                }
+            }
+        }
+
+        let mut guard = self.ios_safari_engine.write().await;
+        if let Some(eng) = guard.as_ref() {
+            if let Ok(h) = eng.health_check().await {
+                if h.alive {
+                    return Ok((Arc::clone(eng), self.engine_epoch_for(EngineKind::IosSafari)));
+                }
+            }
+            warn!("iOS Safari engine is no longer alive; restarting and demoting active iOS Safari sessions to COLD");
+            self.ios_safari_epoch.fetch_add(1, Ordering::AcqRel);
+            self.demote_live_for_engine(EngineKind::IosSafari).await;
+            let _ = eng.shutdown().await;
+            *guard = None;
+        }
+
+        let eng = IosSafariDriver::launch(&self.paths.runtime_dir)
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        info!(
+            "iOS Safari engine started (pid={})",
+            eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
+        );
+        *guard = Some(Arc::clone(&eng));
+        Ok((eng, self.engine_epoch_for(EngineKind::IosSafari)))
+    }
+
     pub async fn force_restart_engine(&self, kind: EngineKind, failed_epoch: u64) {
         match kind {
             EngineKind::Chromium => {
@@ -884,6 +944,18 @@ impl DaemonState {
                     warn!("Forcing WebKit engine restart after EngineDisconnected (epoch={failed_epoch})");
                     self.webkit_epoch.fetch_add(1, Ordering::AcqRel);
                     self.demote_live_for_engine(EngineKind::WebKit).await;
+                    let _ = eng.shutdown().await;
+                }
+            }
+            EngineKind::IosSafari => {
+                let mut guard = self.ios_safari_engine.write().await;
+                if self.ios_safari_epoch.load(Ordering::Acquire) != failed_epoch {
+                    return;
+                }
+                if let Some(eng) = guard.take() {
+                    warn!("Forcing iOS Safari engine restart after EngineDisconnected (epoch={failed_epoch})");
+                    self.ios_safari_epoch.fetch_add(1, Ordering::AcqRel);
+                    self.demote_live_for_engine(EngineKind::IosSafari).await;
                     let _ = eng.shutdown().await;
                 }
             }
@@ -2539,6 +2611,13 @@ impl DaemonState {
             None
         };
 
+        let ios_opt = { self.ios_safari_engine.read().await.clone() };
+        let ios_health = if let Some(eng) = ios_opt {
+            eng.health_check().await.ok()
+        } else {
+            None
+        };
+
         let mut hot_tabs = 0;
         let mut frozen_tabs = 0;
         let mut cold_tabs = 0;
@@ -2562,8 +2641,12 @@ impl DaemonState {
             .unwrap_or(0);
         let chromium_pid = chrom_health.as_ref().and_then(|h| h.pid);
         let chromium_rss = chrom_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
-        let webkit_pid = wk_health.as_ref().and_then(|h| h.pid);
-        let webkit_rss = wk_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
+        let webkit_pid = wk_health
+            .as_ref()
+            .and_then(|h| h.pid)
+            .or_else(|| ios_health.as_ref().and_then(|h| h.pid));
+        let webkit_rss = wk_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0)
+            + ios_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
         let prewarmed = chrom_health.as_ref().map(|h| h.prewarmed_count).unwrap_or(0);
 
         DaemonStatus {
@@ -2950,6 +3033,9 @@ impl DaemonState {
             retention::discard(&self.paths, &profile, Kind::Profiles);
         }
         if let Some(eng) = self.webkit_engine.write().await.take() {
+            let _ = eng.shutdown().await;
+        }
+        if let Some(eng) = self.ios_safari_engine.write().await.take() {
             let _ = eng.shutdown().await;
         }
         if let Some(dl) = playright_engine::DOWNLOAD_ROOT.get() {

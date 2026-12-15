@@ -70,10 +70,13 @@ fn parse_open(args: &[String]) -> Result<BatchStep, String> {
             }
             "--engine" => {
                 i += 1;
-                let eng = args.get(i).ok_or("--engine requires chromium or webkit")?;
+                let eng = args
+                    .get(i)
+                    .ok_or("--engine requires chromium, webkit, or ios-safari")?;
                 engine = Some(match eng.as_str() {
                     "chromium" => EngineKind::Chromium,
                     "webkit" => EngineKind::WebKit,
+                    "ios-safari" | "ios" => EngineKind::IosSafari,
                     other => return Err(format!("invalid --engine in batch step: {other}")),
                 });
             }

@@ -24,6 +24,8 @@ pub enum EngineKind {
     #[default]
     Chromium,
     WebKit,
+    #[serde(rename = "ios-safari", alias = "ios")]
+    IosSafari,
 }
 
 impl std::fmt::Display for EngineKind {
@@ -31,6 +33,7 @@ impl std::fmt::Display for EngineKind {
         match self {
             Self::Chromium => write!(f, "chromium"),
             Self::WebKit => write!(f, "webkit"),
+            Self::IosSafari => write!(f, "ios-safari"),
         }
     }
 }

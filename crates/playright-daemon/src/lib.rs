@@ -3,6 +3,7 @@ pub mod budget;
 pub mod config;
 pub mod reaper;
 pub mod recorder;
+pub mod remote;
 pub mod retention;
 pub mod rpc;
 pub mod session;
@@ -13,20 +14,36 @@ pub mod web_server;
 
 use std::sync::Arc;
 
-use tokio::net::UnixListener;
-use tracing::{error, info};
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
 
 use crate::config::{PlayRightConfig, RuntimePaths};
-use crate::rpc::handle_connection;
+use crate::rpc::{handle_connection, handle_tcp_connection};
 use crate::session::{sweeper_loop, DaemonState};
 
+#[derive(Debug, Clone, Default)]
+pub struct DaemonRunOptions {
+    pub listen: Option<String>,
+    pub allow_remote_bind: bool,
+    pub detached: bool,
+}
+
 pub async fn run_daemon() -> anyhow::Result<()> {
+    run_daemon_with_options(DaemonRunOptions::default()).await
+}
+
+pub async fn run_daemon_with_options(opts: DaemonRunOptions) -> anyhow::Result<()> {
     #[cfg(unix)]
     unsafe {
         // Ensure sockets, vaults, hibernated states, and frame caches are owner-only (0600/0700).
         // Web servers get the previous mask back: it is the user's.
         web_server::set_spawn_umask(libc::umask(0o077) as u32);
     }
+
+    // Validate TCP listen options before taking locks or modifying runtime files.
+    let remote_listen =
+        remote::resolve_listen_config_from_env(opts.listen.as_deref(), opts.allow_remote_bind)?;
 
     let paths = RuntimePaths::resolve()?;
     paths.ensure_dirs()?;
@@ -103,6 +120,41 @@ pub async fn run_daemon() -> anyhow::Result<()> {
     }
 
     std::fs::write(&paths.pid_path, std::process::id().to_string())?;
+
+    let mut tcp_listener: Option<TcpListener> = None;
+    let mut tcp_token: Option<Arc<String>> = None;
+    let mut tcp_conn_sem: Option<Arc<Semaphore>> = None;
+    let mut generated_token = false;
+
+    if let Some(rcfg) = remote_listen {
+        // Bind TCP listener BEFORE writing token/addr files so bind failures leave no stale files.
+        let bound = TcpListener::bind(rcfg.addr).await?;
+        let actual_addr = bound.local_addr()?;
+        let (token, was_generated, token_path) =
+            remote::resolve_or_create_bearer_token(&paths.runtime_dir)?;
+        remote::write_addr_file(&paths.runtime_dir, actual_addr)?;
+        if !opts.detached {
+            eprintln!("[playrightd] remote TCP listening on tcp://{actual_addr}");
+            if let (true, Some(tp)) = (was_generated, token_path.as_ref()) {
+                eprintln!(
+                    "[playrightd] remote bearer token (0600 saved to {}): {token}",
+                    tp.display()
+                );
+            }
+        }
+        info!(
+            "playrightd remote TCP listening on tcp://{actual_addr} (auth=bearer, max_conns={})",
+            remote::MAX_TCP_CONNECTIONS
+        );
+        tcp_listener = Some(bound);
+        tcp_token = Some(Arc::new(token));
+        tcp_conn_sem = Some(Arc::new(Semaphore::new(remote::MAX_TCP_CONNECTIONS)));
+        generated_token = was_generated;
+    }
+
+    let runtime_dir_for_cleanup = paths.runtime_dir.clone();
+    let has_tcp = tcp_listener.is_some();
+
     info!(
         "playrightd listening on {} (pid={})",
         paths.socket_path.display(),
@@ -183,6 +235,39 @@ pub async fn run_daemon() -> anyhow::Result<()> {
                     }
                 }
             }
+            tcp_accept = async {
+                match tcp_listener.as_ref() {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match tcp_accept {
+                    Ok((stream, _peer_addr)) => {
+                        if let (Some(tok), Some(sem)) = (tcp_token.as_ref(), tcp_conn_sem.as_ref()) {
+                            match Arc::clone(sem).try_acquire_owned() {
+                                Ok(permit) => {
+                                    let st = Arc::clone(&state);
+                                    let tok = Arc::clone(tok);
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        handle_tcp_connection(stream, st, tok).await;
+                                    });
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "remote TCP connection cap ({}) reached; dropping incoming connection",
+                                        remote::MAX_TCP_CONNECTIONS
+                                    );
+                                    drop(stream);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("remote TCP accept error: {e}");
+                    }
+                }
+            }
             _ = state.shutdown_notify.notified() => {
                 break;
             }
@@ -190,5 +275,8 @@ pub async fn run_daemon() -> anyhow::Result<()> {
     }
 
     state.shutdown().await;
+    if has_tcp {
+        remote::cleanup_remote_files(&runtime_dir_for_cleanup, generated_token);
+    }
     Ok(())
 }

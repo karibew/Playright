@@ -1,7 +1,7 @@
 // src/worker.ts
 import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
 import fsSync2 from "node:fs";
-import fs8 from "node:fs/promises";
+import fs9 from "node:fs/promises";
 import path8 from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 // src/ipc.ts
+import fs from "node:fs";
 import net from "node:net";
 var PROTOCOL_VERSION = 1;
 function pageUrlListeners() {
@@ -164,13 +165,76 @@ var SLOW_MO_COMMANDS = new Set([
   "bring_to_front",
   "set_viewport"
 ]);
+var REMOTE_AUTH_TIMEOUT_MS = 1e4;
+var MAX_FRAME_BYTES = 64 * 1024 * 1024;
+function parseRemoteEndpoint(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("tcp://")) {
+    throw new Error(`Invalid PLAYRIGHT_REMOTE '${trimmed}': expected tcp://<host>:<port> (e.g. tcp://127.0.0.1:9444)`);
+  }
+  const rest = trimmed.slice("tcp://".length);
+  if (!rest || rest.includes("/") || rest.includes("?") || rest.includes("#") || rest.includes("@") || /\s/.test(rest)) {
+    throw new Error(`Invalid PLAYRIGHT_REMOTE '${trimmed}': expected tcp://<host>:<port> with no path, query, or userinfo`);
+  }
+  let host;
+  let portStr;
+  if (rest.startsWith("[")) {
+    const closeIdx = rest.indexOf("]:");
+    if (closeIdx < 0) {
+      throw new Error(`Invalid IPv6 PLAYRIGHT_REMOTE '${trimmed}': expected tcp://[<ipv6>]:<port>`);
+    }
+    host = rest.slice(1, closeIdx);
+    portStr = rest.slice(closeIdx + 2);
+    if (!host || !net.isIPv6(host)) {
+      throw new Error(`Invalid IPv6 address '${host}' in PLAYRIGHT_REMOTE '${trimmed}'`);
+    }
+  } else {
+    const colonIdx = rest.lastIndexOf(":");
+    if (colonIdx <= 0) {
+      throw new Error(`Invalid PLAYRIGHT_REMOTE '${trimmed}': missing :<port>`);
+    }
+    host = rest.slice(0, colonIdx);
+    portStr = rest.slice(colonIdx + 1);
+    if (host.includes(":")) {
+      throw new Error(`Invalid host in PLAYRIGHT_REMOTE '${trimmed}': wrap IPv6 addresses in brackets, e.g. tcp://[::1]:9444`);
+    }
+  }
+  if (!/^\d+$/.test(portStr)) {
+    throw new Error(`Invalid port '${portStr}' in PLAYRIGHT_REMOTE '${trimmed}'`);
+  }
+  const port = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid port '${portStr}' in PLAYRIGHT_REMOTE '${trimmed}': must be 1..=65535`);
+  }
+  const displayUrl = host.includes(":") ? `tcp://[${host}]:${port}` : `tcp://${host}:${port}`;
+  return { host, port, displayUrl };
+}
+function resolveRemoteTcpConfig() {
+  const rawRemote = process.env.PLAYRIGHT_REMOTE?.trim();
+  if (!rawRemote)
+    return null;
+  const endpoint = parseRemoteEndpoint(rawRemote);
+  let token = "";
+  const tokenFile = process.env.PLAYRIGHT_REMOTE_TOKEN_FILE?.trim();
+  if (tokenFile) {
+    token = fs.readFileSync(tokenFile, "utf8").trim();
+  } else if (process.env.PLAYRIGHT_REMOTE_TOKEN !== undefined) {
+    token = process.env.PLAYRIGHT_REMOTE_TOKEN.trim();
+  }
+  if (!token) {
+    throw new Error(`PLAYRIGHT_REMOTE (${endpoint.displayUrl}) requires authentication: set PLAYRIGHT_REMOTE_TOKEN or PLAYRIGHT_REMOTE_TOKEN_FILE`);
+  }
+  return { ...endpoint, token };
+}
 
 class DaemonSocketClient {
   socketPath;
   socket = null;
+  connectingSock = null;
   buffer = Buffer.alloc(0);
   nextReqId = 1;
   pending = new Map;
+  authPending = null;
   connecting = null;
   closed = false;
   constructor(socketPath) {
@@ -204,13 +268,117 @@ class DaemonSocketClient {
     this.connecting = new Promise((resolve, reject) => {
       let settled = false;
       this.buffer = Buffer.alloc(0);
+      let remote;
+      try {
+        remote = resolveRemoteTcpConfig();
+      } catch (err) {
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      if (remote) {
+        const remoteCfg = remote;
+        const sock2 = net.createConnection({ host: remoteCfg.host, port: remoteCfg.port }, () => {
+          if (this.closed) {
+            sock2.destroy();
+            if (!settled) {
+              settled = true;
+              reject(new Error("DaemonSocketClient closed"));
+            }
+            return;
+          }
+          sock2.setNoDelay(true);
+          const timer = setTimeout(() => {
+            if (this.authPending?.sock === sock2) {
+              this.authPending = null;
+            }
+            if (!settled) {
+              settled = true;
+              sock2.destroy();
+              reject(new Error(`Timed out authenticating with remote playrightd at ${remoteCfg.displayUrl}`));
+            }
+          }, REMOTE_AUTH_TIMEOUT_MS);
+          this.authPending = {
+            sock: sock2,
+            timer,
+            displayUrl: remoteCfg.displayUrl,
+            resolve: () => {
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            },
+            reject: (err) => {
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+            }
+          };
+          const authBytes = Buffer.from(JSON.stringify({ token: remoteCfg.token }), "utf8");
+          const header = Buffer.allocUnsafe(5);
+          header[0] = 74;
+          header.writeUInt32LE(authBytes.length, 1);
+          sock2.write(Buffer.concat([header, authBytes]));
+        });
+        this.connectingSock = sock2;
+        sock2.on("error", (err) => {
+          if (this.connectingSock === sock2) {
+            this.connectingSock = null;
+          }
+          if (this.authPending?.sock === sock2) {
+            clearTimeout(this.authPending.timer);
+            this.authPending = null;
+          }
+          const wrapped = new Error(`Failed to connect to remote playrightd at ${remoteCfg.displayUrl}: ${err.message}`);
+          if (!settled) {
+            settled = true;
+            reject(wrapped);
+          }
+          this.rejectAllPending(wrapped);
+        });
+        sock2.on("data", (chunk) => this.onData(chunk));
+        sock2.on("close", () => {
+          if (this.connectingSock === sock2) {
+            this.connectingSock = null;
+          }
+          if (this.authPending?.sock === sock2) {
+            clearTimeout(this.authPending.timer);
+            this.authPending = null;
+          }
+          this.buffer = Buffer.alloc(0);
+          if (this.socket === sock2) {
+            this.socket = null;
+          }
+          if (!settled) {
+            settled = true;
+            reject(new Error(`Remote playrightd (${remoteCfg.displayUrl}) closed connection during authentication`));
+          }
+          this.abandoned.clear();
+          this.rejectAllPending(new Error(`Remote playrightd (${remoteCfg.displayUrl}) closed connection unexpectedly`));
+        });
+        return;
+      }
       const sock = net.createConnection({ path: this.socketPath }, () => {
+        if (this.closed) {
+          sock.destroy();
+          if (!settled) {
+            settled = true;
+            reject(new Error("DaemonSocketClient closed"));
+          }
+          return;
+        }
         sock.write(Buffer.from([74]));
+        this.connectingSock = null;
         this.socket = sock;
         settled = true;
         resolve();
       });
+      this.connectingSock = sock;
       sock.on("error", (err) => {
+        if (this.connectingSock === sock) {
+          this.connectingSock = null;
+        }
         if (!settled) {
           settled = true;
           reject(err);
@@ -219,6 +387,9 @@ class DaemonSocketClient {
       });
       sock.on("data", (chunk) => this.onData(chunk));
       sock.on("close", () => {
+        if (this.connectingSock === sock) {
+          this.connectingSock = null;
+        }
         this.buffer = Buffer.alloc(0);
         if (this.socket === sock) {
           this.socket = null;
@@ -239,10 +410,49 @@ class DaemonSocketClient {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 4) {
       const frameLen = this.buffer.readUInt32LE(0);
+      if (frameLen > MAX_FRAME_BYTES) {
+        const err = new Error(`playrightd frame length ${frameLen} exceeds maximum allowed ${MAX_FRAME_BYTES}`);
+        this.buffer = Buffer.alloc(0);
+        if (this.authPending) {
+          clearTimeout(this.authPending.timer);
+          const pendingAuth = this.authPending;
+          this.authPending = null;
+          pendingAuth.sock.destroy();
+          pendingAuth.reject(err);
+        } else if (this.socket && !this.socket.destroyed) {
+          this.socket.destroy();
+        }
+        this.rejectAllPending(err);
+        return;
+      }
       if (this.buffer.length < 4 + frameLen)
         break;
       const payload = this.buffer.subarray(4, 4 + frameLen).toString("utf8");
       this.buffer = this.buffer.subarray(4 + frameLen);
+      if (this.authPending) {
+        const pendingAuth = this.authPending;
+        this.authPending = null;
+        clearTimeout(pendingAuth.timer);
+        let authResp;
+        try {
+          authResp = JSON.parse(payload);
+        } catch (err) {
+          pendingAuth.sock.destroy();
+          pendingAuth.reject(new Error(`Invalid auth response from remote playrightd (${pendingAuth.displayUrl}): ${err instanceof Error ? err.message : String(err)}`));
+          return;
+        }
+        if (authResp.ok === true) {
+          if (this.connectingSock === pendingAuth.sock) {
+            this.connectingSock = null;
+          }
+          this.socket = pendingAuth.sock;
+          pendingAuth.resolve();
+          continue;
+        }
+        pendingAuth.sock.destroy();
+        pendingAuth.reject(new Error(`Remote playrightd authentication failed (${pendingAuth.displayUrl}): ${authResp.error ?? "unauthorized"}`));
+        return;
+      }
       let resp;
       try {
         resp = JSON.parse(payload);
@@ -387,6 +597,17 @@ ${frames}`;
   close() {
     this.closed = true;
     testAbortState().clients.delete(this);
+    if (this.authPending) {
+      clearTimeout(this.authPending.timer);
+      const pendingAuth = this.authPending;
+      this.authPending = null;
+      pendingAuth.sock.destroy();
+      pendingAuth.reject(new Error("DaemonSocketClient closed"));
+    }
+    if (this.connectingSock && !this.connectingSock.destroyed) {
+      this.connectingSock.destroy();
+    }
+    this.connectingSock = null;
     this.buffer = Buffer.alloc(0);
     this.rejectAllPending(new Error("DaemonSocketClient closed"));
     if (this.socket && !this.socket.destroyed) {
@@ -530,7 +751,7 @@ function pendingApiCall() {
 
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs7 from "node:fs";
+import fs8 from "node:fs";
 import { STATUS_CODES } from "node:http";
 import path7 from "node:path";
 
@@ -1937,7 +2158,7 @@ function parseAriaTemplate(text) {
 }
 
 // src/locator.ts
-import fs2 from "node:fs/promises";
+import fs3 from "node:fs/promises";
 import path2 from "node:path";
 
 // src/selectors.ts
@@ -1956,7 +2177,7 @@ var selectors = {
 };
 
 // src/handles.ts
-import fs from "node:fs/promises";
+import fs2 from "node:fs/promises";
 import path from "node:path";
 var HANDLE_BRAND = Symbol.for("playright.JSHandleImpl");
 function normalizeFnSource(src) {
@@ -2764,7 +2985,7 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
     for (const item of list) {
       if (typeof item === "string") {
         const resolved = path.resolve(item);
-        const bytes = await fs.readFile(resolved);
+        const bytes = await fs2.readFile(resolved);
         const name = path.basename(resolved);
         payloads.push({
           name,
@@ -3835,8 +4056,8 @@ class LocatorImpl {
     const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
-      await fs2.writeFile(options.path, buf);
+      await fs3.mkdir(path2.dirname(options.path), { recursive: true });
+      await fs3.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -3953,7 +4174,7 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fsSync from "node:fs";
-import fs6 from "node:fs/promises";
+import fs7 from "node:fs/promises";
 import https from "node:https";
 import path6 from "node:path";
 import zlib2 from "node:zlib";
@@ -5036,7 +5257,7 @@ function parseTime(time) {
 }
 
 // src/download.ts
-import fs3 from "node:fs/promises";
+import fs4 from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import path3 from "node:path";
 async function readDownloadEvents(client, sessionId) {
@@ -5116,8 +5337,8 @@ class DownloadImpl {
   }
   async saveAs(destination) {
     const source = await this.path();
-    await fs3.mkdir(path3.dirname(path3.resolve(destination)), { recursive: true });
-    await fs3.copyFile(source, destination);
+    await fs4.mkdir(path3.dirname(path3.resolve(destination)), { recursive: true });
+    await fs4.copyFile(source, destination);
   }
   async failure() {
     const f = await this.finished();
@@ -5132,7 +5353,7 @@ class DownloadImpl {
   async delete() {
     const f = await this.finished();
     if (f.path)
-      await fs3.rm(f.path, { force: true });
+      await fs4.rm(f.path, { force: true });
   }
   async cancel() {
     if (this.final)
@@ -5339,7 +5560,7 @@ class CookieJar {
 
 // src/har.ts
 import { createHash, randomUUID } from "node:crypto";
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import path4 from "node:path";
 import zlib from "node:zlib";
 var CRC32_TABLE = (() => {
@@ -5736,13 +5957,13 @@ function getHeaderValue(headers, name) {
 }
 async function atomicWriteFile(targetPath, data) {
   const dir = path4.dirname(targetPath);
-  await fs4.mkdir(dir, { recursive: true });
+  await fs5.mkdir(dir, { recursive: true });
   const tmpPath = path4.join(dir, `${path4.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
   try {
-    await fs4.writeFile(tmpPath, data);
-    await fs4.rename(tmpPath, targetPath);
+    await fs5.writeFile(tmpPath, data);
+    await fs5.rename(tmpPath, targetPath);
   } catch (err) {
-    await fs4.unlink(tmpPath).catch(() => {
+    await fs5.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -5822,7 +6043,7 @@ class HarRouter {
   }
   static async create(harFilePath, options) {
     const resolved = path4.resolve(harFilePath);
-    const raw = await fs4.readFile(resolved);
+    const raw = await fs5.readFile(resolved);
     let zipFiles = null;
     let harJson;
     const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
@@ -5952,7 +6173,7 @@ class HarRouter {
       if (!diskPath.startsWith(baseWithSep)) {
         throw new Error(`Invalid HAR external file path: ${content._file}`);
       }
-      return await fs4.readFile(diskPath);
+      return await fs5.readFile(diskPath);
     }
     if (typeof content.text === "string") {
       if (content.encoding === "base64") {
@@ -6234,7 +6455,7 @@ class HarRecorder {
       await atomicWriteFile(this.targetPath, zipBuf);
     } else {
       const dir = path4.dirname(this.targetPath);
-      await fs4.mkdir(dir, { recursive: true });
+      await fs5.mkdir(dir, { recursive: true });
       for (const [name, data] of attachedFiles.entries()) {
         await atomicWriteFile(path4.join(dir, name), data);
       }
@@ -6245,7 +6466,7 @@ class HarRecorder {
 
 // src/tracing.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import fs5 from "node:fs/promises";
+import fs6 from "node:fs/promises";
 import path5 from "node:path";
 var CAPTURE_METHODS = new Set([
   "page.goto",
@@ -6595,13 +6816,13 @@ function parseQueryParams(rawUrl) {
 async function atomicWriteFile2(targetPath, data) {
   const resolved = path5.resolve(targetPath);
   const dir = path5.dirname(resolved);
-  await fs5.mkdir(dir, { recursive: true });
+  await fs6.mkdir(dir, { recursive: true });
   const tmpPath = path5.join(dir, `${path5.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
   try {
-    await fs5.writeFile(tmpPath, data);
-    await fs5.rename(tmpPath, resolved);
+    await fs6.writeFile(tmpPath, data);
+    await fs6.rename(tmpPath, resolved);
   } catch (err) {
-    await fs5.unlink(tmpPath).catch(() => {
+    await fs6.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -7067,10 +7288,10 @@ class TracingImpl {
     if (this.captureSources && chunk.sourceFiles.size > 0) {
       for (const filePath of chunk.sourceFiles) {
         try {
-          const stat = await fs5.stat(filePath);
+          const stat = await fs6.stat(filePath);
           if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES)
             continue;
-          const content = await fs5.readFile(filePath);
+          const content = await fs6.readFile(filePath);
           const key = `resources/src@${sha1Hex(filePath)}.txt`;
           addChunkResource(chunk, key, content);
         } catch {}
@@ -8770,7 +8991,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs6.readFile(path6.resolve(script.path), "utf8");
+      return await fs7.readFile(path6.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -9137,8 +9358,8 @@ class VideoImpl {
   async saveAs(targetPath) {
     const src = await this.finalizedPromise;
     const dest = path6.resolve(targetPath);
-    await fs6.mkdir(path6.dirname(dest), { recursive: true });
-    await fs6.copyFile(src, dest);
+    await fs7.mkdir(path6.dirname(dest), { recursive: true });
+    await fs7.copyFile(src, dest);
   }
   async delete() {
     const src = await this.finalizedPromise;
@@ -9146,7 +9367,7 @@ class VideoImpl {
       return;
     this.deleted = true;
     try {
-      await fs6.unlink(src);
+      await fs7.unlink(src);
     } catch (err) {
       if (err?.code !== "ENOENT") {
         throw err;
@@ -10685,7 +10906,7 @@ ${rawExpr}
     let content = options.content ?? "";
     if (typeof options.path === "string") {
       const absPath = path6.resolve(options.path);
-      const raw = await fs6.readFile(absPath, "utf8");
+      const raw = await fs7.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -10725,7 +10946,7 @@ ${rawExpr}
     let content = options.content ?? "";
     if (typeof options.path === "string") {
       const absPath = path6.resolve(options.path);
-      const raw = await fs6.readFile(absPath, "utf8");
+      const raw = await fs7.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -11299,7 +11520,7 @@ ${rawExpr}
             const fetcher = new APIRequestContextImpl({
               cookies: {
                 headerFor: async (url) => {
-                  if (sentCookies || this.browserContext.engineName !== "webkit") {
+                  if (sentCookies || this.browserContext.engineName !== "webkit" && this.browserContext.engineName !== "ios-safari") {
                     return;
                   }
                   const sock = new DaemonSocketClient(this.socketPath);
@@ -11609,8 +11830,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs6.writeFile(options.path, bytes);
+      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs7.writeFile(options.path, bytes);
     }
     return bytes;
   }
@@ -11699,8 +11920,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs6.writeFile(options.path, buf);
+      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs7.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -12734,10 +12955,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs6.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs7.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs6.chmod(options.path, 384);
+        await fs7.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -12897,10 +13118,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs6.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs6.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
+      await fs7.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs6.chmod(options.path, 384);
+        await fs7.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -13920,10 +14141,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs7.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
-        fs7.writeFileSync(snapshotPath, normalized, "utf8");
+        fs8.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
+        fs8.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs7.existsSync(snapshotPath)) {
+      if (!fs8.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -13942,7 +14163,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs7.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs8.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -14556,21 +14777,21 @@ Matcher error: received value must be a string or Buffer
         snapshotPath = path7.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs7.existsSync(snapshotPath)) {
-        fs7.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
-        fs7.writeFileSync(snapshotPath, actualBuf);
+      if (!fs8.existsSync(snapshotPath)) {
+        fs8.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
+        fs8.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs7.readFileSync(snapshotPath);
+      const expectedBuf = fs8.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs7.writeFileSync(snapshotPath, actualBuf);
+        fs8.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {
@@ -15439,7 +15660,7 @@ async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
   if (typeof state2 === "string") {
-    return JSON.parse(await fs8.readFile(path8.resolve(configDir, state2), "utf8"));
+    return JSON.parse(await fs9.readFile(path8.resolve(configDir, state2), "utf8"));
   }
   return state2;
 }
@@ -15708,13 +15929,13 @@ function makeBrowser(args) {
       if (outPath) {
         const resolved = path8.resolve(outPath);
         const dir = path8.dirname(resolved);
-        await fs8.mkdir(dir, { recursive: true });
+        await fs9.mkdir(dir, { recursive: true });
         const tmpPath = path8.join(dir, `${path8.basename(resolved)}.playright-${process.pid}-${randomUUID3()}.tmp`);
         try {
-          await fs8.writeFile(tmpPath, buf);
-          await fs8.rename(tmpPath, resolved);
+          await fs9.writeFile(tmpPath, buf);
+          await fs9.rename(tmpPath, resolved);
         } catch (err) {
-          await fs8.unlink(tmpPath).catch(() => {
+          await fs9.unlink(tmpPath).catch(() => {
             return;
           });
           throw err;
@@ -15737,24 +15958,24 @@ function slugify(parts) {
 }
 async function writeAttachment(job, target, body) {
   if (!job.retentionDir) {
-    await fs8.writeFile(target, body);
+    await fs9.writeFile(target, body);
     return target;
   }
-  const file = await fs8.open(target, "wx", 384).catch((error) => {
+  const file = await fs9.open(target, "wx", 384).catch((error) => {
     if (error.code !== "EEXIST")
       throw error;
     target += `-${randomUUID3()}`;
-    return fs8.open(target, "wx", 384);
+    return fs9.open(target, "wx", 384);
   });
   try {
     await file.writeFile(body);
     const stat = await file.stat({ bigint: true });
-    const absolute = await fs8.realpath(target);
+    const absolute = await fs9.realpath(target);
     const key = createHash3("sha256").update(absolute).digest("hex");
     const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
     const tmp = path8.join(job.retentionDir, `${key}.${randomUUID3()}.new`);
-    await fs8.writeFile(tmp, record, { flag: "wx", mode: 384 });
-    await fs8.rename(tmp, path8.join(job.retentionDir, `${key}.json`));
+    await fs9.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs9.rename(tmp, path8.join(job.retentionDir, `${key}.json`));
     return target;
   } finally {
     await file.close();
@@ -16599,7 +16820,7 @@ async function main() {
                   return;
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
-                await fs8.mkdir(outputDir, { recursive: true });
+                await fs9.mkdir(outputDir, { recursive: true });
                 const target = path8.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
                 const file2 = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file2, body });
@@ -16610,7 +16831,7 @@ async function main() {
             if (useOpts.testIdAttribute) {
               selectors.setTestIdAttribute(useOpts.testIdAttribute);
             }
-            if (engine === "webkit" && useOpts.locale && !warnedWebkitLocale) {
+            if ((engine === "webkit" || engine === "ios-safari") && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error("[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, Intl, Date); the Accept-Language request header keeps the system value.");
             }
@@ -16845,7 +17066,7 @@ ${softSummary}`);
             if (sessionId) {
               try {
                 if (failedErr && useOpts.screenshot !== "off") {
-                  await fs8.mkdir(outputDir, { recursive: true });
+                  await fs9.mkdir(outputDir, { recursive: true });
                   failureSomPath = path8.join(outputDir, "failure-som.webp");
                   const occupied = (p) => {
                     try {
@@ -16892,7 +17113,7 @@ ${softSummary}`);
               }
             }
             if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
-              await fs8.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              await fs9.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === "never") {
                 failureSomPath = undefined;
               }

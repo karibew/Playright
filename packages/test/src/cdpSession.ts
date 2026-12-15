@@ -1,5 +1,5 @@
 import { DaemonSocketClient } from './ipc.ts';
-import type { CDPSession } from './types.ts';
+import type { CDPSession, EngineName } from './types.ts';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Listener = (params: any) => void;
@@ -180,7 +180,7 @@ export class CDPSessionImpl implements CDPSession {
 export interface BrowserCdpSessionHost {
   client: DaemonSocketClient;
   socketPath: string;
-  engine: 'chromium' | 'webkit';
+  engine: EngineName;
 }
 
 /**

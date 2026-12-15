@@ -19,7 +19,8 @@ use playright_vision::{
     diff_webp_images, parse_css_color, prepare_screenshot_frame, prepare_screenshot_webp_frame,
     CropRect, ScreenshotEncoding, DEFAULT_MASK_COLOR,
 };
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
 use tracing::{debug, warn};
 
 use crate::auth::{list_profiles, load_profile, remove_profile};
@@ -39,8 +40,8 @@ struct RpcRequestHeader {
     session_id: String,
 }
 
-async fn send_rpc_decode_error(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+async fn send_rpc_decode_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     fmt: WireFormat,
     request_id: u64,
     session_id: String,
@@ -68,7 +69,7 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         .ok()
         .and_then(|c| c.pid())
         .and_then(|p| u32::try_from(p).ok());
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, writer) = stream.into_split();
     let fmt = match read_handshake(&mut reader).await {
         Ok(f) => f,
         Err(e) => {
@@ -77,6 +78,43 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         }
     };
 
+    Box::pin(handle_rpc_loop(reader, writer, state, peer_pid, fmt)).await;
+}
+
+pub async fn handle_tcp_connection(
+    stream: TcpStream,
+    state: Arc<DaemonState>,
+    expected_token: Arc<String>,
+) {
+    let _ = stream.set_nodelay(true);
+    let (mut reader, mut writer) = stream.into_split();
+    let fmt = match crate::remote::authenticate_tcp_stream(
+        &mut reader,
+        &mut writer,
+        &expected_token,
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(reason) => {
+            debug!("rejected remote TCP connection: {reason}");
+            return;
+        }
+    };
+
+    Box::pin(handle_rpc_loop(reader, writer, state, None, fmt)).await;
+}
+
+async fn handle_rpc_loop<R, W>(
+    mut reader: R,
+    mut writer: W,
+    state: Arc<DaemonState>,
+    peer_pid: Option<u32>,
+    fmt: WireFormat,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut leased_test_sessions: HashSet<String> = HashSet::new();
 
     loop {
@@ -226,7 +264,8 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         };
         let is_ping = matches!(req.command, Command::Ping);
         let has_session_target = target_for_access.is_some();
-        let (result, telemetry_delta) = dispatch_command(&state, req, started, peer_pid).await;
+        let (result, telemetry_delta) =
+            Box::pin(dispatch_command(&state, req, started, peer_pid)).await;
         // A released, closed, or session-less command has no page left to report.
         // `Ping` is used by `expect.poll(() => page.url())` to refresh a session's URL stamp;
         // report it only when `peer_pid` is authorized for `session_id` (no cross-PID leak).
