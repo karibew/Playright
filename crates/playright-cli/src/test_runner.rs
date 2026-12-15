@@ -1247,6 +1247,9 @@ pub(crate) struct TestResultEvent {
     /// Playwright's reports.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) repeat_each_index: usize,
+    /// Structured flake/failure diagnosis derived from the failure capsule (#130).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) diagnosis: Option<crate::flake_diagnosis::FlakeDiagnosis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1291,6 +1294,7 @@ impl TestResultEvent {
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 }
@@ -1354,6 +1358,7 @@ impl TestBegin {
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 }
@@ -2242,6 +2247,12 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         Err(_) => None,
     };
 
+    for r in &mut all_results {
+        if r.diagnosis.is_none() {
+            r.diagnosis = crate::flake_diagnosis::diagnose(r);
+        }
+    }
+
     save_last_run(&results_dir, &all_results, stop.is_stopped());
 
     for reporter_kind in &reporters {
@@ -2338,7 +2349,12 @@ pub async fn run_merge_reports_command(
         cwd.join(&opts.blob_dir)
     };
 
-    let merged = crate::blob_report::load_and_merge_blobs(&blob_dir)?;
+    let mut merged = crate::blob_report::load_and_merge_blobs(&blob_dir)?;
+    for r in &mut merged.results {
+        if r.diagnosis.is_none() {
+            r.diagnosis = crate::flake_diagnosis::diagnose(r);
+        }
+    }
 
     // As in Playwright, `merge-reports` only loads a config when `-c` / `--config` is given,
     // so a repo config with `reporter: 'blob'` does not accidentally hijack merging.
@@ -3651,6 +3667,9 @@ async fn run_single_worker(
                         active_timeout_ms = 0;
                         watchdog_deadline = None;
                         ev.repeat_each_index = job.repeat_each_index;
+                        if ev.diagnosis.is_none() {
+                            ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
+                        }
                         if let Some(ll) = live_list {
                             ll.on_result(&ev);
                         }
@@ -4924,6 +4943,9 @@ fn render_report(
                     if let Some(ref som) = r.failure_som_path {
                         forward_line(machine_stdout, &format!("        frame: {som}"));
                     }
+                    if let Some(ref diag) = r.diagnosis {
+                        forward_line(machine_stdout, &format!("        {}", diag.compact_line()));
+                    }
                 }
             }
 
@@ -4942,6 +4964,9 @@ fn render_report(
                 forward_line(machine_stdout, &format!("  {} flaky", flaky_results.len()));
                 for r in &flaky_results {
                     forward_line(machine_stdout, &format!("    {}", format_test_title(r, list_base)));
+                    if let Some(ref diag) = r.diagnosis {
+                        forward_line(machine_stdout, &format!("      {}", diag.compact_line()));
+                    }
                 }
             }
             if interrupted > 0 {
@@ -5033,14 +5058,23 @@ fn render_report(
             for r in results {
                 if r.status == "passed" {
                     println!(
-                        "PASS  {}:{} > {}{} [{}] ({}ms)",
+                        "PASS  {}:{} > {}{} [{}] ({}ms){}",
                         r.file,
                         r.line,
                         r.titlePath_str(),
                         r.repeat_suffix(),
                         r.project_name,
-                        r.duration_ms
+                        r.duration_ms,
+                        if r.retry > 0 {
+                            format!(" [flaky, retry #{}]", r.retry)
+                        } else {
+                            String::new()
+                        }
                     );
+                    if let Some(ref diag) = r.diagnosis {
+                        println!("  {}", diag.compact_line());
+                        println!("    Suggestion: {}", diag.suggestion);
+                    }
                 } else if r.status == "skipped" {
                     println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else if r.status == "interrupted" {
@@ -5117,6 +5151,13 @@ fn render_report(
                             }
                         }
                     }
+                    if let Some(ref diag) = r.diagnosis {
+                        println!("\n  {}", diag.compact_line());
+                        for ev_line in &diag.evidence {
+                            println!("    - {ev_line}");
+                        }
+                        println!("    Suggestion: {}", diag.suggestion);
+                    }
                     println!("\n  Re-run single test:\n    playright test {}:{}\n", r.file, r.line);
                 }
             }
@@ -5179,6 +5220,11 @@ fn render_report(
                     if let Some(ref som) = r.failure_som_path {
                         println!("        frame: {som}");
                     }
+                    if let Some(ref diag) = r.diagnosis {
+                        println!("        {}", diag.compact_line());
+                    }
+                } else if let Some(ref diag) = r.diagnosis {
+                    println!("        {}", diag.compact_line());
                 }
             }
             let ram_note = total_rss_mb
@@ -5344,6 +5390,7 @@ mod tests {
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 
