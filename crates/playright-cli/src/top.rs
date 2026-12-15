@@ -58,9 +58,13 @@ struct Report {
 
 fn report(snapshot: Snapshot, samples: Vec<Sample>) -> Report {
     let mut roots = HashMap::from([(snapshot.daemon_pid, ("daemon", None))]);
-    for pid in [snapshot.chromium_pid, snapshot.webkit_pid]
-        .into_iter()
-        .flatten()
+    for pid in [
+        snapshot.chromium_pid,
+        snapshot.webkit_pid,
+        snapshot.ios_safari_pid,
+    ]
+    .into_iter()
+    .flatten()
     {
         roots.insert(pid, ("browser", None));
     }

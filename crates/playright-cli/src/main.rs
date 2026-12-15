@@ -981,6 +981,12 @@ async fn real_main() -> anyhow::Result<()> {
     }
 
     if let Subcommands::Ios { action } = cli.command {
+        if crate::client::is_remote_configured() {
+            anyhow::bail!(
+                "`playright ios` manages local macOS Xcode Simulators via `xcrun simctl` and cannot be combined with `--remote` \
+                 (to drive Mobile Safari on a remote macOS daemon, use `playright --remote <url> --engine ios-safari <open|test|...>`)"
+            );
+        }
         return ios_cmd::run_ios_command(action, cli.json, cli.quiet).await;
     }
 
@@ -1900,6 +1906,12 @@ async fn handle_daemon_cmd(
             Ok(())
         }
         DaemonSubcommand::Logs => {
+            if crate::client::is_remote_configured() {
+                anyhow::bail!(
+                    "`playright daemon logs` reads the local daemon log file and is not supported with `--remote`; \
+                     inspect logs on the remote host instead"
+                );
+            }
             let log = playright_daemon::retention::log_path(paths);
             let log = if log.exists() { log } else { paths.log_path.clone() };
             if !log.exists() {

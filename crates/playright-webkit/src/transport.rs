@@ -64,12 +64,15 @@ pub struct WebKitTransport {
     page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>>,
 }
 
+static NEXT_WK_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 impl WebKitTransport {
     pub async fn spawn(binary: &Path, runtime_dir: &Path) -> Result<Arc<Self>, EngineError> {
         let daemon_pid = std::process::id();
-        let socket_path = runtime_dir.join(format!("wk-{daemon_pid}.sock"));
+        let instance_id = NEXT_WK_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let socket_path = runtime_dir.join(format!("wk-{daemon_pid}-{instance_id}.sock"));
         let _ = std::fs::remove_file(&socket_path);
-        let shm_prefix = format!("/prwk_{daemon_pid}");
+        let shm_prefix = format!("/prwk_{daemon_pid}_{instance_id}");
 
         let mut cmd = Command::new(binary);
         if let Some(root) = playright_engine::DOWNLOAD_ROOT.get() {

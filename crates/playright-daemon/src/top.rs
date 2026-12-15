@@ -56,6 +56,8 @@ pub struct Snapshot {
     pub daemon_reaper_pid: Option<u32>,
     pub chromium_pid: Option<u32>,
     pub webkit_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_safari_pid: Option<u32>,
     pub renderer_pids: Vec<u32>,
     pub max_workers: usize,
     pub max_web_servers: usize,
@@ -88,21 +90,19 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         Some(engine) => engine.renderer_pids().await.unwrap_or_default(),
         None => Vec::new(),
     };
-    let webkit_pid = match state
+    let wk_pid = state
         .webkit_engine
         .read()
         .await
         .as_ref()
-        .and_then(|e| e.helper_pid())
-    {
-        Some(pid) => Some(pid),
-        None => state
-            .ios_safari_engine
-            .read()
-            .await
-            .as_ref()
-            .and_then(|e| e.helper_pid()),
-    };
+        .and_then(|e| e.helper_pid());
+    let ios_safari_pid = state
+        .ios_safari_engine
+        .read()
+        .await
+        .as_ref()
+        .and_then(|e| e.helper_pid());
+    let webkit_pid = wk_pid.or(ios_safari_pid);
     let runs = state
         .runs
         .lock()
@@ -116,6 +116,7 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         daemon_reaper_pid: crate::reaper::pid(),
         chromium_pid: chromium.and_then(|e| e.browser_pid()),
         webkit_pid,
+        ios_safari_pid,
         renderer_pids,
         max_workers: state.config.daemon.max_workers,
         max_web_servers: state.config.daemon.max_web_servers,

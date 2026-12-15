@@ -1139,6 +1139,12 @@ async fn lease_server(
     held: usize,
     deadline: Option<tokio::time::Instant>,
 ) -> anyhow::Result<(UnixStream, Address)> {
+    if crate::client::is_remote_configured() {
+        anyhow::bail!(
+            "`webServer` in playright.config is local-only and cannot be leased when targeting a `--remote` daemon; \
+             start your app server on the remote host (or disable `webServer`) and retry"
+        );
+    }
     let mut stream = UnixStream::connect(paths.runtime_dir.join(web_server::SOCKET)).await
         .map_err(|e| anyhow::anyhow!("cannot connect to the webServer manager ({e}). Restart playrightd with `playright daemon stop` and retry"))?;
     anyhow::ensure!(stream.peer_cred()?.uid() == unsafe { libc::geteuid() }, "unexpected webServer manager owner");
