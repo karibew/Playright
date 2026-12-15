@@ -46,6 +46,19 @@ pub struct TestCmdOpts {
     pub last_failed: bool,
     pub only_changed: Option<String>,
     pub shard: Option<String>,
+    /// `--debug`: forces 1 worker, disables timeouts, sets headed mode + `PWDEBUG=1`.
+    pub debug: bool,
+}
+
+fn apply_debug_mode_overrides(opts: &mut TestCmdOpts, extra_env: &mut HashMap<String, String>) {
+    if !opts.debug {
+        return;
+    }
+    opts.workers = Some(1);
+    opts.timeout_ms = Some(0);
+    opts.global_timeout = Some(0);
+    extra_env.insert("PWDEBUG".to_string(), "1".to_string());
+    extra_env.insert("PLAYRIGHT_HEADED".to_string(), "1".to_string());
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1062,7 +1075,7 @@ pub(crate) struct DiffPathsMeta {
     pub(crate) diff: Option<String>,
 }
 
-pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow::Result<i32> {
+pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> anyhow::Result<i32> {
     let cli_shard = opts.shard.as_deref().map(parse_shard_arg).transpose()?;
 
     // The runner owns globalSetup and workers. The daemon owns webServer groups.
@@ -1144,6 +1157,7 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     let mut managed_servers = Vec::new();
     let mut web_server_origins = Vec::new();
     let mut extra_env = HashMap::new();
+    apply_debug_mode_overrides(&mut opts, &mut extra_env);
     let web_servers: Vec<LoadedWebServerMeta> = if opts.list {
         Vec::new()
     } else {
@@ -5574,5 +5588,42 @@ mod tests {
                 ExecutionUnit { file: "serial.spec.ts".to_string(), test_ids: vec![] },
             ]
         );
+    }
+
+    #[test]
+    fn debug_mode_forces_single_worker_zero_timeouts_and_pwdebug_env() {
+        let mut opts = TestCmdOpts {
+            targets: Vec::new(),
+            config: None,
+            workers: Some(4),
+            grep: None,
+            project: None,
+            reporter: None,
+            json: false,
+            update_snapshots: false,
+            retries: None,
+            repeat_each: None,
+            forbid_only: false,
+            engine_override: None,
+            timeout_ms: Some(30_000),
+            output_dir: None,
+            max_failures: None,
+            global_timeout: Some(60_000),
+            grep_invert: None,
+            list: false,
+            pass_with_no_tests: false,
+            fail_on_flaky_tests: false,
+            last_failed: false,
+            only_changed: None,
+            shard: None,
+            debug: true,
+        };
+        let mut env = HashMap::new();
+        apply_debug_mode_overrides(&mut opts, &mut env);
+        assert_eq!(opts.workers, Some(1));
+        assert_eq!(opts.timeout_ms, Some(0));
+        assert_eq!(opts.global_timeout, Some(0));
+        assert_eq!(env.get("PWDEBUG").map(String::as_str), Some("1"));
+        assert_eq!(env.get("PLAYRIGHT_HEADED").map(String::as_str), Some("1"));
     }
 }
