@@ -3205,7 +3205,7 @@ mod tests {
                 diff: None,
             }),
         );
-        let count1 = save_visual_manifest(&results_dir, &ws, &[failed_attempt.clone()]);
+        let count1 = save_visual_manifest(&results_dir, &ws, std::slice::from_ref(&failed_attempt));
         assert_eq!(count1, 1);
         assert!(results_dir.join(VISUAL_MANIFEST_FILENAME).is_file());
 
