@@ -10,6 +10,7 @@ mod session_id;
 mod setup_cmd;
 mod test_runner;
 mod top;
+mod trace_viewer;
 mod ui_mode;
 mod watch;
 
@@ -394,6 +395,20 @@ enum Subcommands {
         #[arg(long, env = "PLAYWRIGHT_HTML_PORT", default_value_t = 9323)]
         port: u16,
         /// Do not automatically open the report in the default browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Open a Playwright/PlayRight trace.zip archive in a local Trace Viewer
+    ShowTrace {
+        /// Path to the trace.zip archive
+        trace_path: std::path::PathBuf,
+        /// Host to bind the local HTTP server to
+        #[arg(long, default_value = trace_viewer::DEFAULT_SHOW_TRACE_HOST)]
+        host: String,
+        /// Port to bind the local HTTP server to (falls back to an ephemeral port if in use)
+        #[arg(long, default_value_t = trace_viewer::DEFAULT_SHOW_TRACE_PORT)]
+        port: u16,
+        /// Do not automatically open the trace viewer in the default browser
         #[arg(long)]
         no_open: bool,
     },
@@ -844,6 +859,8 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::Upgrade { .. }
             | Subcommands::Doctor
             | Subcommands::MergeReports { .. }
+            | Subcommands::ShowReport { .. }
+            | Subcommands::ShowTrace { .. }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
@@ -1165,6 +1182,22 @@ async fn real_main() -> anyhow::Result<()> {
     {
         return html_reporter::run_show_report(html_reporter::ShowReportOpts {
             report_dir,
+            host,
+            port,
+            no_open,
+        })
+        .await;
+    }
+
+    if let Subcommands::ShowTrace {
+        trace_path,
+        host,
+        port,
+        no_open,
+    } = cli.command
+    {
+        return trace_viewer::run_show_trace(trace_viewer::ShowTraceOpts {
+            trace_path,
             host,
             port,
             no_open,
@@ -1502,6 +1535,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Test { .. }
         | Subcommands::MergeReports { .. }
         | Subcommands::ShowReport { .. }
+        | Subcommands::ShowTrace { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Codegen { .. }

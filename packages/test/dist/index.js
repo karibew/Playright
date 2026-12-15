@@ -1,8 +1,8 @@
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs5 from "node:fs";
+import fs6 from "node:fs";
 import { STATUS_CODES } from "node:http";
-import path5 from "node:path";
+import path6 from "node:path";
 
 // src/ipc.ts
 import net from "node:net";
@@ -330,38 +330,95 @@ function state() {
     g.__playrightApiCalls = {
       calls: new AsyncLocalStorage,
       scopes: new AsyncLocalStorage,
-      current: null
+      current: null,
+      observers: new Set,
+      nextCallSeq: 1
     };
+  } else {
+    const existing = g.__playrightApiCalls;
+    if (!existing.observers)
+      existing.observers = new Set;
+    if (typeof existing.nextCallSeq !== "number")
+      existing.nextCallSeq = 1;
   }
   return g.__playrightApiCalls;
+}
+function addApiCallObserver(observer) {
+  state().observers.add(observer);
+}
+function removeApiCallObserver(observer) {
+  state().observers.delete(observer);
 }
 function isThenable(v) {
   return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
 }
-function trackApiCall(name, describeLocator, fn) {
+function trackApiCall(name, describeLocator, fn, target, args) {
   const st = state();
   const scope = st.scopes.getStore();
-  if (!scope || st.calls.getStore())
+  const hasObservers = st.observers.size > 0;
+  if (!scope && !hasObservers || st.calls.getStore())
     return fn();
   const call = { name, stack: "" };
+  const startTime = performance.now();
+  let callEvent = null;
+  if (hasObservers) {
+    let locatorDesc;
+    try {
+      locatorDesc = describeLocator?.();
+    } catch {}
+    callEvent = {
+      callId: `call@${st.nextCallSeq++}`,
+      name,
+      locator: locatorDesc,
+      args,
+      stack: new Error().stack ?? "",
+      target,
+      startTime
+    };
+  }
   const out = st.calls.run(call, fn);
   if (!isThenable(out))
     return out;
-  call.stack = new Error().stack ?? "";
-  try {
-    call.locator = describeLocator?.();
-  } catch {}
-  scope.pending.add(call);
+  call.stack = callEvent ? callEvent.stack : new Error().stack ?? "";
+  if (callEvent) {
+    call.locator = callEvent.locator;
+  } else {
+    try {
+      call.locator = describeLocator?.();
+    } catch {}
+  }
+  if (scope)
+    scope.pending.add(call);
+  if (callEvent && st.observers.size > 0) {
+    for (const obs of st.observers) {
+      try {
+        obs.onBefore?.(callEvent);
+      } catch {}
+    }
+  }
   const tracked = (async () => {
+    let caughtError = undefined;
+    let hadError = false;
     try {
       return await out;
     } catch (err) {
+      hadError = true;
+      caughtError = err;
       if (err instanceof Error && !isTestAbortedError(err) && Object.isExtensible(err) && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
         Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
       }
       throw err;
     } finally {
-      scope.pending.delete(call);
+      if (scope)
+        scope.pending.delete(call);
+      if (callEvent && st.observers.size > 0) {
+        const endTime = performance.now();
+        for (const obs of st.observers) {
+          try {
+            obs.onAfter?.(callEvent, endTime, hadError ? caughtError : undefined);
+          } catch {}
+        }
+      }
     }
   })();
   return tracked;
@@ -378,7 +435,7 @@ function instrumentApi(proto, prefix, describe, skip = []) {
     Object.defineProperty(proto, key, {
       ...desc,
       value: function(...args) {
-        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args));
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args), this, args);
       }
     });
   }
@@ -2530,9 +2587,9 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 
 // src/page.ts
 import fsSync from "node:fs";
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import https from "node:https";
-import path4 from "node:path";
+import path5 from "node:path";
 import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
@@ -4683,6 +4740,716 @@ class HarRecorder {
   }
 }
 
+// src/tracing.ts
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import fs4 from "node:fs/promises";
+import path4 from "node:path";
+var CAPTURE_METHODS = new Set([
+  "page.goto",
+  "page.reload",
+  "page.goBack",
+  "page.goForward",
+  "page.setContent",
+  "page.setViewportSize",
+  "page.fill",
+  "page.dragAndDrop",
+  "locator.click",
+  "locator.dblclick",
+  "locator.fill",
+  "locator.clear",
+  "locator.press",
+  "locator.pressSequentially",
+  "locator.selectOption",
+  "locator.check",
+  "locator.uncheck",
+  "locator.setChecked",
+  "locator.hover",
+  "locator.tap",
+  "locator.dragTo",
+  "locator.setInputFiles",
+  "frame.goto"
+]);
+var MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
+var MAX_SNAPSHOT_HTML_BYTES = 512 * 1024;
+var CAPTURE_THROTTLE_MS = 100;
+var CAPTURE_FLUSH_TIMEOUT_MS = 2500;
+function sha1Hex(data) {
+  return createHash2("sha1").update(data).digest("hex");
+}
+function detectImageExt(buf) {
+  if (buf.length >= 4 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71) {
+    return "png";
+  }
+  if (buf.length >= 12 && buf[0] === 82 && buf[1] === 73 && buf[2] === 70 && buf[3] === 70 && buf[8] === 87 && buf[9] === 69 && buf[10] === 66 && buf[11] === 80) {
+    return "webp";
+  }
+  return "jpeg";
+}
+function parseStackFrames(stack) {
+  if (!stack)
+    return [];
+  const frames = [];
+  for (const rawLine of stack.split(`
+`)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("at "))
+      continue;
+    if (line.includes("node:internal/") || line.includes("/packages/test/src/") || line.includes("/packages/test/dist/")) {
+      continue;
+    }
+    let fnName;
+    let locPart = line.slice(3).trim();
+    const parenIdx = locPart.lastIndexOf("(");
+    if (parenIdx >= 0 && locPart.endsWith(")")) {
+      fnName = locPart.slice(0, parenIdx).trim() || undefined;
+      locPart = locPart.slice(parenIdx + 1, -1).trim();
+    }
+    if (locPart.startsWith("file://")) {
+      try {
+        locPart = new URL(locPart).pathname;
+      } catch {}
+    }
+    const m = locPart.match(/^(.*?):(\d+):(\d+)$/);
+    if (!m)
+      continue;
+    const filePath = m[1].split("?")[0];
+    if (!filePath || filePath.startsWith("node:"))
+      continue;
+    frames.push({
+      file: filePath,
+      line: Number(m[2]),
+      column: Number(m[3]),
+      ...fnName ? { function: fnName } : {}
+    });
+    if (frames.length >= 15)
+      break;
+  }
+  return frames;
+}
+function splitApiName(apiName) {
+  const dot = apiName.indexOf(".");
+  if (dot < 0)
+    return { cls: "Tracing", method: apiName };
+  const prefix = apiName.slice(0, dot);
+  const method = apiName.slice(dot + 1);
+  const cls = prefix.length > 0 ? prefix[0].toUpperCase() + prefix.slice(1) : "Page";
+  return { cls, method };
+}
+function sanitizeParamValue(val, depth = 0) {
+  if (val === null || val === undefined)
+    return val;
+  if (typeof val === "boolean" || typeof val === "number")
+    return val;
+  if (typeof val === "string") {
+    return val.length > 500 ? `${val.slice(0, 500)}…` : val;
+  }
+  if (val instanceof RegExp)
+    return val.toString();
+  if (typeof val === "function")
+    return "[Function]";
+  if (Buffer.isBuffer(val) || ArrayBuffer.isView(val)) {
+    return `[Buffer ${val.byteLength} bytes]`;
+  }
+  if (depth >= 2)
+    return "[Object]";
+  if (Array.isArray(val)) {
+    return val.slice(0, 10).map((item) => sanitizeParamValue(item, depth + 1));
+  }
+  if (typeof val === "object") {
+    const out = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(val)) {
+      if (count >= 12)
+        break;
+      if (v === undefined || typeof v === "function")
+        continue;
+      out[k] = sanitizeParamValue(v, depth + 1);
+      count++;
+    }
+    return out;
+  }
+  return String(val);
+}
+function buildActionParams(ev) {
+  const params = {};
+  if (ev.locator) {
+    params.selector = ev.locator;
+  }
+  const args = ev.args;
+  if (!args || args.length === 0)
+    return params;
+  const { method } = splitApiName(ev.name);
+  if (method === "goto" && typeof args[0] === "string") {
+    params.url = args[0];
+    if (args[1] && typeof args[1] === "object") {
+      Object.assign(params, sanitizeParamValue(args[1]));
+    }
+    return params;
+  }
+  if ((method === "fill" || method === "pressSequentially") && typeof args[0] === "string") {
+    if (ev.name === "page.fill" && typeof args[1] === "string") {
+      params.selector = args[0];
+      params.value = sanitizeParamValue(args[1]);
+    } else {
+      params.value = sanitizeParamValue(args[0]);
+    }
+    return params;
+  }
+  if (method === "press" && typeof args[0] === "string") {
+    params.key = args[0];
+    return params;
+  }
+  if (method === "waitForTimeout" && typeof args[0] === "number") {
+    params.timeout = args[0];
+    return params;
+  }
+  if (method === "setViewportSize" && args[0] && typeof args[0] === "object") {
+    params.viewport = sanitizeParamValue(args[0]);
+    return params;
+  }
+  if (method === "evaluate") {
+    params.expression = typeof args[0] === "function" ? sanitizeParamValue(args[0].toString()) : sanitizeParamValue(args[0]);
+    return params;
+  }
+  if (args.length === 1 && typeof args[0] === "object" && args[0] !== null && !Array.isArray(args[0]) && !(args[0] instanceof RegExp)) {
+    Object.assign(params, sanitizeParamValue(args[0]));
+  } else if (args.length > 0) {
+    const cleaned = args.slice(0, 4).map((a) => sanitizeParamValue(a)).filter((a) => a !== undefined);
+    if (cleaned.length > 0)
+      params.args = cleaned;
+  }
+  return params;
+}
+function serializeError(err) {
+  if (err instanceof Error) {
+    return {
+      name: err.name || "Error",
+      message: err.message || String(err),
+      ...err.stack ? { stack: err.stack } : {}
+    };
+  }
+  return {
+    name: "Error",
+    message: String(err)
+  };
+}
+function headersRecordToArray(record) {
+  return Object.entries(record).map(([name, value]) => ({ name, value: String(value) }));
+}
+function parseQueryParams(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const out = [];
+    u.searchParams.forEach((value, name) => {
+      out.push({ name, value });
+    });
+    return out;
+  } catch {
+    return [];
+  }
+}
+async function atomicWriteFile2(targetPath, data) {
+  const resolved = path4.resolve(targetPath);
+  const dir = path4.dirname(resolved);
+  await fs4.mkdir(dir, { recursive: true });
+  const tmpPath = path4.join(dir, `${path4.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
+  try {
+    await fs4.writeFile(tmpPath, data);
+    await fs4.rename(tmpPath, resolved);
+  } catch (err) {
+    await fs4.unlink(tmpPath).catch(() => {
+      return;
+    });
+    throw err;
+  }
+}
+
+class TracingImpl {
+  host;
+  started = false;
+  captureScreenshots = false;
+  captureSnapshots = false;
+  captureSources = false;
+  chunk = null;
+  groupSeq = 1;
+  unsubscribeContextEvents = null;
+  pendingCaptures = new Set;
+  activeCallIds = new Map;
+  apiObserver = {
+    onBefore: (ev) => {
+      this.handleApiBefore(ev);
+    },
+    onAfter: (ev, endTime, error) => {
+      this.handleApiAfter(ev, endTime, error);
+    }
+  };
+  constructor(host) {
+    this.host = host;
+  }
+  isActive() {
+    return this.started;
+  }
+  async start(options) {
+    if (this.started) {
+      throw new Error("Tracing has been already started");
+    }
+    this.started = true;
+    this.captureScreenshots = Boolean(options?.screenshots);
+    this.captureSnapshots = Boolean(options?.snapshots);
+    this.captureSources = Boolean(options?.sources);
+    this.subscribeAll();
+    this.beginChunk({ name: options?.name, title: options?.title });
+  }
+  async startChunk(options) {
+    if (!this.started) {
+      throw new Error("Must start tracing before starting a new chunk");
+    }
+    this.beginChunk(options);
+  }
+  async stopChunk(options) {
+    if (!this.started) {
+      throw new Error("Tracing is not started");
+    }
+    const chunk = this.chunk;
+    if (!chunk) {
+      return;
+    }
+    if (options?.path) {
+      await this.flushAndWriteChunk(chunk, options.path);
+    }
+    this.chunk = null;
+    this.activeCallIds.clear();
+  }
+  async stop(options) {
+    if (!this.started) {
+      return;
+    }
+    try {
+      if (this.chunk && options?.path) {
+        await this.flushAndWriteChunk(this.chunk, options.path);
+      }
+    } finally {
+      this.chunk = null;
+      this.activeCallIds.clear();
+      this.started = false;
+      this.unsubscribeAll();
+    }
+  }
+  async group(name, options) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const callId = `group@${this.groupSeq++}`;
+    const parentId = chunk.groupStack.length > 0 ? chunk.groupStack[chunk.groupStack.length - 1] : undefined;
+    const stack = options?.location ? [
+      {
+        file: options.location.file,
+        line: options.location.line ?? 1,
+        column: options.location.column ?? 1
+      }
+    ] : parseStackFrames(new Error().stack);
+    if (this.captureSources) {
+      for (const f of stack)
+        chunk.sourceFiles.add(f.file);
+    }
+    chunk.groupStack.push(callId);
+    chunk.traceEvents.push({
+      type: "before",
+      callId,
+      ...parentId ? { parentId } : {},
+      startTime: performance.now(),
+      class: "Tracing",
+      method: "tracingGroup",
+      apiName: name,
+      title: name,
+      params: {},
+      ...stack.length > 0 ? { stack } : {}
+    });
+  }
+  async groupEnd() {
+    const chunk = this.chunk;
+    if (!this.started || !chunk || chunk.groupStack.length === 0)
+      return;
+    const callId = chunk.groupStack.pop();
+    chunk.traceEvents.push({
+      type: "after",
+      callId,
+      endTime: performance.now()
+    });
+  }
+  dispose() {
+    this.chunk = null;
+    this.activeCallIds.clear();
+    this.started = false;
+    this.unsubscribeAll();
+  }
+  beginChunk(options) {
+    const pages = this.host.pagesForTrace();
+    const viewport = pages[0]?.viewportSize() ?? { width: 1280, height: 720 };
+    const wallTime = Date.now();
+    const monotonicTime = performance.now();
+    const headerEvent = {
+      type: "context-options",
+      version: 7,
+      origin: "library",
+      browserName: this.host.engineName,
+      platform: process.platform,
+      wallTime,
+      monotonicTime,
+      sdkLanguage: "javascript",
+      ...options?.title ? { title: options.title } : {},
+      options: {
+        viewport
+      }
+    };
+    this.chunk = {
+      name: options?.name,
+      title: options?.title,
+      wallTime,
+      monotonicTime,
+      traceEvents: [headerEvent],
+      networkEvents: [],
+      resources: new Map,
+      sourceFiles: new Set,
+      groupStack: [],
+      screenshotCount: 0,
+      snapshotCount: 0,
+      lastCaptureAt: 0
+    };
+    this.activeCallIds.clear();
+  }
+  subscribeAll() {
+    addApiCallObserver(this.apiObserver);
+    this.unsubscribeContextEvents = this.host.subscribeTraceEvents({
+      onConsole: (msg) => this.recordConsole(msg),
+      onPageError: (err) => this.recordPageError(err),
+      onResponse: (res) => this.recordResponse(res),
+      onRequestFailed: (req) => this.recordRequestFailed(req)
+    });
+  }
+  unsubscribeAll() {
+    removeApiCallObserver(this.apiObserver);
+    if (this.unsubscribeContextEvents) {
+      this.unsubscribeContextEvents();
+      this.unsubscribeContextEvents = null;
+    }
+  }
+  handleApiBefore(ev) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    if (ev.target !== undefined && !this.host.ownsTarget(ev.target))
+      return;
+    const { cls, method } = splitApiName(ev.name);
+    const parentId = chunk.groupStack.length > 0 ? chunk.groupStack[chunk.groupStack.length - 1] : undefined;
+    const stack = parseStackFrames(ev.stack);
+    if (this.captureSources) {
+      for (const f of stack)
+        chunk.sourceFiles.add(f.file);
+    }
+    const pageId = this.host.pageIdForTarget(ev.target) ?? this.defaultPageId();
+    const params = buildActionParams(ev);
+    this.activeCallIds.set(ev.callId, { pageId, apiName: ev.name });
+    chunk.traceEvents.push({
+      type: "before",
+      callId: ev.callId,
+      ...parentId ? { parentId } : {},
+      startTime: ev.startTime,
+      class: cls,
+      method,
+      apiName: ev.name,
+      params,
+      ...pageId ? { pageId } : {},
+      ...stack.length > 0 ? { stack } : {}
+    });
+  }
+  handleApiAfter(ev, endTime, error) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const tracked = this.activeCallIds.get(ev.callId);
+    if (!tracked)
+      return;
+    this.activeCallIds.delete(ev.callId);
+    const afterEvent = {
+      type: "after",
+      callId: ev.callId,
+      endTime
+    };
+    if (error !== undefined) {
+      afterEvent.error = serializeError(error);
+    }
+    chunk.traceEvents.push(afterEvent);
+    const shouldCapture = (this.captureScreenshots || this.captureSnapshots) && (CAPTURE_METHODS.has(ev.name) || error !== undefined);
+    if (shouldCapture) {
+      const now = performance.now();
+      if (error !== undefined || now - chunk.lastCaptureAt >= CAPTURE_THROTTLE_MS) {
+        chunk.lastCaptureAt = now;
+        this.scheduleCapture(chunk, ev.callId, tracked.pageId);
+      }
+    }
+  }
+  defaultPageId() {
+    const pages = this.host.pagesForTrace();
+    return pages.length > 0 ? `page@${pages[0].sessionId}` : "page@1";
+  }
+  pickPage(pageId) {
+    const pages = this.host.pagesForTrace().filter((p) => !p.isClosed());
+    if (pages.length === 0)
+      return null;
+    if (pageId) {
+      const matched = pages.find((p) => `page@${p.sessionId}` === pageId);
+      if (matched)
+        return matched;
+    }
+    return pages[0];
+  }
+  scheduleCapture(chunk, callId, pageId) {
+    const task = this.captureStateForChunk(chunk, callId, pageId).catch(() => {
+      return;
+    });
+    this.pendingCaptures.add(task);
+    task.finally(() => {
+      this.pendingCaptures.delete(task);
+    });
+  }
+  async captureStateForChunk(chunk, callId, pageId) {
+    if (this.chunk !== chunk)
+      return;
+    const page = this.pickPage(pageId);
+    if (!page || page.isClosed())
+      return;
+    const resolvedPageId = `page@${page.sessionId}`;
+    const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    if (this.captureScreenshots) {
+      const imgBuf = await page.captureTraceScreenshot().catch(() => null);
+      if (imgBuf && imgBuf.length > 0 && this.chunk === chunk) {
+        const ext = detectImageExt(imgBuf);
+        const sha1 = `${sha1Hex(imgBuf)}.${ext}`;
+        chunk.resources.set(`resources/${sha1}`, imgBuf);
+        chunk.screenshotCount++;
+        chunk.traceEvents.push({
+          type: "screencast-frame",
+          pageId: resolvedPageId,
+          sha1,
+          width: viewport.width,
+          height: viewport.height,
+          timestamp: performance.now(),
+          frameSwapWallTime: Date.now()
+        });
+      }
+    }
+    if (this.captureSnapshots) {
+      const html = await page.captureTraceHtml().catch(() => null);
+      if (typeof html === "string" && this.chunk === chunk) {
+        const trimmed = html.length > MAX_SNAPSHOT_HTML_BYTES ? html.slice(0, MAX_SNAPSHOT_HTML_BYTES) : html;
+        chunk.snapshotCount++;
+        chunk.traceEvents.push({
+          type: "frame-snapshot",
+          snapshot: {
+            callId,
+            snapshotName: `after@${callId}`,
+            pageId: resolvedPageId,
+            frameId: `frame@${page.sessionId}`,
+            frameUrl: page.url(),
+            doctype: "html",
+            html: ["HTML", {}, trimmed],
+            viewport,
+            timestamp: performance.now(),
+            resourceOverrides: []
+          }
+        });
+      }
+    }
+  }
+  recordConsole(msg) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const loc = msg.location();
+    chunk.traceEvents.push({
+      type: "console",
+      time: performance.now(),
+      messageType: msg.type(),
+      text: msg.text(),
+      location: {
+        url: loc?.url ?? "",
+        lineNumber: loc?.lineNumber ?? 0,
+        columnNumber: loc?.columnNumber ?? 0
+      },
+      pageId: this.defaultPageId()
+    });
+  }
+  recordPageError(err) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    chunk.traceEvents.push({
+      type: "event",
+      time: performance.now(),
+      class: "Page",
+      method: "pageError",
+      params: {
+        error: {
+          error: serializeError(err)
+        }
+      },
+      pageId: this.defaultPageId()
+    });
+  }
+  recordResponse(res) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const req = res.request();
+    const reqHeaders = headersRecordToArray(req.headers());
+    const resHeaders = headersRecordToArray(res.headers());
+    const mimeType = resHeaders.find((h) => h.name.toLowerCase() === "content-type")?.value?.split(";")[0]?.trim() || "application/octet-stream";
+    const contentLengthHeader = resHeaders.find((h) => h.name.toLowerCase() === "content-length")?.value;
+    const size = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) || 0 : 0;
+    chunk.networkEvents.push({
+      type: "resource-snapshot",
+      snapshot: {
+        pageref: this.defaultPageId(),
+        startedDateTime: new Date().toISOString(),
+        time: 0,
+        request: {
+          method: req.method(),
+          url: req.url(),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: reqHeaders,
+          queryString: parseQueryParams(req.url()),
+          headersSize: -1,
+          bodySize: req.postData() ? Buffer.byteLength(req.postData(), "utf8") : 0
+        },
+        response: {
+          status: res.status(),
+          statusText: res.statusText(),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: resHeaders,
+          content: {
+            size,
+            mimeType
+          },
+          redirectURL: resHeaders.find((h) => h.name.toLowerCase() === "location")?.value ?? "",
+          headersSize: -1,
+          bodySize: size
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+        _monotonicTime: performance.now()
+      }
+    });
+  }
+  recordRequestFailed(req) {
+    const chunk = this.chunk;
+    if (!this.started || !chunk)
+      return;
+    const reqHeaders = headersRecordToArray(req.headers());
+    const failureText = req.failure()?.errorText ?? "net::ERR_FAILED";
+    chunk.networkEvents.push({
+      type: "resource-snapshot",
+      snapshot: {
+        pageref: this.defaultPageId(),
+        startedDateTime: new Date().toISOString(),
+        time: 0,
+        request: {
+          method: req.method(),
+          url: req.url(),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: reqHeaders,
+          queryString: parseQueryParams(req.url()),
+          headersSize: -1,
+          bodySize: req.postData() ? Buffer.byteLength(req.postData(), "utf8") : 0
+        },
+        response: {
+          status: -1,
+          statusText: "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [],
+          content: {
+            size: -1,
+            mimeType: "x-unknown"
+          },
+          redirectURL: "",
+          headersSize: -1,
+          bodySize: -1,
+          _failureText: failureText
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+        _monotonicTime: performance.now()
+      }
+    });
+  }
+  async flushAndWriteChunk(chunk, targetPath) {
+    for (const p of this.host.pagesForTrace()) {
+      if (!p.isClosed()) {
+        await p.flushTelemetryForTrace().catch(() => {
+          return;
+        });
+      }
+    }
+    if (this.pendingCaptures.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingCaptures]),
+        new Promise((r) => setTimeout(r, CAPTURE_FLUSH_TIMEOUT_MS))
+      ]);
+    }
+    const needsFallbackScreenshot = this.captureScreenshots && chunk.screenshotCount === 0;
+    const needsFallbackSnapshot = this.captureSnapshots && chunk.snapshotCount === 0;
+    if (needsFallbackScreenshot || needsFallbackSnapshot) {
+      await Promise.race([
+        this.captureStateForChunk(chunk, "final@0", this.defaultPageId()).catch(() => {
+          return;
+        }),
+        new Promise((r) => setTimeout(r, CAPTURE_FLUSH_TIMEOUT_MS))
+      ]);
+    }
+    while (chunk.groupStack.length > 0) {
+      const callId = chunk.groupStack.pop();
+      chunk.traceEvents.push({
+        type: "after",
+        callId,
+        endTime: performance.now()
+      });
+    }
+    if (this.captureSources && chunk.sourceFiles.size > 0) {
+      for (const filePath of chunk.sourceFiles) {
+        try {
+          const stat = await fs4.stat(filePath);
+          if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES)
+            continue;
+          const content = await fs4.readFile(filePath);
+          const key = `resources/src@${sha1Hex(filePath)}.txt`;
+          if (!chunk.resources.has(key)) {
+            chunk.resources.set(key, content);
+          }
+        } catch {}
+      }
+    }
+    const traceNdjson = chunk.traceEvents.map((ev) => JSON.stringify(ev)).join(`
+`) + `
+`;
+    const networkNdjson = chunk.networkEvents.length > 0 ? chunk.networkEvents.map((ev) => JSON.stringify(ev)).join(`
+`) + `
+` : "";
+    const files = [
+      { name: "trace.trace", data: Buffer.from(traceNdjson, "utf8") },
+      { name: "trace.network", data: Buffer.from(networkNdjson, "utf8") }
+    ];
+    for (const [resName, data] of chunk.resources.entries()) {
+      files.push({ name: resName, data });
+    }
+    const zipBuf = createZipArchive(files);
+    await atomicWriteFile2(targetPath, zipBuf);
+  }
+}
+
 // src/frame.ts
 var FRAME_OWNERS = "iframe, frame";
 var FRAME_CONTENT_JS = `(() => {
@@ -6322,7 +7089,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs4.readFile(path4.resolve(script.path), "utf8");
+      return await fs5.readFile(path5.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -6476,7 +7243,7 @@ class DialogImpl {
   }
 }
 function guessFileMimeType(name) {
-  const ext = path4.extname(name).toLowerCase();
+  const ext = path5.extname(name).toLowerCase();
   switch (ext) {
     case ".txt":
       return "text/plain";
@@ -6565,7 +7332,7 @@ class FileChooserImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setFiles requires non-empty file path string(s)");
       }
-      return path4.resolve(f);
+      return path5.resolve(f);
     });
     await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
       chooser_id: this.chooserId,
@@ -6721,7 +7488,7 @@ class VideoImpl {
   finalizedPromise;
   targetPath;
   constructor(targetPath) {
-    this.targetPath = path4.resolve(targetPath);
+    this.targetPath = path5.resolve(targetPath);
     this.finalizedPromise = new Promise((resolve, reject) => {
       this.resolveFinalized = resolve;
       this.rejectFinalized = reject;
@@ -6731,7 +7498,7 @@ class VideoImpl {
   markFinalized(actualPath) {
     if (this.finalizedPath !== null)
       return;
-    this.finalizedPath = path4.resolve(actualPath);
+    this.finalizedPath = path5.resolve(actualPath);
     this.resolveFinalized(this.finalizedPath);
   }
   markFailed(err) {
@@ -6747,9 +7514,9 @@ class VideoImpl {
   }
   async saveAs(targetPath) {
     const src = await this.finalizedPromise;
-    const dest = path4.resolve(targetPath);
-    await fs4.mkdir(path4.dirname(dest), { recursive: true });
-    await fs4.copyFile(src, dest);
+    const dest = path5.resolve(targetPath);
+    await fs5.mkdir(path5.dirname(dest), { recursive: true });
+    await fs5.copyFile(src, dest);
   }
   async delete() {
     const src = await this.finalizedPromise;
@@ -6757,7 +7524,7 @@ class VideoImpl {
       return;
     this.deleted = true;
     try {
-      await fs4.unlink(src);
+      await fs5.unlink(src);
     } catch (err) {
       if (err?.code !== "ENOENT") {
         throw err;
@@ -8220,8 +8987,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path4.resolve(options.path);
-      const raw = await fs4.readFile(absPath, "utf8");
+      const absPath = path5.resolve(options.path);
+      const raw = await fs5.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -8260,8 +9027,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path4.resolve(options.path);
-      const raw = await fs4.readFile(absPath, "utf8");
+      const absPath = path5.resolve(options.path);
+      const raw = await fs5.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -9139,10 +9906,50 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, bytes);
+      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
+      await fs5.writeFile(options.path, bytes);
     }
     return bytes;
+  }
+  async captureTraceScreenshot() {
+    if (this.closed)
+      return null;
+    try {
+      const query = buildScreenshotQuery({ type: "jpeg", quality: 60 });
+      const resp = await this.client.send(this.sessionId, "locator_query", {
+        query,
+        timeout_ms: 2000
+      });
+      const res = resp.data?.payload;
+      return res?.base64 ? Buffer.from(res.base64, "base64") : null;
+    } catch {
+      return null;
+    }
+  }
+  async captureTraceHtml() {
+    if (this.closed)
+      return null;
+    try {
+      const resp = await this.client.send(this.sessionId, "locator_query", {
+        query: { query: "page_content" },
+        timeout_ms: 2000
+      });
+      return typeof resp.data?.payload === "string" ? resp.data.payload : String(resp.data?.payload ?? "");
+    } catch {
+      return null;
+    }
+  }
+  async flushTelemetryForTrace() {
+    if (this.closed)
+      return;
+    await this.flushNetworkNow().catch(() => {
+      return;
+    });
+    if (this.consoleClient) {
+      await this.flushConsole().catch(() => {
+        return;
+      });
+    }
   }
   async pdf(options) {
     const dim = (v) => v === undefined ? undefined : typeof v === "number" ? `${v}px` : v;
@@ -9189,8 +9996,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, buf);
+      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
+      await fs5.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -9596,6 +10403,7 @@ class BrowserContextImpl {
   contextWsInitScriptAdded = false;
   contextBindings = new Map;
   clockImpl = null;
+  tracingImpl = null;
   defaultTimeoutOverride;
   defaultNavigationTimeoutOverride;
   engineName = "chromium";
@@ -9620,6 +10428,60 @@ class BrowserContextImpl {
       });
     }
     return this.clockImpl;
+  }
+  get tracing() {
+    if (!this.tracingImpl) {
+      this.tracingImpl = new TracingImpl({
+        engineName: this.engineName,
+        pagesForTrace: () => this.openPages,
+        ownsTarget: (target) => {
+          if (target === this || target === this.request)
+            return true;
+          if (target && typeof target === "object") {
+            const sid = target.sessionId;
+            if (typeof sid === "string") {
+              return this.openPages.some((p) => p.sessionId === sid);
+            }
+            const pageFn = target.page;
+            if (typeof pageFn === "function") {
+              const p = pageFn.call(target);
+              return this.openPages.includes(p);
+            }
+          }
+          return false;
+        },
+        pageIdForTarget: (target) => {
+          if (target && typeof target === "object") {
+            const sid = target.sessionId;
+            if (typeof sid === "string")
+              return `page@${sid}`;
+            const pageFn = target.page;
+            if (typeof pageFn === "function") {
+              const p = pageFn.call(target);
+              if (p && typeof p.sessionId === "string")
+                return `page@${p.sessionId}`;
+            }
+          }
+          return;
+        },
+        subscribeTraceEvents: (handlers) => {
+          this.on("console", handlers.onConsole);
+          this.on("pageerror", handlers.onPageError);
+          this.on("response", handlers.onResponse);
+          this.on("requestfailed", handlers.onRequestFailed);
+          return () => {
+            this.off("console", handlers.onConsole);
+            this.off("pageerror", handlers.onPageError);
+            this.off("response", handlers.onResponse);
+            this.off("requestfailed", handlers.onRequestFailed);
+          };
+        }
+      });
+    }
+    return this.tracingImpl;
+  }
+  isTracingActive() {
+    return this.tracingImpl?.isActive() ?? false;
   }
   closeHook = null;
   closed = false;
@@ -10169,10 +11031,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
+      await fs5.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs4.chmod(options.path, 384);
+        await fs5.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -10223,6 +11085,7 @@ class BrowserContextImpl {
       }
     }
     this.closed = true;
+    this.tracingImpl?.dispose();
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
       sw.markClosed();
@@ -10331,10 +11194,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
-      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs5.mkdir(path5.dirname(options.path), { recursive: true });
+      await fs5.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs4.chmod(options.path, 384);
+        await fs5.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -10624,7 +11487,10 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "flushHarRecorders",
   "cleanup",
   "finalizeVideo",
-  "videoHandle"
+  "videoHandle",
+  "captureTraceScreenshot",
+  "captureTraceHtml",
+  "flushTelemetryForTrace"
 ]);
 instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "attachChildSession",
@@ -10632,7 +11498,8 @@ instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "syncServiceWorkers",
   "flushServiceWorkers",
   "videos",
-  "startHarRecording"
+  "startHarRecording",
+  "isTracingActive"
 ]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 instrumentApi(VideoImpl.prototype, "video", undefined, [
@@ -11099,7 +11966,7 @@ function resolveAriaSnapshotPath(name, ctx) {
       throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
     }
     const last = rawSegments[rawSegments.length - 1];
-    if (!path5.extname(last)) {
+    if (!path6.extname(last)) {
       rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
     }
     segments = rawSegments;
@@ -11112,11 +11979,11 @@ function resolveAriaSnapshotPath(name, ctx) {
   if (typeof ctx?.testInfo.snapshotPath === "function") {
     return ctx.testInfo.snapshotPath(...segments);
   }
-  const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
-  const specDir = path5.dirname(specFile);
-  const specBase = path5.basename(specFile);
+  const specFile = ctx?.testInfo.file ?? path6.join(process.cwd(), "default.spec.ts");
+  const specDir = path6.dirname(specFile);
+  const specBase = path6.basename(specFile);
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-  return path5.join(specDir, snapshotDir, specBase, ...segments);
+  return path6.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -11347,10 +12214,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
-        fs5.writeFileSync(snapshotPath, normalized, "utf8");
+        fs6.mkdirSync(path6.dirname(snapshotPath), { recursive: true });
+        fs6.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs5.existsSync(snapshotPath)) {
+      if (!fs6.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -11369,7 +12236,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs5.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs6.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -11561,8 +12428,8 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path5.dirname(specFile);
-  const specBase = path5.basename(specFile);
+  const specDir = path6.dirname(specFile);
+  const specBase = path6.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -11572,15 +12439,15 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
-    baselinePath = path5.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    baselinePath = path6.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
     if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
       const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path5.sep);
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path6.sep);
       const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-      playwrightBaselinePath = path5.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+      playwrightBaselinePath = path6.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
-  const artifactDir = ctx?.testInfo.outputDir ?? path5.join(process.cwd(), "test-results", safeName);
+  const artifactDir = ctx?.testInfo.outputDir ?? path6.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -11976,28 +12843,28 @@ Matcher error: received value must be a string or Buffer
       if (typeof ctx?.testInfo.snapshotPath === "function") {
         snapshotPath = ctx.testInfo.snapshotPath(...segments);
       } else {
-        const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
-        const specDir = path5.dirname(specFile);
-        const specBase = path5.basename(specFile);
+        const specFile = ctx?.testInfo.file ?? path6.join(process.cwd(), "default.spec.ts");
+        const specDir = path6.dirname(specFile);
+        const specBase = path6.basename(specFile);
         const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-        snapshotPath = path5.join(specDir, snapshotDir, specBase, ...segments);
+        snapshotPath = path6.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs5.existsSync(snapshotPath)) {
-        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
-        fs5.writeFileSync(snapshotPath, actualBuf);
+      if (!fs6.existsSync(snapshotPath)) {
+        fs6.mkdirSync(path6.dirname(snapshotPath), { recursive: true });
+        fs6.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs5.readFileSync(snapshotPath);
+      const expectedBuf = fs6.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs5.writeFileSync(snapshotPath, actualBuf);
+        fs6.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {

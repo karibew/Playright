@@ -45,6 +45,7 @@ import type {
   PlayRightUseOptions,
   RecordVideoOptions,
   TestInfo,
+  TraceMode,
   VideoMode,
   WorkerInfo,
 } from './types.ts';
@@ -257,6 +258,79 @@ function shouldRecordVideo(mode: VideoMode, retry: number): boolean {
       return retry === 1;
     case 'on-all-retries':
       return retry >= 1;
+    case 'off':
+    default:
+      return false;
+  }
+}
+
+type ResolvedTraceConfig = {
+  mode: TraceMode;
+  screenshots: boolean;
+  snapshots: boolean;
+  sources: boolean;
+  attachments: boolean;
+};
+
+function resolveTraceConfig(raw: PlayRightUseOptions['trace']): ResolvedTraceConfig {
+  const defaults = {
+    screenshots: true,
+    snapshots: true,
+    sources: true,
+    attachments: true,
+  };
+  if (!raw) return { mode: 'off', ...defaults };
+  const isValidMode = (m: string): m is TraceMode =>
+    m === 'off' ||
+    m === 'on' ||
+    m === 'retain-on-failure' ||
+    m === 'on-first-retry' ||
+    m === 'on-all-retries' ||
+    m === 'retain-on-first-failure';
+  if (typeof raw === 'string') {
+    return { mode: isValidMode(raw) ? raw : 'off', ...defaults };
+  }
+  if (typeof raw === 'object' && 'mode' in raw && typeof raw.mode === 'string') {
+    return {
+      mode: isValidMode(raw.mode) ? raw.mode : 'off',
+      screenshots: raw.screenshots ?? true,
+      snapshots: raw.snapshots ?? true,
+      sources: raw.sources ?? true,
+      attachments: raw.attachments ?? true,
+    };
+  }
+  return { mode: 'off', ...defaults };
+}
+
+function shouldRecordTrace(mode: TraceMode, retry: number): boolean {
+  switch (mode) {
+    case 'on':
+    case 'retain-on-failure':
+      return true;
+    case 'retain-on-first-failure':
+      return retry === 0;
+    case 'on-first-retry':
+      return retry === 1;
+    case 'on-all-retries':
+      return retry >= 1;
+    case 'off':
+    default:
+      return false;
+  }
+}
+
+function shouldRetainTrace(mode: TraceMode, retry: number, attemptFailed: boolean): boolean {
+  switch (mode) {
+    case 'on':
+      return true;
+    case 'on-first-retry':
+      return retry === 1;
+    case 'on-all-retries':
+      return retry >= 1;
+    case 'retain-on-failure':
+      return attemptFailed;
+    case 'retain-on-first-failure':
+      return retry === 0 && attemptFailed;
     case 'off':
     default:
       return false;
@@ -538,6 +612,7 @@ const CONTEXT_OPTION_KEYS = [
   'httpCredentials',
   'javaScriptEnabled',
   'recordHar',
+  'trace',
   'video',
 ] as const;
 
@@ -1562,6 +1637,8 @@ async function main(): Promise<void> {
             let sessionId: string | null = null;
             let context: BrowserContextImpl | null = null;
             let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
+            let effectiveTraceCfg = resolveTraceConfig(useOpts.trace);
+            let autoTracingStarted = false;
             let failedErr: unknown = null;
             let skippedDynamic = false;
             let failureSomPath: string | undefined;
@@ -1637,6 +1714,16 @@ async function main(): Promise<void> {
                 sessionId = leased.sessionId;
                 context = leased.context;
                 mainContext = leased.context;
+                effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
+                if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
+                  await leased.context.tracing.start({
+                    title: t.titlePath.join(' › '),
+                    screenshots: effectiveTraceCfg.screenshots,
+                    snapshots: effectiveTraceCfg.snapshots,
+                    sources: effectiveTraceCfg.sources,
+                  });
+                  autoTracingStarted = true;
+                }
                 // The `request` fixture: its own cookie jar, seeded from `storageState`.
                 const request = await newRequestContext();
                 return { page: leased.page, context: leased.context, request };
@@ -1665,6 +1752,7 @@ async function main(): Promise<void> {
                   httpCredentials: useOpts.httpCredentials,
                   javaScriptEnabled: useOpts.javaScriptEnabled,
                   recordHar: useOpts.recordHar,
+                  trace: useOpts.trace,
                   video: useOpts.video,
                 },
                 testInfo,
@@ -1691,6 +1779,30 @@ async function main(): Promise<void> {
               if (cleanupExtras) await cleanupExtras();
               // Set from the fixture step (a closure), which narrowing cannot see.
               const madeContext = context as BrowserContextImpl | null;
+              if (madeContext && autoTracingStarted && madeContext.isTracingActive()) {
+                const attemptFailedForTrace =
+                  !skippedDynamic && (!!failedErr || expectCtx.softErrors.length > 0);
+                try {
+                  if (
+                    !skippedDynamic &&
+                    shouldRetainTrace(effectiveTraceCfg.mode, attempt, attemptFailedForTrace)
+                  ) {
+                    const tracePath = testInfo.outputPath('trace.zip');
+                    await madeContext.tracing.stop({ path: tracePath });
+                    if (fsSync.existsSync(tracePath)) {
+                      testInfo.attachments.push({
+                        name: 'trace',
+                        contentType: 'application/zip',
+                        path: tracePath,
+                      });
+                    }
+                  } else {
+                    await madeContext.tracing.stop();
+                  }
+                } catch {
+                  // Best-effort trace finalization
+                }
+              }
               if (madeContext) {
                 try {
                   await madeContext.close();
