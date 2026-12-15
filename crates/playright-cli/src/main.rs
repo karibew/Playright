@@ -4,7 +4,7 @@ mod format;
 mod headful;
 mod html_reporter;
 mod init_cmd;
-mod mcp;
+mod mcp_server;
 mod migrate_report;
 use playright_daemon::reaper;
 mod session_id;
@@ -906,7 +906,26 @@ async fn real_main() -> anyhow::Result<()> {
                 cli.json,
                 cli.quiet,
             ),
-            None => mcp::run_mcp_stdio(paths).await,
+            None => {
+                let default_engine = match cli.engine {
+                    Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
+                    Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+                    Some(EngineArg::Both) => {
+                        anyhow::bail!(
+                            "--engine both is not supported for `playright mcp`; use chromium or webkit"
+                        );
+                    }
+                    None => None,
+                };
+                mcp_server::run_mcp_stdio(
+                    paths,
+                    mcp_server::McpServerConfig {
+                        default_engine,
+                        headed: effective_headed,
+                    },
+                )
+                .await
+            }
         };
     }
 
