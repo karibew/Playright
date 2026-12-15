@@ -503,12 +503,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return merged
     }
 
-    /// Extra headers as the bridge sees them (empty when the native proxy injects headers;
-    /// popups omit user `extraHeaders`, keeping only emulated `Accept-Language`).
+    /// Extra headers as the bridge sees them (popups omit user `extraHeaders`, keeping only emulated `Accept-Language`).
+    /// When `nativeProxyActive` is true, plain `http://` requests bypass the JS wrapper so only `https://` uses this.
     var bridgeHeaders: [String: String] {
-        if nativeProxyActive {
-            return [:]
-        }
         if isPopup {
             if let loc = emulatedLocale, !loc.isEmpty {
                 let headerVal = Self.acceptLanguageHeader(for: loc)
@@ -1853,7 +1850,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             postTel({ type: 'uncaught_error', message: msg });
           });
 
-          \(nativeProxyActive ? "return;" : "")
+          const NATIVE_HTTP_PROXY = \(nativeProxyActive ? "true" : "false");
+          const isPlainHttp = (u) => typeof u === 'string' && sSlice(sLower(u), 0, 7) === 'http://';
 
           const b64ToBytes = (b64) => {
             const bin = atobF(b64);
@@ -1914,10 +1912,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             });
           };
           const runFetch = (input, init, resolve, reject) => {
-            const id = 'f-' + docNonce + '-' + (reqSeq++);
             const rawUrl = typeof input === 'string' ? input : (input instanceof URLC ? urlHref(input) : (input?.url || ''));
             let resolvedUrl = rawUrl;
             try { resolvedUrl = urlHref(new URLC(rawUrl, window.location.href)); } catch (_) {}
+            if (NATIVE_HTTP_PROXY && isPlainHttp(resolvedUrl)) {
+              let p;
+              try { p = origFetch(input, init); } catch (e) { reject(e); return; }
+              promiseThen(p, resolve, reject);
+              return;
+            }
+            const id = 'f-' + docNonce + '-' + (reqSeq++);
             const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
             const hdrs = newMap();
@@ -2069,11 +2073,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return apply(xhrOpenFn, this, arguments);
           };
           XMLHttpRequest.prototype.send = function send(body) {
-            const id = 'x-' + docNonce + '-' + (reqSeq++);
             const xhr = this;
             const st = stateOf(xhr);
-            const method = st.method || 'GET';
             const url = st.url || '';
+            if (NATIVE_HTTP_PROXY && isPlainHttp(url)) {
+              return xhrSendFn(xhr, body);
+            }
+            const id = 'x-' + docNonce + '-' + (reqSeq++);
+            const method = st.method || 'GET';
             const reqHeaders = copyInto(copyInto(newMap(), extraHeadersState), st.headers);
             const postData = postDataOf(body);
 
@@ -2870,8 +2877,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             lowTrustFrames.append(LowTrustFrame(frame: message.frameInfo, origin: o))
         case "fetch_start":
-            if nativeProxyActive { break }
             if let id = dict["id"] as? String, let method = dict["method"] as? String, let url = dict["url"] as? String {
+                if nativeProxyActive && url.lowercased().hasPrefix("http://") { break }
                 let key = ns + Self.clip(id, 128)
                 let now = Date()
                 if cross, let o = origin {
@@ -2904,7 +2911,6 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 inFlight[key] = "\(Self.clip(method, 16)) \(Self.clip(url, 2048))"
             }
         case "fetch_end":
-            if nativeProxyActive { break }
             if let id = dict["id"] as? String {
                 let key = ns + Self.clip(id, 128)
                 inFlight.removeValue(forKey: key)
@@ -2976,7 +2982,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 pendingBodies[no]?(json)
             }
         case "http_failure", "http_request", "request_failed", "request_started":
-            if nativeProxyActive { break }
+            if nativeProxyActive, let u = dict["url"] as? String, u.lowercased().hasPrefix("http://") { break }
             var kind: [String: Any] = [
                 "type": kindType,
                 "method": Self.clip(dict["method"] as? String ?? "GET", 16),
@@ -3063,12 +3069,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             handleBindingMessage(message, replyHandler: replyHandler)
             return
         }
-        if nativeProxyActive {
+        guard message.name == "prRoute", let dict = message.body as? [String: Any],
+              let sender = Self.authenticate(self, message, dict) else {
             replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             return
         }
-        guard message.name == "prRoute", let dict = message.body as? [String: Any],
-              let sender = Self.authenticate(self, message, dict) else {
+        if nativeProxyActive, let rawUrl = dict["url"] as? String, rawUrl.lowercased().hasPrefix("http://") {
             replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             return
         }

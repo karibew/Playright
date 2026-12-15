@@ -2746,8 +2746,7 @@ impl EnginePage for WebKitPage {
             }
         }
         if self.proxy.is_active() {
-            self.proxy.set_page_patterns(&self.page_id, patterns).await;
-            return Ok(());
+            self.proxy.set_page_patterns(&self.page_id, patterns.clone()).await;
         }
         self.transport
             .call(

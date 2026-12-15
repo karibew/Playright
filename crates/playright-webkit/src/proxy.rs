@@ -1356,7 +1356,10 @@ async fn handle_http_request(
                         })
                         .collect();
                     let content_type = get_header(&resp_headers, "content-type").map(ToString::to_string);
-                    resp_headers.push(("Content-Length".to_string(), resp_body.len().to_string()));
+                    let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
+                    if !no_body_status {
+                        resp_headers.push(("Content-Length".to_string(), resp_body.len().to_string()));
+                    }
                     let conn_val = if client_wants_close { "close" } else { "keep-alive" };
                     resp_headers.push(("Connection".to_string(), conn_val.to_string()));
 
@@ -1433,7 +1436,7 @@ async fn handle_http_request(
                         status,
                         &reason,
                         &resp_headers,
-                        &resp_body,
+                        if no_body_status { &[] } else { &resp_body },
                     )
                     .await
                     .is_err()
@@ -1713,6 +1716,7 @@ async fn handle_http_request(
 
     match upstream_result {
         Ok((resp_head, resp_body)) => {
+            let is_head = method.eq_ignore_ascii_case("HEAD");
             let content_type =
                 get_header(&resp_head.headers, "content-type").map(ToString::to_string);
             {
@@ -1761,19 +1765,19 @@ async fn handle_http_request(
                 .await;
             }
 
+            let no_body_status = resp_head.status == 204
+                || resp_head.status == 304
+                || (100..200).contains(&resp_head.status);
             let mut out_headers: Vec<(String, String)> = resp_head
                 .headers
                 .into_iter()
                 .filter(|(k, _)| {
                     !k.eq_ignore_ascii_case("transfer-encoding")
-                        && !k.eq_ignore_ascii_case("content-length")
                         && !k.eq_ignore_ascii_case("connection")
+                        && (is_head || !k.eq_ignore_ascii_case("content-length"))
                 })
                 .collect();
-            let no_body_status = resp_head.status == 204
-                || resp_head.status == 304
-                || (100..200).contains(&resp_head.status);
-            if !no_body_status {
+            if !no_body_status && !is_head {
                 out_headers.push(("Content-Length".to_string(), resp_body.len().to_string()));
             }
             let conn_val = if client_wants_close { "close" } else { "keep-alive" };
@@ -1784,7 +1788,7 @@ async fn handle_http_request(
                 resp_head.status,
                 &resp_head.reason,
                 &out_headers,
-                if no_body_status { &[] } else { &resp_body },
+                if no_body_status || is_head { &[] } else { &resp_body },
             )
             .await
             .is_err()
