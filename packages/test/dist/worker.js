@@ -1,8 +1,8 @@
 // src/worker.ts
-import { createHash, randomUUID } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import fsSync from "node:fs";
-import fs5 from "node:fs/promises";
-import path5 from "node:path";
+import fs6 from "node:fs/promises";
+import path6 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/apiCall.ts
@@ -436,9 +436,9 @@ function pendingApiCall() {
 
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs4 from "node:fs";
+import fs5 from "node:fs";
 import { STATUS_CODES } from "node:http";
-import path4 from "node:path";
+import path5 from "node:path";
 
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
@@ -2585,10 +2585,10 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 ]);
 
 // src/page.ts
-import fs3 from "node:fs/promises";
+import fs4 from "node:fs/promises";
 import https from "node:https";
-import path3 from "node:path";
-import zlib from "node:zlib";
+import path4 from "node:path";
+import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
 var POLL_WAIT_MS = 500;
@@ -3832,6 +3832,880 @@ class CookieJar {
   }
 }
 
+// src/har.ts
+import { createHash, randomUUID } from "node:crypto";
+import fs3 from "node:fs/promises";
+import path3 from "node:path";
+import zlib from "node:zlib";
+var CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0;i < 256; i++) {
+    let c = i;
+    for (let k = 0;k < 8; k++) {
+      c = (c & 1) !== 0 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(data) {
+  let c = 4294967295;
+  for (let i = 0;i < data.length; i++) {
+    c = CRC32_TABLE[(c ^ data[i]) & 255] ^ c >>> 8;
+  }
+  return (c ^ 4294967295) >>> 0;
+}
+function validateZipEntryName(rawName) {
+  if (!rawName || rawName.includes("\x00")) {
+    throw new Error(`Invalid ZIP entry path: ${JSON.stringify(rawName)}`);
+  }
+  const normalized = rawName.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    throw new Error(`Invalid ZIP entry path (absolute): ${rawName}`);
+  }
+  const segments = normalized.split("/");
+  const clean = [];
+  for (const seg of segments) {
+    if (seg === "..") {
+      throw new Error(`Invalid ZIP entry path (traversal): ${rawName}`);
+    }
+    if (seg === "" || seg === ".")
+      continue;
+    clean.push(seg);
+  }
+  if (clean.length === 0) {
+    throw new Error(`Invalid ZIP entry path (empty): ${rawName}`);
+  }
+  return clean.join("/");
+}
+function dosDateTime(date) {
+  const year = Math.max(1980, date.getFullYear());
+  const dosDate = year - 1980 << 9 | date.getMonth() + 1 << 5 | date.getDate();
+  const time = date.getHours() << 11 | date.getMinutes() << 5 | date.getSeconds() >> 1;
+  return { time, dosDate };
+}
+function createZipArchive(files) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const { time, dosDate } = dosDateTime(new Date);
+  for (const file of files) {
+    const safeName = validateZipEntryName(file.name);
+    const nameBuf = Buffer.from(safeName, "utf8");
+    const raw = file.data;
+    const checksum = crc32(raw);
+    let method = 0;
+    let payload = raw;
+    if (raw.length > 0) {
+      const deflated = zlib.deflateRawSync(raw);
+      if (deflated.length < raw.length) {
+        method = 8;
+        payload = deflated;
+      }
+    }
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(67324752, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(2048, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt16LE(time, 10);
+    lfh.writeUInt16LE(dosDate, 12);
+    lfh.writeUInt32LE(checksum, 14);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(raw.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, payload);
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(33639248, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(2048, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt16LE(time, 12);
+    cdh.writeUInt16LE(dosDate, 14);
+    cdh.writeUInt32LE(checksum, 16);
+    cdh.writeUInt32LE(payload.length, 20);
+    cdh.writeUInt32LE(raw.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    centralParts.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + payload.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(101010256, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+function readZipArchive(buf) {
+  if (buf.length < 22) {
+    throw new Error("Invalid ZIP archive: file too short");
+  }
+  const minPos = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let pos2 = buf.length - 22;pos2 >= minPos; pos2--) {
+    if (buf.readUInt32LE(pos2) === 101010256) {
+      const commentLen = buf.readUInt16LE(pos2 + 20);
+      if (pos2 + 22 + commentLen === buf.length) {
+        eocdOffset = pos2;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("Invalid ZIP archive: End of Central Directory not found");
+  }
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > buf.length) {
+    throw new Error("Invalid ZIP archive: Central Directory out of bounds");
+  }
+  const result = new Map;
+  let pos = cdOffset;
+  for (let i = 0;i < totalEntries; i++) {
+    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 33639248) {
+      throw new Error(`Invalid ZIP archive: bad Central Directory header at offset ${pos}`);
+    }
+    const method = buf.readUInt16LE(pos + 10);
+    const expectedCrc = buf.readUInt32LE(pos + 16);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    const nameEnd = pos + 46 + nameLen;
+    if (nameEnd > buf.length) {
+      throw new Error("Invalid ZIP archive: entry name out of bounds");
+    }
+    const rawName = buf.subarray(pos + 46, nameEnd).toString("utf8");
+    pos = nameEnd + extraLen + commentLen;
+    if (rawName.endsWith("/"))
+      continue;
+    const safeName = validateZipEntryName(rawName);
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 67324752) {
+      throw new Error(`Invalid ZIP archive: bad Local File Header for "${safeName}"`);
+    }
+    const lfhNameLen = buf.readUInt16LE(localOffset + 26);
+    const lfhExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lfhNameLen + lfhExtraLen;
+    if (dataStart + compSize > buf.length) {
+      throw new Error(`Invalid ZIP archive: entry "${safeName}" data out of bounds`);
+    }
+    const compSlice = buf.subarray(dataStart, dataStart + compSize);
+    let raw;
+    if (method === 0) {
+      raw = Buffer.from(compSlice);
+    } else if (method === 8) {
+      raw = zlib.inflateRawSync(compSlice);
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${method} for "${safeName}"`);
+    }
+    if ((expectedCrc !== 0 || raw.length > 0) && crc32(raw) !== expectedCrc) {
+      throw new Error(`ZIP CRC32 mismatch for "${safeName}"`);
+    }
+    result.set(safeName, raw);
+  }
+  return result;
+}
+function globToRegex(glob) {
+  let out = "";
+  for (let i = 0;i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*" && glob[i + 1] === "*") {
+      if (glob[i + 2] === "/") {
+        out += "(?:.*/)?";
+        i += 2;
+      } else {
+        out += ".*";
+        i++;
+      }
+    } else if (ch === "*") {
+      out += "[^/]*";
+    } else if (ch === "?") {
+      out += ".";
+    } else if ("/.+^$()[]{}|\\".includes(ch)) {
+      out += "\\" + ch;
+    } else {
+      out += ch;
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+function matchesHarUrl(url, pattern) {
+  if (pattern instanceof RegExp) {
+    pattern.lastIndex = 0;
+    return pattern.test(url);
+  }
+  if (!pattern.includes("*") && !pattern.includes("?")) {
+    return url.includes(pattern);
+  }
+  const rx = globToRegex(pattern);
+  if (rx.test(url))
+    return true;
+  if (pattern.startsWith("/")) {
+    try {
+      const parsed = new URL(url);
+      return rx.test(`${parsed.pathname}${parsed.search}`);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+function isHttpUrl(url) {
+  return /^https?:\/\//i.test(url);
+}
+var HOP_BY_HOP_HEADERS = new Set([
+  "content-encoding",
+  "transfer-encoding",
+  "content-length",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade"
+]);
+var REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+function isTextMimeType(mimeType) {
+  const lower = mimeType.toLowerCase().split(";")[0].trim();
+  if (!lower)
+    return true;
+  if (lower.startsWith("text/"))
+    return true;
+  if (lower === "application/json" || lower === "application/javascript" || lower === "application/ecmascript" || lower === "application/xml" || lower === "application/xhtml+xml" || lower === "application/x-www-form-urlencoded" || lower === "image/svg+xml") {
+    return true;
+  }
+  if (lower.endsWith("+json") || lower.endsWith("+xml"))
+    return true;
+  return false;
+}
+function mimeToExt(mimeType) {
+  const lower = mimeType.toLowerCase().split(";")[0].trim();
+  switch (lower) {
+    case "text/html":
+      return "html";
+    case "text/css":
+      return "css";
+    case "text/plain":
+      return "txt";
+    case "text/javascript":
+    case "application/javascript":
+      return "js";
+    case "application/json":
+      return "json";
+    case "application/xml":
+    case "text/xml":
+      return "xml";
+    case "image/png":
+      return "png";
+    case "image/jpeg":
+      return "jpg";
+    case "image/gif":
+      return "gif";
+    case "image/webp":
+      return "webp";
+    case "image/svg+xml":
+      return "svg";
+    case "application/pdf":
+      return "pdf";
+    case "font/woff2":
+      return "woff2";
+    case "font/woff":
+      return "woff";
+    default:
+      if (lower.endsWith("+json"))
+        return "json";
+      if (lower.endsWith("+xml"))
+        return "xml";
+      return "bin";
+  }
+}
+function parseQueryString(url) {
+  try {
+    const u = new URL(url);
+    const params = [];
+    u.searchParams.forEach((value, name) => {
+      params.push({ name, value });
+    });
+    return params;
+  } catch {
+    return [];
+  }
+}
+function parseCookieHeader(cookieHeader) {
+  if (!cookieHeader)
+    return [];
+  const out = [];
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0)
+      continue;
+    const name = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (name)
+      out.push({ name, value });
+  }
+  return out;
+}
+function parseSetCookieHeaders(headers) {
+  const out = [];
+  for (const h of headers) {
+    if (h.name.toLowerCase() !== "set-cookie")
+      continue;
+    for (const line of h.value.split(`
+`)) {
+      const first = line.split(";")[0] ?? "";
+      const idx = first.indexOf("=");
+      if (idx < 0)
+        continue;
+      const name = first.slice(0, idx).trim();
+      const value = first.slice(idx + 1).trim();
+      if (name)
+        out.push({ name, value });
+    }
+  }
+  return out;
+}
+function headersRecordToHar(record) {
+  const out = [];
+  for (const [name, value] of Object.entries(record)) {
+    if (name.toLowerCase() === "set-cookie" && value.includes(`
+`)) {
+      for (const line of value.split(`
+`)) {
+        if (line)
+          out.push({ name, value: line });
+      }
+    } else {
+      out.push({ name, value: String(value) });
+    }
+  }
+  return out;
+}
+function getHeaderValue(headers, name) {
+  const lower = name.toLowerCase();
+  for (const h of headers) {
+    if (h.name.toLowerCase() === lower)
+      return h.value;
+  }
+  return;
+}
+async function atomicWriteFile(targetPath, data) {
+  const dir = path3.dirname(targetPath);
+  await fs3.mkdir(dir, { recursive: true });
+  const tmpPath = path3.join(dir, `${path3.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
+  try {
+    await fs3.writeFile(tmpPath, data);
+    await fs3.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs3.unlink(tmpPath).catch(() => {
+      return;
+    });
+    throw err;
+  }
+}
+function parseUrlForMatch(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const withoutHash = u.toString();
+    const base = `${u.origin}${u.pathname}`;
+    const pairs = [...u.searchParams.entries()].sort((a, b) => a[0] === b[0] ? a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0 : a[0] < b[0] ? -1 : 1);
+    const sortedQuery = pairs.map(([k, v]) => `${k}=${v}`).join("&");
+    return { withoutHash, base, sortedQuery };
+  } catch {
+    const noHash = rawUrl.split("#")[0] ?? rawUrl;
+    const [base, qs = ""] = noHash.split("?");
+    return { withoutHash: noHash, base, sortedQuery: qs };
+  }
+}
+function postDataMatches(reqPostData, reqContentType, entryPostData) {
+  const reqText = reqPostData ?? "";
+  const entryText = entryPostData?.text ?? "";
+  if (!reqText && !entryText)
+    return true;
+  if (reqText === entryText)
+    return true;
+  if (!reqText || !entryText)
+    return false;
+  const ct = (reqContentType ?? entryPostData?.mimeType ?? "").toLowerCase();
+  if (ct.includes("application/x-www-form-urlencoded")) {
+    const a = [...new URLSearchParams(reqText).entries()].sort().map((p) => `${p[0]}=${p[1]}`).join("&");
+    const b = [...new URLSearchParams(entryText).entries()].sort().map((p) => `${p[0]}=${p[1]}`).join("&");
+    if (a === b)
+      return true;
+  }
+  if (ct.includes("application/json")) {
+    try {
+      if (JSON.stringify(JSON.parse(reqText)) === JSON.stringify(JSON.parse(entryText))) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+function headerMatchScore(reqHeaders, entryHeaders) {
+  const reqLower = new Map;
+  for (const [k, v] of Object.entries(reqHeaders)) {
+    reqLower.set(k.toLowerCase(), v);
+  }
+  let score = 0;
+  for (const h of entryHeaders) {
+    const name = h.name.toLowerCase();
+    const val = reqLower.get(name);
+    if (val !== undefined && val === h.value) {
+      score += 1;
+    }
+  }
+  return score;
+}
+
+class HarRouter {
+  harPath;
+  harDir;
+  entries;
+  parsedUrls;
+  zipFiles;
+  notFound;
+  usedIndices = new Set;
+  constructor(harPath, entries, zipFiles, notFound) {
+    this.harPath = harPath;
+    this.harDir = path3.dirname(harPath);
+    this.entries = entries;
+    this.parsedUrls = entries.map((e) => parseUrlForMatch(e.request?.url ?? ""));
+    this.zipFiles = zipFiles;
+    this.notFound = notFound;
+  }
+  static async create(harFilePath, options) {
+    const resolved = path3.resolve(harFilePath);
+    const raw = await fs3.readFile(resolved);
+    let zipFiles = null;
+    let harJson;
+    const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
+    if (isZip) {
+      zipFiles = readZipArchive(raw);
+      let harBuf = zipFiles.get("har.har");
+      if (!harBuf) {
+        for (const [name, data] of zipFiles.entries()) {
+          if (name.toLowerCase().endsWith(".har")) {
+            harBuf = data;
+            break;
+          }
+        }
+      }
+      if (!harBuf) {
+        throw new Error(`No .har file found inside ZIP archive: ${resolved}`);
+      }
+      harJson = harBuf.toString("utf8");
+    } else {
+      harJson = raw.toString("utf8");
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(harJson);
+    } catch (err) {
+      throw new Error(`Failed to parse HAR file "${resolved}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const entries = Array.isArray(parsed?.log?.entries) ? parsed.log.entries : [];
+    return new HarRouter(resolved, entries, zipFiles, options?.notFound ?? "abort");
+  }
+  findMatchingEntryIndex(url, method, headers, postData) {
+    const reqUrl = parseUrlForMatch(url);
+    const reqMethod = method.toUpperCase();
+    const reqContentType = Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type")?.[1];
+    const candidates = [];
+    for (let i = 0;i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (!entry?.request)
+        continue;
+      if ((entry.request.method ?? "GET").toUpperCase() !== reqMethod)
+        continue;
+      const entryUrl = this.parsedUrls[i];
+      if (entryUrl.base !== reqUrl.base)
+        continue;
+      if (entryUrl.sortedQuery !== reqUrl.sortedQuery)
+        continue;
+      if (reqMethod !== "GET" && reqMethod !== "HEAD") {
+        if (!postDataMatches(postData, reqContentType, entry.request.postData))
+          continue;
+      }
+      const exactUrl = entryUrl.withoutHash === reqUrl.withoutHash;
+      const hScore = headerMatchScore(headers, entry.request.headers ?? []);
+      candidates.push({ index: i, exactUrl, headerScore: hScore });
+    }
+    if (candidates.length === 0)
+      return -1;
+    const hasExactUrl = candidates.some((c) => c.exactUrl);
+    const urlFiltered = hasExactUrl ? candidates.filter((c) => c.exactUrl) : candidates;
+    let bestScore = -1;
+    for (const c of urlFiltered) {
+      if (c.headerScore > bestScore)
+        bestScore = c.headerScore;
+    }
+    const bestCandidates = urlFiltered.filter((c) => c.headerScore === bestScore);
+    for (const c of bestCandidates) {
+      if (!this.usedIndices.has(c.index)) {
+        this.usedIndices.add(c.index);
+        return c.index;
+      }
+    }
+    return bestCandidates[bestCandidates.length - 1].index;
+  }
+  lookupWithRedirects(url, method, headers, postData) {
+    let curUrl = url;
+    let curMethod = method.toUpperCase();
+    let curPostData = postData;
+    let lastEntry = null;
+    for (let hop = 0;hop < 20; hop++) {
+      const idx = this.findMatchingEntryIndex(curUrl, curMethod, headers, curPostData);
+      if (idx < 0) {
+        return lastEntry;
+      }
+      const entry = this.entries[idx];
+      lastEntry = entry;
+      const status = entry.response?.status ?? 0;
+      if (!REDIRECT_STATUSES.has(status)) {
+        return entry;
+      }
+      const location = getHeaderValue(entry.response?.headers ?? [], "location") || entry.response?.redirectURL || "";
+      if (!location) {
+        return entry;
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, curUrl).toString();
+      } catch {
+        return entry;
+      }
+      if ((status === 301 || status === 302) && curMethod === "POST" || status === 303 && curMethod !== "GET" && curMethod !== "HEAD") {
+        curMethod = "GET";
+        curPostData = null;
+      }
+      curUrl = nextUrl;
+    }
+    return lastEntry;
+  }
+  async resolveResponseBody(content) {
+    if (!content)
+      return Buffer.alloc(0);
+    if (typeof content._file === "string" && content._file.length > 0) {
+      const safeFile = validateZipEntryName(content._file);
+      if (this.zipFiles) {
+        const fromZip = this.zipFiles.get(safeFile);
+        if (!fromZip) {
+          throw new Error(`HAR ZIP archive "${this.harPath}" is missing attached file "${safeFile}"`);
+        }
+        return fromZip;
+      }
+      const diskPath = path3.resolve(this.harDir, safeFile);
+      const baseWithSep = this.harDir.endsWith(path3.sep) ? this.harDir : this.harDir + path3.sep;
+      if (!diskPath.startsWith(baseWithSep)) {
+        throw new Error(`Invalid HAR external file path: ${content._file}`);
+      }
+      return await fs3.readFile(diskPath);
+    }
+    if (typeof content.text === "string") {
+      if (content.encoding === "base64") {
+        return Buffer.from(content.text, "base64");
+      }
+      return Buffer.from(content.text, "utf8");
+    }
+    return Buffer.alloc(0);
+  }
+  async handleRoute(route, request) {
+    const url = request.url();
+    if (!isHttpUrl(url)) {
+      await route.fallback();
+      return;
+    }
+    const entry = this.lookupWithRedirects(url, request.method(), request.headers(), request.postData());
+    if (!entry) {
+      if (this.notFound === "fallback") {
+        await route.fallback();
+      } else {
+        await route.abort();
+      }
+      return;
+    }
+    const res = entry.response;
+    if (!res || res._failureText || res.status <= 0) {
+      await route.abort();
+      return;
+    }
+    const headers = {};
+    for (const h of res.headers ?? []) {
+      const lower = h.name.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lower))
+        continue;
+      if (lower in headers) {
+        headers[lower] = lower === "set-cookie" ? `${headers[lower]}
+${h.value}` : `${headers[lower]}, ${h.value}`;
+      } else {
+        headers[lower] = h.value;
+      }
+    }
+    const mimeType = res.content?.mimeType;
+    if (!("content-type" in headers) && mimeType && mimeType !== "x-unknown") {
+      headers["content-type"] = mimeType;
+    }
+    const body = await this.resolveResponseBody(res.content);
+    await route.fulfill({
+      status: res.status,
+      headers,
+      body
+    });
+  }
+}
+
+class HarRecorder {
+  targetPath;
+  mode;
+  contentMode;
+  urlFilter;
+  browserName;
+  items = [];
+  pendingCaptures = new Set;
+  flushPromise = null;
+  constructor(config) {
+    this.targetPath = path3.resolve(config.path);
+    this.mode = config.mode;
+    this.contentMode = config.content;
+    this.urlFilter = config.urlFilter;
+    this.browserName = config.browserName ?? "chromium";
+  }
+  static fromRecordHarOptions(options, baseDir, browserName) {
+    const resolvedPath = baseDir ? path3.resolve(baseDir, options.path) : path3.resolve(options.path);
+    const isZip = resolvedPath.toLowerCase().endsWith(".zip");
+    const content = options.omitContent ? "omit" : options.content ?? (isZip ? "attach" : "embed");
+    return new HarRecorder({
+      path: resolvedPath,
+      mode: options.mode ?? "full",
+      content,
+      urlFilter: options.urlFilter,
+      browserName
+    });
+  }
+  static fromRouteUpdateOptions(harPath, options, browserName) {
+    const resolvedPath = path3.resolve(harPath);
+    const isZip = resolvedPath.toLowerCase().endsWith(".zip");
+    const content = options?.updateContent ?? (isZip ? "attach" : "embed");
+    return new HarRecorder({
+      path: resolvedPath,
+      mode: options?.updateMode ?? "minimal",
+      content,
+      urlFilter: options?.url,
+      browserName
+    });
+  }
+  buildEntry(params) {
+    const reqHeadersHar = headersRecordToHar(params.requestHeaders);
+    const resHeadersHar = headersRecordToHar(params.responseHeaders);
+    const reqContentType = getHeaderValue(reqHeadersHar, "content-type") ?? "";
+    const resContentType = getHeaderValue(resHeadersHar, "content-type") ?? "application/octet-stream";
+    const mimeType = resContentType.split(";")[0].trim() || "application/octet-stream";
+    const redirectURL = getHeaderValue(resHeadersHar, "location") ?? "";
+    const isMinimal = this.mode === "minimal";
+    const bodySize = params.body ? params.body.length : 0;
+    const postDataSize = params.postData ? Buffer.byteLength(params.postData, "utf8") : 0;
+    const harRequest = {
+      method: params.method.toUpperCase(),
+      url: params.url,
+      httpVersion: "HTTP/1.1",
+      cookies: isMinimal ? [] : parseCookieHeader(getHeaderValue(reqHeadersHar, "cookie")),
+      headers: reqHeadersHar,
+      queryString: parseQueryString(params.url),
+      headersSize: -1,
+      bodySize: params.postData ? postDataSize : -1
+    };
+    if (params.postData !== null && params.postData !== undefined && params.postData.length > 0) {
+      harRequest.postData = {
+        mimeType: reqContentType || "application/octet-stream",
+        text: params.postData
+      };
+    }
+    const harResponse = {
+      status: params.status,
+      statusText: params.statusText,
+      httpVersion: "HTTP/1.1",
+      cookies: isMinimal ? [] : parseSetCookieHeaders(resHeadersHar),
+      headers: resHeadersHar,
+      content: {
+        size: bodySize,
+        mimeType
+      },
+      redirectURL,
+      headersSize: -1,
+      bodySize: isMinimal ? -1 : bodySize
+    };
+    const entry = {
+      startedDateTime: params.startedDateTime,
+      time: isMinimal ? -1 : params.time,
+      request: harRequest,
+      response: harResponse,
+      cache: {},
+      timings: isMinimal ? { send: -1, wait: -1, receive: -1 } : { send: 0, wait: params.time, receive: 0 }
+    };
+    return { entry, body: params.body, mimeType };
+  }
+  async handleUpdateRoute(route, request) {
+    const url = request.url();
+    if (!isHttpUrl(url)) {
+      await route.fallback();
+      return;
+    }
+    const startedMs = Date.now();
+    const startedDateTime = new Date(startedMs).toISOString();
+    let response;
+    try {
+      response = await route.fetch();
+    } catch {
+      await route.abort();
+      return;
+    }
+    const body = Buffer.from(await response.body());
+    const elapsed = Math.max(0, Date.now() - startedMs);
+    const item = this.buildEntry({
+      startedDateTime,
+      time: elapsed,
+      url,
+      method: request.method(),
+      requestHeaders: request.headers(),
+      postData: request.postData(),
+      status: response.status(),
+      statusText: response.statusText(),
+      responseHeaders: response.headers(),
+      body
+    });
+    this.items.push(item);
+    await route.fulfill({ response, body });
+  }
+  recordResponseEvent(response) {
+    const url = response.url();
+    if (!isHttpUrl(url))
+      return;
+    if (this.urlFilter && !matchesHarUrl(url, this.urlFilter))
+      return;
+    const req = response.request();
+    const startedDateTime = new Date().toISOString();
+    const item = this.buildEntry({
+      startedDateTime,
+      time: 0,
+      url,
+      method: req.method(),
+      requestHeaders: req.headers(),
+      postData: req.postData(),
+      status: response.status(),
+      statusText: response.statusText(),
+      responseHeaders: response.headers()
+    });
+    this.items.push(item);
+    if (this.contentMode !== "omit") {
+      const p = response.body().then((raw) => {
+        const buf = Buffer.from(raw);
+        item.body = buf;
+        item.entry.response.content.size = buf.length;
+        if (this.mode === "full") {
+          item.entry.response.bodySize = buf.length;
+        }
+      }).catch(() => {}).finally(() => {
+        this.pendingCaptures.delete(p);
+      });
+      this.pendingCaptures.add(p);
+    }
+  }
+  async flush() {
+    if (this.flushPromise)
+      return this.flushPromise;
+    this.flushPromise = this.writeArchive();
+    return this.flushPromise;
+  }
+  async writeArchive() {
+    if (this.pendingCaptures.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingCaptures]),
+        new Promise((resolve) => setTimeout(resolve, 5000))
+      ]);
+    }
+    const isZip = this.targetPath.toLowerCase().endsWith(".zip");
+    const attachedFiles = new Map;
+    const entries = [];
+    for (const item of this.items) {
+      const body = item.body;
+      const content = item.entry.response.content;
+      if (this.contentMode === "omit" || !body) {
+        content.size = body ? body.length : 0;
+        delete content.text;
+        delete content.encoding;
+        delete content._file;
+      } else if (this.contentMode === "attach") {
+        content.size = body.length;
+        if (body.length > 0) {
+          const hash = createHash("sha1").update(body).digest("hex");
+          const ext = mimeToExt(item.mimeType);
+          const fileName = `${hash}.${ext}`;
+          content._file = fileName;
+          delete content.text;
+          delete content.encoding;
+          attachedFiles.set(fileName, body);
+        }
+      } else {
+        content.size = body.length;
+        delete content._file;
+        const looksText = isTextMimeType(item.mimeType) && !body.includes(0);
+        if (looksText) {
+          content.text = body.toString("utf8");
+          delete content.encoding;
+        } else {
+          content.text = body.toString("base64");
+          content.encoding = "base64";
+        }
+      }
+      entries.push(item.entry);
+    }
+    const log = {
+      version: "1.2",
+      creator: {
+        name: "PlayRight",
+        version: "0.3.14"
+      },
+      ...this.mode === "full" ? { browser: { name: this.browserName, version: "" } } : {},
+      entries
+    };
+    const harJson = JSON.stringify({ log }, null, 2);
+    if (isZip) {
+      const zipEntries = [
+        { name: "har.har", data: Buffer.from(harJson, "utf8") }
+      ];
+      for (const [name, data] of attachedFiles.entries()) {
+        zipEntries.push({ name, data });
+      }
+      const zipBuf = createZipArchive(zipEntries);
+      await atomicWriteFile(this.targetPath, zipBuf);
+    } else {
+      const dir = path3.dirname(this.targetPath);
+      await fs3.mkdir(dir, { recursive: true });
+      for (const [name, data] of attachedFiles.entries()) {
+        await atomicWriteFile(path3.join(dir, name), data);
+      }
+      await atomicWriteFile(this.targetPath, harJson);
+    }
+  }
+}
+
 // src/frame.ts
 var FRAME_OWNERS = "iframe, frame";
 var FRAME_CONTENT_JS = `(() => {
@@ -4222,7 +5096,7 @@ function abortReason(errorCode) {
     throw new Error(`Invalid error code: ${errorCode}`);
   return reason;
 }
-function globToRegex(glob) {
+function globToRegex2(glob) {
   let out = "";
   for (let i = 0;i < glob.length; i++) {
     const ch = glob[i];
@@ -4256,7 +5130,7 @@ function matchesUrlPattern(url, pattern) {
   if (!pattern.includes("*") && !pattern.includes("?")) {
     return url.includes(pattern);
   }
-  const rx = globToRegex(pattern);
+  const rx = globToRegex2(pattern);
   if (rx.test(url))
     return true;
   if (pattern.startsWith("/")) {
@@ -4316,7 +5190,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs3.readFile(path3.resolve(script.path), "utf8");
+      return await fs4.readFile(path4.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -4470,7 +5344,7 @@ class DialogImpl {
   }
 }
 function guessFileMimeType(name) {
-  const ext = path3.extname(name).toLowerCase();
+  const ext = path4.extname(name).toLowerCase();
   switch (ext) {
     case ".txt":
       return "text/plain";
@@ -4559,7 +5433,7 @@ class FileChooserImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setFiles requires non-empty file path string(s)");
       }
-      return path3.resolve(f);
+      return path4.resolve(f);
     });
     await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
       chooser_id: this.chooserId,
@@ -4743,6 +5617,7 @@ class PageImpl {
   closed = false;
   browserContext;
   routes = [];
+  harRecorders = [];
   routeClient = null;
   routeControlClient = null;
   routeLoopActive = false;
@@ -6155,8 +7030,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path3.resolve(options.path);
-      const raw = await fs3.readFile(absPath, "utf8");
+      const absPath = path4.resolve(options.path);
+      const raw = await fs4.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -6195,8 +7070,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path3.resolve(options.path);
-      const raw = await fs3.readFile(absPath, "utf8");
+      const absPath = path4.resolve(options.path);
+      const raw = await fs4.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -6234,7 +7109,7 @@ ${rawExpr}
       match_kind: "regex",
       source: url.source,
       flags: url.flags.replace(/g/g, "")
-    } : { match_kind: "regex", source: globToRegex(this.resolveUrl(url)).source, flags: "" };
+    } : { match_kind: "regex", source: globToRegex2(this.resolveUrl(url)).source, flags: "" };
     await this.client.send(this.sessionId, "assert_page", {
       assertion: { assert: "to_have_url", expected },
       negate: false,
@@ -6477,6 +7352,19 @@ ${rawExpr}
     }
     throw new Error(`waitForRequest timed out after ${timeout}ms`);
   }
+  async flushNetworkNow() {
+    if (this.networkClient && !this.closed) {
+      await this.flushNetwork();
+    }
+  }
+  async flushHarRecorders() {
+    if (this.harRecorders.length === 0)
+      return;
+    const recorders = this.harRecorders.splice(0);
+    for (const recorder of recorders) {
+      await recorder.flush();
+    }
+  }
   async route(url, handler) {
     this.routes.push({
       matcher: url,
@@ -6484,6 +7372,17 @@ ${rawExpr}
       handler
     });
     await this.syncFetchPatterns();
+  }
+  async routeFromHAR(har, options) {
+    const pattern = options?.url ?? "**/*";
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.browserContext?.engineName);
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
   }
   async unroute(url, handler) {
     this.routes = this.routes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
@@ -6762,6 +7661,7 @@ ${rawExpr}
   async close() {
     if (this.closed)
       return;
+    await this.flushHarRecorders();
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
@@ -6791,8 +7691,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, bytes);
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, bytes);
     }
     return bytes;
   }
@@ -6841,8 +7741,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, buf);
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -7242,6 +8142,7 @@ class BrowserContextImpl {
   pageForwarders = new Map;
   primaryDeferred = false;
   contextRoutes = [];
+  harRecorders = [];
   contextBindings = new Map;
   clockImpl = null;
   defaultTimeoutOverride;
@@ -7281,6 +8182,22 @@ class BrowserContextImpl {
   async route(url, handler) {
     this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
     await this.syncPageRoutes();
+  }
+  async routeFromHAR(har, options) {
+    const pattern = options?.url ?? "**/*";
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.engineName);
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
+  }
+  startHarRecording(options, baseDir) {
+    const recorder = HarRecorder.fromRecordHarOptions(options, baseDir, this.engineName);
+    this.harRecorders.push(recorder);
+    this.on("response", (res) => recorder.recordResponseEvent(res));
   }
   async unroute(url, handler) {
     this.contextRoutes = this.contextRoutes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
@@ -7769,10 +8686,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs3.chmod(options.path, 384);
+        await fs4.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -7793,6 +8710,35 @@ class BrowserContextImpl {
   async close() {
     if (this.closed)
       return;
+    let harFlushError = null;
+    if (this.harRecorders.length > 0) {
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          await p.flushNetworkNow().catch(() => {
+            return;
+          });
+        }
+      }
+      const recorders = this.harRecorders.splice(0);
+      for (const recorder of recorders) {
+        try {
+          await recorder.flush();
+        } catch (err) {
+          if (harFlushError === null)
+            harFlushError = err;
+        }
+      }
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        try {
+          await p.flushHarRecorders();
+        } catch (err) {
+          if (harFlushError === null)
+            harFlushError = err;
+        }
+      }
+    }
     this.closed = true;
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
@@ -7816,9 +8762,12 @@ class BrowserContextImpl {
     this.emit("close", this);
     this.listeners.clear();
     this.onceListeners.clear();
+    if (harFlushError !== null) {
+      throw harFlushError;
+    }
   }
 }
-var REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+var REDIRECT_STATUSES2 = [301, 302, 303, 307, 308];
 function safeUrlPredicate(url, predicate) {
   try {
     return predicate(new URL(url));
@@ -7898,10 +8847,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs3.chmod(options.path, 384);
+        await fs4.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -8012,7 +8961,7 @@ class APIRequestContextImpl {
       }
       await this.cookieStore.store(target, setCookieValues(res.headers));
       const location = res.headers.get("location");
-      if (limit === 0 || !REDIRECT_STATUSES.includes(res.status) || !location)
+      if (limit === 0 || !REDIRECT_STATUSES2.includes(res.status) || !location)
         break;
       if (hops >= limit) {
         await res.body?.cancel();
@@ -8134,15 +9083,15 @@ async function insecureHttpsFetch(url, method, headers, body, signal) {
           try {
             for (const enc of encodings) {
               if (enc === "gzip" || enc === "x-gzip") {
-                raw = zlib.gunzipSync(raw);
+                raw = zlib2.gunzipSync(raw);
               } else if (enc === "deflate") {
                 try {
-                  raw = zlib.inflateSync(raw);
+                  raw = zlib2.inflateSync(raw);
                 } catch {
-                  raw = zlib.inflateRawSync(raw);
+                  raw = zlib2.inflateRawSync(raw);
                 }
               } else if (enc === "br") {
-                raw = zlib.brotliDecompressSync(raw);
+                raw = zlib2.brotliDecompressSync(raw);
               } else if (enc === "identity") {}
             }
           } catch (err) {
@@ -8186,13 +9135,16 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "runRouteLoop",
   "syncFetchPatterns",
   "waitDialogReady",
+  "flushNetworkNow",
+  "flushHarRecorders",
   "cleanup"
 ]);
 instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "attachChildSession",
   "syncPageRoutes",
   "syncServiceWorkers",
-  "flushServiceWorkers"
+  "flushServiceWorkers",
+  "startHarRecording"
 ]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
 
@@ -8657,7 +9609,7 @@ function resolveAriaSnapshotPath(name, ctx) {
       throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
     }
     const last = rawSegments[rawSegments.length - 1];
-    if (!path4.extname(last)) {
+    if (!path5.extname(last)) {
       rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
     }
     segments = rawSegments;
@@ -8670,11 +9622,11 @@ function resolveAriaSnapshotPath(name, ctx) {
   if (typeof ctx?.testInfo.snapshotPath === "function") {
     return ctx.testInfo.snapshotPath(...segments);
   }
-  const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
-  const specDir = path4.dirname(specFile);
-  const specBase = path4.basename(specFile);
+  const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
+  const specDir = path5.dirname(specFile);
+  const specBase = path5.basename(specFile);
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-  return path4.join(specDir, snapshotDir, specBase, ...segments);
+  return path5.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -8905,10 +9857,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
-        fs4.writeFileSync(snapshotPath, normalized, "utf8");
+        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
+        fs5.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs4.existsSync(snapshotPath)) {
+      if (!fs5.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -8927,7 +9879,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs4.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs5.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -9119,8 +10071,8 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path4.dirname(specFile);
-  const specBase = path4.basename(specFile);
+  const specDir = path5.dirname(specFile);
+  const specBase = path5.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -9130,15 +10082,15 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
-    baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    baselinePath = path5.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
     if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
       const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path5.sep);
       const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-      playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+      playwrightBaselinePath = path5.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
-  const artifactDir = ctx?.testInfo.outputDir ?? path4.join(process.cwd(), "test-results", safeName);
+  const artifactDir = ctx?.testInfo.outputDir ?? path5.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -9534,28 +10486,28 @@ Matcher error: received value must be a string or Buffer
       if (typeof ctx?.testInfo.snapshotPath === "function") {
         snapshotPath = ctx.testInfo.snapshotPath(...segments);
       } else {
-        const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
-        const specDir = path4.dirname(specFile);
-        const specBase = path4.basename(specFile);
+        const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
+        const specDir = path5.dirname(specFile);
+        const specBase = path5.basename(specFile);
         const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-        snapshotPath = path4.join(specDir, snapshotDir, specBase, ...segments);
+        snapshotPath = path5.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs4.existsSync(snapshotPath)) {
-        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
-        fs4.writeFileSync(snapshotPath, actualBuf);
+      if (!fs5.existsSync(snapshotPath)) {
+        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
+        fs5.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs4.readFileSync(snapshotPath);
+      const expectedBuf = fs5.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs4.writeFileSync(snapshotPath, actualBuf);
+        fs5.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {
@@ -10385,9 +11337,9 @@ function sanitizeForFilePath(s) {
   return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
 }
 function expandSnapshotPathTemplate(opts) {
-  const relFile = path5.relative(opts.testDir, opts.absFile);
-  const testFileDir = path5.dirname(relFile);
-  const testFileName = path5.basename(opts.absFile);
+  const relFile = path6.relative(opts.testDir, opts.absFile);
+  const testFileDir = path6.dirname(relFile);
+  const testFileName = path6.basename(opts.absFile);
   const sanitizedProject = opts.projectName ? sanitizeForFilePath(opts.projectName) : "";
   const sanitizedTestName = sanitizeForFilePath(opts.titlePath.join("-"));
   const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter(Boolean);
@@ -10395,9 +11347,9 @@ function expandSnapshotPathTemplate(opts) {
   let ext = "";
   if (flat.length > 0) {
     const last = flat[flat.length - 1];
-    ext = path5.extname(last);
+    ext = path6.extname(last);
     const lastNoExt = ext ? last.slice(0, -ext.length) : last;
-    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path5.sep);
+    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path6.sep);
   }
   const values = {
     snapshotDir: opts.snapshotDir,
@@ -10418,13 +11370,13 @@ function expandSnapshotPathTemplate(opts) {
       return val ? `-${val}` : "";
     return val;
   });
-  return path5.resolve(opts.testDir, expanded);
+  return path6.resolve(opts.testDir, expanded);
 }
 async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
   if (typeof state2 === "string") {
-    return JSON.parse(await fs5.readFile(path5.resolve(configDir, state2), "utf8"));
+    return JSON.parse(await fs6.readFile(path6.resolve(configDir, state2), "utf8"));
   }
   return state2;
 }
@@ -10485,6 +11437,9 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
     cookies: contextCookieStore(context)
   });
+  if (useOpts.recordHar) {
+    context.startHarRecording(useOpts.recordHar, configDir);
+  }
   try {
     const rawState = await loadStorageState(useOpts.storageState, configDir);
     if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
@@ -10519,6 +11474,9 @@ function makeBrowser(args) {
   const browser = {
     newContext: async (o = {}) => {
       const ctxOpts = { ...args.baseUse() };
+      if (!("recordHar" in o)) {
+        delete ctxOpts.recordHar;
+      }
       for (const [k, v] of Object.entries(o)) {
         ctxOpts[k] = v;
       }
@@ -10555,24 +11513,24 @@ function slugify(parts) {
 }
 async function writeAttachment(job, target, body) {
   if (!job.retentionDir) {
-    await fs5.writeFile(target, body);
+    await fs6.writeFile(target, body);
     return target;
   }
-  const file = await fs5.open(target, "wx", 384).catch((error) => {
+  const file = await fs6.open(target, "wx", 384).catch((error) => {
     if (error.code !== "EEXIST")
       throw error;
-    target += `-${randomUUID()}`;
-    return fs5.open(target, "wx", 384);
+    target += `-${randomUUID2()}`;
+    return fs6.open(target, "wx", 384);
   });
   try {
     await file.writeFile(body);
     const stat = await file.stat({ bigint: true });
-    const absolute = await fs5.realpath(target);
-    const key = createHash("sha256").update(absolute).digest("hex");
+    const absolute = await fs6.realpath(target);
+    const key = createHash2("sha256").update(absolute).digest("hex");
     const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
-    const tmp = path5.join(job.retentionDir, `${key}.${randomUUID()}.new`);
-    await fs5.writeFile(tmp, record, { flag: "wx", mode: 384 });
-    await fs5.rename(tmp, path5.join(job.retentionDir, `${key}.json`));
+    const tmp = path6.join(job.retentionDir, `${key}.${randomUUID2()}.new`);
+    await fs6.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs6.rename(tmp, path6.join(job.retentionDir, `${key}.json`));
     return target;
   } finally {
     await file.close();
@@ -10616,7 +11574,8 @@ var CONTEXT_OPTION_KEYS = [
   "isMobile",
   "hasTouch",
   "httpCredentials",
-  "javaScriptEnabled"
+  "javaScriptEnabled",
+  "recordHar"
 ];
 function selectFixtures(t) {
   const defs = t.customFixtures;
@@ -10870,7 +11829,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
 }
 async function runGlobalHooks(hooks, config) {
   const loadDefault = async (file) => {
-    const mod = await import(pathToFileURL(path5.resolve(file)).href);
+    const mod = await import(pathToFileURL(path6.resolve(file)).href);
     const fn = mod.default ?? mod;
     if (typeof fn !== "function") {
       throw new Error(`${file} must export a default function`);
@@ -10926,7 +11885,7 @@ function selectTests(job, config, reg, absFile, rawFile) {
     if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
-    if (included && !included.some((inc) => path5.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
+    if (included && !included.some((inc) => path6.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
     const fullTitle = t.titlePath.join(" ");
@@ -10948,7 +11907,7 @@ async function collectTests(job, config) {
   const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
-    const absFile = path5.resolve(file);
+    const absFile = path6.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
@@ -11080,7 +12039,7 @@ async function main() {
   try {
     const loadedSuites = [];
     for (const file of job.specFiles) {
-      const absFile = path5.resolve(file);
+      const absFile = path6.resolve(file);
       const reg = resetRegistry(absFile);
       try {
         await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
@@ -11090,7 +12049,7 @@ async function main() {
           type: "test_result",
           file: absFile,
           line: 0,
-          title: `${path5.relative(process.cwd(), absFile)}: failed to load`,
+          title: `${path6.relative(process.cwd(), absFile)}: failed to load`,
           titlePath: [],
           projectName: job.projectName ?? engine,
           engine,
@@ -11115,7 +12074,7 @@ async function main() {
         continue;
       }
       const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
-      const fileConfigDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
+      const fileConfigDir = job.configPath ? path6.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
         const jar = new CookieJar;
@@ -11159,7 +12118,8 @@ async function main() {
         userAgent: fileUse.userAgent,
         isMobile: fileUse.isMobile,
         hasTouch: fileUse.hasTouch,
-        httpCredentials: fileUse.httpCredentials
+        httpCredentials: fileUse.httpCredentials,
+        recordHar: fileUse.recordHar
       };
       const workerInfo = {
         project: { name: job.projectName ?? "", use: { ...fileUse } },
@@ -11365,16 +12325,16 @@ async function main() {
           let finalEvent = null;
           for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
-            const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
+            const slugParts = [path6.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
-            const outputDir = path5.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
+            const outputDir = path6.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
             const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
-            const resolvedTestDir = config.testDir ? path5.resolve(fileConfigDir, config.testDir) : fileConfigDir;
+            const resolvedTestDir = config.testDir ? path6.resolve(fileConfigDir, config.testDir) : fileConfigDir;
             const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
-            const resolvedSnapshotDir = rawSnapshotDir ? path5.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
+            const resolvedSnapshotDir = rawSnapshotDir ? path6.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -11395,26 +12355,26 @@ async function main() {
                 projectName,
                 titlePath: t.titlePath,
                 segments
-              }) : path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
+              }) : path6.join(path6.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path6.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
               tags: [...t.tags],
               attachments: [],
               outputPath: (...segments) => {
-                const target = path5.join(outputDir, ...segments);
-                fsSync.mkdirSync(path5.dirname(target), { recursive: true });
+                const target = path6.join(outputDir, ...segments);
+                fsSync.mkdirSync(path6.dirname(target), { recursive: true });
                 return target;
               },
               attach: async (name, options) => {
                 const contentType = options.contentType ?? (options.path ? "application/octet-stream" : "text/plain");
                 if (options.path) {
-                  testInfo.attachments.push({ name, contentType, path: path5.resolve(options.path) });
+                  testInfo.attachments.push({ name, contentType, path: path6.resolve(options.path) });
                   return;
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
-                await fs5.mkdir(outputDir, { recursive: true });
-                const target = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs6.mkdir(outputDir, { recursive: true });
+                const target = path6.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
                 const file2 = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file2, body });
               }
@@ -11454,7 +12414,7 @@ async function main() {
             let failureSomPath;
             let telemetryEvents = [];
             try {
-              const configDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
+              const configDir = job.configPath ? path6.dirname(job.configPath) : process.cwd();
               let effectiveUse = { ...useOpts };
               let mainContext = null;
               const extraContexts = [];
@@ -11530,7 +12490,8 @@ async function main() {
                 isMobile: useOpts.isMobile,
                 hasTouch: useOpts.hasTouch,
                 httpCredentials: useOpts.httpCredentials,
-                javaScriptEnabled: useOpts.javaScriptEnabled
+                javaScriptEnabled: useOpts.javaScriptEnabled,
+                recordHar: useOpts.recordHar
               }, testInfo, effectiveTimeout, (err) => {
                 const ids = new Set;
                 if (sessionId)
@@ -11573,8 +12534,8 @@ ${softSummary}`);
             if (sessionId) {
               try {
                 if (failedErr && useOpts.screenshot !== "off") {
-                  await fs5.mkdir(outputDir, { recursive: true });
-                  failureSomPath = path5.join(outputDir, "failure-som.webp");
+                  await fs6.mkdir(outputDir, { recursive: true });
+                  failureSomPath = path6.join(outputDir, "failure-som.webp");
                   const occupied = (p) => {
                     try {
                       fsSync.lstatSync(p);
@@ -11584,10 +12545,10 @@ ${softSummary}`);
                     }
                   };
                   if (job.retentionDir && occupied(failureSomPath)) {
-                    let candidate = path5.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let candidate = path6.join(outputDir, `${Date.now()}-failure-som.webp`);
                     let seq = 1;
                     while (occupied(candidate)) {
-                      candidate = path5.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                      candidate = path6.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
                     }
                     failureSomPath = candidate;
                   }
@@ -11601,7 +12562,7 @@ ${softSummary}`);
             const preserveOutput = config.preserveOutput ?? "always";
             const attemptFailed = !skippedDynamic && !!failedErr;
             if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
-              await fs5.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              await fs6.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === "never") {
                 failureSomPath = undefined;
               }

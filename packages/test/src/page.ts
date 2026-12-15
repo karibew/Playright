@@ -6,6 +6,7 @@ import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
+import { HarRecorder, HarRouter } from './har.ts';
 import {
   FrameTree,
   type DaemonFrameSnapshot,
@@ -62,9 +63,11 @@ import type {
   Mouse,
   Page,
   PdfOptions,
+  RecordHarOptions,
   Request,
   Response,
   Route,
+  RouteFromHAROptions,
   RouteFulfillOptions,
   ScreenshotOptions,
   BinaryBuffer,
@@ -869,6 +872,7 @@ export class PageImpl implements Page {
   private closed = false;
   private browserContext!: BrowserContextImpl;
   private routes: RouteEntry[] = [];
+  private harRecorders: HarRecorder[] = [];
   private routeClient: DaemonSocketClient | null = null;
   /**
    * Sends route patterns only. The daemon answers one request at a time per connection: the
@@ -3098,6 +3102,20 @@ ${rawExpr}
     throw new Error(`waitForRequest timed out after ${timeout}ms`);
   }
 
+  async flushNetworkNow(): Promise<void> {
+    if (this.networkClient && !this.closed) {
+      await this.flushNetwork();
+    }
+  }
+
+  async flushHarRecorders(): Promise<void> {
+    if (this.harRecorders.length === 0) return;
+    const recorders = this.harRecorders.splice(0);
+    for (const recorder of recorders) {
+      await recorder.flush();
+    }
+  }
+
   async route(
     url: UrlMatcher,
     handler: (route: Route, request: Request) => Promise<void> | void
@@ -3108,6 +3126,22 @@ ${rawExpr}
       handler,
     });
     await this.syncFetchPatterns();
+  }
+
+  async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    const pattern = options?.url ?? '**/*';
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(
+        har,
+        options,
+        this.browserContext?.engineName
+      );
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
   }
 
   async unroute(
@@ -3433,6 +3467,7 @@ ${rawExpr}
 
   async close(): Promise<void> {
     if (this.closed) return;
+    await this.flushHarRecorders();
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
@@ -4070,6 +4105,7 @@ export class BrowserContextImpl implements BrowserContext {
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
+  private harRecorders: HarRecorder[] = [];
   private contextBindings: Map<
     string,
     {
@@ -4131,6 +4167,26 @@ export class BrowserContextImpl implements BrowserContext {
   ): Promise<void> {
     this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
     await this.syncPageRoutes();
+  }
+
+  /** Serves matching requests from a HAR archive, or records live traffic when `options.update` is true. */
+  async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    const pattern = options?.url ?? '**/*';
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.engineName);
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
+  }
+
+  /** Internal: starts HAR recording for `recordHar` context / `use.recordHar` options. */
+  startHarRecording(options: RecordHarOptions, baseDir?: string): void {
+    const recorder = HarRecorder.fromRecordHarOptions(options, baseDir, this.engineName);
+    this.harRecorders.push(recorder);
+    this.on('response', (res) => recorder.recordResponseEvent(res));
   }
 
   async unroute(
@@ -4832,6 +4888,31 @@ export class BrowserContextImpl implements BrowserContext {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    let harFlushError: unknown = null;
+    if (this.harRecorders.length > 0) {
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          await p.flushNetworkNow().catch(() => undefined);
+        }
+      }
+      const recorders = this.harRecorders.splice(0);
+      for (const recorder of recorders) {
+        try {
+          await recorder.flush();
+        } catch (err) {
+          if (harFlushError === null) harFlushError = err;
+        }
+      }
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        try {
+          await p.flushHarRecorders();
+        } catch (err) {
+          if (harFlushError === null) harFlushError = err;
+        }
+      }
+    }
     this.closed = true;
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
@@ -4855,6 +4936,9 @@ export class BrowserContextImpl implements BrowserContext {
     this.emit('close', this);
     this.listeners.clear();
     this.onceListeners.clear();
+    if (harFlushError !== null) {
+      throw harFlushError;
+    }
   }
 }
 
@@ -5305,6 +5389,8 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'runRouteLoop',
   'syncFetchPatterns',
   'waitDialogReady',
+  'flushNetworkNow',
+  'flushHarRecorders',
   'cleanup',
 ]);
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
@@ -5312,5 +5398,6 @@ instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'syncPageRoutes',
   'syncServiceWorkers',
   'flushServiceWorkers',
+  'startHarRecording',
 ]);
 instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');

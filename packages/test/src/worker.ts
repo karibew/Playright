@@ -288,6 +288,9 @@ async function leaseBrowserContext(
     ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
     cookies: contextCookieStore(context),
   });
+  if (useOpts.recordHar) {
+    context.startHarRecording(useOpts.recordHar, configDir);
+  }
   try {
     const rawState = await loadStorageState(useOpts.storageState as string | StorageStateLike | undefined, configDir);
     if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
@@ -339,6 +342,9 @@ function makeBrowser(args: {
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
+      if (!('recordHar' in o)) {
+        delete ctxOpts.recordHar;
+      }
       for (const [k, v] of Object.entries(o)) {
         (ctxOpts as Record<string, unknown>)[k] = v;
       }
@@ -463,6 +469,7 @@ const CONTEXT_OPTION_KEYS = [
   'hasTouch',
   'httpCredentials',
   'javaScriptEnabled',
+  'recordHar',
 ] as const;
 
 function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
@@ -1121,6 +1128,7 @@ async function main(): Promise<void> {
         isMobile: fileUse.isMobile,
         hasTouch: fileUse.hasTouch,
         httpCredentials: fileUse.httpCredentials,
+        recordHar: fileUse.recordHar,
       };
       const workerInfo: WorkerInfo = {
         project: { name: job.projectName ?? '', use: { ...fileUse } },
@@ -1571,6 +1579,7 @@ async function main(): Promise<void> {
                   hasTouch: useOpts.hasTouch,
                   httpCredentials: useOpts.httpCredentials,
                   javaScriptEnabled: useOpts.javaScriptEnabled,
+                  recordHar: useOpts.recordHar,
                 },
                 testInfo,
                 effectiveTimeout,
