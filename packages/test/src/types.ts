@@ -1,4 +1,4 @@
-export type EngineName = 'chromium' | 'webkit';
+export type EngineName = 'chromium' | 'webkit' | 'ios-safari';
 
 export type AriaRole =
   | 'alert'
@@ -1805,7 +1805,7 @@ export interface Browser {
   newContext(options?: NewContextOptions): Promise<BrowserContext>;
   newPage(options?: NewContextOptions): Promise<Page>;
   contexts(): BrowserContext[];
-  browserType(): { name(): 'chromium' | 'webkit' };
+  browserType(): { name(): EngineName };
   version(): string;
   isConnected(): boolean;
   /**
@@ -1839,7 +1839,7 @@ export interface BuiltinFixtures {
   request: APIRequestContext;
   /** `use.baseURL` of the config / project / `test.use()`, if any. */
   baseURL: string | undefined;
-  browserName: 'chromium' | 'webkit';
+  browserName: EngineName;
   browser: Browser;
   playwright: PlaywrightFixture;
   storageState: string | StorageState | undefined;

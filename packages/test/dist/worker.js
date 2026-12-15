@@ -11299,7 +11299,7 @@ ${rawExpr}
             const fetcher = new APIRequestContextImpl({
               cookies: {
                 headerFor: async (url) => {
-                  if (sentCookies || this.browserContext.engineName !== "webkit") {
+                  if (sentCookies || this.browserContext.engineName !== "webkit" && this.browserContext.engineName !== "ios-safari") {
                     return;
                   }
                   const sock = new DaemonSocketClient(this.socketPath);
@@ -16610,7 +16610,7 @@ async function main() {
             if (useOpts.testIdAttribute) {
               selectors.setTestIdAttribute(useOpts.testIdAttribute);
             }
-            if (engine === "webkit" && useOpts.locale && !warnedWebkitLocale) {
+            if ((engine === "webkit" || engine === "ios-safari") && useOpts.locale && !warnedWebkitLocale) {
               warnedWebkitLocale = true;
               console.error("[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, Intl, Date); the Accept-Language request header keeps the system value.");
             }

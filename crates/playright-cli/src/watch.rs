@@ -1226,6 +1226,7 @@ async fn dispatch_watch_action(
             let engine = match act.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some("chromium") => Some(EngineKind::Chromium),
                 Some("webkit") => Some(EngineKind::WebKit),
+                Some("ios-safari" | "ios") => Some(EngineKind::IosSafari),
                 Some(other) => anyhow::bail!("unsupported engine '{other}'"),
                 None => None,
             };

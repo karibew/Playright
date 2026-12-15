@@ -11243,7 +11243,7 @@ ${rawExpr}
             const fetcher = new APIRequestContextImpl({
               cookies: {
                 headerFor: async (url) => {
-                  if (sentCookies || this.browserContext.engineName !== "webkit") {
+                  if (sentCookies || this.browserContext.engineName !== "webkit" && this.browserContext.engineName !== "ios-safari") {
                     return;
                   }
                   const sock = new DaemonSocketClient(this.socketPath);
