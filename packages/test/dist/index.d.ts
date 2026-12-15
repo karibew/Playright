@@ -841,6 +841,22 @@ export interface Route {
   fetch(options?: RouteOverrides & { maxRedirects?: number; timeout?: number }): Promise<APIResponse>;
 }
 
+/** A handle to an intercepted WebSocket connection (`page.routeWebSocket` / `context.routeWebSocket`). */
+export interface WebSocketRoute {
+  /** URL of the WebSocket created in the page. */
+  url(): string;
+  /** Sends a message to the WebSocket (to the page, or to the server on the handle returned by `connectToServer()`). */
+  send(message: string | BinaryBuffer): void;
+  /** Closes one side of the WebSocket connection. */
+  close(options?: { code?: number; reason?: string }): Promise<void>;
+  /** Registers a handler for messages sent by the page (or by the server on the handle returned by `connectToServer()`). */
+  onMessage(handler: (message: string | BinaryBuffer) => void | Promise<void>): void;
+  /** Registers a handler for when the page (or server) closes the WebSocket. */
+  onClose(handler: (code?: number, reason?: string) => void | Promise<void>): void;
+  /** Connects to the actual WebSocket server and returns a server-side `WebSocketRoute` handle. */
+  connectToServer(): WebSocketRoute;
+}
+
 export interface Request {
   url(): string;
   method(): string;
@@ -1042,6 +1058,11 @@ export interface Page {
     url: string | RegExp | ((url: URL) => boolean),
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
+  /** Intercepts WebSocket connections matching `url` in this page. */
+  routeWebSocket(
+    url: string | RegExp | ((url: URL) => boolean),
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void>;
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
@@ -1188,6 +1209,11 @@ export interface BrowserContext {
   readonly clock: Clock;
   /** Routes the requests of every page of the context, pages opened later included. */
   route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  /** Intercepts WebSocket connections matching `url` across every page in this context, pages opened later included. */
+  routeWebSocket(
+    url: string | RegExp | ((url: URL) => boolean),
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void>;
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;

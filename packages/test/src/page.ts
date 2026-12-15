@@ -29,6 +29,12 @@ import {
   LocatorImpl,
   type LocatorHandlerHooks,
 } from './locator.ts';
+import {
+  WS_ROUTE_BINDING_NAME,
+  WS_ROUTE_INIT_SCRIPT,
+  WsRouteManager,
+  type WsRouteEntry,
+} from './ws_route.ts';
 import type {
   AddCookieInput,
   AddLocatorHandlerOptions,
@@ -79,6 +85,7 @@ import type {
   ViewportSize,
   WaitForEventOptions,
   WaitForFunctionOptions,
+  WebSocketRoute,
   Worker,
 } from './types.ts';
 
@@ -963,6 +970,8 @@ export class PageImpl implements Page {
   > = new Map();
   private bindingPollClient: DaemonSocketClient | null = null;
   private bindingControlClient: DaemonSocketClient | null = null;
+  private wsRouteManager: WsRouteManager | null = null;
+  private wsRouteInstalled = false;
   private bindingLoopActive = false;
   private workerClient: DaemonSocketClient | null = null;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
@@ -3209,6 +3218,51 @@ ${rawExpr}
     await this.route(pattern, (route, request) => router.handleRoute(route, request));
   }
 
+  private getOrCreateWsRouteManager(): WsRouteManager {
+    if (!this.wsRouteManager) {
+      this.wsRouteManager = new WsRouteManager(
+        () => this.browserContext?.wsRouteEntries() ?? [],
+        matchesUrlPattern
+      );
+    }
+    return this.wsRouteManager;
+  }
+
+  async ensureWsRouteInstalled(skipInitScript = false): Promise<void> {
+    if (this.wsRouteInstalled) return;
+    this.wsRouteInstalled = true;
+    const manager = this.getOrCreateWsRouteManager();
+    try {
+      if (!this.hasExposedBinding(WS_ROUTE_BINDING_NAME)) {
+        await this.registerExposedBinding(
+          WS_ROUTE_BINDING_NAME,
+          (_source, action: string, payload: Record<string, unknown>) =>
+            manager.handleBridgeCall(action, payload ?? {}),
+          false,
+          false
+        );
+      }
+      if (!skipInitScript) {
+        await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+      }
+      await this.evaluate(WS_ROUTE_INIT_SCRIPT).catch(() => undefined);
+    } catch (err) {
+      this.wsRouteInstalled = false;
+      throw err;
+    }
+  }
+
+  async routeWebSocket(
+    url: UrlMatcher,
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void> {
+    if (typeof handler !== 'function') {
+      throw new Error('page.routeWebSocket: handler must be a function');
+    }
+    this.getOrCreateWsRouteManager().addPageRoute({ matcher: url, handler });
+    await this.ensureWsRouteInstalled(false);
+  }
+
   async unroute(
     url: UrlMatcher,
     handler?: (route: Route, request: Request) => Promise<void> | void
@@ -3493,6 +3547,8 @@ ${rawExpr}
     const fcp = this.fileChooserPollClient;
     this.fileChooserPollClient = null;
     fcp?.close();
+    this.wsRouteManager?.dispose();
+    this.wsRouteManager = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -3563,6 +3619,8 @@ ${rawExpr}
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopFileChooserLoop();
+    this.wsRouteManager?.dispose();
+    this.wsRouteManager = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -4219,6 +4277,8 @@ export class BrowserContextImpl implements BrowserContext {
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
   private harRecorders: HarRecorder[] = [];
+  private contextWsRoutes: WsRouteEntry[] = [];
+  private contextWsInitScriptAdded = false;
   private contextBindings: Map<
     string,
     {
@@ -4273,6 +4333,10 @@ export class BrowserContextImpl implements BrowserContext {
     return this.contextRoutes;
   }
 
+  wsRouteEntries(): WsRouteEntry[] {
+    return this.contextWsRoutes;
+  }
+
   /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
   async route(
     url: UrlMatcher,
@@ -4300,6 +4364,26 @@ export class BrowserContextImpl implements BrowserContext {
     const recorder = HarRecorder.fromRecordHarOptions(options, baseDir, this.engineName);
     this.harRecorders.push(recorder);
     this.on('response', (res) => recorder.recordResponseEvent(res));
+  }
+
+  /** Intercepts WebSocket connections across every page in this context, pages opened later included. */
+  async routeWebSocket(
+    url: UrlMatcher,
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void> {
+    if (typeof handler !== 'function') {
+      throw new Error('browserContext.routeWebSocket: handler must be a function');
+    }
+    this.contextWsRoutes.push({ matcher: url, handler });
+    if (!this.contextWsInitScriptAdded) {
+      this.contextWsInitScriptAdded = true;
+      await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        await p.ensureWsRouteInstalled(true);
+      }
+    }
   }
 
   async unroute(
@@ -4393,6 +4477,7 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
+    if (this.contextWsRoutes.length > 0) await child.ensureWsRouteInstalled(true);
     for (const [name, entry] of this.contextBindings) {
       await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
     }
@@ -5056,6 +5141,7 @@ export class BrowserContextImpl implements BrowserContext {
     for (const forwarded of FORWARDED_PAGE_EVENTS) {
       this.detachForwarderFromAllPages(forwarded);
     }
+    this.contextWsRoutes = [];
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -5522,6 +5608,7 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'syncTelemetryWatermark',
   'runRouteLoop',
   'syncFetchPatterns',
+  'ensureWsRouteInstalled',
   'waitDialogReady',
   'flushNetworkNow',
   'flushHarRecorders',
