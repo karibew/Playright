@@ -1,0 +1,2032 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use globset::GlobSet;
+use playright_engine::{EngineError, EngineRawEvent};
+use playright_protocol::{
+    ErrorCode, HttpCredentialsSpec, InterceptedRequestPayload, NetworkDetail, RouteResolution,
+    TelemetryEventKind,
+};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, oneshot, watch, Mutex};
+use tracing::debug;
+
+use crate::transport::PageRouteSink;
+
+const MAX_HEADER_BLOCK_BYTES: usize = 128 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BODY_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BODY_CACHE_ENTRIES: usize = 64;
+const MAX_TELEMETRY_HEADERS: usize = 100;
+const MAX_TELEMETRY_HEADER_VALUE: usize = 4096;
+const MAX_TELEMETRY_POST_BYTES: usize = 65536;
+const MAX_IN_FLIGHT_ENTRIES: usize = 256;
+const MAX_PENDING_ROUTES: usize = 1024;
+const ROUTE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CROSS_SITE_SETTLE_CAP: Duration = Duration::from_secs(2);
+
+struct PageRegistration {
+    page_id: String,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    route_sink: Arc<Mutex<PageRouteSink>>,
+    patterns: Vec<String>,
+}
+
+struct InFlightEntry {
+    desc: String,
+    url: String,
+    started_at: Instant,
+    cross_site: bool,
+}
+
+struct CachedBody {
+    bytes: Vec<u8>,
+    is_text: bool,
+    too_large: bool,
+}
+
+struct BodyCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, CachedBody>,
+    total_bytes: usize,
+}
+
+impl BodyCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn insert(&mut self, request_id: String, bytes: &[u8], content_type: Option<&str>) {
+        if bytes.len() > MAX_CACHED_BODY_BYTES {
+            self.evict_if_present(&request_id);
+            self.evict_for_capacity(0);
+            self.order.push_back(request_id.clone());
+            self.entries.insert(
+                request_id,
+                CachedBody {
+                    bytes: Vec::new(),
+                    is_text: false,
+                    too_large: true,
+                },
+            );
+            return;
+        }
+
+        let is_text = is_text_content_type(content_type);
+        let len = bytes.len();
+        self.evict_if_present(&request_id);
+        self.evict_for_capacity(len);
+        self.order.push_back(request_id.clone());
+        self.entries.insert(
+            request_id,
+            CachedBody {
+                bytes: bytes.to_vec(),
+                is_text,
+                too_large: false,
+            },
+        );
+        self.total_bytes += len;
+    }
+
+    fn evict_if_present(&mut self, request_id: &str) {
+        if let Some(old) = self.entries.remove(request_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+        }
+    }
+
+    fn evict_for_capacity(&mut self, incoming: usize) {
+        while self.entries.len() >= MAX_BODY_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(incoming) > MAX_BODY_CACHE_TOTAL_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+            }
+        }
+    }
+
+    fn get(&self, request_id: &str) -> Option<Result<(String, bool), EngineError>> {
+        let entry = self.entries.get(request_id)?;
+        if entry.too_large {
+            return Some(Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "the response body is too large to keep".to_string(),
+                false,
+            )));
+        }
+        if entry.is_text {
+            if let Ok(s) = std::str::from_utf8(&entry.bytes) {
+                return Some(Ok((s.to_string(), false)));
+            }
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&entry.bytes);
+        Some(Ok((b64, true)))
+    }
+}
+
+struct ProxyState {
+    extra_headers: BTreeMap<String, String>,
+    accept_language: Option<String>,
+    http_credentials: Option<HttpCredentialsSpec>,
+    offline: bool,
+    pages: Vec<PageRegistration>,
+    pending_routes: HashMap<String, oneshot::Sender<RouteResolution>>,
+    in_flight: HashMap<u64, InFlightEntry>,
+    body_cache: BodyCache,
+}
+
+pub struct ContextProxy {
+    port: u16,
+    username: String,
+    password: String,
+    active: AtomicBool,
+    state: Arc<Mutex<ProxyState>>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl ContextProxy {
+    pub async fn start(
+        extra_headers: BTreeMap<String, String>,
+        http_credentials: Option<HttpCredentialsSpec>,
+    ) -> Result<Arc<Self>, EngineError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            EngineError::coded(
+                ErrorCode::EngineUnavailable,
+                format!("failed to bind WebKit context proxy on 127.0.0.1:0: {e}"),
+                true,
+            )
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| EngineError::Internal(format!("proxy local_addr failed: {e}")))?
+            .port();
+
+        let username = "pr".to_string();
+        let password = generate_random_token();
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+        );
+
+        let state = Arc::new(Mutex::new(ProxyState {
+            extra_headers,
+            accept_language: None,
+            http_credentials,
+            offline: false,
+            pages: Vec::new(),
+            pending_routes: HashMap::new(),
+            in_flight: HashMap::new(),
+            body_cache: BodyCache::new(),
+        }));
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let req_counter = Arc::new(AtomicU64::new(1));
+        let route_counter = Arc::new(AtomicU64::new(1));
+
+        let loop_state = Arc::clone(&state);
+        let loop_auth = Arc::new(expected_auth);
+        let loop_shutdown = shutdown_rx.clone();
+        let accept_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _peer)) => {
+                                let _ = stream.set_nodelay(true);
+                                let st = Arc::clone(&loop_state);
+                                let auth = Arc::clone(&loop_auth);
+                                let rc = Arc::clone(&req_counter);
+                                let rtc = Arc::clone(&route_counter);
+                                let srx = loop_shutdown.clone();
+                                tokio::spawn(async move {
+                                    handle_client_connection(stream, st, auth, rc, rtc, srx).await;
+                                });
+                            }
+                            Err(e) => {
+                                debug!("webkit proxy accept error: {e}");
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Arc::new(Self {
+            port,
+            username,
+            password,
+            active: AtomicBool::new(false),
+            state,
+            shutdown_tx,
+            accept_task: Mutex::new(Some(accept_handle)),
+        }))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub async fn register_page(
+        &self,
+        page_id: &str,
+        events_tx: broadcast::Sender<EngineRawEvent>,
+        route_sink: Arc<Mutex<PageRouteSink>>,
+    ) {
+        let mut st = self.state.lock().await;
+        st.pages.retain(|p| p.page_id != page_id);
+        st.pages.push(PageRegistration {
+            page_id: page_id.to_string(),
+            events_tx,
+            route_sink,
+            patterns: Vec::new(),
+        });
+    }
+
+    pub async fn unregister_page(&self, page_id: &str) {
+        let mut st = self.state.lock().await;
+        st.pages.retain(|p| p.page_id != page_id);
+    }
+
+    pub async fn set_extra_headers(&self, headers: BTreeMap<String, String>) {
+        let mut st = self.state.lock().await;
+        st.extra_headers = headers;
+    }
+
+    pub async fn set_emulated_locale(&self, locale: Option<&str>) {
+        let header = locale.and_then(accept_language_for_locale);
+        let mut st = self.state.lock().await;
+        st.accept_language = header;
+    }
+
+    pub async fn set_offline(&self, offline: bool) {
+        let mut st = self.state.lock().await;
+        st.offline = offline;
+    }
+
+    pub async fn set_page_patterns(&self, page_id: &str, patterns: Vec<String>) {
+        let mut st = self.state.lock().await;
+        if let Some(page) = st.pages.iter_mut().find(|p| p.page_id == page_id) {
+            page.patterns = patterns;
+        }
+    }
+
+    pub async fn resolve_route(&self, intercept_id: &str, resolution: RouteResolution) -> bool {
+        let tx = {
+            let mut st = self.state.lock().await;
+            st.pending_routes.remove(intercept_id)
+        };
+        if let Some(sender) = tx {
+            let _ = sender.send(resolution);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn get_response_body(&self, request_id: &str) -> Option<Result<(String, bool), EngineError>> {
+        let st = self.state.lock().await;
+        st.body_cache.get(request_id)
+    }
+
+    pub async fn in_flight_descriptions(&self, ignore: &GlobSet) -> Vec<String> {
+        let st = self.state.lock().await;
+        let now = Instant::now();
+        st.in_flight
+            .values()
+            .filter(|entry| {
+                if entry.cross_site && now.duration_since(entry.started_at) >= CROSS_SITE_SETTLE_CAP {
+                    return false;
+                }
+                !ignore.is_match(&entry.url)
+            })
+            .map(|entry| entry.desc.clone())
+            .collect()
+    }
+
+    pub async fn shutdown(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        {
+            let mut st = self.state.lock().await;
+            for (_, tx) in st.pending_routes.drain() {
+                let _ = tx.send(RouteResolution::Abort {
+                    error_reason: Some("Context disposed".to_string()),
+                });
+            }
+            st.in_flight.clear();
+            st.pages.clear();
+        }
+        let handle = self.accept_task.lock().await.take();
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+        }
+    }
+}
+
+impl Drop for ContextProxy {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 32];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| {
+            use std::io::Read as _;
+            f.read_exact(&mut bytes)
+        })
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let mix = nanos ^ (pid << 64);
+        let le = mix.to_le_bytes();
+        bytes[..16].copy_from_slice(&le);
+        bytes[16..].copy_from_slice(&le);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn accept_language_for_locale(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('_', "-");
+    if let Some((base, _)) = normalized.split_once('-') {
+        if !base.is_empty() && !base.eq_ignore_ascii_case(&normalized) {
+            return Some(format!("{normalized},{base};q=0.9"));
+        }
+    }
+    Some(normalized)
+}
+
+fn is_text_content_type(ct: Option<&str>) -> bool {
+    let Some(ct) = ct else {
+        return false;
+    };
+    let lower = ct.to_ascii_lowercase();
+    lower.starts_with("text/")
+        || lower.contains("json")
+        || lower.contains("xml")
+        || lower.contains("javascript")
+        || lower.contains("ecmascript")
+        || lower.contains("x-www-form-urlencoded")
+}
+
+#[derive(Debug)]
+struct HttpRequestHead {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct HttpResponseHead {
+    status: u16,
+    reason: String,
+    headers: Vec<(String, String)>,
+}
+
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    path_and_query: String,
+    host_header: String,
+    origin: String,
+    full_url: String,
+}
+
+fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = raw.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        return None;
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = split_host_port(authority, if scheme == "https" { 443 } else { 80 })?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let host_header = if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let origin = format!("{scheme}://{host_header}");
+    let full_url = format!("{origin}{path_and_query}");
+    Some(ParsedUrl {
+        host,
+        port,
+        path_and_query: path_and_query.to_string(),
+        host_header,
+        origin,
+        full_url,
+    })
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = format!("[{}]", &rest[..end]);
+        let after = &rest[end + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else {
+            default_port
+        };
+        return Some((host, port));
+    }
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Some((h.to_string(), port));
+        }
+    }
+    Some((authority.to_string(), default_port))
+}
+
+fn normalize_origin(raw: &str) -> Option<String> {
+    parse_http_url(raw.trim()).map(|p| p.origin.to_ascii_lowercase())
+}
+
+fn credentials_match_origin(creds: &HttpCredentialsSpec, req_origin: &str) -> bool {
+    let Some(ref filter) = creds.origin else {
+        return true;
+    };
+    let expected = normalize_origin(filter)
+        .unwrap_or_else(|| filter.trim().trim_end_matches('/').to_ascii_lowercase());
+    !expected.is_empty() && expected == req_origin.to_ascii_lowercase()
+}
+
+fn basic_auth_header(username: &str, password: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    format!("Basic {encoded}")
+}
+
+fn get_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn has_header(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    let mut replaced = false;
+    headers.retain_mut(|(k, v)| {
+        if k.eq_ignore_ascii_case(name) {
+            if !replaced {
+                *v = value.clone();
+                replaced = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    if !replaced {
+        headers.push((name.to_string(), value));
+    }
+}
+
+fn remove_header(headers: &mut Vec<(String, String)>, name: &str) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+}
+
+fn headers_to_telemetry_map(headers: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        if out.len() >= MAX_TELEMETRY_HEADERS {
+            break;
+        }
+        let lower = k.to_ascii_lowercase();
+        let clipped = clip_str(v, MAX_TELEMETRY_HEADER_VALUE);
+        if let Some(existing) = out.get_mut(&lower) {
+            let sep = if lower == "set-cookie" { "\n" } else { ", " };
+            if existing.len() + sep.len() + clipped.len() <= MAX_TELEMETRY_HEADER_VALUE {
+                existing.push_str(sep);
+                existing.push_str(&clipped);
+            }
+        } else {
+            out.insert(lower, clipped);
+        }
+    }
+    out
+}
+
+fn clip_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn post_data_preview(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let slice = &body[..body.len().min(MAX_TELEMETRY_POST_BYTES)];
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn infer_resource_type(headers: &[(String, String)], url: &str) -> String {
+    if get_header(headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) {
+        return "websocket".to_string();
+    }
+    if let Some(dest) = get_header(headers, "sec-fetch-dest") {
+        match dest.to_ascii_lowercase().as_str() {
+            "document" | "iframe" | "frame" => return "document".to_string(),
+            "style" => return "stylesheet".to_string(),
+            "script" | "worker" | "sharedworker" | "serviceworker" => return "script".to_string(),
+            "image" => return "image".to_string(),
+            "font" => return "font".to_string(),
+            "audio" | "video" | "track" => return "media".to_string(),
+            "manifest" => return "manifest".to_string(),
+            "empty" => {
+                if get_header(headers, "accept")
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"))
+                {
+                    return "eventsource".to_string();
+                }
+                if get_header(headers, "x-requested-with")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+                {
+                    return "xhr".to_string();
+                }
+                return "fetch".to_string();
+            }
+            _ => {}
+        }
+    }
+    if let Some(accept) = get_header(headers, "accept") {
+        let lower = accept.to_ascii_lowercase();
+        if lower.contains("text/event-stream") {
+            return "eventsource".to_string();
+        }
+        if lower.contains("text/html") {
+            return "document".to_string();
+        }
+        if lower.contains("text/css") {
+            return "stylesheet".to_string();
+        }
+        if lower.starts_with("image/") || lower.contains("image/webp") || lower.contains("image/png") {
+            return "image".to_string();
+        }
+    }
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".css") {
+        "stylesheet".to_string()
+    } else if path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+        "script".to_string()
+    } else if path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".gif")
+        || path.ends_with(".webp")
+        || path.ends_with(".svg")
+        || path.ends_with(".ico")
+        || path.ends_with(".avif")
+        || path.ends_with(".bmp")
+    {
+        "image".to_string()
+    } else if path.ends_with(".woff")
+        || path.ends_with(".woff2")
+        || path.ends_with(".ttf")
+        || path.ends_with(".otf")
+        || path.ends_with(".eot")
+    {
+        "font".to_string()
+    } else if path.ends_with(".mp4")
+        || path.ends_with(".webm")
+        || path.ends_with(".mp3")
+        || path.ends_with(".wav")
+        || path.ends_with(".ogg")
+    {
+        "media".to_string()
+    } else if path.ends_with(".html") || path.ends_with(".htm") {
+        "document".to_string()
+    } else {
+        "fetch".to_string()
+    }
+}
+
+/// Wildcard matcher matching PlayRight's URL route patterns (`*` = any sequence, `?` = any char).
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" || pattern == "**" {
+        return true;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "OK",
+    }
+}
+
+async fn read_request_head<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> std::io::Result<Option<HttpRequestHead>> {
+    let mut line = String::new();
+    let mut total = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        total += n;
+        if total > MAX_HEADER_BLOCK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request line too large",
+            ));
+        }
+        if line != "\r\n" && line != "\n" {
+            break;
+        }
+    }
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed.splitn(3, ' ');
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
+    if method.is_empty() || target.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
+    }
+
+    let mut headers = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF before end of headers",
+            ));
+        }
+        total += n;
+        if total > MAX_HEADER_BLOCK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+
+    Ok(Some(HttpRequestHead {
+        method,
+        target,
+        version,
+        headers,
+    }))
+}
+
+async fn read_response_head<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> std::io::Result<HttpResponseHead> {
+    let mut line = String::new();
+    let mut total = 0usize;
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "upstream closed before status line",
+        ));
+    }
+    total += n;
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let mut parts = trimmed.splitn(3, ' ');
+    let _version = parts.next().unwrap_or("HTTP/1.1");
+    let status = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid status code")
+        })?;
+    let reason = parts
+        .next()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| status_reason(status).to_string());
+
+    let mut headers = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > MAX_HEADER_BLOCK_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "response headers too large",
+            ));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+
+    Ok(HttpResponseHead {
+        status,
+        reason,
+        headers,
+    })
+}
+
+async fn read_chunked_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let size_str = line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
+        })?;
+        if size == 0 {
+            loop {
+                line.clear();
+                let tn = reader.read_line(&mut line).await?;
+                if tn == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked body exceeds limit",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..]).await?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf).await;
+    }
+    Ok(out)
+}
+
+async fn read_body<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    read_to_eof_if_unsized: bool,
+) -> std::io::Result<Vec<u8>> {
+    if let Some(te) = get_header(headers, "transfer-encoding") {
+        if te.to_ascii_lowercase().contains("chunked") {
+            return read_chunked_body(reader, max_bytes).await;
+        }
+    }
+    if let Some(cl) = get_header(headers, "content-length") {
+        if let Ok(len) = cl.trim().parse::<usize>() {
+            if len > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "body exceeds limit",
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact(&mut buf).await?;
+            }
+            return Ok(buf);
+        }
+    }
+    if read_to_eof_if_unsized {
+        let mut buf = Vec::new();
+        let mut limited = reader.take((max_bytes + 1) as u64);
+        limited.read_to_end(&mut buf).await?;
+        if buf.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsized body exceeds limit",
+            ));
+        }
+        return Ok(buf);
+    }
+    Ok(Vec::new())
+}
+
+fn looks_like_http_method(prefix: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"TRACE ",
+    ];
+    METHODS.iter().any(|m| prefix.starts_with(m))
+}
+
+async fn emit_telemetry(state: &Arc<Mutex<ProxyState>>, kind: TelemetryEventKind) {
+    let senders: Vec<broadcast::Sender<EngineRawEvent>> = {
+        let st = state.lock().await;
+        st.pages.iter().map(|p| p.events_tx.clone()).collect()
+    };
+    for tx in senders {
+        let _ = tx.send(EngineRawEvent::Telemetry(kind.clone()));
+    }
+}
+
+async fn handle_client_connection(
+    mut stream: TcpStream,
+    state: Arc<Mutex<ProxyState>>,
+    expected_auth: Arc<String>,
+    req_counter: Arc<AtomicU64>,
+    route_counter: Arc<AtomicU64>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut reader = BufReader::new(&mut stream);
+    let mut conn_authed = false;
+    let mut default_authority: Option<String> = None;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let head = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = read_request_head(&mut reader) => {
+                match res {
+                    Ok(Some(h)) => h,
+                    Ok(None) | Err(_) => return,
+                }
+            }
+        };
+
+        if !conn_authed {
+            let provided = get_header(&head.headers, "proxy-authorization").unwrap_or("");
+            if !ct_eq(provided.as_bytes(), expected_auth.as_bytes()) {
+                let _ = reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                          Proxy-Authenticate: Basic realm=\"playright\"\r\n\
+                          Content-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
+            }
+            conn_authed = true;
+        }
+
+        if head.method.eq_ignore_ascii_case("CONNECT") {
+            let authority = head.target.clone();
+            let offline = { state.lock().await.offline };
+            if offline {
+                emit_telemetry(
+                    &state,
+                    TelemetryEventKind::RequestFailed {
+                        method: "CONNECT".to_string(),
+                        url: format!("https://{authority}"),
+                        error_text: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+                        request_id: None,
+                        detail: NetworkDetail::default(),
+                    },
+                )
+                .await;
+                let _ = reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\n\
+                          Content-Length: 0\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
+            }
+
+            if reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = reader.get_mut().flush().await;
+
+            // Inspect the first tunneled bytes: plain HTTP inside CONNECT goes through our full
+            // interception pipeline; TLS/other protocols are tunneled transparently.
+            let peek_bytes = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                    Vec::new()
+                }
+                res = reader.fill_buf() => {
+                    match res {
+                        Ok(b) if !b.is_empty() => b[..b.len().min(16)].to_vec(),
+                        _ => return,
+                    }
+                }
+            };
+
+            if looks_like_http_method(&peek_bytes) {
+                default_authority = Some(authority);
+                continue;
+            }
+
+            // Passthrough TCP/TLS tunnel (HTTPS / WSS).
+            let buffered = reader.buffer().to_vec();
+            let buf_len = buffered.len();
+            reader.consume(buf_len);
+            let client_stream = reader.into_inner();
+            let Ok(Ok(mut upstream)) = tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                TcpStream::connect(&authority),
+            )
+            .await
+            else {
+                return;
+            };
+            let _ = upstream.set_nodelay(true);
+            if !buffered.is_empty() && upstream.write_all(&buffered).await.is_err() {
+                return;
+            }
+            drop(buffered);
+            let _ = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => Ok((0, 0)),
+                res = tokio::io::copy_bidirectional(client_stream, &mut upstream) => res,
+            };
+            return;
+        }
+
+        let req_body = match read_body(&mut reader, &head.headers, MAX_REQUEST_BODY_BYTES, false).await {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+
+        let ctx = HttpExchangeCtx {
+            state: &state,
+            req_counter: &req_counter,
+            route_counter: &route_counter,
+            shutdown_rx: &mut shutdown_rx,
+            default_authority: default_authority.as_deref(),
+        };
+        let outcome = handle_http_request(&mut reader, head, req_body, ctx).await;
+        match outcome {
+            ExchangeOutcome::KeepAlive => continue,
+            ExchangeOutcome::Close => return,
+            ExchangeOutcome::UpgradeWebSocket(mut upstream, initial_upstream_bytes) => {
+                let client_buffered = reader.buffer().to_vec();
+                let cblen = client_buffered.len();
+                reader.consume(cblen);
+                let client_stream = reader.into_inner();
+                if !initial_upstream_bytes.is_empty()
+                    && client_stream.write_all(&initial_upstream_bytes).await.is_err()
+                {
+                    return;
+                }
+                if !client_buffered.is_empty()
+                    && upstream.write_all(&client_buffered).await.is_err()
+                {
+                    return;
+                }
+                let _ = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => Ok((0, 0)),
+                    res = tokio::io::copy_bidirectional(client_stream, &mut upstream) => res,
+                };
+                return;
+            }
+        }
+    }
+}
+
+struct HttpExchangeCtx<'a> {
+    state: &'a Arc<Mutex<ProxyState>>,
+    req_counter: &'a Arc<AtomicU64>,
+    route_counter: &'a Arc<AtomicU64>,
+    shutdown_rx: &'a mut watch::Receiver<bool>,
+    default_authority: Option<&'a str>,
+}
+
+enum ExchangeOutcome {
+    KeepAlive,
+    Close,
+    UpgradeWebSocket(TcpStream, Vec<u8>),
+}
+
+async fn handle_http_request(
+    reader: &mut BufReader<&mut TcpStream>,
+    head: HttpRequestHead,
+    mut body: Vec<u8>,
+    ctx: HttpExchangeCtx<'_>,
+) -> ExchangeOutcome {
+    let mut method = head.method;
+    let mut headers = head.headers;
+    let client_wants_close = get_header(&headers, "connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+        || head.version == "HTTP/1.0";
+
+    // Strip proxy hop-by-hop headers before forwarding or exposing to routes/telemetry.
+    remove_header(&mut headers, "proxy-authorization");
+    remove_header(&mut headers, "proxy-connection");
+
+    let raw_full_url = if head.target.starts_with("http://") || head.target.starts_with("https://") {
+        head.target.clone()
+    } else {
+        let host_hdr = get_header(&headers, "host")
+            .or(ctx.default_authority)
+            .unwrap_or("");
+        if host_hdr.is_empty() {
+            return ExchangeOutcome::Close;
+        }
+        if head.target.starts_with('/') {
+            format!("http://{host_hdr}{}", head.target)
+        } else {
+            format!("http://{host_hdr}/{}", head.target)
+        }
+    };
+
+    let Some(mut parsed) = parse_http_url(&raw_full_url) else {
+        return ExchangeOutcome::Close;
+    };
+
+    // Snapshot context-level network settings under lock.
+    let (extra_headers, accept_lang, http_creds, offline) = {
+        let st = ctx.state.lock().await;
+        (
+            st.extra_headers.clone(),
+            st.accept_language.clone(),
+            st.http_credentials.clone(),
+            st.offline,
+        )
+    };
+
+    // Inject emulated Accept-Language (unless user explicitly set Accept-Language in extra_headers).
+    if let Some(ref lang) = accept_lang {
+        let user_set_accept_lang = extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept-language"));
+        if !user_set_accept_lang {
+            set_header(&mut headers, "Accept-Language", lang.clone());
+        }
+    }
+
+    // Inject context extraHTTPHeaders (never leaked to JS!).
+    for (k, v) in &extra_headers {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("proxy-authorization")
+            || k.eq_ignore_ascii_case("proxy-connection")
+        {
+            continue;
+        }
+        set_header(&mut headers, k, v.clone());
+    }
+
+    // Preemptive httpCredentials when `send == "always"`.
+    if let Some(ref creds) = http_creds {
+        if creds.send.as_deref() == Some("always")
+            && credentials_match_origin(creds, &parsed.origin)
+            && !has_header(&headers, "authorization")
+        {
+            set_header(
+                &mut headers,
+                "Authorization",
+                basic_auth_header(&creds.username, &creds.password),
+            );
+        }
+    }
+
+    let resource_type = infer_resource_type(&headers, &parsed.full_url);
+    let is_websocket = resource_type == "websocket";
+    let cross_site = get_header(&headers, "sec-fetch-site")
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
+    let req_seq = ctx.req_counter.fetch_add(1, Ordering::Relaxed);
+    let request_id = format!("wk-p-{req_seq}");
+
+    // Check route interception patterns across registered pages.
+    let matched_sink: Option<Arc<Mutex<PageRouteSink>>> = {
+        let st = ctx.state.lock().await;
+        st.pages
+            .iter()
+            .find(|p| p.patterns.iter().any(|pat| wildcard_match(pat, &parsed.full_url)))
+            .map(|p| Arc::clone(&p.route_sink))
+    };
+
+    if let Some(route_sink) = matched_sink {
+        let route_seq = ctx.route_counter.fetch_add(1, Ordering::Relaxed);
+        let intercept_id = format!("wk-proxy-route-{route_seq}");
+        let (tx, rx) = oneshot::channel();
+        let can_queue = {
+            let mut st = ctx.state.lock().await;
+            if st.pending_routes.len() < MAX_PENDING_ROUTES {
+                st.pending_routes.insert(intercept_id.clone(), tx);
+                true
+            } else {
+                false
+            }
+        };
+
+        if can_queue {
+            let payload = InterceptedRequestPayload {
+                intercept_id: intercept_id.clone(),
+                url: parsed.full_url.clone(),
+                method: method.clone(),
+                resource_type: resource_type.clone(),
+                headers: headers_to_telemetry_map(&headers),
+                post_data: post_data_preview(&body),
+                frame_origin: None,
+            };
+            {
+                let mut sink = route_sink.lock().await;
+                if sink.intercept_queue.len() >= 2048 {
+                    sink.intercept_queue.pop_front();
+                }
+                sink.intercept_queue.push_back(payload);
+                sink.intercept_notify.notify_one();
+            }
+
+            let resolution = tokio::select! {
+                biased;
+                _ = ctx.shutdown_rx.changed() => {
+                    ctx.state.lock().await.pending_routes.remove(&intercept_id);
+                    return ExchangeOutcome::Close;
+                }
+                res = tokio::time::timeout(ROUTE_WAIT_TIMEOUT, rx) => {
+                    match res {
+                        Ok(Ok(r)) => r,
+                        _ => {
+                            ctx.state.lock().await.pending_routes.remove(&intercept_id);
+                            RouteResolution::Continue {
+                                url: None,
+                                method: None,
+                                headers: None,
+                                post_data_base64: None,
+                            }
+                        }
+                    }
+                }
+            };
+
+            match resolution {
+                RouteResolution::Fulfill {
+                    status,
+                    headers: fulfill_headers,
+                    body_base64,
+                } => {
+                    let resp_body = body_base64
+                        .as_deref()
+                        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                        .unwrap_or_default();
+                    let mut resp_headers: Vec<(String, String)> = fulfill_headers
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            !k.eq_ignore_ascii_case("content-length")
+                                && !k.eq_ignore_ascii_case("transfer-encoding")
+                                && !k.eq_ignore_ascii_case("connection")
+                        })
+                        .collect();
+                    let content_type = get_header(&resp_headers, "content-type").map(ToString::to_string);
+                    resp_headers.push(("Content-Length".to_string(), resp_body.len().to_string()));
+                    let conn_val = if client_wants_close { "close" } else { "keep-alive" };
+                    resp_headers.push(("Connection".to_string(), conn_val.to_string()));
+
+                    {
+                        let mut st = ctx.state.lock().await;
+                        st.body_cache
+                            .insert(request_id.clone(), &resp_body, content_type.as_deref());
+                    }
+
+                    let req_hdr_map = headers_to_telemetry_map(&headers);
+                    let resp_hdr_map = headers_to_telemetry_map(&resp_headers);
+                    let post_preview = post_data_preview(&body);
+                    let reason = status_reason(status).to_string();
+
+                    emit_telemetry(
+                        ctx.state,
+                        TelemetryEventKind::RequestStarted {
+                            method: method.clone(),
+                            url: parsed.full_url.clone(),
+                            request_id: Some(request_id.clone()),
+                            resource_type: Some(resource_type.clone()),
+                            detail: NetworkDetail {
+                                request_headers: req_hdr_map.clone(),
+                                response_headers: BTreeMap::new(),
+                                status_text: None,
+                                post_data: post_preview.clone(),
+                                frame_origin: None,
+                            },
+                        },
+                    )
+                    .await;
+
+                    let done_detail = NetworkDetail {
+                        request_headers: req_hdr_map,
+                        response_headers: resp_hdr_map,
+                        status_text: Some(reason.clone()),
+                        post_data: post_preview,
+                        frame_origin: None,
+                    };
+                    if status >= 400 {
+                        let preview = if resp_body.is_empty() {
+                            None
+                        } else {
+                            Some(clip_str(&String::from_utf8_lossy(&resp_body), 512))
+                        };
+                        emit_telemetry(
+                            ctx.state,
+                            TelemetryEventKind::HttpFailure {
+                                method: method.clone(),
+                                url: parsed.full_url.clone(),
+                                status,
+                                body_preview: preview,
+                                request_id: Some(request_id),
+                                detail: done_detail,
+                            },
+                        )
+                        .await;
+                    } else {
+                        emit_telemetry(
+                            ctx.state,
+                            TelemetryEventKind::HttpRequest {
+                                method: method.clone(),
+                                url: parsed.full_url.clone(),
+                                status,
+                                request_id: Some(request_id),
+                                detail: done_detail,
+                            },
+                        )
+                        .await;
+                    }
+
+                    if write_http_response(
+                        *reader.get_mut(),
+                        status,
+                        &reason,
+                        &resp_headers,
+                        &resp_body,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return ExchangeOutcome::Close;
+                    }
+                    return if client_wants_close {
+                        ExchangeOutcome::Close
+                    } else {
+                        ExchangeOutcome::KeepAlive
+                    };
+                }
+                RouteResolution::Abort { error_reason } => {
+                    let req_hdr_map = headers_to_telemetry_map(&headers);
+                    let post_preview = post_data_preview(&body);
+                    emit_telemetry(
+                        ctx.state,
+                        TelemetryEventKind::RequestStarted {
+                            method: method.clone(),
+                            url: parsed.full_url.clone(),
+                            request_id: Some(request_id.clone()),
+                            resource_type: Some(resource_type),
+                            detail: NetworkDetail {
+                                request_headers: req_hdr_map.clone(),
+                                response_headers: BTreeMap::new(),
+                                status_text: None,
+                                post_data: post_preview.clone(),
+                                frame_origin: None,
+                            },
+                        },
+                    )
+                    .await;
+                    emit_telemetry(
+                        ctx.state,
+                        TelemetryEventKind::RequestFailed {
+                            method,
+                            url: parsed.full_url,
+                            error_text: error_reason.unwrap_or_else(|| "net::ERR_FAILED".to_string()),
+                            request_id: Some(request_id),
+                            detail: NetworkDetail {
+                                request_headers: req_hdr_map,
+                                response_headers: BTreeMap::new(),
+                                status_text: None,
+                                post_data: post_preview,
+                                frame_origin: None,
+                            },
+                        },
+                    )
+                    .await;
+                    return ExchangeOutcome::Close;
+                }
+                RouteResolution::Continue {
+                    url: next_url,
+                    method: next_method,
+                    headers: next_headers,
+                    post_data_base64,
+                } => {
+                    if let Some(re_parsed) = next_url.as_deref().and_then(parse_http_url) {
+                        parsed = re_parsed;
+                        set_header(&mut headers, "Host", parsed.host_header.clone());
+                    }
+                    if let Some(m) = next_method {
+                        method = m;
+                    }
+                    if let Some(h) = next_headers {
+                        let mut next_vec: Vec<(String, String)> = h.into_iter().collect();
+                        if !has_header(&next_vec, "host") {
+                            next_vec.push(("Host".to_string(), parsed.host_header.clone()));
+                        }
+                        headers = next_vec;
+                    }
+                    if let Some(b64) = post_data_base64 {
+                        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+                            body = decoded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let req_hdr_map = headers_to_telemetry_map(&headers);
+    let post_preview = post_data_preview(&body);
+
+    // Offline simulation: fail request before touching upstream.
+    if offline {
+        emit_telemetry(
+            ctx.state,
+            TelemetryEventKind::RequestStarted {
+                method: method.clone(),
+                url: parsed.full_url.clone(),
+                request_id: Some(request_id.clone()),
+                resource_type: Some(resource_type),
+                detail: NetworkDetail {
+                    request_headers: req_hdr_map.clone(),
+                    response_headers: BTreeMap::new(),
+                    status_text: None,
+                    post_data: post_preview.clone(),
+                    frame_origin: None,
+                },
+            },
+        )
+        .await;
+        emit_telemetry(
+            ctx.state,
+            TelemetryEventKind::RequestFailed {
+                method,
+                url: parsed.full_url,
+                error_text: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+                request_id: Some(request_id),
+                detail: NetworkDetail {
+                    request_headers: req_hdr_map,
+                    response_headers: BTreeMap::new(),
+                    status_text: None,
+                    post_data: post_preview,
+                    frame_origin: None,
+                },
+            },
+        )
+        .await;
+        return ExchangeOutcome::Close;
+    }
+
+    // Track in-flight for Smart Settle (excluding long-lived streams).
+    let track_in_flight = !is_websocket && resource_type != "eventsource";
+    if track_in_flight {
+        let mut st = ctx.state.lock().await;
+        if st.in_flight.len() < MAX_IN_FLIGHT_ENTRIES {
+            st.in_flight.insert(
+                req_seq,
+                InFlightEntry {
+                    desc: format!("{} {}", clip_str(&method, 16), clip_str(&parsed.full_url, 2048)),
+                    url: parsed.full_url.clone(),
+                    started_at: Instant::now(),
+                    cross_site,
+                },
+            );
+        }
+    }
+
+    emit_telemetry(
+        ctx.state,
+        TelemetryEventKind::RequestStarted {
+            method: method.clone(),
+            url: parsed.full_url.clone(),
+            request_id: Some(request_id.clone()),
+            resource_type: Some(resource_type.clone()),
+            detail: NetworkDetail {
+                request_headers: req_hdr_map.clone(),
+                response_headers: BTreeMap::new(),
+                status_text: None,
+                post_data: post_preview.clone(),
+                frame_origin: None,
+            },
+        },
+    )
+    .await;
+
+    // Forward to upstream (with optional single retry for 401 Basic auth when http_credentials is set).
+    let mut attempt = 0u8;
+    let upstream_result = loop {
+        attempt += 1;
+        match forward_to_upstream(&parsed, &method, &headers, &body, is_websocket).await {
+            Ok(UpstreamReply::WebSocketUpgrade {
+                head: resp_head,
+                upstream,
+                buffered,
+            }) => {
+                if track_in_flight {
+                    ctx.state.lock().await.in_flight.remove(&req_seq);
+                }
+                let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
+                emit_telemetry(
+                    ctx.state,
+                    TelemetryEventKind::HttpRequest {
+                        method,
+                        url: parsed.full_url,
+                        status: resp_head.status,
+                        request_id: Some(request_id),
+                        detail: NetworkDetail {
+                            request_headers: req_hdr_map,
+                            response_headers: resp_hdr_map,
+                            status_text: Some(resp_head.reason.clone()),
+                            post_data: post_preview,
+                            frame_origin: None,
+                        },
+                    },
+                )
+                .await;
+                if write_http_response_head(
+                    *reader.get_mut(),
+                    resp_head.status,
+                    &resp_head.reason,
+                    &resp_head.headers,
+                )
+                .await
+                .is_err()
+                {
+                    return ExchangeOutcome::Close;
+                }
+                return ExchangeOutcome::UpgradeWebSocket(upstream, buffered);
+            }
+            Ok(UpstreamReply::EventStream {
+                head: resp_head,
+                mut upstream_reader,
+            }) => {
+                if track_in_flight {
+                    ctx.state.lock().await.in_flight.remove(&req_seq);
+                }
+                let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
+                emit_telemetry(
+                    ctx.state,
+                    TelemetryEventKind::HttpRequest {
+                        method,
+                        url: parsed.full_url,
+                        status: resp_head.status,
+                        request_id: Some(request_id),
+                        detail: NetworkDetail {
+                            request_headers: req_hdr_map,
+                            response_headers: resp_hdr_map,
+                            status_text: Some(resp_head.reason.clone()),
+                            post_data: post_preview,
+                            frame_origin: None,
+                        },
+                    },
+                )
+                .await;
+                if write_http_response_head(
+                    *reader.get_mut(),
+                    resp_head.status,
+                    &resp_head.reason,
+                    &resp_head.headers,
+                )
+                .await
+                .is_err()
+                {
+                    return ExchangeOutcome::Close;
+                }
+                let client_stream: &mut TcpStream = *reader.get_mut();
+                let _ = tokio::select! {
+                    biased;
+                    _ = ctx.shutdown_rx.changed() => Ok(0),
+                    res = tokio::io::copy(&mut upstream_reader, client_stream) => res,
+                };
+                return ExchangeOutcome::Close;
+            }
+            Ok(UpstreamReply::Complete {
+                head: resp_head,
+                body: resp_body,
+            }) => {
+                if attempt == 1
+                    && resp_head.status == 401
+                    && !has_header(&headers, "authorization")
+                {
+                    if let Some(ref creds) = http_creds {
+                        if creds.send.as_deref() != Some("always")
+                            && credentials_match_origin(creds, &parsed.origin)
+                        {
+                            set_header(
+                                &mut headers,
+                                "Authorization",
+                                basic_auth_header(&creds.username, &creds.password),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                break Ok((resp_head, resp_body));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+
+    if track_in_flight {
+        ctx.state.lock().await.in_flight.remove(&req_seq);
+    }
+
+    match upstream_result {
+        Ok((resp_head, resp_body)) => {
+            let content_type =
+                get_header(&resp_head.headers, "content-type").map(ToString::to_string);
+            {
+                let mut st = ctx.state.lock().await;
+                st.body_cache
+                    .insert(request_id.clone(), &resp_body, content_type.as_deref());
+            }
+
+            let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
+            let done_detail = NetworkDetail {
+                request_headers: req_hdr_map,
+                response_headers: resp_hdr_map,
+                status_text: Some(resp_head.reason.clone()),
+                post_data: post_preview,
+                frame_origin: None,
+            };
+            if resp_head.status >= 400 {
+                let preview = if resp_body.is_empty() {
+                    None
+                } else {
+                    Some(clip_str(&String::from_utf8_lossy(&resp_body), 512))
+                };
+                emit_telemetry(
+                    ctx.state,
+                    TelemetryEventKind::HttpFailure {
+                        method,
+                        url: parsed.full_url,
+                        status: resp_head.status,
+                        body_preview: preview,
+                        request_id: Some(request_id),
+                        detail: done_detail,
+                    },
+                )
+                .await;
+            } else {
+                emit_telemetry(
+                    ctx.state,
+                    TelemetryEventKind::HttpRequest {
+                        method,
+                        url: parsed.full_url,
+                        status: resp_head.status,
+                        request_id: Some(request_id),
+                        detail: done_detail,
+                    },
+                )
+                .await;
+            }
+
+            let mut out_headers: Vec<(String, String)> = resp_head
+                .headers
+                .into_iter()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("transfer-encoding")
+                        && !k.eq_ignore_ascii_case("content-length")
+                        && !k.eq_ignore_ascii_case("connection")
+                })
+                .collect();
+            let no_body_status = resp_head.status == 204
+                || resp_head.status == 304
+                || (100..200).contains(&resp_head.status);
+            if !no_body_status {
+                out_headers.push(("Content-Length".to_string(), resp_body.len().to_string()));
+            }
+            let conn_val = if client_wants_close { "close" } else { "keep-alive" };
+            out_headers.push(("Connection".to_string(), conn_val.to_string()));
+
+            if write_http_response(
+                *reader.get_mut(),
+                resp_head.status,
+                &resp_head.reason,
+                &out_headers,
+                if no_body_status { &[] } else { &resp_body },
+            )
+            .await
+            .is_err()
+            {
+                return ExchangeOutcome::Close;
+            }
+            if client_wants_close {
+                ExchangeOutcome::Close
+            } else {
+                ExchangeOutcome::KeepAlive
+            }
+        }
+        Err(err_msg) => {
+            emit_telemetry(
+                ctx.state,
+                TelemetryEventKind::RequestFailed {
+                    method,
+                    url: parsed.full_url,
+                    error_text: err_msg,
+                    request_id: Some(request_id),
+                    detail: NetworkDetail {
+                        request_headers: req_hdr_map,
+                        response_headers: BTreeMap::new(),
+                        status_text: None,
+                        post_data: post_preview,
+                        frame_origin: None,
+                    },
+                },
+            )
+            .await;
+            ExchangeOutcome::Close
+        }
+    }
+}
+
+enum UpstreamReply {
+    Complete {
+        head: HttpResponseHead,
+        body: Vec<u8>,
+    },
+    WebSocketUpgrade {
+        head: HttpResponseHead,
+        upstream: TcpStream,
+        buffered: Vec<u8>,
+    },
+    EventStream {
+        head: HttpResponseHead,
+        upstream_reader: BufReader<TcpStream>,
+    },
+}
+
+async fn forward_to_upstream(
+    parsed: &ParsedUrl,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    is_websocket: bool,
+) -> Result<UpstreamReply, String> {
+    let connect_host = parsed
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let mut upstream = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        TcpStream::connect((connect_host, parsed.port)),
+    )
+    .await
+    .map_err(|_| "net::ERR_CONNECTION_TIMED_OUT".to_string())?
+    .map_err(|e| format!("net::ERR_CONNECTION_REFUSED: {e}"))?;
+    let _ = upstream.set_nodelay(true);
+
+    let mut req_buf = Vec::with_capacity(512 + body.len());
+    req_buf.extend_from_slice(method.as_bytes());
+    req_buf.push(b' ');
+    req_buf.extend_from_slice(parsed.path_and_query.as_bytes());
+    req_buf.extend_from_slice(b" HTTP/1.1\r\n");
+
+    let mut wrote_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("content-length")
+            || (!is_websocket && k.eq_ignore_ascii_case("connection"))
+        {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("host") {
+            wrote_host = true;
+        }
+        req_buf.extend_from_slice(k.as_bytes());
+        req_buf.extend_from_slice(b": ");
+        req_buf.extend_from_slice(v.as_bytes());
+        req_buf.extend_from_slice(b"\r\n");
+    }
+    if !wrote_host {
+        req_buf.extend_from_slice(b"Host: ");
+        req_buf.extend_from_slice(parsed.host_header.as_bytes());
+        req_buf.extend_from_slice(b"\r\n");
+    }
+    if !is_websocket {
+        req_buf.extend_from_slice(b"Connection: close\r\n");
+    }
+    if !body.is_empty()
+        || method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+    {
+        req_buf.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    req_buf.extend_from_slice(b"\r\n");
+    req_buf.extend_from_slice(body);
+
+    upstream
+        .write_all(&req_buf)
+        .await
+        .map_err(|e| format!("net::ERR_CONNECTION_RESET: {e}"))?;
+    let _ = upstream.flush().await;
+
+    let mut upstream_reader = BufReader::new(upstream);
+    let resp_head = read_response_head(&mut upstream_reader)
+        .await
+        .map_err(|e| format!("net::ERR_EMPTY_RESPONSE: {e}"))?;
+
+    if resp_head.status == 101 {
+        let buffered = upstream_reader.buffer().to_vec();
+        let blen = buffered.len();
+        upstream_reader.consume(blen);
+        let upstream = upstream_reader.into_inner();
+        return Ok(UpstreamReply::WebSocketUpgrade {
+            head: resp_head,
+            upstream,
+            buffered,
+        });
+    }
+
+    let is_sse = get_header(&resp_head.headers, "content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    if is_sse {
+        return Ok(UpstreamReply::EventStream {
+            head: resp_head,
+            upstream_reader,
+        });
+    }
+
+    let no_body = method.eq_ignore_ascii_case("HEAD")
+        || resp_head.status == 204
+        || resp_head.status == 304
+        || (100..200).contains(&resp_head.status);
+    let resp_body = if no_body {
+        Vec::new()
+    } else {
+        read_body(
+            &mut upstream_reader,
+            &resp_head.headers,
+            MAX_RESPONSE_BODY_BYTES,
+            true,
+        )
+        .await
+        .map_err(|e| format!("net::ERR_INCOMPLETE_CHUNKED_ENCODING: {e}"))?
+    };
+
+    Ok(UpstreamReply::Complete {
+        head: resp_head,
+        body: resp_body,
+    })
+}
+
+async fn write_http_response_head(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    for (k, v) in headers {
+        buf.extend_from_slice(k.as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf.extend_from_slice(b"\r\n");
+    stream.write_all(&buf).await?;
+    stream.flush().await
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(256 + body.len());
+    buf.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    for (k, v) in headers {
+        buf.extend_from_slice(k.as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(body);
+    stream.write_all(&buf).await?;
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_matcher_covers_route_patterns() {
+        assert!(wildcard_match("*", "http://127.0.0.1:8080/a/b.png"));
+        assert!(wildcard_match("**", "http://127.0.0.1:8080/a/b.png"));
+        assert!(wildcard_match("**/*.png", "http://127.0.0.1:8080/img/logo.png"));
+        assert!(!wildcard_match("**/*.png", "http://127.0.0.1:8080/img/logo.jpg"));
+        assert!(wildcard_match("http://127.0.0.1:*/api/?", "http://127.0.0.1:3000/api/1"));
+        assert!(!wildcard_match("http://127.0.0.1:*/api/?", "http://127.0.0.1:3000/api/12"));
+    }
+
+    #[test]
+    fn parse_url_and_resource_types() {
+        let u = parse_http_url("http://127.0.0.1:8080/assets/app.css?v=1").unwrap();
+        assert_eq!(u.host, "127.0.0.1");
+        assert_eq!(u.port, 8080);
+        assert_eq!(u.path_and_query, "/assets/app.css?v=1");
+        assert_eq!(u.origin, "http://127.0.0.1:8080");
+
+        let headers = vec![("Sec-Fetch-Dest".to_string(), "image".to_string())];
+        assert_eq!(infer_resource_type(&headers, &u.full_url), "image");
+        assert_eq!(infer_resource_type(&[], &u.full_url), "stylesheet");
+    }
+
+    #[test]
+    fn constant_time_eq_and_accept_language() {
+        assert!(ct_eq(b"secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secrex"));
+        assert!(!ct_eq(b"secret", b"sec"));
+        assert_eq!(
+            accept_language_for_locale("fr_FR").as_deref(),
+            Some("fr-FR,fr;q=0.9")
+        );
+        assert_eq!(accept_language_for_locale("ja").as_deref(), Some("ja"));
+    }
+}
