@@ -647,7 +647,7 @@ mod tests {
         );
         assert_eq!(validate_simulator_target("iPhone 15").unwrap(), "iPhone 15");
 
-        for bad in ["", "   ", "-rf", "--all", "iPhone\015", "iPhone\n15"] {
+        for bad in ["", "   ", "-rf", "--all", "iPhone\x0015", "iPhone\n15"] {
             let err = validate_simulator_target(bad).unwrap_err();
             assert_eq!(err.code(), ErrorCode::InvalidRequest, "expected reject for {bad:?}");
         }
