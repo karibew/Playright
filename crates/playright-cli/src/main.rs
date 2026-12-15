@@ -394,6 +394,9 @@ enum Subcommands {
         /// Port to bind the UI Mode server to (0 picks an available port)
         #[arg(long, default_value_t = 0, value_name = "PORT")]
         ui_port: u16,
+        /// Run built-in quality gates after each passing test (comma-separated: a11y,perf,security or all)
+        #[arg(long, value_name = "GATES")]
+        audit: Option<String>,
     },
     /// Merge blob reports from sharded test runs into a single report
     MergeReports {
@@ -1247,6 +1250,7 @@ async fn real_main() -> anyhow::Result<()> {
         ui,
         ui_host,
         ui_port,
+        audit,
     } = cli.command
     {
         let engine_override = match cli.engine {
@@ -1255,7 +1259,13 @@ async fn real_main() -> anyhow::Result<()> {
             Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
             _ => None,
         };
+        if let Some(ref raw_audit) = audit {
+            test_runner::validate_audit_flag(raw_audit)?;
+        }
         if ui {
+            if audit.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                anyhow::bail!("--audit cannot be combined with --ui; configure `use.audit` in playright.config.ts or run `playright test --audit=...`");
+            }
             let code = ui_mode::run_ui_mode(
                 &paths,
                 ui_mode::UiModeOpts {
@@ -1305,6 +1315,7 @@ async fn real_main() -> anyhow::Result<()> {
                 only_changed,
                 shard,
                 debug,
+                audit,
             },
         )
         .await?;
@@ -2128,20 +2139,24 @@ mod tests {
             "127.0.0.1",
             "--ui-port",
             "9444",
+            "--audit",
+            "a11y,perf,security",
         ])
-        .expect("parse test --debug --ui");
+        .expect("parse test --debug --ui --audit");
         match parsed.command {
             Subcommands::Test {
                 debug,
                 ui,
                 ui_host,
                 ui_port,
+                audit,
                 ..
             } => {
                 assert!(debug);
                 assert!(ui);
                 assert_eq!(ui_host, "127.0.0.1");
                 assert_eq!(ui_port, 9444);
+                assert_eq!(audit.as_deref(), Some("a11y,perf,security"));
             }
             _ => panic!("expected Subcommands::Test"),
         }

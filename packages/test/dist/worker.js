@@ -749,6 +749,1196 @@ function pendingApiCall() {
   return last;
 }
 
+// src/audits/redact.ts
+var SENSITIVE_PARAM_RE = /^(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|token|auth|session[_-]?id|sig|signature)$/i;
+function redactUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) {
+      u.username = u.username ? "<redacted>" : "";
+      u.password = u.password ? "<redacted>" : "";
+    }
+    for (const key of Array.from(u.searchParams.keys())) {
+      if (SENSITIVE_PARAM_RE.test(key)) {
+        u.searchParams.set(key, "<redacted>");
+      }
+    }
+    if (u.hash && u.hash.length > 1) {
+      const hashBody = u.hash.slice(1);
+      if (hashBody.includes("=")) {
+        const hashParams = new URLSearchParams(hashBody);
+        let changed = false;
+        for (const key of Array.from(hashParams.keys())) {
+          if (SENSITIVE_PARAM_RE.test(key)) {
+            hashParams.set(key, "<redacted>");
+            changed = true;
+          }
+        }
+        if (changed) {
+          u.hash = "#" + hashParams.toString();
+        }
+      }
+    }
+    return u.toString();
+  } catch {
+    return rawUrl.split("?")[0].split("#")[0];
+  }
+}
+
+// src/audits/a11y.ts
+var IMPACT_RANK = {
+  minor: 1,
+  moderate: 2,
+  serious: 3,
+  critical: 4
+};
+var STANDARD_LEVELS = {
+  wcag2a: new Set(["A"]),
+  wcag2aa: new Set(["A", "AA"]),
+  wcag21a: new Set(["A"]),
+  wcag21aa: new Set(["A", "AA"]),
+  wcag21aaa: new Set(["A", "AA", "AAA"])
+};
+async function runAccessibilityAudit(target, options = {}) {
+  const standard = options.standard ?? "wcag21aa";
+  const minImpact = options.minImpact ?? "moderate";
+  const maxViolations = options.maxViolations ?? 0;
+  const disableRules = new Set(options.disableRules ?? []);
+  const include = options.include ?? [];
+  const exclude = options.exclude ?? [];
+  const isPageTarget = typeof target.goto === "function";
+  const isAAA = standard === "wcag21aaa";
+  const evalFn = (firstArg, maybeCfg) => {
+    const isElement = firstArg !== null && typeof firstArg === "object" && "nodeType" in firstArg && firstArg.nodeType === 1;
+    const rootEl = isElement ? firstArg : null;
+    const cfg = isElement ? maybeCfg : firstArg;
+    const disabled = new Set(cfg.disabled);
+    const violations = [];
+    const VALID_ROLES = new Set([
+      "alert",
+      "alertdialog",
+      "application",
+      "article",
+      "banner",
+      "blockquote",
+      "button",
+      "caption",
+      "cell",
+      "checkbox",
+      "code",
+      "columnheader",
+      "combobox",
+      "command",
+      "complementary",
+      "composite",
+      "contentinfo",
+      "definition",
+      "deletion",
+      "dialog",
+      "directory",
+      "document",
+      "emphasis",
+      "feed",
+      "figure",
+      "form",
+      "generic",
+      "grid",
+      "gridcell",
+      "group",
+      "heading",
+      "img",
+      "input",
+      "insertion",
+      "landmark",
+      "link",
+      "list",
+      "listbox",
+      "listitem",
+      "log",
+      "main",
+      "mark",
+      "marquee",
+      "math",
+      "menu",
+      "menubar",
+      "menuitem",
+      "menuitemcheckbox",
+      "menuitemradio",
+      "meter",
+      "navigation",
+      "none",
+      "note",
+      "option",
+      "paragraph",
+      "presentation",
+      "progressbar",
+      "radio",
+      "radiogroup",
+      "range",
+      "region",
+      "roletype",
+      "row",
+      "rowgroup",
+      "rowheader",
+      "scrollbar",
+      "search",
+      "searchbox",
+      "section",
+      "sectionhead",
+      "select",
+      "separator",
+      "slider",
+      "spinbutton",
+      "status",
+      "strong",
+      "structure",
+      "subscript",
+      "superscript",
+      "switch",
+      "tab",
+      "table",
+      "tablist",
+      "tabpanel",
+      "term",
+      "textbox",
+      "time",
+      "timer",
+      "toolbar",
+      "tooltip",
+      "tree",
+      "treegrid",
+      "treeitem",
+      "widget",
+      "window"
+    ]);
+    const VALID_ARIA_ATTRS = new Set([
+      "aria-activedescendant",
+      "aria-atomic",
+      "aria-autocomplete",
+      "aria-braillelabel",
+      "aria-brailleroledescription",
+      "aria-busy",
+      "aria-checked",
+      "aria-colcount",
+      "aria-colindex",
+      "aria-colindextext",
+      "aria-colspan",
+      "aria-controls",
+      "aria-current",
+      "aria-describedby",
+      "aria-description",
+      "aria-details",
+      "aria-disabled",
+      "aria-dropeffect",
+      "aria-errormessage",
+      "aria-expanded",
+      "aria-flowto",
+      "aria-grabbed",
+      "aria-haspopup",
+      "aria-hidden",
+      "aria-invalid",
+      "aria-keyshortcuts",
+      "aria-label",
+      "aria-labelledby",
+      "aria-level",
+      "aria-live",
+      "aria-modal",
+      "aria-multiline",
+      "aria-multiselectable",
+      "aria-orientation",
+      "aria-owns",
+      "aria-placeholder",
+      "aria-posinset",
+      "aria-pressed",
+      "aria-readonly",
+      "aria-relevant",
+      "aria-required",
+      "aria-roledescription",
+      "aria-rowcount",
+      "aria-rowindex",
+      "aria-rowindextext",
+      "aria-rowspan",
+      "aria-selected",
+      "aria-setsize",
+      "aria-sort",
+      "aria-valuemax",
+      "aria-valuemin",
+      "aria-valuenow",
+      "aria-valuetext"
+    ]);
+    const cssEsc = (v) => typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : v.replace(/([^\w-])/g, "\\$1");
+    const parentOrHost = (el) => {
+      if (el.parentElement)
+        return el.parentElement;
+      const rn = el.getRootNode();
+      if (typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot) {
+        return rn.host;
+      }
+      return null;
+    };
+    const scopeRootOf = (el) => {
+      const rn = el.getRootNode();
+      if (typeof ShadowRoot !== "undefined" && rn instanceof ShadowRoot)
+        return rn;
+      return document;
+    };
+    const styleCache = new WeakMap;
+    const getStyle = (el) => {
+      let s = styleCache.get(el);
+      if (!s) {
+        s = window.getComputedStyle(el);
+        styleCache.set(el, s);
+      }
+      return s;
+    };
+    const hiddenCache = new WeakMap;
+    const isHidden = (el) => {
+      const cached = hiddenCache.get(el);
+      if (cached !== undefined)
+        return cached;
+      let result = false;
+      if (el.hasAttribute("hidden")) {
+        result = true;
+      } else {
+        const s = getStyle(el);
+        if (s.display === "none" || s.visibility === "hidden") {
+          result = true;
+        } else {
+          const parent = parentOrHost(el);
+          result = parent ? isHidden(parent) : false;
+        }
+      }
+      hiddenCache.set(el, result);
+      return result;
+    };
+    const ariaHiddenCache = new WeakMap;
+    const isAriaHidden = (el) => {
+      const cached = ariaHiddenCache.get(el);
+      if (cached !== undefined)
+        return cached;
+      let result = el.getAttribute("aria-hidden") === "true";
+      if (!result) {
+        const parent = parentOrHost(el);
+        result = parent ? isAriaHidden(parent) : false;
+      }
+      ariaHiddenCache.set(el, result);
+      return result;
+    };
+    const selectorFor = (el) => {
+      if (el.id)
+        return `#${cssEsc(el.id)}`;
+      const testId = el.getAttribute("data-testid");
+      if (testId)
+        return `[data-testid="${testId.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"]`;
+      const parts = [];
+      let cur = el;
+      for (let depth = 0;cur && depth < 4 && cur !== document.documentElement; depth++) {
+        let seg = cur.tagName.toLowerCase();
+        if (cur.id) {
+          parts.unshift(`#${cssEsc(cur.id)}`);
+          break;
+        }
+        const cls = (cur.getAttribute("class") ?? "").trim().split(/\s+/).filter(Boolean).slice(0, 2).map(cssEsc);
+        if (cls.length)
+          seg += "." + cls.join(".");
+        parts.unshift(seg);
+        cur = parentOrHost(cur);
+      }
+      return parts.join(" > ") || el.tagName.toLowerCase();
+    };
+    const htmlSnippet = (el) => {
+      const raw2 = el.outerHTML || `<${el.tagName.toLowerCase()}>`;
+      const single = raw2.replace(/\s+/g, " ").trim();
+      return single.length > 160 ? single.slice(0, 157) + "..." : single;
+    };
+    const visibleTextOf = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        return node.textContent ?? "";
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE)
+        return "";
+      const el = node;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template")
+        return "";
+      if (el.getAttribute("aria-hidden") === "true" || isHidden(el))
+        return "";
+      if (tag === "img")
+        return (el.getAttribute("alt") ?? "").trim();
+      let out = "";
+      for (const child of Array.from(el.childNodes)) {
+        out += visibleTextOf(child);
+      }
+      return out;
+    };
+    const resolveLabelledBy = (el) => {
+      const ids = (el.getAttribute("aria-labelledby") ?? "").trim().split(/\s+/).filter(Boolean);
+      const scope = scopeRootOf(el);
+      const texts = [];
+      for (const id of ids) {
+        const ref = typeof scope.getElementById === "function" ? scope.getElementById(id) : scope.querySelector(`#${cssEsc(id)}`);
+        if (ref) {
+          const t = (ref.textContent ?? "").replace(/\s+/g, " ").trim();
+          if (t)
+            texts.push(t);
+        }
+      }
+      return texts.join(" ").trim();
+    };
+    const accessibleName = (el) => {
+      const ariaLabel = (el.getAttribute("aria-label") ?? "").trim();
+      if (ariaLabel)
+        return ariaLabel;
+      const labelledBy = resolveLabelledBy(el);
+      if (labelledBy)
+        return labelledBy;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input") {
+        const type = (el.getAttribute("type") ?? "text").toLowerCase();
+        if (type === "image") {
+          const alt = (el.getAttribute("alt") ?? "").trim();
+          if (alt)
+            return alt;
+        }
+        if (type === "button" || type === "submit" || type === "reset") {
+          const val = (el.getAttribute("value") ?? "").trim();
+          if (val)
+            return val;
+          if (type === "submit")
+            return "Submit";
+          if (type === "reset")
+            return "Reset";
+        }
+      }
+      const visText = visibleTextOf(el).replace(/\s+/g, " ").trim();
+      if (visText)
+        return visText;
+      const svgTitle = el.querySelector("svg title");
+      if (svgTitle && (svgTitle.textContent ?? "").trim())
+        return (svgTitle.textContent ?? "").trim();
+      const title = (el.getAttribute("title") ?? "").trim();
+      if (title)
+        return title;
+      return "";
+    };
+    let colorCtx = null;
+    try {
+      const c = document.createElement("canvas");
+      c.width = 1;
+      c.height = 1;
+      colorCtx = c.getContext("2d", { willReadFrequently: true });
+    } catch {
+      colorCtx = null;
+    }
+    const parseRgba = (str) => {
+      const m = str.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/i);
+      if (m) {
+        return [
+          Number(m[1]),
+          Number(m[2]),
+          Number(m[3]),
+          m[4] !== undefined ? Number(m[4]) : 1
+        ];
+      }
+      if (!colorCtx || !str || str === "transparent")
+        return [0, 0, 0, 0];
+      try {
+        colorCtx.clearRect(0, 0, 1, 1);
+        colorCtx.fillStyle = "#000000";
+        colorCtx.fillStyle = str;
+        colorCtx.fillRect(0, 0, 1, 1);
+        const d = colorCtx.getImageData(0, 0, 1, 1).data;
+        return [d[0], d[1], d[2], d[3] / 255];
+      } catch {
+        return null;
+      }
+    };
+    const blendOver = (fg, bg) => {
+      const a = Math.max(0, Math.min(1, fg[3]));
+      return [
+        fg[0] * a + bg[0] * (1 - a),
+        fg[1] * a + bg[1] * (1 - a),
+        fg[2] * a + bg[2] * (1 - a)
+      ];
+    };
+    const effectiveOpacity = (el) => {
+      let op = 1;
+      let cur = el;
+      while (cur) {
+        const s = getStyle(cur);
+        const o = parseFloat(s.opacity);
+        if (!Number.isNaN(o))
+          op *= Math.max(0, Math.min(1, o));
+        if (op <= 0)
+          return 0;
+        cur = parentOrHost(cur);
+      }
+      return op;
+    };
+    const effectiveBackground = (el) => {
+      const layers = [];
+      let cur = el;
+      while (cur) {
+        const s = getStyle(cur);
+        if (s.backgroundImage && s.backgroundImage !== "none") {
+          return null;
+        }
+        const bg = parseRgba(s.backgroundColor);
+        if (bg && bg[3] > 0) {
+          layers.push(bg);
+          if (bg[3] >= 0.999)
+            break;
+        }
+        cur = parentOrHost(cur);
+      }
+      let result = [255, 255, 255];
+      for (let i = layers.length - 1;i >= 0; i--) {
+        result = blendOver(layers[i], result);
+      }
+      return result;
+    };
+    const relLuminance = ([r, g, b]) => {
+      const toLinear = (c) => {
+        const s = c / 255;
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+    };
+    const contrastRatio = (c1, c2) => {
+      const l1 = relLuminance(c1);
+      const l2 = relLuminance(c2);
+      const lighter = Math.max(l1, l2);
+      const darker = Math.min(l1, l2);
+      return (lighter + 0.05) / (darker + 0.05);
+    };
+    const push = (ruleId, level, impact, wcag, message, el, help) => {
+      if (disabled.has(ruleId))
+        return;
+      violations.push({
+        ruleId,
+        level,
+        impact,
+        wcag,
+        message,
+        selector: selectorFor(el),
+        html: htmlSnippet(el),
+        help
+      });
+    };
+    const safeQueryAll = (scope, sel, label) => {
+      try {
+        return Array.from(scope.querySelectorAll(sel));
+      } catch {
+        throw new Error(`Invalid CSS selector in accessibility audit ${label}: "${sel}"`);
+      }
+    };
+    let roots = [];
+    if (rootEl) {
+      if (cfg.include.length > 0) {
+        for (const sel of cfg.include) {
+          roots.push(...safeQueryAll(rootEl, sel, "include"));
+        }
+      } else {
+        roots = [rootEl];
+      }
+    } else if (cfg.include.length > 0) {
+      for (const sel of cfg.include) {
+        roots.push(...safeQueryAll(document, sel, "include"));
+      }
+    } else if (document.documentElement) {
+      roots = [document.documentElement];
+    }
+    const excludedSet = new Set;
+    const excludeScope = rootEl ?? document;
+    for (const sel of cfg.exclude) {
+      for (const el of safeQueryAll(excludeScope, sel, "exclude"))
+        excludedSet.add(el);
+    }
+    const isExcluded = (el) => {
+      let cur = el;
+      while (cur) {
+        if (excludedSet.has(cur))
+          return true;
+        cur = parentOrHost(cur);
+      }
+      return false;
+    };
+    if (cfg.isPage && cfg.include.length === 0 && document.documentElement) {
+      const lang = (document.documentElement.getAttribute("lang") ?? "").trim();
+      if (!lang || !/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{1,8})*$/.test(lang)) {
+        push("html-has-lang", "A", "serious", "3.1.1", "<html> element must have a valid non-empty lang attribute", document.documentElement, 'Add a valid BCP 47 language tag, e.g. <html lang="en">');
+      }
+      const titleText = (document.title ?? "").trim();
+      if (!titleText) {
+        push("document-title", "A", "serious", "2.4.2", "Document must have a non-empty <title> element", document.head || document.documentElement, "Add a descriptive <title> inside <head>");
+      }
+      const metaViewport = document.querySelector('meta[name="viewport" i]');
+      if (metaViewport) {
+        const content = (metaViewport.getAttribute("content") ?? "").toLowerCase();
+        const noZoom = /user-scalable\s*=\s*(no|0)/i.test(content);
+        const maxScaleMatch = content.match(/maximum-scale\s*=\s*([\d.]+)/i);
+        const maxScaleTooLow = maxScaleMatch ? parseFloat(maxScaleMatch[1]) < 2 : false;
+        if (noZoom || maxScaleTooLow) {
+          push("meta-viewport-scalable", "AA", "critical", "1.4.4", '<meta name="viewport"> disables pinch-to-zoom', metaViewport, "Remove user-scalable=no and ensure maximum-scale is >= 2 (or omitted)");
+        }
+      }
+    }
+    const allElements = [];
+    const visit = (node) => {
+      if (isExcluded(node))
+        return;
+      allElements.push(node);
+      const sr = node.shadowRoot;
+      if (sr) {
+        for (const child of Array.from(sr.children))
+          visit(child);
+      }
+      for (const child of Array.from(node.children))
+        visit(child);
+    };
+    for (const r of roots)
+      visit(r);
+    const activeIdsByRoot = new Map;
+    let lastHeadingLevel = 0;
+    let hasVisibleMainLandmark = false;
+    for (const el of allElements) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template")
+        continue;
+      const id = el.getAttribute("id");
+      if (id) {
+        const rn = scopeRootOf(el);
+        let rootMap = activeIdsByRoot.get(rn);
+        if (!rootMap) {
+          rootMap = new Map;
+          activeIdsByRoot.set(rn, rootMap);
+        }
+        const arr = rootMap.get(id) ?? [];
+        arr.push(el);
+        rootMap.set(id, arr);
+      }
+      for (const attr of Array.from(el.attributes)) {
+        if (attr.name.startsWith("aria-") && !VALID_ARIA_ATTRS.has(attr.name)) {
+          push("aria-valid-attr", "A", "critical", "4.1.2", `Invalid ARIA attribute "${attr.name}"`, el, "Use a valid WAI-ARIA 1.2 attribute name");
+        }
+      }
+      const roleAttr = (el.getAttribute("role") ?? "").trim();
+      if (roleAttr) {
+        const roles = roleAttr.split(/\s+/);
+        for (const r of roles) {
+          if (!VALID_ROLES.has(r)) {
+            push("aria-valid-role", "A", "critical", "4.1.2", `Invalid ARIA role "${r}"`, el, "Use a valid WAI-ARIA 1.2 role value");
+          }
+        }
+      }
+      if (isHidden(el))
+        continue;
+      if (tag === "main" || roleAttr.split(/\s+/).includes("main")) {
+        hasVisibleMainLandmark = true;
+      }
+      const tabIndexAttr = el.getAttribute("tabindex");
+      if (tabIndexAttr !== null) {
+        const ti = parseInt(tabIndexAttr, 10);
+        if (!Number.isNaN(ti) && ti > 0) {
+          push("tabindex-positive", "AA", "serious", "2.4.3", `Element has positive tabindex="${ti}"`, el, 'Use tabindex="0" or native DOM order instead of positive tabindex values');
+        }
+      }
+      if (isAriaHidden(el)) {
+        const isFocusableTag = tag === "button" || tag === "input" || tag === "select" || tag === "textarea" || tag === "a" && el.hasAttribute("href");
+        const isDisabled = el.hasAttribute("disabled");
+        const ti = tabIndexAttr !== null ? parseInt(tabIndexAttr, 10) : null;
+        if (!isDisabled && isFocusableTag && ti !== -1 || ti !== null && ti >= 0) {
+          push("aria-hidden-focus", "A", "serious", "4.1.2", 'Focusable element is inside an aria-hidden="true" subtree', el, 'Remove aria-hidden="true" or set tabindex="-1" on focusable descendants');
+        }
+        continue;
+      }
+      if (tag === "img" || tag === "input" && (el.getAttribute("type") ?? "").toLowerCase() === "image") {
+        const isDecorative = tag === "img" && (roleAttr === "presentation" || roleAttr === "none" || el.getAttribute("alt") === "");
+        const altAttr = el.getAttribute("alt");
+        const hasValidAlt = altAttr !== null && altAttr.trim().length > 0;
+        const hasAriaName = Boolean((el.getAttribute("aria-label") ?? "").trim()) || Boolean(resolveLabelledBy(el));
+        if (!isDecorative && !hasValidAlt && !hasAriaName) {
+          push("image-alt", "A", "critical", "1.1.1", `<${tag}> element is missing a non-empty alt attribute`, el, 'Add a descriptive alt="..." attribute, or alt="" if the image is purely decorative');
+        }
+      }
+      const isInputButton = tag === "input" && ["button", "submit", "reset"].includes((el.getAttribute("type") ?? "").toLowerCase());
+      if (tag === "button" || roleAttr === "button" || isInputButton) {
+        if (!accessibleName(el)) {
+          push("button-name", "A", "critical", "4.1.2", "Button element has no accessible name", el, "Add visible text, aria-label, or aria-labelledby to the button");
+        }
+      }
+      if (tag === "a" && el.hasAttribute("href") || roleAttr === "link") {
+        if (!accessibleName(el)) {
+          push("link-name", "A", "serious", "2.4.4", "Link element has no accessible name", el, "Add descriptive link text, aria-label, or aria-labelledby");
+        }
+      }
+      if (tag === "input" || tag === "select" || tag === "textarea") {
+        const inputType = (el.getAttribute("type") ?? "text").toLowerCase();
+        const skipTypes = new Set(["hidden", "submit", "reset", "button", "image"]);
+        if (!(tag === "input" && skipTypes.has(inputType))) {
+          const hasAriaOrTitle = Boolean((el.getAttribute("aria-label") ?? "").trim()) || Boolean(resolveLabelledBy(el)) || Boolean((el.getAttribute("title") ?? "").trim());
+          const wrappingLabel = el.closest("label");
+          const hasWrappingLabel = Boolean(wrappingLabel && visibleTextOf(wrappingLabel).replace(/\s+/g, " ").trim().length > 0);
+          const scope = scopeRootOf(el);
+          const forLabel = id ? scope.querySelector(`label[for="${cssEsc(id)}"]`) : null;
+          const hasForLabel = Boolean(forLabel && visibleTextOf(forLabel).replace(/\s+/g, " ").trim().length > 0);
+          if (!hasAriaOrTitle && !hasWrappingLabel && !hasForLabel) {
+            push("label", "A", "critical", "1.3.1", `Form control <${tag}> has no associated label`, el, 'Associate a non-empty <label for="...">, wrap in <label>, or add aria-label');
+          }
+        }
+      }
+      if (tag === "iframe") {
+        if (!accessibleName(el)) {
+          push("frame-title", "A", "serious", "4.1.2", "<iframe> element is missing a title attribute", el, 'Add a concise title="..." attribute describing the iframe content');
+        }
+      }
+      let headingLevel = null;
+      const hMatch = tag.match(/^h([1-6])$/);
+      if (hMatch) {
+        headingLevel = parseInt(hMatch[1], 10);
+      } else if (roleAttr === "heading") {
+        const ariaLvl = parseInt(el.getAttribute("aria-level") ?? "2", 10);
+        if (!Number.isNaN(ariaLvl) && ariaLvl >= 1 && ariaLvl <= 6)
+          headingLevel = ariaLvl;
+      }
+      if (headingLevel !== null) {
+        if (lastHeadingLevel > 0 && headingLevel > lastHeadingLevel + 1) {
+          push("heading-order", "AA", "moderate", "1.3.1", `Heading level skipped from level ${lastHeadingLevel} to level ${headingLevel}`, el, `Use heading level ${lastHeadingLevel + 1} to preserve sequential heading hierarchy`);
+        }
+        lastHeadingLevel = headingLevel;
+      }
+      if (!disabled.has("color-contrast")) {
+        let hasDirectText = false;
+        for (const child of Array.from(el.childNodes)) {
+          if (child.nodeType === Node.TEXT_NODE && (child.textContent ?? "").trim().length > 0) {
+            hasDirectText = true;
+            break;
+          }
+        }
+        if (hasDirectText) {
+          const rect = el.getBoundingClientRect();
+          const op = effectiveOpacity(el);
+          if (rect.width > 0 && rect.height > 0 && op > 0) {
+            const style = getStyle(el);
+            const fgRgba = parseRgba(style.color);
+            const bgRgb = effectiveBackground(el);
+            if (fgRgba && fgRgba[3] > 0 && bgRgb) {
+              const fgWithOp = [
+                fgRgba[0],
+                fgRgba[1],
+                fgRgba[2],
+                fgRgba[3] * op
+              ];
+              const fgRgb = blendOver(fgWithOp, bgRgb);
+              const ratio = contrastRatio(fgRgb, bgRgb);
+              const fontSize = parseFloat(style.fontSize) || 16;
+              const rawWeight = style.fontWeight;
+              const fontWeight = rawWeight === "bold" || rawWeight === "bolder" ? 700 : parseInt(rawWeight, 10) || 400;
+              const isLargeText = fontSize >= 24 || fontSize >= 18.66 && fontWeight >= 700;
+              const required = cfg.isAAA ? isLargeText ? 4.5 : 7 : isLargeText ? 3 : 4.5;
+              if (ratio < required) {
+                push("color-contrast", cfg.isAAA ? "AAA" : "AA", "serious", cfg.isAAA ? "1.4.6" : "1.4.3", `Insufficient color contrast ${ratio.toFixed(2)}:1 (requires >= ${required.toFixed(1)}:1)`, el, "Increase foreground/background luminance contrast to meet WCAG threshold");
+              }
+            }
+          }
+        }
+      }
+    }
+    if (cfg.isPage && cfg.include.length === 0 && document.body && !hasVisibleMainLandmark) {
+      push("landmark-one-main", "AA", "moderate", "1.3.1", 'Document does not contain a visible <main> or [role="main"] landmark', document.body, "Wrap primary page content in a visible <main> element");
+    }
+    for (const [rn, rootMap] of activeIdsByRoot.entries()) {
+      const scope = rn;
+      for (const [idVal, els] of rootMap.entries()) {
+        if (els.length > 1) {
+          const esc = cssEsc(idVal);
+          const hasInteractive = els.some((e) => {
+            const t = e.tagName.toLowerCase();
+            return t === "button" || t === "input" || t === "select" || t === "textarea" || t === "a" || e.hasAttribute("tabindex") || Boolean(scope.querySelector(`[aria-labelledby~="${esc}"], [aria-describedby~="${esc}"], label[for="${esc}"]`));
+          });
+          if (hasInteractive) {
+            push("duplicate-id-active", "A", "serious", "4.1.1", `Duplicate active id="${idVal}" found (${els.length} elements in same root)`, els[1], "Ensure interactive and ARIA-referenced id attributes are unique within their root");
+          }
+        }
+      }
+    }
+    return {
+      violations,
+      checkedNodes: allElements.length,
+      url: window.location.href
+    };
+  };
+  const evalCfg = {
+    isPage: isPageTarget,
+    include,
+    exclude,
+    disabled: Array.from(disableRules),
+    isAAA
+  };
+  let raw;
+  if (isPageTarget) {
+    raw = await target.evaluate(evalFn, evalCfg);
+  } else {
+    raw = await target.evaluate(evalFn, evalCfg);
+  }
+  const allowedLevels = STANDARD_LEVELS[standard];
+  const minRank = IMPACT_RANK[minImpact];
+  const filtered = raw.violations.filter((v) => allowedLevels.has(v.level) && IMPACT_RANK[v.impact] >= minRank).map(({ level: _level, ...rest }) => rest);
+  return {
+    passed: filtered.length <= maxViolations,
+    standard,
+    checkedNodes: raw.checkedNodes,
+    url: redactUrl(raw.url),
+    violations: filtered
+  };
+}
+function formatAccessibilityFailure(result, maxViolations = 0) {
+  const lines = [
+    `Accessibility audit (${result.standard}) failed with ${result.violations.length} violation(s) (max allowed: ${maxViolations}) on ${result.url}:`
+  ];
+  for (const v of result.violations.slice(0, 15)) {
+    lines.push(`  [${v.impact.toUpperCase()}] ${v.ruleId} (WCAG ${v.wcag}) — ${v.message}`);
+    lines.push(`    Selector: ${v.selector}`);
+    lines.push(`    Element:  ${v.html}`);
+    lines.push(`    Fix:      ${v.help}`);
+  }
+  if (result.violations.length > 15) {
+    lines.push(`  ... and ${result.violations.length - 15} more violation(s)`);
+  }
+  return lines.join(`
+`);
+}
+
+// src/audits/perf.ts
+async function runPerformanceBudget(page, budget) {
+  const rawMetrics = await page.evaluate(async () => {
+    const nav = performance.getEntriesByType("navigation")[0];
+    const paints = performance.getEntriesByType("paint");
+    const fcpEntry = paints.find((p) => p.name === "first-contentful-paint");
+    const resources = performance.getEntriesByType("resource");
+    let totalTransferBytes = nav && typeof nav.transferSize === "number" ? nav.transferSize : 0;
+    let scriptBytes = 0;
+    for (const r of resources) {
+      const sz = typeof r.transferSize === "number" && r.transferSize > 0 ? r.transferSize : typeof r.encodedBodySize === "number" ? r.encodedBodySize : 0;
+      totalTransferBytes += sz;
+      if (r.initiatorType === "script" || /\.m?js(?:\?|$)/i.test(r.name)) {
+        scriptBytes += sz;
+      }
+    }
+    const supportedTypes = typeof PerformanceObserver !== "undefined" && Array.isArray(PerformanceObserver.supportedEntryTypes) ? PerformanceObserver.supportedEntryTypes : [];
+    const collectBuffered = (type) => new Promise((resolve) => {
+      if (typeof PerformanceObserver === "undefined" || !supportedTypes.includes(type)) {
+        resolve(null);
+        return;
+      }
+      const entries = [];
+      try {
+        const obs = new PerformanceObserver((list) => {
+          entries.push(...list.getEntries());
+        });
+        obs.observe({ type, buffered: true });
+        setTimeout(() => {
+          try {
+            obs.disconnect();
+          } catch {}
+          resolve(entries);
+        }, 30);
+      } catch {
+        resolve(null);
+      }
+    });
+    const [lcpEntries, clsEntries] = await Promise.all([
+      collectBuffered("largest-contentful-paint"),
+      collectBuffered("layout-shift")
+    ]);
+    const lcpMs = lcpEntries && lcpEntries.length > 0 ? Math.round(lcpEntries[lcpEntries.length - 1].startTime) : null;
+    let cls = null;
+    if (clsEntries !== null) {
+      let maxSession = 0;
+      let curSession = 0;
+      let sessionStart = 0;
+      let prevTime = 0;
+      for (const entry of clsEntries) {
+        if (entry.hadRecentInput || typeof entry.value !== "number")
+          continue;
+        if (curSession === 0 || entry.startTime - prevTime > 1000 || entry.startTime - sessionStart > 5000) {
+          curSession = entry.value;
+          sessionStart = entry.startTime;
+        } else {
+          curSession += entry.value;
+        }
+        prevTime = entry.startTime;
+        if (curSession > maxSession)
+          maxSession = curSession;
+      }
+      cls = Number(maxSession.toFixed(4));
+    }
+    const trackedLongTasks = window.__playrightLongTasks;
+    const longTaskCount = typeof trackedLongTasks === "number" ? trackedLongTasks : null;
+    const mem = performance.memory;
+    const jsHeapBytes = mem && typeof mem.usedJSHeapSize === "number" ? Math.round(mem.usedJSHeapSize) : null;
+    const ttfbMs = nav && typeof nav.responseStart === "number" && nav.responseStart > 0 ? Math.max(0, Math.round(nav.responseStart)) : null;
+    const domContentLoadedMs = nav && typeof nav.domContentLoadedEventEnd === "number" && nav.domContentLoadedEventEnd > 0 ? Math.max(0, Math.round(nav.domContentLoadedEventEnd)) : null;
+    const loadMs = nav && typeof nav.loadEventEnd === "number" && nav.loadEventEnd > 0 ? Math.max(0, Math.round(nav.loadEventEnd)) : null;
+    return {
+      url: window.location.href,
+      ttfbMs,
+      fcpMs: fcpEntry ? Math.round(fcpEntry.startTime) : null,
+      lcpMs,
+      cls,
+      domContentLoadedMs,
+      loadMs,
+      totalTransferBytes: Math.round(totalTransferBytes),
+      scriptBytes: Math.round(scriptBytes),
+      requestCount: resources.length + (nav ? 1 : 0),
+      longTaskCount,
+      jsHeapBytes
+    };
+  });
+  const metrics = {
+    ...rawMetrics,
+    url: redactUrl(rawMetrics.url)
+  };
+  const breaches = [];
+  const check = (metric, actual, limit, unit) => {
+    if (limit === undefined || actual === null)
+      return;
+    if (actual > limit) {
+      breaches.push({ metric, actual, budget: limit, unit });
+    }
+  };
+  check("lcpMs", metrics.lcpMs, budget.lcpMs, "ms");
+  check("cls", metrics.cls, budget.cls, "");
+  check("fcpMs", metrics.fcpMs, budget.fcpMs, "ms");
+  check("ttfbMs", metrics.ttfbMs, budget.ttfbMs, "ms");
+  check("domContentLoadedMs", metrics.domContentLoadedMs, budget.domContentLoadedMs, "ms");
+  check("loadMs", metrics.loadMs, budget.loadMs, "ms");
+  check("totalTransferBytes", metrics.totalTransferBytes, budget.totalTransferBytes, "B");
+  check("scriptBytes", metrics.scriptBytes, budget.scriptBytes, "B");
+  check("requestCount", metrics.requestCount, budget.requestCount, "");
+  check("longTaskCount", metrics.longTaskCount, budget.longTaskCount, "");
+  check("jsHeapBytes", metrics.jsHeapBytes, budget.jsHeapBytes, "B");
+  return {
+    passed: breaches.length === 0,
+    metrics,
+    breaches
+  };
+}
+function formatPerformanceFailure(result) {
+  const lines = [
+    `Performance budget exceeded (${result.breaches.length} metric(s)) on ${result.metrics.url}:`
+  ];
+  for (const b of result.breaches) {
+    lines.push(`  - ${b.metric}: ${b.actual}${b.unit} (budget: <= ${b.budget}${b.unit})`);
+  }
+  return lines.join(`
+`);
+}
+
+// src/audits/security.ts
+var SEVERITY_RANK = {
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4
+};
+async function runSecurityAudit(page, options = {}) {
+  const failOnSeverity = options.failOnSeverity ?? "high";
+  const allowHttpLocalhost = options.allowHttpLocalhost ?? true;
+  const allowedThirdPartyHosts = (options.allowedThirdPartyHosts ?? []).map((h) => h.toLowerCase());
+  const disableChecks = new Set(options.disableChecks ?? []);
+  const domScan = await page.evaluate((cfg) => {
+    const disabled = new Set(cfg.disabled);
+    const findings2 = [];
+    const href = window.location.href;
+    const proto = window.location.protocol;
+    const host = window.location.hostname.toLowerCase();
+    const isLocalhost = host === "localhost" || host === "127.0.0.1" || host === "::1" || host.endsWith(".localhost");
+    const stripQuery = (raw) => raw.split("?")[0].split("#")[0].slice(0, 120);
+    const add = (ruleId, severity, message, location, help) => {
+      if (disabled.has(ruleId))
+        return;
+      findings2.push({ ruleId, severity, message, location, help });
+    };
+    const SECRET_PATTERNS = [
+      { name: "Stripe live key", re: /\bsk_live_[A-Za-z0-9]{16,}\b/ },
+      { name: "GitHub token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
+      { name: "AWS access key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+      { name: "Private key block", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+      { name: "Slack token", re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ }
+    ];
+    const scanStorage = (getter, label) => {
+      try {
+        const store = getter();
+        if (!store)
+          return;
+        for (let i = 0;i < store.length; i++) {
+          const k = store.key(i);
+          if (!k)
+            continue;
+          const v = store.getItem(k) ?? "";
+          for (const pat of SECRET_PATTERNS) {
+            if (pat.re.test(v)) {
+              add("secret-in-storage", "critical", `Potential ${pat.name} stored in ${label}["${k}"]`, `${label}.${k}`, "Never persist long-lived secret keys in browser storage; keep secrets server-side or in HttpOnly cookies");
+              break;
+            }
+          }
+        }
+      } catch {}
+    };
+    scanStorage(() => window.localStorage, "localStorage");
+    scanStorage(() => window.sessionStorage, "sessionStorage");
+    try {
+      const u = new URL(href);
+      const sensitiveKeys = new Set([
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "private_key",
+        "token"
+      ]);
+      for (const [k, v] of u.searchParams.entries()) {
+        if (sensitiveKeys.has(k.toLowerCase()) && v.trim().length > 0) {
+          add("secret-in-url", "high", `Sensitive query parameter "${k}" exposed in URL`, `${u.origin}${u.pathname}?${k}=<redacted>`, "Move credentials and tokens out of URL query parameters into Authorization headers or POST bodies");
+        }
+      }
+      if (u.hash && u.hash.includes("=")) {
+        const hashParams = new URLSearchParams(u.hash.slice(1));
+        for (const [k, v] of hashParams.entries()) {
+          if (sensitiveKeys.has(k.toLowerCase()) && v.trim().length > 0) {
+            add("secret-in-url", "high", `Sensitive hash parameter "${k}" exposed in URL fragment`, `${u.origin}${u.pathname}#${k}=<redacted>`, "Use Authorization Code + PKCE instead of returning tokens in URL fragments");
+          }
+        }
+      }
+    } catch {}
+    if (proto === "https:") {
+      const seenMixed = new Set;
+      const subresources = document.querySelectorAll('script[src], iframe[src], img[src], video[src], audio[src], source[src], link[rel~="stylesheet"][href], link[rel~="preload"][href]');
+      subresources.forEach((el) => {
+        const attr = el.hasAttribute("src") ? "src" : "href";
+        const val = (el.getAttribute(attr) ?? "").trim();
+        if (/^http:\/\//i.test(val)) {
+          const loc = stripQuery(val);
+          if (!seenMixed.has(loc)) {
+            seenMixed.add(loc);
+            add("mixed-content", "high", `Insecure http:// subresource loaded on HTTPS page (<${el.tagName.toLowerCase()} ${attr}>)`, loc, "Serve all subresources over https://");
+          }
+        }
+      });
+      const perfRes = performance.getEntriesByType("resource");
+      for (const r of perfRes) {
+        if (/^http:\/\//i.test(r.name)) {
+          const loc = stripQuery(r.name);
+          if (!seenMixed.has(loc)) {
+            seenMixed.add(loc);
+            add("mixed-content", "high", `Insecure http:// network resource (${r.initiatorType || "resource"}) loaded on HTTPS page`, loc, "Serve all XHR, fetch, and subresource URLs over https://");
+          }
+        }
+      }
+    }
+    document.querySelectorAll("a[target][href]").forEach((a) => {
+      if ((a.getAttribute("target") ?? "").toLowerCase() !== "_blank")
+        return;
+      const hrefAttr = (a.getAttribute("href") ?? "").trim();
+      let isCrossOrigin = false;
+      try {
+        const parsed = new URL(hrefAttr, href);
+        isCrossOrigin = parsed.origin !== window.location.origin;
+      } catch {
+        isCrossOrigin = false;
+      }
+      if (isCrossOrigin) {
+        const rel = (a.getAttribute("rel") ?? "").toLowerCase().split(/\s+/);
+        if (!rel.includes("noopener") && !rel.includes("noreferrer")) {
+          add("unsafe-target-blank", "medium", 'Cross-origin link with target="_blank" is missing rel="noopener" or rel="noreferrer"', stripQuery(hrefAttr), 'Add rel="noopener noreferrer" to cross-origin target="_blank" links');
+        }
+      }
+    });
+    if (!disabled.has("inline-event-handlers")) {
+      let inlineCount = 0;
+      let firstTag = "";
+      const all = document.querySelectorAll("*");
+      for (const el of Array.from(all)) {
+        for (const attr of Array.from(el.attributes)) {
+          if (attr.name.length > 2 && attr.name.startsWith("on")) {
+            inlineCount++;
+            if (!firstTag)
+              firstTag = `${el.tagName.toLowerCase()}[${attr.name}]`;
+          }
+        }
+      }
+      if (inlineCount > 0) {
+        add("inline-event-handlers", "low", `Found ${inlineCount} inline DOM event handler attribute(s) (blocks strict CSP)`, firstTag, "Replace inline on* attributes with addEventListener() so script-src can drop unsafe-inline");
+      }
+    }
+    const pwdInputs = document.querySelectorAll('input[type="password"]');
+    if (pwdInputs.length > 0 && proto === "http:" && !(cfg.allowHttpLocalhost && isLocalhost)) {
+      add("password-over-http", "high", "Password input rendered on an unencrypted http:// page", stripQuery(href), "Serve pages with password inputs over HTTPS");
+    }
+    if (cfg.allowedThirdPartyHosts.length > 0) {
+      const allowed = new Set(cfg.allowedThirdPartyHosts);
+      const seen = new Set;
+      const resources = performance.getEntriesByType("resource");
+      for (const r of resources) {
+        try {
+          const u = new URL(r.name);
+          const rHost = u.hostname.toLowerCase();
+          if (rHost && rHost !== host && !allowed.has(rHost) && !seen.has(rHost)) {
+            seen.add(rHost);
+            add("unapproved-third-party", "medium", `Request sent to unapproved third-party host "${rHost}"`, stripQuery(r.name), "Add trusted hosts to allowedThirdPartyHosts or remove the third-party request");
+          }
+        } catch {}
+      }
+    }
+    return { findings: findings2, url: href, proto, isLocalhost };
+  }, {
+    allowHttpLocalhost,
+    allowedThirdPartyHosts,
+    disabled: Array.from(disableChecks)
+  });
+  const findings = [...domScan.findings];
+  if (!disableChecks.has("insecure-cookie") && (domScan.proto === "http:" || domScan.proto === "https:")) {
+    try {
+      const cookies = await page.context().cookies([domScan.url]);
+      const authCookieRe = /(?:session|sid|token|auth|jwt)/i;
+      const csrfCookieRe = /(?:csrf|xsrf)/i;
+      for (const c of cookies) {
+        const isCsrf = csrfCookieRe.test(c.name);
+        if (!authCookieRe.test(c.name) && !isCsrf)
+          continue;
+        const missing = [];
+        if (!isCsrf && !c.httpOnly)
+          missing.push("HttpOnly");
+        if (domScan.proto === "https:" && !c.secure)
+          missing.push("Secure");
+        if (!c.sameSite || c.sameSite === "None") {
+          if (domScan.proto === "https:" || !allowHttpLocalhost || !domScan.isLocalhost) {
+            missing.push("SameSite=Lax|Strict");
+          }
+        }
+        if (missing.length > 0) {
+          const sev = !isCsrf && !c.httpOnly ? "high" : "medium";
+          findings.push({
+            ruleId: "insecure-cookie",
+            severity: sev,
+            message: `Auth-like cookie "${c.name}" is missing ${missing.join(", ")}`,
+            location: `cookie:${c.name}`,
+            help: "Set HttpOnly (for session cookies), Secure (on HTTPS), and SameSite=Lax or Strict"
+          });
+        }
+      }
+    } catch {}
+  }
+  const threshold = SEVERITY_RANK[failOnSeverity];
+  const failing = findings.filter((f) => SEVERITY_RANK[f.severity] >= threshold);
+  return {
+    passed: failing.length === 0,
+    url: redactUrl(domScan.url),
+    findings
+  };
+}
+function formatSecurityFailure(result, failOnSeverity = "high") {
+  const threshold = SEVERITY_RANK[failOnSeverity];
+  const failing = result.findings.filter((f) => SEVERITY_RANK[f.severity] >= threshold);
+  const lines = [
+    `Security audit failed with ${failing.length} finding(s) at severity >= ${failOnSeverity} on ${result.url}:`
+  ];
+  for (const f of failing.slice(0, 15)) {
+    lines.push(`  [${f.severity.toUpperCase()}] ${f.ruleId} — ${f.message}`);
+    lines.push(`    Location: ${f.location}`);
+    lines.push(`    Fix:      ${f.help}`);
+  }
+  return lines.join(`
+`);
+}
+
+// src/audits/index.ts
+var VALID_AUDIT_TOKENS = new Set([
+  "all",
+  "a11y",
+  "accessibility",
+  "perf",
+  "performance",
+  "security",
+  "sec"
+]);
+var DEFAULT_PERF_BUDGET = {
+  lcpMs: 2500,
+  cls: 0.1,
+  fcpMs: 1800,
+  totalTransferBytes: 3000000
+};
+function resolveAuditConfig(useAudit, envAudit) {
+  const tokens = (envAudit ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  for (const tok of tokens) {
+    if (!VALID_AUDIT_TOKENS.has(tok)) {
+      throw new Error(`Unknown --audit gate "${tok}". Valid gates: a11y, perf, security, all`);
+    }
+  }
+  if (!useAudit && tokens.length === 0)
+    return;
+  const merged = { ...useAudit ?? {} };
+  const enableAll = tokens.includes("all");
+  if (enableAll || tokens.includes("a11y") || tokens.includes("accessibility")) {
+    if (!merged.a11y)
+      merged.a11y = {};
+  }
+  if (enableAll || tokens.includes("perf") || tokens.includes("performance")) {
+    if (!merged.perf || Object.keys(merged.perf).length === 0) {
+      merged.perf = { ...DEFAULT_PERF_BUDGET };
+    }
+  }
+  if (enableAll || tokens.includes("security") || tokens.includes("sec")) {
+    if (!merged.security)
+      merged.security = {};
+  }
+  if (!merged.a11y && !merged.perf && !merged.security)
+    return;
+  return merged;
+}
+async function runConfiguredAudits(page, config) {
+  const mode = config.mode ?? "fail";
+  const failures = [];
+  let a11y;
+  let perf;
+  let security;
+  if (config.a11y) {
+    const opts = config.a11y === true ? {} : config.a11y;
+    a11y = await runAccessibilityAudit(page, opts);
+    if (!a11y.passed) {
+      failures.push(formatAccessibilityFailure(a11y, opts.maxViolations ?? 0));
+    }
+  }
+  if (config.perf) {
+    const budget = config.perf;
+    perf = await runPerformanceBudget(page, budget);
+    if (!perf.passed) {
+      failures.push(formatPerformanceFailure(perf));
+    }
+  }
+  if (config.security) {
+    const opts = config.security === true ? {} : config.security;
+    security = await runSecurityAudit(page, opts);
+    if (!security.passed) {
+      failures.push(formatSecurityFailure(security, opts.failOnSeverity ?? "high"));
+    }
+  }
+  return {
+    passed: failures.length === 0,
+    mode,
+    a11y,
+    perf,
+    security,
+    failures
+  };
+}
+
 // src/expect.ts
 import assert from "node:assert/strict";
 import fs8 from "node:fs";
@@ -6518,7 +7708,7 @@ var SENSITIVE_QUERY_KEYS = new Set([
   "access_token"
 ]);
 var SENSITIVE_INPUT_RE = /password|passwd|secret|token|otp|pin|passcode|api[_-]?key|cvv|ssn/i;
-function redactUrl(rawUrl) {
+function redactUrl2(rawUrl) {
   if (!rawUrl || !rawUrl.includes("?"))
     return rawUrl;
   try {
@@ -6738,7 +7928,7 @@ function buildActionParams(ev) {
     return params;
   const { method } = splitApiName(ev.name);
   if (method === "goto" && typeof args[0] === "string") {
-    params.url = redactUrl(args[0]);
+    params.url = redactUrl2(args[0]);
     if (args[1] && typeof args[1] === "object") {
       Object.assign(params, sanitizeParamValue(args[1]));
     }
@@ -7118,7 +8308,7 @@ class TracingImpl {
             snapshotName: `after@${callId}`,
             pageId: resolvedPageId,
             frameId: `frame@${page.sessionId}`,
-            frameUrl: redactUrl(page.url()),
+            frameUrl: redactUrl2(page.url()),
             doctype: "html",
             html: htmlToSnapshotTuple(trimmed),
             viewport,
@@ -7140,7 +8330,7 @@ class TracingImpl {
       messageType: msg.type(),
       text: msg.text(),
       location: {
-        url: redactUrl(loc?.url ?? ""),
+        url: redactUrl2(loc?.url ?? ""),
         lineNumber: loc?.lineNumber ?? 0,
         columnNumber: loc?.columnNumber ?? 0
       },
@@ -7182,7 +8372,7 @@ class TracingImpl {
         time: 0,
         request: {
           method: req.method(),
-          url: redactUrl(req.url()),
+          url: redactUrl2(req.url()),
           httpVersion: "HTTP/1.1",
           cookies: [],
           headers: reqHeaders,
@@ -7200,7 +8390,7 @@ class TracingImpl {
             size,
             mimeType
           },
-          redirectURL: redactUrl(resHeaders.find((h) => h.name.toLowerCase() === "location")?.value ?? ""),
+          redirectURL: redactUrl2(resHeaders.find((h) => h.name.toLowerCase() === "location")?.value ?? ""),
           headersSize: -1,
           bodySize: size
         },
@@ -7224,7 +8414,7 @@ class TracingImpl {
         time: 0,
         request: {
           method: req.method(),
-          url: redactUrl(req.url()),
+          url: redactUrl2(req.url()),
           httpVersion: "HTTP/1.1",
           cookies: [],
           headers: reqHeaders,
@@ -14237,7 +15427,24 @@ Snapshot: ${snapshotPath}`;
       }
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
-    toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft)
+    toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(loc.client, loc.sessionId, loc, nameOrOpts, opts, negate, soft),
+    toPassAccessibilityAudit: async (opts) => {
+      if (!soft)
+        clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runAccessibilityAudit(loc, opts);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const maxV = opts?.maxViolations ?? 0;
+          const msg = negate ? `expect(locator).not.toPassAccessibilityAudit() failed: expected more than ${maxV} violation(s), but found ${result.violations.length} on ${result.url}` : formatAccessibilityFailure(result, maxV);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft)
+          throw err;
+        handleSoftOrThrow(err, true);
+      }
+    }
   }, loc, negate, soft, false, customMatchers);
 }
 function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
@@ -14335,7 +15542,57 @@ Received: ${last}`), soft);
       }, opts?.timeout);
     },
     toMatchScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft),
-    toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft)
+    toHaveScreenshot: (nameOrOpts, opts) => runMatchScreenshot(page.client, page.sessionId, undefined, nameOrOpts, opts, negate, soft),
+    toPassAccessibilityAudit: async (opts) => {
+      if (!soft)
+        clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runAccessibilityAudit(page, opts);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const maxV = opts?.maxViolations ?? 0;
+          const msg = negate ? `expect(page).not.toPassAccessibilityAudit() failed: expected more than ${maxV} violation(s), but found ${result.violations.length} on ${result.url}` : formatAccessibilityFailure(result, maxV);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft)
+          throw err;
+        handleSoftOrThrow(err, true);
+      }
+    },
+    toMeetPerformanceBudget: async (budget) => {
+      if (!soft)
+        clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runPerformanceBudget(page, budget);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const msg = negate ? `expect(page).not.toMeetPerformanceBudget() failed: all metrics stayed within budget on ${result.metrics.url}` : formatPerformanceFailure(result);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft)
+          throw err;
+        handleSoftOrThrow(err, true);
+      }
+    },
+    toPassSecurityAudit: async (opts) => {
+      if (!soft)
+        clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runSecurityAudit(page, opts);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const sev = opts?.failOnSeverity ?? "high";
+          const msg = negate ? `expect(page).not.toPassSecurityAudit() failed: expected security findings at severity >= ${sev}, but found 0 on ${result.url}` : formatSecurityFailure(result, sev);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft)
+          throw err;
+        handleSoftOrThrow(err, true);
+      }
+    }
   }, page, negate, soft, false, customMatchers);
 }
 async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeOpts, negate = false, soft = false) {
@@ -16856,6 +18113,8 @@ async function main() {
             setActiveExpectContext(expectCtx);
             let sessionId = null;
             let context = null;
+            let page = null;
+            let effectiveUse = { ...useOpts };
             let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
             let effectiveTraceCfg = resolveTraceConfig(useOpts.trace);
             let autoTracingStarted = false;
@@ -16865,7 +18124,7 @@ async function main() {
             let telemetryEvents = [];
             try {
               const configDir = job.configPath ? path8.dirname(job.configPath) : process.cwd();
-              let effectiveUse = { ...useOpts };
+              effectiveUse = { ...useOpts };
               let mainContext = null;
               const extraContexts = [];
               const requestContexts = [];
@@ -16968,6 +18227,7 @@ async function main() {
                 const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir, mainRecordVideo);
                 sessionId = leased.sessionId;
                 context = leased.context;
+                page = leased.page;
                 mainContext = leased.context;
                 effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
                 if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
@@ -17023,6 +18283,63 @@ async function main() {
                 failedErr = err;
               }
             } finally {
+              if (!skippedDynamic && failedErr === null && expectCtx.softErrors.length === 0) {
+                let auditCfg;
+                try {
+                  auditCfg = resolveAuditConfig(effectiveUse.audit, process.env.PLAYRIGHT_AUDIT);
+                } catch (cfgErr) {
+                  failedErr = cfgErr;
+                  auditCfg = undefined;
+                }
+                if (auditCfg) {
+                  const candidatePage = page && !page.isClosed() ? page : context ? context.pages().find((p) => !p.isClosed()) ?? null : null;
+                  const pageUrl = candidatePage ? candidatePage.url() : "";
+                  const isBlankPage = !pageUrl || pageUrl === "about:blank";
+                  if (candidatePage && !isBlankPage) {
+                    const AUDIT_TIMEOUT_MS = 15000;
+                    let auditTimer;
+                    try {
+                      const auditReport = await Promise.race([
+                        runConfiguredAudits(candidatePage, auditCfg),
+                        new Promise((_, reject) => {
+                          auditTimer = setTimeout(() => reject(new Error(`Quality gate audit timed out after ${AUDIT_TIMEOUT_MS}ms`)), AUDIT_TIMEOUT_MS);
+                        })
+                      ]);
+                      await fs9.mkdir(outputDir, { recursive: true });
+                      const auditBody = Buffer.from(JSON.stringify(auditReport, null, 2), "utf8");
+                      const auditPath = await writeAttachment(job, path8.join(outputDir, "playright-audit.json"), auditBody);
+                      testInfo.attachments.push({
+                        name: "playright-audit",
+                        contentType: "application/json",
+                        path: auditPath
+                      });
+                      if (!auditReport.passed) {
+                        if (auditReport.mode === "warn") {
+                          const warningText = auditReport.failures.join(`
+
+`);
+                          testInfo.annotations.push({
+                            type: "audit-warning",
+                            description: warningText
+                          });
+                          process.stderr.write(`[playright audit warning] ${t.titlePath.join(" › ")}:
+${warningText}
+`);
+                        } else {
+                          failedErr = new Error(auditReport.failures.join(`
+
+`));
+                        }
+                      }
+                    } catch (auditErr) {
+                      failedErr = auditErr;
+                    } finally {
+                      if (auditTimer !== undefined)
+                        clearTimeout(auditTimer);
+                    }
+                  }
+                }
+              }
               selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras)
@@ -17112,7 +18429,8 @@ ${softSummary}`);
                 }
               }
             }
-            if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
+            const hasAuditWarning = testInfo.annotations.some((a) => a.type === "audit-warning");
+            if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed && !hasAuditWarning) {
               await fs9.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === "never") {
                 failureSomPath = undefined;

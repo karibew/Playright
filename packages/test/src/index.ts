@@ -13,7 +13,17 @@ export { test, mergeTests } from './runner.ts';
 export type { TestType } from './runner.ts';
 export { selectors } from './selectors.ts';
 export type { Selectors } from './selectors.ts';
+export {
+  runAccessibilityAudit,
+  runPerformanceBudget,
+  runSecurityAudit,
+} from './audits/index.ts';
 export type {
+  A11yImpact,
+  A11yStandard,
+  A11yViolation,
+  AccessibilityAuditOptions,
+  AccessibilityAuditResult,
   AddCookieInput,
   AddLocatorHandlerOptions,
   AddScriptTagOptions,
@@ -24,6 +34,7 @@ export type {
   APIResponse,
   AriaRole,
   AriaSnapshotOptions,
+  AuditConfig,
   BindingSource,
   Browser,
   BrowserChannel,
@@ -60,6 +71,10 @@ export type {
   Page,
   PdfMargin,
   PdfOptions,
+  PerformanceBudget,
+  PerformanceBudgetBreach,
+  PerformanceBudgetResult,
+  PerformanceMetrics,
   PlaywrightFixture,
   PlayRightConfig,
   PlayRightProject,
@@ -78,6 +93,10 @@ export type {
   RouteFromHAROptions,
   ScreenshotClip,
   ScreenshotOptions,
+  SecurityAuditOptions,
+  SecurityAuditResult,
+  SecurityFinding,
+  SecuritySeverity,
   StorageState,
   StorageStateIndexedDB,
   StorageStateIndexedDBIndex,

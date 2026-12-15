@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+- **Built-in Quality Gates (`toPassAccessibilityAudit`, `toMeetPerformanceBudget`, `toPassSecurityAudit`, `--audit`)**: adds zero-dependency dual-engine (Chromium + macOS WebKit) production quality gates directly inside `@crewkit/playright` and `playright test`:
+  - **`expect(page | locator).toPassAccessibilityAudit(options?)`**: 16 deterministic WCAG 2.1 Level A/AA/AAA rules (`html-has-lang`, `document-title`, `image-alt`, `button-name`, `link-name`, `label`, `aria-valid-attr`, `aria-valid-role`, `aria-hidden-focus`, `duplicate-id-active`, `heading-order`, `landmark-one-main`, `tabindex-positive`, `frame-title`, `meta-viewport-scalable`, `color-contrast` with CSS Color 4 canvas sRGB + WCAG 2.1 luminance + alpha/opacity blending), full open Shadow DOM traversal, strict-CSP safe execution, and `standard`/`minImpact`/`include`/`exclude`/`disableRules`/`maxViolations` options.
+  - **`expect(page).toMeetPerformanceBudget(budget)`**: real Navigation Timing L2, Paint Timing, buffered LCP, Core Web Vitals session-window CLS (1s/5s), transfer/script bytes, request count, and optional JS heap budgets (returns `null` for unsupported engine metrics rather than falsely reporting `0`).
+  - **`expect(page).toPassSecurityAudit(options?)`**: 8 passive security & privacy checks (`secret-in-storage` safe on opaque origins, `secret-in-url` covering query & OAuth hash fragments, `mixed-content`, URL-scoped `insecure-cookie` with double-submit CSRF exemption, `unsafe-target-blank`, `inline-event-handlers`, `password-over-http`, `unapproved-third-party`) with full URL secret redaction across logs and JSON reports.
+  - **Automatic `--audit=<a11y,perf,security|all>` CLI flag & `use.audit` config**: fail-fast gate validation, 15s bounded post-test execution on navigated pages, `0o600` retention-tracked `playright-audit.json` attachment, and `mode: 'fail' | 'warn'`.
+
 ## [0.5.1] - 2026-12-15
 
 ### Added
