@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import net from 'node:net';
 
 export const PROTOCOL_VERSION = 1;
@@ -282,12 +283,109 @@ const SLOW_MO_COMMANDS = new Set([
   'set_viewport',
 ]);
 
+interface RemoteTcpConfig {
+  host: string;
+  port: number;
+  token: string;
+  displayUrl: string;
+}
+
+const REMOTE_AUTH_TIMEOUT_MS = 10_000;
+const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+
+export function parseRemoteEndpoint(raw: string): { host: string; port: number; displayUrl: string } {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('tcp://')) {
+    throw new Error(
+      `Invalid PLAYRIGHT_REMOTE '${trimmed}': expected tcp://<host>:<port> (e.g. tcp://127.0.0.1:9444)`
+    );
+  }
+  const rest = trimmed.slice('tcp://'.length);
+  if (
+    !rest ||
+    rest.includes('/') ||
+    rest.includes('?') ||
+    rest.includes('#') ||
+    rest.includes('@') ||
+    /\s/.test(rest)
+  ) {
+    throw new Error(
+      `Invalid PLAYRIGHT_REMOTE '${trimmed}': expected tcp://<host>:<port> with no path, query, or userinfo`
+    );
+  }
+  let host: string;
+  let portStr: string;
+  if (rest.startsWith('[')) {
+    const closeIdx = rest.indexOf(']:');
+    if (closeIdx < 0) {
+      throw new Error(
+        `Invalid IPv6 PLAYRIGHT_REMOTE '${trimmed}': expected tcp://[<ipv6>]:<port>`
+      );
+    }
+    host = rest.slice(1, closeIdx);
+    portStr = rest.slice(closeIdx + 2);
+    if (!host || !net.isIPv6(host)) {
+      throw new Error(`Invalid IPv6 address '${host}' in PLAYRIGHT_REMOTE '${trimmed}'`);
+    }
+  } else {
+    const colonIdx = rest.lastIndexOf(':');
+    if (colonIdx <= 0) {
+      throw new Error(`Invalid PLAYRIGHT_REMOTE '${trimmed}': missing :<port>`);
+    }
+    host = rest.slice(0, colonIdx);
+    portStr = rest.slice(colonIdx + 1);
+    if (host.includes(':')) {
+      throw new Error(
+        `Invalid host in PLAYRIGHT_REMOTE '${trimmed}': wrap IPv6 addresses in brackets, e.g. tcp://[::1]:9444`
+      );
+    }
+  }
+  if (!/^\d+$/.test(portStr)) {
+    throw new Error(`Invalid port '${portStr}' in PLAYRIGHT_REMOTE '${trimmed}'`);
+  }
+  const port = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid port '${portStr}' in PLAYRIGHT_REMOTE '${trimmed}': must be 1..=65535`);
+  }
+  const displayUrl = host.includes(':') ? `tcp://[${host}]:${port}` : `tcp://${host}:${port}`;
+  return { host, port, displayUrl };
+}
+
+function resolveRemoteTcpConfig(): RemoteTcpConfig | null {
+  const rawRemote = process.env.PLAYRIGHT_REMOTE?.trim();
+  if (!rawRemote) return null;
+  const endpoint = parseRemoteEndpoint(rawRemote);
+  let token = '';
+  const tokenFile = process.env.PLAYRIGHT_REMOTE_TOKEN_FILE?.trim();
+  if (tokenFile) {
+    token = fs.readFileSync(tokenFile, 'utf8').trim();
+  } else if (process.env.PLAYRIGHT_REMOTE_TOKEN !== undefined) {
+    token = process.env.PLAYRIGHT_REMOTE_TOKEN.trim();
+  }
+  if (!token) {
+    throw new Error(
+      `PLAYRIGHT_REMOTE (${endpoint.displayUrl}) requires authentication: set PLAYRIGHT_REMOTE_TOKEN or PLAYRIGHT_REMOTE_TOKEN_FILE`
+    );
+  }
+  return { ...endpoint, token };
+}
+
+interface PendingAuth {
+  sock: net.Socket;
+  timer: ReturnType<typeof setTimeout>;
+  displayUrl: string;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
 export class DaemonSocketClient {
   private socketPath: string;
   private socket: net.Socket | null = null;
+  private connectingSock: net.Socket | null = null;
   private buffer: Buffer = Buffer.alloc(0);
   private nextReqId = 1;
   private pending = new Map<number, PendingCall>();
+  private authPending: PendingAuth | null = null;
   private connecting: Promise<void> | null = null;
   private closed = false;
 
@@ -328,14 +426,137 @@ export class DaemonSocketClient {
     this.connecting = new Promise<void>((resolve, reject) => {
       let settled = false;
       this.buffer = Buffer.alloc(0);
+
+      let remote: RemoteTcpConfig | null;
+      try {
+        remote = resolveRemoteTcpConfig();
+      } catch (err) {
+        settled = true;
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      if (remote) {
+        const remoteCfg = remote;
+        const sock = net.createConnection(
+          { host: remoteCfg.host, port: remoteCfg.port },
+          () => {
+            if (this.closed) {
+              sock.destroy();
+              if (!settled) {
+                settled = true;
+                reject(new Error('DaemonSocketClient closed'));
+              }
+              return;
+            }
+            sock.setNoDelay(true);
+            const timer = setTimeout(() => {
+              if (this.authPending?.sock === sock) {
+                this.authPending = null;
+              }
+              if (!settled) {
+                settled = true;
+                sock.destroy();
+                reject(
+                  new Error(
+                    `Timed out authenticating with remote playrightd at ${remoteCfg.displayUrl}`
+                  )
+                );
+              }
+            }, REMOTE_AUTH_TIMEOUT_MS);
+            this.authPending = {
+              sock,
+              timer,
+              displayUrl: remoteCfg.displayUrl,
+              resolve: () => {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              },
+              reject: (err: Error) => {
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+              },
+            };
+            // Negotiate UTF-8 JSON framing ('J' = 0x4A) followed by length-prefixed AuthHandshake frame.
+            const authBytes = Buffer.from(JSON.stringify({ token: remoteCfg.token }), 'utf8');
+            const header = Buffer.allocUnsafe(5);
+            header[0] = 0x4a;
+            header.writeUInt32LE(authBytes.length, 1);
+            sock.write(Buffer.concat([header, authBytes]));
+          }
+        );
+        this.connectingSock = sock;
+        sock.on('error', (err) => {
+          if (this.connectingSock === sock) {
+            this.connectingSock = null;
+          }
+          if (this.authPending?.sock === sock) {
+            clearTimeout(this.authPending.timer);
+            this.authPending = null;
+          }
+          const wrapped = new Error(
+            `Failed to connect to remote playrightd at ${remoteCfg.displayUrl}: ${err.message}`
+          );
+          if (!settled) {
+            settled = true;
+            reject(wrapped);
+          }
+          this.rejectAllPending(wrapped);
+        });
+        sock.on('data', (chunk: Buffer) => this.onData(chunk));
+        sock.on('close', () => {
+          if (this.connectingSock === sock) {
+            this.connectingSock = null;
+          }
+          if (this.authPending?.sock === sock) {
+            clearTimeout(this.authPending.timer);
+            this.authPending = null;
+          }
+          this.buffer = Buffer.alloc(0);
+          if (this.socket === sock) {
+            this.socket = null;
+          }
+          if (!settled) {
+            settled = true;
+            reject(
+              new Error(
+                `Remote playrightd (${remoteCfg.displayUrl}) closed connection during authentication`
+              )
+            );
+          }
+          this.abandoned.clear();
+          this.rejectAllPending(
+            new Error(`Remote playrightd (${remoteCfg.displayUrl}) closed connection unexpectedly`)
+          );
+        });
+        return;
+      }
+
       const sock = net.createConnection({ path: this.socketPath }, () => {
+        if (this.closed) {
+          sock.destroy();
+          if (!settled) {
+            settled = true;
+            reject(new Error('DaemonSocketClient closed'));
+          }
+          return;
+        }
         // Negotiate UTF-8 JSON framing ('J' = 0x4A)
         sock.write(Buffer.from([0x4a]));
+        this.connectingSock = null;
         this.socket = sock;
         settled = true;
         resolve();
       });
+      this.connectingSock = sock;
       sock.on('error', (err) => {
+        if (this.connectingSock === sock) {
+          this.connectingSock = null;
+        }
         if (!settled) {
           settled = true;
           reject(err);
@@ -344,6 +565,9 @@ export class DaemonSocketClient {
       });
       sock.on('data', (chunk: Buffer) => this.onData(chunk));
       sock.on('close', () => {
+        if (this.connectingSock === sock) {
+          this.connectingSock = null;
+        }
         this.buffer = Buffer.alloc(0);
         if (this.socket === sock) {
           this.socket = null;
@@ -366,9 +590,62 @@ export class DaemonSocketClient {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 4) {
       const frameLen = this.buffer.readUInt32LE(0);
+      if (frameLen > MAX_FRAME_BYTES) {
+        const err = new Error(
+          `playrightd frame length ${frameLen} exceeds maximum allowed ${MAX_FRAME_BYTES}`
+        );
+        this.buffer = Buffer.alloc(0);
+        if (this.authPending) {
+          clearTimeout(this.authPending.timer);
+          const pendingAuth = this.authPending;
+          this.authPending = null;
+          pendingAuth.sock.destroy();
+          pendingAuth.reject(err);
+        } else if (this.socket && !this.socket.destroyed) {
+          this.socket.destroy();
+        }
+        this.rejectAllPending(err);
+        return;
+      }
       if (this.buffer.length < 4 + frameLen) break;
       const payload = this.buffer.subarray(4, 4 + frameLen).toString('utf8');
       this.buffer = this.buffer.subarray(4 + frameLen);
+      if (this.authPending) {
+        const pendingAuth = this.authPending;
+        this.authPending = null;
+        clearTimeout(pendingAuth.timer);
+        let authResp: { ok?: boolean; error?: string };
+        try {
+          authResp = JSON.parse(payload) as { ok?: boolean; error?: string };
+        } catch (err) {
+          pendingAuth.sock.destroy();
+          pendingAuth.reject(
+            new Error(
+              `Invalid auth response from remote playrightd (${pendingAuth.displayUrl}): ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            )
+          );
+          return;
+        }
+        if (authResp.ok === true) {
+          if (this.connectingSock === pendingAuth.sock) {
+            this.connectingSock = null;
+          }
+          this.socket = pendingAuth.sock;
+          pendingAuth.resolve();
+          continue;
+        }
+        pendingAuth.sock.destroy();
+        pendingAuth.reject(
+          new Error(
+            `Remote playrightd authentication failed (${pendingAuth.displayUrl}): ${
+              authResp.error ?? 'unauthorized'
+            }`
+          )
+        );
+        return;
+      }
       let resp: RpcResponseEnvelope;
       try {
         resp = JSON.parse(payload) as RpcResponseEnvelope;
@@ -551,6 +828,17 @@ export class DaemonSocketClient {
   close(): void {
     this.closed = true;
     testAbortState().clients.delete(this);
+    if (this.authPending) {
+      clearTimeout(this.authPending.timer);
+      const pendingAuth = this.authPending;
+      this.authPending = null;
+      pendingAuth.sock.destroy();
+      pendingAuth.reject(new Error('DaemonSocketClient closed'));
+    }
+    if (this.connectingSock && !this.connectingSock.destroyed) {
+      this.connectingSock.destroy();
+    }
+    this.connectingSock = null;
     this.buffer = Buffer.alloc(0);
     this.rejectAllPending(new Error('DaemonSocketClient closed'));
     if (this.socket && !this.socket.destroyed) {

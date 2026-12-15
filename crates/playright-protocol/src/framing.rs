@@ -1,8 +1,23 @@
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// First framed message sent on remote TCP connections immediately after the 1-byte
+/// `WireFormat` handshake. Must be validated in constant time before any RPC is dispatched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthHandshake {
+    pub token: String,
+}
+
+/// Server reply to [`AuthHandshake`] on remote TCP connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthHandshakeResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -150,6 +165,37 @@ mod tests {
             assert_eq!(decoded.request_id, 42);
             assert_eq!(decoded.session_id, "test-session");
             assert!(matches!(decoded.command, Command::Ping));
+        }
+    }
+
+    #[tokio::test]
+    async fn roundtrip_auth_handshake_frames() {
+        for fmt in [WireFormat::MsgPack, WireFormat::Json] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            send_handshake(&mut client, fmt).await.unwrap();
+            let detected = read_handshake(&mut server).await.unwrap();
+            assert_eq!(detected, fmt);
+
+            let auth = AuthHandshake {
+                token: "a".repeat(64),
+            };
+            write_frame(&mut client, fmt, &auth).await.unwrap();
+            let decoded: AuthHandshake = read_frame(&mut server, detected)
+                .await
+                .unwrap()
+                .expect("expected auth frame");
+            assert_eq!(decoded, auth);
+
+            let reply = AuthHandshakeResponse {
+                ok: true,
+                error: None,
+            };
+            write_frame(&mut server, detected, &reply).await.unwrap();
+            let decoded_reply: AuthHandshakeResponse = read_frame(&mut client, fmt)
+                .await
+                .unwrap()
+                .expect("expected auth reply");
+            assert_eq!(decoded_reply, reply);
         }
     }
 }

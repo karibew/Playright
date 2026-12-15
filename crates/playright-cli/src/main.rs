@@ -61,6 +61,24 @@ struct Cli {
     #[arg(long, global = true, help = "Do not redact sensitive query parameters in URLs")]
     show_secrets: bool,
 
+    #[arg(
+        long,
+        global = true,
+        env = "PLAYRIGHT_REMOTE",
+        value_name = "URL",
+        help = "Connect to a remote playrightd over TCP (e.g. tcp://127.0.0.1:9444)"
+    )]
+    remote: Option<String>,
+
+    #[arg(
+        long,
+        global = true,
+        env = "PLAYRIGHT_REMOTE_TOKEN_FILE",
+        value_name = "PATH",
+        help = "Path to file containing bearer token for --remote daemon"
+    )]
+    remote_token_file: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     command: Subcommands,
 }
@@ -614,11 +632,35 @@ enum SessionsSubcommand {
 
 #[derive(Subcommand)]
 enum DaemonSubcommand {
-    Start,
+    Start {
+        /// Also listen on an authenticated TCP address (e.g. 127.0.0.1:9444)
+        #[arg(long, env = "PLAYRIGHT_DAEMON_LISTEN", value_name = "HOST:PORT")]
+        listen: Option<String>,
+        /// Explicitly allow binding --listen to a non-loopback address (e.g. 0.0.0.0:9444)
+        #[arg(long, env = "PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND")]
+        allow_remote_bind: bool,
+    },
     Run {
         /// Set by the CLI when it starts the daemon in its own session (#92).
         #[arg(long, hide = true)]
         detached: bool,
+        /// Also listen on an authenticated TCP address (e.g. 127.0.0.1:9444)
+        #[arg(long, env = "PLAYRIGHT_DAEMON_LISTEN", value_name = "HOST:PORT")]
+        listen: Option<String>,
+        /// Explicitly allow binding --listen to a non-loopback address (e.g. 0.0.0.0:9444)
+        #[arg(long, env = "PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND")]
+        allow_remote_bind: bool,
+    },
+    /// Open a local SSH port-forward to a remote playrightd without opening firewall ports
+    Connect {
+        /// SSH destination (e.g. ssh://user@host or ssh://user@host:2222)
+        target: String,
+        /// TCP port where remote playrightd is listening on 127.0.0.1
+        #[arg(long, default_value_t = crate::client::DEFAULT_REMOTE_PORT)]
+        remote_port: u16,
+        /// Local loopback port to bind (0 picks an available ephemeral port)
+        #[arg(long, default_value_t = 0)]
+        local_port: u16,
     },
     Stop,
     Restart,
@@ -838,6 +880,24 @@ fn main() {
 
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(ref remote_url) = cli.remote {
+        let trimmed = remote_url.trim();
+        if !trimmed.is_empty() {
+            crate::client::parse_remote_endpoint(trimmed)?;
+            std::env::set_var("PLAYRIGHT_REMOTE", trimmed);
+        }
+    }
+    if let Some(ref token_file) = cli.remote_token_file {
+        let abs_token_file = if token_file.is_absolute() {
+            token_file.clone()
+        } else {
+            std::env::current_dir()?.join(token_file)
+        };
+        let resolved_token_file = std::fs::canonicalize(&abs_token_file).unwrap_or(abs_token_file);
+        // Validate token file is readable and non-empty without copying the secret into env vars.
+        let _ = crate::client::read_token_file(&resolved_token_file)?;
+        std::env::set_var("PLAYRIGHT_REMOTE_TOKEN_FILE", &resolved_token_file);
+    }
     setup_cmd::SETUP_QUIET.store(cli.quiet || cli.json, std::sync::atomic::Ordering::Relaxed);
     let is_debug_test = matches!(
         cli.command,
@@ -896,10 +956,14 @@ async fn real_main() -> anyhow::Result<()> {
                 action: AuthSubcommand::Login { .. }
             }
             | Subcommands::Daemon {
-                action: DaemonSubcommand::Stop | DaemonSubcommand::Logs | DaemonSubcommand::Run { .. }
+                action:
+                    DaemonSubcommand::Stop
+                    | DaemonSubcommand::Logs
+                    | DaemonSubcommand::Run { .. }
+                    | DaemonSubcommand::Connect { .. }
             }
     );
-    if effective_headed && uses_daemon {
+    if effective_headed && uses_daemon && !crate::client::is_remote_configured() {
         ensure_daemon_headed_mode(&paths, cli.quiet || cli.json).await?;
     }
 
@@ -1651,7 +1715,11 @@ async fn handle_daemon_cmd(
     json: bool,
 ) -> anyhow::Result<()> {
     match action {
-        DaemonSubcommand::Run { detached } => {
+        DaemonSubcommand::Run {
+            detached,
+            listen,
+            allow_remote_bind,
+        } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1670,15 +1738,77 @@ async fn handle_daemon_cmd(
             if own_group {
                 reaper::track(reaper::Target::Group(pid));
             }
-            let result = playright_daemon::run_daemon().await;
+            let result = playright_daemon::run_daemon_with_options(
+                playright_daemon::DaemonRunOptions {
+                    listen,
+                    allow_remote_bind,
+                    detached,
+                },
+            )
+            .await;
             // A clean exit has stopped its engines itself.
             if own_group {
                 reaper::untrack(reaper::Target::Group(pid));
             }
             result
         }
-        DaemonSubcommand::Start => {
+        DaemonSubcommand::Start {
+            listen,
+            allow_remote_bind,
+        } => {
+            if crate::client::is_remote_configured() {
+                anyhow::bail!(
+                    "cannot start a remote daemon locally; run `playright daemon start --listen <host:port>` on the remote host"
+                );
+            }
+            let has_listen = listen.is_some();
+            let had_env_token = std::env::var("PLAYRIGHT_DAEMON_TOKEN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            if let Some(ref listen_addr) = listen {
+                playright_daemon::remote::validate_tcp_bind_addr(listen_addr, allow_remote_bind)?;
+                if is_daemon_instance_locked(paths) {
+                    anyhow::bail!(
+                        "playrightd is already running; run `playright daemon stop` before starting with --listen"
+                    );
+                }
+                paths.ensure_dirs()?;
+                std::env::set_var("PLAYRIGHT_DAEMON_LISTEN", listen_addr);
+                if allow_remote_bind {
+                    std::env::set_var("PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND", "1");
+                }
+            }
             let _ = connect(paths, true).await?;
+            if has_listen {
+                let addr_file = paths
+                    .runtime_dir
+                    .join(playright_daemon::remote::REMOTE_ADDR_FILE);
+                let mut bound_addr = None;
+                for _ in 0..40 {
+                    if let Ok(raw) = std::fs::read_to_string(&addr_file) {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            bound_addr = Some(trimmed.to_string());
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                if let Some(addr) = bound_addr {
+                    eprintln!("[playrightd] remote TCP listening on tcp://{addr}");
+                }
+                if !had_env_token {
+                    let token_file = paths
+                        .runtime_dir
+                        .join(playright_daemon::remote::REMOTE_TOKEN_FILE);
+                    if let Ok(token) = crate::client::read_token_file(&token_file) {
+                        eprintln!(
+                            "[playrightd] remote bearer token (0600 saved to {}): {token}",
+                            token_file.display()
+                        );
+                    }
+                }
+            }
             let resp = send_command(paths, "default", Command::Status, false).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -1687,7 +1817,35 @@ async fn handle_daemon_cmd(
             }
             Ok(())
         }
+        DaemonSubcommand::Connect {
+            target,
+            remote_port,
+            local_port,
+        } => handle_daemon_connect(&target, remote_port, local_port, json).await,
         DaemonSubcommand::Stop => {
+            if crate::client::is_remote_configured() {
+                let resp =
+                    send_command_no_retry(paths, "default", Command::Shutdown, false).await?;
+                if resp.status == ResponseStatus::Error {
+                    let msg = resp
+                        .error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "remote daemon refused shutdown".to_string());
+                    anyhow::bail!("{msg}");
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "ok",
+                            "message": "daemon stopped"
+                        }))?
+                    );
+                } else {
+                    println!("daemon stopped");
+                }
+                return Ok(());
+            }
             if !paths.socket_path.exists() && !paths.pid_path.exists() {
                 if !json {
                     println!("playrightd is not running.");
@@ -1709,6 +1867,11 @@ async fn handle_daemon_cmd(
             Ok(())
         }
         DaemonSubcommand::Restart => {
+            if crate::client::is_remote_configured() {
+                anyhow::bail!(
+                    "cannot restart a remote daemon locally; stop it with `playright --remote <url> daemon stop` and restart it on the remote host"
+                );
+            }
             let _ = stop_daemon_cleanly(paths).await;
             let _ = connect(paths, true).await?;
             let resp = send_command(paths, "default", Command::Status, false).await?;
@@ -1733,6 +1896,85 @@ async fn handle_daemon_cmd(
             Ok(())
         }
     }
+}
+
+async fn handle_daemon_connect(
+    target: &str,
+    remote_port: u16,
+    local_port: u16,
+    json: bool,
+) -> anyhow::Result<()> {
+    if remote_port == 0 {
+        anyhow::bail!("--remote-port must be 1..=65535");
+    }
+    let ssh_target = crate::client::parse_ssh_destination(target)?;
+    let effective_local_port = if local_port == 0 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        probe.local_addr()?.port()
+    } else {
+        local_port
+    };
+
+    let forward_spec = format!("127.0.0.1:{effective_local_port}:127.0.0.1:{remote_port}");
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.arg("-N")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-L")
+        .arg(&forward_spec);
+    if let Some(ssh_port) = ssh_target.port {
+        cmd.arg("-p").arg(ssh_port.to_string());
+    }
+    cmd.arg("--").arg(&ssh_target.destination);
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("failed to launch ssh for port-forward: {e}"))?;
+
+    // Briefly verify ssh did not fail immediately (e.g. bad host/port or local bind conflict)
+    // before printing the export line.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    if let Some(status) = child.try_wait()? {
+        anyhow::bail!("ssh port-forward exited with status {status}");
+    }
+
+    let remote_url = format!("tcp://127.0.0.1:{effective_local_port}");
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "remote": remote_url,
+                "export": format!("export PLAYRIGHT_REMOTE={remote_url}"),
+                "local_port": effective_local_port,
+                "remote_port": remote_port,
+                "destination": ssh_target.destination,
+            }))?
+        );
+    } else {
+        println!("export PLAYRIGHT_REMOTE={remote_url}");
+        eprintln!(
+            "[playright] SSH tunnel forwarding 127.0.0.1:{effective_local_port} -> {}:127.0.0.1:{remote_port} (Ctrl-C to close)",
+            ssh_target.destination
+        );
+    }
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = tokio::signal::ctrl_c() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+    };
+
+    if !status.success() {
+        anyhow::bail!("ssh port-forward exited with status {status}");
+    }
+    Ok(())
 }
 
 fn parse_viewport(s: &str) -> anyhow::Result<ViewportConfig> {
@@ -1988,6 +2230,75 @@ mod tests {
                 assert!((min_confidence - fix_cmd::DEFAULT_MIN_CONFIDENCE).abs() < f64::EPSILON);
             }
             _ => panic!("expected Subcommands::Fix"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_remote_and_daemon_tcp_flags() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "--remote",
+            "tcp://127.0.0.1:9444",
+            "--remote-token-file",
+            "/tmp/remote.token",
+            "status",
+        ])
+        .expect("parse --remote status");
+        assert_eq!(parsed.remote.as_deref(), Some("tcp://127.0.0.1:9444"));
+        assert_eq!(
+            parsed.remote_token_file.as_deref(),
+            Some(std::path::Path::new("/tmp/remote.token"))
+        );
+        assert!(matches!(parsed.command, Subcommands::Status));
+
+        let start = Cli::try_parse_from([
+            "playright",
+            "daemon",
+            "start",
+            "--listen",
+            "0.0.0.0:9444",
+            "--allow-remote-bind",
+        ])
+        .expect("parse daemon start --listen");
+        match start.command {
+            Subcommands::Daemon {
+                action:
+                    DaemonSubcommand::Start {
+                        listen,
+                        allow_remote_bind,
+                    },
+            } => {
+                assert_eq!(listen.as_deref(), Some("0.0.0.0:9444"));
+                assert!(allow_remote_bind);
+            }
+            _ => panic!("expected DaemonSubcommand::Start"),
+        }
+
+        let conn = Cli::try_parse_from([
+            "playright",
+            "daemon",
+            "connect",
+            "ssh://ci@build.example.com:2222",
+            "--remote-port",
+            "9444",
+            "--local-port",
+            "19444",
+        ])
+        .expect("parse daemon connect");
+        match conn.command {
+            Subcommands::Daemon {
+                action:
+                    DaemonSubcommand::Connect {
+                        target,
+                        remote_port,
+                        local_port,
+                    },
+            } => {
+                assert_eq!(target, "ssh://ci@build.example.com:2222");
+                assert_eq!(remote_port, 9444);
+                assert_eq!(local_port, 19444);
+            }
+            _ => panic!("expected DaemonSubcommand::Connect"),
         }
     }
 }

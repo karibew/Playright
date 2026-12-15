@@ -414,6 +414,12 @@ async fn ensure_daemon_with_launch_options(
         None
     };
 
+    if crate::client::is_remote_configured() {
+        // Connect directly to remote daemon (verifying reachability & auth); never auto-spawn locally.
+        let _ = connect(paths, false).await?;
+        return Ok(());
+    }
+
     let already_running = UnixStream::connect(&paths.socket_path).await.is_ok();
     if !already_running && requested.has_launch_time_options() {
         let json_val = requested.to_env_json(resolved_channel_path.as_deref());
@@ -1430,7 +1436,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     }
 
     use playright_daemon::top::{Phase, Reporter as RunReporter};
-    let monitor = if opts.list {
+    let monitor = if opts.list || crate::client::is_remote_configured() {
         RunReporter::noop()
     } else {
         RunReporter::start(paths)
@@ -2190,23 +2196,27 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         // Never bail out here: globalTeardown still has to run.
         let requested = worker_count.max(1).min(jobs.len());
         monitor.update(Phase::Waiting, requested);
-        let reserve = playright_daemon::budget::reserve(paths, requested);
-        let reserved = match stop.global_deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, reserve).await {
-                Ok(res) => res,
-                Err(_) => {
-                    stop.trigger_global_timeout();
+        let (lease, slots) = if crate::client::is_remote_configured() {
+            (None, requested)
+        } else {
+            let reserve = playright_daemon::budget::reserve(paths, requested);
+            let reserved = match stop.global_deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, reserve).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        stop.trigger_global_timeout();
+                        break;
+                    }
+                },
+                None => reserve.await,
+            };
+            match reserved {
+                Ok((l, s)) => (Some(l), s),
+                Err(err) => {
+                    eprintln!("Could not reserve test workers: {err}");
+                    worker_crashed = true;
                     break;
                 }
-            },
-            None => reserve.await,
-        };
-        let (lease, slots) = match reserved {
-            Ok(grant) => grant,
-            Err(err) => {
-                eprintln!("Could not reserve test workers: {err}");
-                worker_crashed = true;
-                break;
             }
         };
         monitor.update(Phase::Running, slots);
