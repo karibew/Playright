@@ -2398,6 +2398,12 @@ mod tests {
             _ => panic!("expected Subcommands::Review"),
         }
 
+        let expected_default_host = std::env::var("PLAYWRIGHT_HTML_HOST")
+            .unwrap_or_else(|_| visual_review::DEFAULT_REVIEW_HOST.to_string());
+        let expected_default_port = std::env::var("PLAYWRIGHT_HTML_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(visual_review::DEFAULT_REVIEW_PORT);
         let defaults = Cli::try_parse_from(["playright", "review"]).expect("parse review defaults");
         assert!(!defaults.json);
         match defaults.command {
@@ -2408,8 +2414,8 @@ mod tests {
                 no_open,
             } => {
                 assert!(path.is_none());
-                assert_eq!(host, visual_review::DEFAULT_REVIEW_HOST);
-                assert_eq!(port, visual_review::DEFAULT_REVIEW_PORT);
+                assert_eq!(host, expected_default_host);
+                assert_eq!(port, expected_default_port);
                 assert!(!no_open);
             }
             _ => panic!("expected Subcommands::Review"),

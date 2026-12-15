@@ -1,6 +1,6 @@
 //! Interactive Visual Review UI (`playright review`) and visual diff manifest (#136).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -166,12 +166,17 @@ pub(crate) fn compute_item_id(
     hex
 }
 
-fn resolve_path_for_read(base: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathValidationError {
+    NotFound(String),
+    Forbidden(String),
+}
+
+impl std::fmt::Display for PathValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Forbidden(m) => f.write_str(m),
+        }
     }
 }
 
@@ -241,15 +246,32 @@ pub(crate) fn compute_image_metrics(expected_path: &Path, actual_path: &Path) ->
 }
 
 /// Builds a `VisualReviewManifest` from test results containing `diff_paths`.
+/// Excludes tests that subsequently passed on retry.
 pub(crate) fn build_visual_manifest(
     workspace_root: &Path,
     results: &[TestResultEvent],
 ) -> VisualReviewManifest {
     let ws_canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut passed_tests: HashSet<(String, String, String)> = HashSet::new();
+    for r in results {
+        if r.status == "passed" {
+            let raw_title = if r.title_path.is_empty() {
+                r.title.clone()
+            } else {
+                r.title_path.join(" > ")
+            };
+            let test_title = crate::format::redact_url_secrets(&raw_title);
+            passed_tests.insert((r.file.clone(), test_title, r.project_name.clone()));
+        }
+    }
+
     let mut items: Vec<VisualDiffItem> = Vec::new();
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
 
     for r in results {
+        if r.status == "passed" {
+            continue;
+        }
         let Some(ref dp) = r.diff_paths else {
             continue;
         };
@@ -259,16 +281,23 @@ pub(crate) fn build_visual_manifest(
             r.title_path.join(" > ")
         };
         let test_title = crate::format::redact_url_secrets(&raw_title);
+        if passed_tests.contains(&(r.file.clone(), test_title.clone(), r.project_name.clone())) {
+            continue;
+        }
         let error_message = r
             .error_message
             .as_deref()
             .map(crate::format::redact_url_secrets);
         let id = compute_item_id(&r.file, &test_title, &r.project_name, &dp.expected);
 
-        let exp_abs = resolve_path_for_read(&ws_canon, &dp.expected);
-        let act_abs = resolve_path_for_read(&ws_canon, &dp.actual);
-        let is_new_baseline = !exp_abs.exists();
-        let metrics = compute_image_metrics(&exp_abs, &act_abs);
+        let exp_valid = validate_expected_path(&ws_canon, &dp.expected).ok();
+        let is_new_baseline = exp_valid.as_ref().is_some_and(|p| !p.exists());
+        let act_valid = validate_source_image_path(&[ws_canon.as_path()], &dp.actual).ok();
+        let metrics = match (&exp_valid, &act_valid) {
+            (Some(exp_p), Some(act_p)) => compute_image_metrics(exp_p, act_p),
+            (None, Some(act_p)) => compute_image_metrics(Path::new(""), act_p),
+            _ => ImageMetrics::default(),
+        };
 
         let item = VisualDiffItem {
             id: id.clone(),
@@ -306,22 +335,25 @@ pub(crate) fn build_visual_manifest(
     }
 }
 
-/// Atomically persists `test-results/.playright-visual.json` whenever any result has `diff_paths`.
-/// Returns the number of visual diff items recorded (0 if none, in which case no file is written).
+/// Atomically persists `test-results/.playright-visual.json` whenever any failed result has `diff_paths`.
+/// Removes any stale `.playright-visual.json` when a run completes with 0 visual diffs.
+/// Returns the number of visual diff items recorded.
 pub(crate) fn save_visual_manifest(
     results_dir: &Path,
     workspace_root: &Path,
     results: &[TestResultEvent],
 ) -> usize {
-    if !results.iter().any(|r| r.diff_paths.is_some()) {
-        return 0;
-    }
+    let path = results_dir.join(VISUAL_MANIFEST_FILENAME);
     let manifest = build_visual_manifest(workspace_root, results);
     let count = manifest.items.len();
     if count == 0 {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
         return 0;
     }
-    let path = results_dir.join(VISUAL_MANIFEST_FILENAME);
     if let Ok(json) = serde_json::to_string_pretty(&manifest) {
         let _ = write_atomic(&path, json.as_bytes());
     }
@@ -355,12 +387,29 @@ fn resolve_manifest_input_path(cwd: &Path, path_arg: Option<&Path>) -> PathBuf {
     candidate
 }
 
+/// Anchors the effective workspace containment root strictly to `cwd_canon`.
+/// Untrusted `manifest.workspace_root` values outside `cwd_canon` (e.g. `"/"`) are ignored.
+pub(crate) fn anchor_workspace_root(cwd_canon: &Path, manifest_workspace_root: &str) -> PathBuf {
+    let trimmed = manifest_workspace_root.trim();
+    if trimmed.is_empty() {
+        return cwd_canon.to_path_buf();
+    }
+    let candidate = PathBuf::from(trimmed);
+    if let Ok(canon) = fs::canonicalize(&candidate) {
+        if canon.starts_with(cwd_canon) {
+            return canon;
+        }
+    }
+    cwd_canon.to_path_buf()
+}
+
 /// Loads a `VisualReviewManifest` from either `.playright-visual.json` or a PlayRight `results.json`.
 /// Returns `(manifest, persist_path)` where `persist_path` is where status mutations are saved.
 pub(crate) fn load_visual_manifest(
     cwd: &Path,
     input_path: &Path,
 ) -> anyhow::Result<(VisualReviewManifest, PathBuf)> {
+    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let raw = fs::read_to_string(input_path).with_context(|| {
         format!(
             "failed to read visual diff manifest at {} (run `playright test` first or pass an explicit manifest / results.json path)",
@@ -383,11 +432,9 @@ pub(crate) fn load_visual_manifest(
                     input_path.display()
                 )
             })?;
-        if manifest.workspace_root.trim().is_empty() {
-            let ws_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            manifest.workspace_root = ws_canon.to_string_lossy().to_string();
-        }
-        backfill_manifest_metrics(&mut manifest);
+        let anchored = anchor_workspace_root(&cwd_canon, &manifest.workspace_root);
+        manifest.workspace_root = anchored.to_string_lossy().to_string();
+        backfill_manifest_metrics(&anchored, &mut manifest);
         return Ok((manifest, input_path.to_path_buf()));
     }
 
@@ -396,12 +443,12 @@ pub(crate) fn load_visual_manifest(
         tests: Vec<TestResultEvent>,
     }
     if let Ok(report) = serde_json::from_value::<JsonTestReport>(parsed_val) {
-        let manifest = build_visual_manifest(cwd, &report.tests);
+        let manifest = build_visual_manifest(&cwd_canon, &report.tests);
         let persist_path = input_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.join(VISUAL_MANIFEST_FILENAME))
-            .unwrap_or_else(|| cwd.join(DEFAULT_VISUAL_MANIFEST));
+            .unwrap_or_else(|| cwd_canon.join(DEFAULT_VISUAL_MANIFEST));
         return Ok((manifest, persist_path));
     }
 
@@ -411,9 +458,7 @@ pub(crate) fn load_visual_manifest(
     );
 }
 
-fn backfill_manifest_metrics(manifest: &mut VisualReviewManifest) {
-    let ws = PathBuf::from(&manifest.workspace_root);
-    let ws_canon = fs::canonicalize(&ws).unwrap_or(ws);
+fn backfill_manifest_metrics(ws_canon: &Path, manifest: &mut VisualReviewManifest) {
     for item in &mut manifest.items {
         let needs_metrics = item.expected_size.is_none()
             || item.actual_size.is_none()
@@ -421,10 +466,10 @@ fn backfill_manifest_metrics(manifest: &mut VisualReviewManifest) {
         if !needs_metrics {
             continue;
         }
-        let Ok(act_valid) = validate_source_image_path(&[ws_canon.as_path()], &item.actual_path) else {
+        let Ok(act_valid) = validate_source_image_path(&[ws_canon], &item.actual_path) else {
             continue;
         };
-        let exp_valid = validate_source_image_path(&[ws_canon.as_path()], &item.expected_path).ok();
+        let exp_valid = validate_source_image_path(&[ws_canon], &item.expected_path).ok();
         let exp_ref = exp_valid.as_deref().unwrap_or_else(|| Path::new(""));
         let metrics = compute_image_metrics(exp_ref, &act_valid);
         if item.expected_size.is_none() {
@@ -532,15 +577,20 @@ fn validate_image_path_under_root(
     root_canon: &Path,
     raw: &str,
     must_exist: bool,
-) -> Result<PathBuf, String> {
-    let rel = resolve_relative_under_root(root_canon, raw)?;
+) -> Result<PathBuf, PathValidationError> {
+    let rel = resolve_relative_under_root(root_canon, raw)
+        .map_err(PathValidationError::Forbidden)?;
     if !is_allowed_image_ext(&rel) {
-        return Err("unsupported file extension (allowed: .png, .webp, .jpg, .jpeg)".to_string());
+        return Err(PathValidationError::Forbidden(
+            "unsupported file extension (allowed: .png, .webp, .jpg, .jpeg)".to_string(),
+        ));
     }
 
     let comps: Vec<_> = rel.components().collect();
     if comps.is_empty() {
-        return Err("empty relative path".to_string());
+        return Err(PathValidationError::Forbidden(
+            "empty relative path".to_string(),
+        ));
     }
 
     let mut cur = root_canon.to_path_buf();
@@ -551,33 +601,45 @@ fn validate_image_path_under_root(
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err("refusing symlink in target or parent chain".to_string());
+                    return Err(PathValidationError::Forbidden(
+                        "refusing symlink in target or parent chain".to_string(),
+                    ));
                 }
                 if is_last {
                     if !meta.file_type().is_file() {
-                        return Err("target path is not a regular file".to_string());
+                        return Err(PathValidationError::Forbidden(
+                            "target path is not a regular file".to_string(),
+                        ));
                     }
                 } else if !meta.file_type().is_dir() {
-                    return Err("parent path component is not a directory".to_string());
+                    return Err(PathValidationError::Forbidden(
+                        "parent path component is not a directory".to_string(),
+                    ));
                 }
                 deepest_existing = cur.clone();
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if must_exist {
-                    return Err("image file not found".to_string());
+                    return Err(PathValidationError::NotFound(
+                        "image file not found".to_string(),
+                    ));
                 }
                 break;
             }
             Err(e) => {
-                return Err(format!("could not inspect path: {e}"));
+                return Err(PathValidationError::Forbidden(format!(
+                    "could not inspect path: {e}"
+                )));
             }
         }
     }
 
     let canon_existing = fs::canonicalize(&deepest_existing)
-        .map_err(|e| format!("could not canonicalize path: {e}"))?;
+        .map_err(|e| PathValidationError::Forbidden(format!("could not canonicalize path: {e}")))?;
     if !canon_existing.starts_with(root_canon) {
-        return Err("canonical path escapes workspace root".to_string());
+        return Err(PathValidationError::Forbidden(
+            "canonical path escapes workspace root".to_string(),
+        ));
     }
 
     Ok(root_canon.join(rel))
@@ -587,23 +649,32 @@ fn validate_image_path_under_root(
 /// The target file (and its parent dirs) may not exist yet, but every existing segment
 /// in the parent chain and target must be non-symlink and inside `workspace_canon`.
 pub(crate) fn validate_expected_path(workspace_canon: &Path, raw: &str) -> Result<PathBuf, String> {
-    validate_image_path_under_root(workspace_canon, raw, false)
+    validate_image_path_under_root(workspace_canon, raw, false).map_err(|e| e.to_string())
 }
 
 /// Validates an existing source image (`actual_path`, `diff_path`, backup, or existing `expected_path`)
 /// inside any of `allowed_roots` (typically `[workspace_canon, results_dir_canon]`).
+/// Preserves `NotFound` over `Forbidden` when the path is valid under one root but does not exist.
 pub(crate) fn validate_source_image_path(
     allowed_roots: &[&Path],
     raw: &str,
-) -> Result<PathBuf, String> {
-    let mut last_err = "path is outside allowed workspace root".to_string();
+) -> Result<PathBuf, PathValidationError> {
+    let mut saw_not_found: Option<PathValidationError> = None;
+    let mut last_err = PathValidationError::Forbidden(
+        "path is outside allowed workspace root".to_string(),
+    );
     for root in allowed_roots {
         match validate_image_path_under_root(root, raw, true) {
             Ok(p) => return Ok(p),
-            Err(e) => last_err = e,
+            Err(e @ PathValidationError::NotFound(_)) => {
+                saw_not_found = Some(e);
+            }
+            Err(e) => {
+                last_err = e;
+            }
         }
     }
-    Err(last_err)
+    Err(saw_not_found.unwrap_or(last_err))
 }
 
 fn is_valid_item_id(id: &str) -> bool {
@@ -746,8 +817,18 @@ fn undo_item_sync(
                 .map_err(|e| format!("failed to remove newly created baseline: {e}"))?;
         }
     } else if let Some(ref bp) = item.backup_path {
-        let allowed_roots = [workspace_canon, results_dir_canon];
-        let backup_resolved = validate_source_image_path(&allowed_roots, bp)
+        let backup_dir = results_dir_canon.join(VISUAL_BACKUP_DIRNAME);
+        let dir_meta = fs::symlink_metadata(&backup_dir)
+            .map_err(|e| format!("invalid backup directory: {e}"))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err("backup directory is a symlink or non-directory".to_string());
+        }
+        let backup_dir_canon = fs::canonicalize(&backup_dir)
+            .map_err(|e| format!("could not canonicalize backup directory: {e}"))?;
+        if !backup_dir_canon.starts_with(results_dir_canon) {
+            return Err("backup directory escapes results directory".to_string());
+        }
+        let backup_resolved = validate_source_image_path(&[backup_dir_canon.as_path()], bp)
             .map_err(|e| format!("invalid backup path: {e}"))?;
         let backup_bytes =
             fs::read(&backup_resolved).map_err(|e| format!("failed to read backup image: {e}"))?;
@@ -807,18 +888,20 @@ fn state_payload(ctx: &ReviewServerCtx, manifest: &VisualReviewManifest) -> Valu
 /// Runs `playright review [path] [--host] [--port] [--no-open] [--json]`.
 pub async fn run_review_command(opts: ReviewCmdOpts) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
-    let input_path = resolve_manifest_input_path(&cwd, opts.path.as_deref());
-    let (manifest, manifest_path) = load_visual_manifest(&cwd, &input_path)?;
+    let cwd_canon = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let input_path = resolve_manifest_input_path(&cwd_canon, opts.path.as_deref());
+    let cwd_for_load = cwd_canon.clone();
+    let (manifest, manifest_path) =
+        tokio::task::spawn_blocking(move || load_visual_manifest(&cwd_for_load, &input_path))
+            .await
+            .map_err(|e| anyhow::anyhow!("manifest loader worker failed: {e}"))??;
 
     if opts.json {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
         return Ok(());
     }
 
-    let ws_raw = PathBuf::from(&manifest.workspace_root);
-    let workspace_canon = fs::canonicalize(&ws_raw)
-        .or_else(|_| fs::canonicalize(&cwd))
-        .unwrap_or(cwd.clone());
+    let workspace_canon = anchor_workspace_root(&cwd_canon, &manifest.workspace_root);
 
     let results_dir_raw = manifest_path
         .parent()
@@ -929,6 +1012,16 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
     };
 
     let (path, _query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+
+    if !is_allowed_host_header(&headers, &ctx.bound_host, ctx.bound_port) {
+        write_json_resp(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "error": "invalid Host header rejected" }),
+        )
+        .await?;
+        return Ok(());
+    }
 
     if method == "POST" && !is_allowed_post_origin(&headers, &ctx.bound_host, ctx.bound_port) {
         write_json_resp(
@@ -1057,7 +1150,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
                     }
                 };
                 let mut st = ctx.state.lock().await;
-                let Some(item) = st.manifest.items.iter_mut().find(|i| i.id == req.id) else {
+                let Some(idx) = st.manifest.items.iter().position(|i| i.id == req.id) else {
                     drop(st);
                     write_json_resp(
                         &mut stream,
@@ -1067,7 +1160,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
                     .await?;
                     return Ok(());
                 };
-                if item.status == VisualReviewStatus::Accepted {
+                if st.manifest.items[idx].status == VisualReviewStatus::Accepted {
                     drop(st);
                     write_json_resp(
                         &mut stream,
@@ -1077,8 +1170,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
                     .await?;
                     return Ok(());
                 }
-                item.status = VisualReviewStatus::Rejected;
-                let manifest_clone = st.manifest.clone();
+                let mut manifest_clone = st.manifest.clone();
+                manifest_clone.items[idx].status = VisualReviewStatus::Rejected;
                 let mp = ctx.manifest_path.clone();
                 let save_res =
                     tokio::task::spawn_blocking(move || persist_manifest(&mp, &manifest_clone))
@@ -1094,6 +1187,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<ReviewServerCtx>) -> anyhow
                     .await?;
                     return Ok(());
                 }
+                st.manifest.items[idx].status = VisualReviewStatus::Rejected;
                 let payload = state_payload(&ctx, &st.manifest);
                 drop(st);
                 write_json_resp(&mut stream, "200 OK", &payload).await?;
@@ -1329,16 +1423,21 @@ async fn handle_get_image(
         return Ok(());
     };
 
-    let allowed_roots = [ctx.workspace_canon.as_path(), ctx.results_dir_canon.as_path()];
-    let validated = match validate_source_image_path(&allowed_roots, &raw_path) {
+    let ws = ctx.workspace_canon.clone();
+    let rd = ctx.results_dir_canon.clone();
+    let val_res = tokio::task::spawn_blocking(move || {
+        validate_source_image_path(&[ws.as_path(), rd.as_path()], &raw_path)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("image validation worker failed: {e}"))?;
+    let validated = match val_res {
         Ok(p) => p,
-        Err(msg) => {
-            let status = if msg.contains("not found") {
-                "404 Not Found"
-            } else {
-                "403 Forbidden"
-            };
-            write_json_resp(stream, status, &json!({ "error": msg })).await?;
+        Err(PathValidationError::NotFound(msg)) => {
+            write_json_resp(stream, "404 Not Found", &json!({ "error": msg })).await?;
+            return Ok(());
+        }
+        Err(PathValidationError::Forbidden(msg)) => {
+            write_json_resp(stream, "403 Forbidden", &json!({ "error": msg })).await?;
             return Ok(());
         }
     };
@@ -1426,17 +1525,20 @@ async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutc
     }
 
     let mut body = buf[header_end + 4..].to_vec();
+    if body.len() > content_len {
+        body.truncate(content_len);
+    }
     while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
+        let remaining = content_len - body.len();
+        let to_read = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await?;
         if n == 0 {
-            break;
+            return Ok(ReadReqOutcome::BadRequest(
+                "unexpected EOF before Content-Length",
+            ));
         }
         body.extend_from_slice(&tmp[..n]);
-        if body.len() > MAX_REVIEW_BODY_BYTES {
-            return Ok(ReadReqOutcome::PayloadTooLarge);
-        }
     }
-    body.truncate(content_len);
 
     Ok(ReadReqOutcome::Request {
         method,
@@ -1448,6 +1550,34 @@ async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutc
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+pub(crate) fn is_allowed_host_header(
+    headers: &HashMap<String, String>,
+    bound_host: &str,
+    bound_port: u16,
+) -> bool {
+    let Some(raw_host) = headers.get("host") else {
+        return true;
+    };
+    let host = raw_host.trim().to_ascii_lowercase();
+    let stripped_bound = bound_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let bound_with_port = if stripped_bound.contains(':') {
+        format!("[{stripped_bound}]:{bound_port}")
+    } else {
+        format!("{stripped_bound}:{bound_port}")
+    };
+    host == bound_with_port
+        || host == stripped_bound
+        || host == format!("127.0.0.1:{bound_port}")
+        || host == "127.0.0.1"
+        || host == format!("localhost:{bound_port}")
+        || host == "localhost"
+        || host == format!("[::1]:{bound_port}")
+        || host == "[::1]"
 }
 
 pub(crate) fn is_allowed_post_origin(
@@ -1839,9 +1969,15 @@ const REVIEW_HTML: &str = r##"<!doctype html>
     background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
     background-color: var(--checker-a);
   }
-  .zoom-fit img { max-width: 100%; height: auto; display: block; }
-  .zoom-100 img { width: auto; max-width: none; height: auto; display: block; }
-  .zoom-200 img { transform: scale(2); transform-origin: top left; display: block; }
+  .img-wrap.zoom-fit img { max-width: 100%; height: auto; display: block; }
+  .img-wrap.zoom-100 img { width: auto; max-width: none; height: auto; display: block; }
+  .img-wrap.zoom-200 img { max-width: none; display: block; }
+  .stage-scroll {
+    width: 100%;
+    overflow: auto;
+    display: flex;
+    justify-content: center;
+  }
   .empty-state {
     padding: 36px 24px;
     text-align: center;
@@ -1856,9 +1992,13 @@ const REVIEW_HTML: &str = r##"<!doctype html>
     overflow: hidden;
     user-select: none;
     touch-action: none;
-    max-width: 100%;
+    flex-shrink: 0;
   }
-  .swipe-stage img { display: block; max-width: 100%; height: auto; pointer-events: none; }
+  .swipe-stage.zoom-fit { max-width: 100%; }
+  .swipe-stage.zoom-100, .swipe-stage.zoom-200 { max-width: none; }
+  .swipe-stage > img { display: block; height: auto; pointer-events: none; }
+  .swipe-stage.zoom-fit > img { max-width: 100%; }
+  .swipe-stage.zoom-100 > img, .swipe-stage.zoom-200 > img { max-width: none; }
   .swipe-actual-layer {
     position: absolute;
     inset: 0;
@@ -1923,9 +2063,13 @@ const REVIEW_HTML: &str = r##"<!doctype html>
     border: 1px solid var(--border);
     border-radius: 10px;
     overflow: hidden;
-    max-width: 100%;
+    flex-shrink: 0;
   }
-  .onion-stage img { display: block; max-width: 100%; height: auto; }
+  .onion-stage.zoom-fit { max-width: 100%; }
+  .onion-stage.zoom-100, .onion-stage.zoom-200 { max-width: none; }
+  .onion-stage > img { display: block; height: auto; }
+  .onion-stage.zoom-fit > img { max-width: 100%; }
+  .onion-stage.zoom-100 > img, .onion-stage.zoom-200 > img { max-width: none; }
   .onion-actual { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: top left; }
   .toast {
     position: fixed;
@@ -2154,7 +2298,12 @@ async function postAction(endpoint, body, successMsg, advanceAfter) {
       state.selectedId = nextCandidate.id;
     }
     applyPayload(data);
-    if (successMsg) showToast(successMsg, false);
+    if (typeof successMsg === 'function') {
+      const outcome = successMsg(data);
+      if (outcome && outcome.text) showToast(outcome.text, !!outcome.isErr);
+    } else if (successMsg) {
+      showToast(successMsg, false);
+    }
   } catch (err) {
     showToast(String(err.message || err), true);
   } finally {
@@ -2293,6 +2442,18 @@ function renderItemHeader(item) {
   }
 }
 
+function applyZoom200(img) {
+  if (state.zoom !== '200') return;
+  function sizeUp() {
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      img.style.width = (img.naturalWidth * 2) + 'px';
+      img.style.height = (img.naturalHeight * 2) + 'px';
+    }
+  }
+  if (img.complete) sizeUp();
+  else img.addEventListener('load', sizeUp, { once: true });
+}
+
 function makeImgCard(title, sub, src, missingText) {
   const card = el('div', { className: 'img-card' });
   const head = el('div', { className: 'img-card-head' });
@@ -2307,6 +2468,7 @@ function makeImgCard(title, sub, src, missingText) {
     wrap.appendChild(el('div', { className: 'empty-state' }, missingText));
   } else {
     const img = el('img', { src, alt: title });
+    applyZoom200(img);
     img.addEventListener('error', () => {
       wrap.replaceChildren(el('div', { className: 'empty-state' }, missingText));
     });
@@ -2358,10 +2520,12 @@ function renderSwipe(stage, item) {
     return;
   }
 
+  const scrollBox = el('div', { className: 'stage-scroll' });
   const wrap = el('div', {
     className: 'swipe-stage zoom-' + state.zoom + (state.checker ? ' checker' : ''),
   });
   const expImg = el('img', { src: imgUrl(item.id, 'expected'), alt: 'Expected' });
+  applyZoom200(expImg);
   const actualLayer = el('div', { className: 'swipe-actual-layer' });
   const actImg = el('img', { src: imgUrl(item.id, 'actual'), alt: 'Actual' });
   actualLayer.appendChild(actImg);
@@ -2387,6 +2551,12 @@ function renderSwipe(stage, item) {
     if (rect.width <= 0) return;
     updateSwipe(((clientX - rect.left) / rect.width) * 100);
   }
+  function stopDrag(ev) {
+    dragging = false;
+    if (ev && ev.pointerId !== undefined && wrap.hasPointerCapture(ev.pointerId)) {
+      try { wrap.releasePointerCapture(ev.pointerId); } catch (_) {}
+    }
+  }
   wrap.addEventListener('pointerdown', (ev) => {
     dragging = true;
     wrap.setPointerCapture(ev.pointerId);
@@ -2395,17 +2565,17 @@ function renderSwipe(stage, item) {
   wrap.addEventListener('pointermove', (ev) => {
     if (dragging) setFromClientX(ev.clientX);
   });
-  wrap.addEventListener('pointerup', (ev) => {
-    dragging = false;
-    if (wrap.hasPointerCapture(ev.pointerId)) wrap.releasePointerCapture(ev.pointerId);
-  });
+  wrap.addEventListener('pointerup', stopDrag);
+  wrap.addEventListener('pointercancel', stopDrag);
+  wrap.addEventListener('lostpointercapture', () => { dragging = false; });
 
   wrap.appendChild(expImg);
   wrap.appendChild(actualLayer);
   wrap.appendChild(lblLeft);
   wrap.appendChild(lblRight);
   wrap.appendChild(divider);
-  stage.appendChild(wrap);
+  scrollBox.appendChild(wrap);
+  stage.appendChild(scrollBox);
 }
 
 function renderOnion(stage, item) {
@@ -2433,10 +2603,12 @@ function renderOnion(stage, item) {
   controls.appendChild(el('span', null, 'Actual'));
   controls.appendChild(readout);
 
+  const scrollBox = el('div', { className: 'stage-scroll' });
   const box = el('div', {
     className: 'onion-stage zoom-' + state.zoom + (state.checker ? ' checker' : ''),
   });
   const expImg = el('img', { src: imgUrl(item.id, 'expected'), alt: 'Expected' });
+  applyZoom200(expImg);
   const actImg = el('img', { src: imgUrl(item.id, 'actual'), alt: 'Actual', className: 'onion-actual' });
   actImg.style.opacity = String(state.onionOpacity / 100);
 
@@ -2449,7 +2621,8 @@ function renderOnion(stage, item) {
   box.appendChild(expImg);
   box.appendChild(actImg);
   stage.appendChild(controls);
-  stage.appendChild(box);
+  scrollBox.appendChild(box);
+  stage.appendChild(scrollBox);
 }
 
 function renderDiffOnly(stage, item) {
@@ -2545,9 +2718,15 @@ document.getElementById('btn-checker').addEventListener('click', () => {
   renderStage();
 });
 
+function acceptToastFor(item) {
+  return item.is_new_baseline
+    ? 'Accepted baseline (new baseline created)'
+    : 'Accepted baseline (backup saved)';
+}
+
 document.getElementById('btn-accept').addEventListener('click', () => {
   const item = currentItem();
-  if (item) postAction('/api/accept', { id: item.id }, 'Accepted baseline (backup saved)', true);
+  if (item) postAction('/api/accept', { id: item.id }, acceptToastFor(item), true);
 });
 
 document.getElementById('btn-reject').addEventListener('click', () => {
@@ -2572,7 +2751,17 @@ document.getElementById('btn-accept-all').addEventListener('click', () => {
   postAction(
     '/api/accept-all',
     state.project ? { project: state.project } : {},
-    'Accepted ' + pendingCount + ' baseline(s)',
+    (data) => {
+      const count = typeof data.accepted_count === 'number' ? data.accepted_count : 0;
+      const errs = Array.isArray(data.errors) ? data.errors : [];
+      if (errs.length > 0) {
+        return {
+          text: 'Accepted ' + count + ' baseline(s), ' + errs.length + ' failed: ' + errs[0],
+          isErr: true,
+        };
+      }
+      return { text: 'Accepted ' + count + ' baseline(s)', isErr: false };
+    },
     false
   );
 });
@@ -2617,7 +2806,7 @@ document.addEventListener('keydown', (ev) => {
   else if (key === 'a' || key === 'A') {
     const item = currentItem();
     if (item && item.status !== 'accepted') {
-      postAction('/api/accept', { id: item.id }, 'Accepted baseline (backup saved)', true);
+      postAction('/api/accept', { id: item.id }, acceptToastFor(item), true);
     }
   } else if (key === 'r' || key === 'R') {
     const item = currentItem();
@@ -2899,5 +3088,135 @@ mod tests {
         assert!(!REVIEW_HTML.contains("innerHTML"));
         assert!(!REVIEW_HTML.contains("outerHTML"));
         assert!(!REVIEW_HTML.contains("insertAdjacentHTML"));
+    }
+
+    #[test]
+    fn undo_rejects_crafted_backup_path_outside_backup_dir() {
+        let ws = make_temp_dir("undo-crafted-backup");
+        let results_dir = ws.join("test-results");
+        fs::create_dir_all(results_dir.join(VISUAL_BACKUP_DIRNAME)).unwrap();
+
+        let exp = ws.join("tests/__snapshots__/hero.png");
+        let act = results_dir.join("hero-actual.png");
+        let victim = ws.join("public/logo.png");
+        write_solid_png(&exp, 2, 2, [10, 20, 30, 255]);
+        write_solid_png(&act, 2, 2, [40, 50, 60, 255]);
+        write_solid_png(&victim, 2, 2, [200, 100, 50, 255]);
+        let exp_before = fs::read(&exp).unwrap();
+        let victim_before = fs::read(&victim).unwrap();
+
+        let mut crafted = VisualDiffItem {
+            id: compute_item_id("tests/hero.spec.ts", "hero", "chromium", "tests/__snapshots__/hero.png"),
+            test_title: "hero".to_string(),
+            file: "tests/hero.spec.ts".to_string(),
+            line: 1,
+            project: "chromium".to_string(),
+            error_message: None,
+            expected_path: exp.to_string_lossy().to_string(),
+            actual_path: act.to_string_lossy().to_string(),
+            diff_path: None,
+            is_new_baseline: false,
+            expected_size: Some((2, 2)),
+            actual_size: Some((2, 2)),
+            diff_pixels: Some(4),
+            diff_ratio: Some(1.0),
+            status: VisualReviewStatus::Accepted,
+            backup_path: Some(victim.to_string_lossy().to_string()),
+            backup_was_missing: false,
+        };
+
+        let err = undo_item_sync(&ws, &results_dir, &mut crafted)
+            .expect_err("crafted backup_path outside .playright-visual-backups must fail");
+        assert!(err.contains("invalid backup path"));
+        assert!(victim.is_file(), "victim image must not be deleted");
+        assert_eq!(fs::read(&victim).unwrap(), victim_before);
+        assert_eq!(fs::read(&exp).unwrap(), exp_before);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn anchor_workspace_root_rejects_untrusted_manifest_root() {
+        let ws = make_temp_dir("anchor-ws");
+        let outside = make_temp_dir("anchor-outside");
+        let nested = ws.join("packages/app");
+        fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(anchor_workspace_root(&ws, "/"), ws);
+        assert_eq!(anchor_workspace_root(&ws, &outside.to_string_lossy()), ws);
+        assert_eq!(anchor_workspace_root(&ws, ""), ws);
+        assert_eq!(anchor_workspace_root(&ws, &nested.to_string_lossy()), nested);
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn validate_source_image_path_preserves_not_found_over_outside_root() {
+        let ws = make_temp_dir("not-found-404");
+        let results_dir = ws.join("test-results");
+        fs::create_dir_all(&results_dir).unwrap();
+        let missing = ws.join("tests/__snapshots__/missing.png");
+
+        let err = validate_source_image_path(
+            &[ws.as_path(), results_dir.as_path()],
+            &missing.to_string_lossy(),
+        )
+        .expect_err("missing image should error");
+        assert!(
+            matches!(err, PathValidationError::NotFound(_)),
+            "expected NotFound, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn host_header_guard_blocks_dns_rebinding() {
+        let mut ok = HashMap::new();
+        ok.insert("host".to_string(), "127.0.0.1:9324".to_string());
+        assert!(is_allowed_host_header(&ok, "127.0.0.1", 9324));
+
+        let mut localhost = HashMap::new();
+        localhost.insert("host".to_string(), "localhost:9324".to_string());
+        assert!(is_allowed_host_header(&localhost, "127.0.0.1", 9324));
+
+        let mut rebind = HashMap::new();
+        rebind.insert("host".to_string(), "evil.rebind.example:9324".to_string());
+        assert!(!is_allowed_host_header(&rebind, "127.0.0.1", 9324));
+    }
+
+    #[test]
+    fn flaky_pass_retry_excluded_and_clean_run_removes_stale_manifest() {
+        let ws = make_temp_dir("flaky-stale");
+        let results_dir = ws.join("test-results");
+        fs::create_dir_all(&results_dir).unwrap();
+        let act = results_dir.join("flaky-actual.png");
+        write_solid_png(&act, 2, 2, [1, 2, 3, 255]);
+
+        let failed_attempt = sample_event(
+            "tests/flaky.spec.ts",
+            "flaky visual",
+            "chromium",
+            Some("mismatch"),
+            Some(DiffPathsMeta {
+                expected: ws.join("tests/__snapshots__/flaky.png").to_string_lossy().to_string(),
+                actual: act.to_string_lossy().to_string(),
+                diff: None,
+            }),
+        );
+        let count1 = save_visual_manifest(&results_dir, &ws, &[failed_attempt.clone()]);
+        assert_eq!(count1, 1);
+        assert!(results_dir.join(VISUAL_MANIFEST_FILENAME).is_file());
+
+        // Flaky test passes on retry -> excluded from manifest and stale manifest removed.
+        let mut passed_retry = sample_event("tests/flaky.spec.ts", "flaky visual", "chromium", None, None);
+        passed_retry.status = "passed".to_string();
+        passed_retry.retry = 1;
+        let count2 = save_visual_manifest(&results_dir, &ws, &[failed_attempt, passed_retry]);
+        assert_eq!(count2, 0);
+        assert!(!results_dir.join(VISUAL_MANIFEST_FILENAME).exists());
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }
