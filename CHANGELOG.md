@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-15
+
+### Added
+- **Cross-Viewport & Theme Matrix (`playright test --matrix[=<spec>]`)**: runs specs across a Cartesian matrix of viewports (`desktop`, `tablet`, `mobile`, or custom `<W>x<H>`), color schemes (`light`, `dark`, `no-preference`), and browser engines (`chromium`, `webkit`, `ios-safari`) on the warm `playrightd` daemon (default: `desktop,mobile x light,dark x chromium,webkit`), with graceful WebKit/iOS skip on non-macOS, dependency-only setup preservation, and a 64-cell safety cap (#150).
+- **SDK Matrix Propagation (`@crewkit/playright`)**: exposes `MatrixCellInfo` on `WorkerInfo` and `TestInfo`, exports `PLAYRIGHT_MATRIX_{CELL,VIEWPORT,THEME,ENGINE}` env vars, merges cell viewport/mobile/touch/DPR/colorScheme/engine overrides per worker, and generates collision-free, traversal-safe matrix screenshot baselines (#150).
+- **Unified Matrix Comparison Grid (`playright review`)**: extends `.playright-visual.json` and `playright review --json` with backward-compatible `matrix` / `snapshot_name` / `matrix_groups` metadata and adds a CSP-hardened, zero-`innerHTML` `[5] Matrix Grid` mode in `playright review` displaying viewport × theme × engine variants side-by-side with dimension filters, keyboard shortcuts (`a`/`r`/`u`/`j`/`k`/`1-5`/`c`), and fail-closed scoped `Accept All` (#150).
+
+### Changed
+- **Security Policy (`SECURITY.md`)**: updated supported versions table to a rolling latest minor release policy (`Latest minor release (currently 0.7.x)` / rolling minor) (#149).
+
 ## [0.7.0] - 2026-12-15
 
 ### Added
