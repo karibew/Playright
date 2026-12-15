@@ -1,14 +1,28 @@
 import type {
   AriaRole,
   ByRoleOptions,
+  ElementHandle,
   Frame,
   FrameLocator,
+  JSHandle,
   Locator,
   LocatorFilterOptions,
   Page,
   Response,
   TimeoutOption,
+  WaitForSelectorOptions,
 } from './types.ts';
+import {
+  containsJSHandle,
+  dollarEvalOnHost,
+  doubleDollarEvalOnHost,
+  evalHandleOnHost,
+  evalWithHandlesOnHost,
+  queryHandleOnHost,
+  queryHandlesOnHost,
+  waitForSelectorOnHost,
+  type HandleHost,
+} from './handles.ts';
 import { instrumentApi } from './apiCall.ts';
 
 export interface DaemonFrameSnapshot {
@@ -48,6 +62,7 @@ export interface FrameHost {
   /** The page's URL matching (globs as in `page.route`). */
   matchesUrl(url: string, matcher: string | RegExp | ((url: URL) => boolean)): boolean;
   defaultTimeout(): number;
+  handleHost(): HandleHost;
 }
 
 const FRAME_OWNERS = 'iframe, frame';
@@ -164,6 +179,14 @@ export class FrameImpl implements Frame {
     arg?: Arg
   ): Promise<R> {
     this.assertAttached('evaluate');
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost<R, Arg>(
+        this.tree.host.handleHost(),
+        pageFunction,
+        arg,
+        this.isMain ? undefined : this.frameId
+      );
+    }
     if (this.isMain && !this.frameId) {
       return await this.page().evaluate<R, Arg>(pageFunction, arg as Arg);
     }
@@ -193,6 +216,71 @@ export class FrameImpl implements Frame {
       }
     }
     return rawPayload as R;
+  }
+
+  async evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>> {
+    this.assertAttached('evaluateHandle');
+    return evalHandleOnHost<R, Arg>(
+      this.tree.host.handleHost(),
+      pageFunction,
+      arg,
+      this.isMain ? undefined : this.frameId
+    );
+  }
+
+  async $(selector: string): Promise<ElementHandle | null> {
+    this.assertAttached('$');
+    return queryHandleOnHost(this.tree.host.handleHost(), selector, {
+      frameId: this.isMain ? undefined : this.frameId,
+    });
+  }
+
+  async $$(selector: string): Promise<ElementHandle[]> {
+    this.assertAttached('$$');
+    return queryHandlesOnHost(this.tree.host.handleHost(), selector, {
+      frameId: this.isMain ? undefined : this.frameId,
+    });
+  }
+
+  async $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    this.assertAttached('$eval');
+    return dollarEvalOnHost<R, Arg>(this.tree.host.handleHost(), selector, pageFunction, arg, {
+      frameId: this.isMain ? undefined : this.frameId,
+    });
+  }
+
+  async $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    this.assertAttached('$$eval');
+    return doubleDollarEvalOnHost<R, Arg>(
+      this.tree.host.handleHost(),
+      selector,
+      pageFunction,
+      arg,
+      {
+        frameId: this.isMain ? undefined : this.frameId,
+      }
+    );
+  }
+
+  async waitForSelector(
+    selector: string,
+    options?: WaitForSelectorOptions
+  ): Promise<ElementHandle | null> {
+    this.assertAttached('waitForSelector');
+    return waitForSelectorOnHost(this.tree.host.handleHost(), selector, options, {
+      frameId: this.isMain ? undefined : this.frameId,
+    });
   }
 
   async goto(

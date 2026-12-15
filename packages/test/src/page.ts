@@ -9,6 +9,18 @@ import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
 import { HarRecorder, HarRouter } from './har.ts';
 import {
+  containsJSHandle,
+  dollarEvalOnHost,
+  doubleDollarEvalOnHost,
+  evalHandleOnHost,
+  evalWithHandlesOnHost,
+  queryHandleOnHost,
+  queryHandlesOnHost,
+  RemoteJSHandleImpl,
+  waitForSelectorOnHost,
+  type HandleHost,
+} from './handles.ts';
+import {
   FrameTree,
   type DaemonFrameSnapshot,
   type FrameLifecycleEvent,
@@ -55,6 +67,7 @@ import type {
   Dialog,
   Download,
   DialogType,
+  ElementHandle,
   EmulateMediaOptions,
   ExposeBindingOptions,
   FileChooser,
@@ -85,6 +98,7 @@ import type {
   ViewportSize,
   WaitForEventOptions,
   WaitForFunctionOptions,
+  WaitForSelectorOptions,
   WebSocketRoute,
   Worker,
 } from './types.ts';
@@ -317,92 +331,15 @@ type EvaluateHost = {
   ): Promise<R>;
 };
 
-export class JSHandleImpl<T = unknown> implements JSHandle<T> {
-  private readonly page: EvaluateHost;
-  private readonly value: T;
-  private readonly unserializable: boolean;
-  private readonly preview?: string;
-  private disposed = false;
-
+export class JSHandleImpl<T = unknown> extends RemoteJSHandleImpl<T> {
   constructor(page: EvaluateHost, value: T, unserializable = false, preview?: string) {
-    this.page = page;
-    this.value = value;
-    this.unserializable = unserializable;
-    this.preview = preview;
-  }
-
-  private assertNotDisposed(): void {
-    if (this.disposed) {
-      throw new Error('JSHandle is disposed!');
-    }
-  }
-
-  async jsonValue(): Promise<T> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.jsonValue: value is not JSON-serializable');
-    }
-    return this.value;
-  }
-
-  async dispose(): Promise<void> {
-    this.disposed = true;
-  }
-
-  async evaluate<R, Arg = unknown>(
-    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
-    arg?: Arg
-  ): Promise<R> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.evaluate: value is not JSON-serializable');
-    }
-    const serializedArgs =
-      arg !== undefined
-        ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}`
-        : JSON.stringify(this.value);
-    const rawExpr =
-      typeof fn === 'function'
-        ? `(${normalizeFnSource(fn.toString())})(${serializedArgs})`
-        : `(${fn})(${serializedArgs})`;
-    return this.page.evaluate<R>(`() => (${rawExpr})`, 0);
-  }
-
-  async getProperty(propertyName: string): Promise<JSHandle<unknown>> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.getProperty: value is not JSON-serializable');
-    }
-    const propVal =
-      this.value !== null && this.value !== undefined
-        ? (this.value as Record<string, unknown>)[propertyName]
-        : undefined;
-    return new JSHandleImpl(this.page, propVal);
-  }
-
-  async getProperties(): Promise<Map<string, JSHandle<unknown>>> {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error('JSHandle.getProperties: value is not JSON-serializable');
-    }
-    const map = new Map<string, JSHandle<unknown>>();
-    if (this.value !== null && typeof this.value === 'object') {
-      for (const [k, v] of Object.entries(this.value as Record<string, unknown>)) {
-        map.set(k, new JSHandleImpl(this.page, v));
-      }
-    }
-    return map;
-  }
-
-  asElement(): null {
-    return null;
-  }
-
-  toString(): string {
-    if (this.disposed) return 'JSHandle@disposed';
-    if (this.preview !== undefined) return this.preview;
-    if (this.unserializable) return 'JSHandle@object';
-    return `JSHandle@${String(this.value)}`;
+    super({
+      fallbackPage: page,
+      handleId: null,
+      localValue: value,
+      localUnserializable: unserializable,
+      preview,
+    });
   }
 }
 
@@ -1206,8 +1143,59 @@ export class PageImpl implements Page {
       },
       matchesUrl: matchesUrlPattern,
       defaultTimeout: () => this.defaultTimeout,
+      handleHost: () => this.handleHost(),
     });
     return this.frameTree;
+  }
+
+  private cachedHandleHost: HandleHost | null = null;
+
+  private handleHost(): HandleHost {
+    this.cachedHandleHost ??= {
+      client: this.client,
+      sessionId: this.sessionId,
+      page: () => this,
+      defaultTimeout: () => this.defaultTimeout,
+      waitDialogReady: () => this.waitDialogReady(),
+      syncUrlBestEffort: async () => {
+        try {
+          const uResp = await this.client.send(this.sessionId, 'locator_query', {
+            query: { query: 'page_url' },
+          });
+          if (uResp.data?.payload) {
+            this.currentUrl = String(uResp.data.payload);
+          }
+        } catch {
+          // Best-effort URL sync
+        }
+      },
+      resolveFrameById: (frameId) => {
+        const tree = this.frameTreeOf();
+        if (!frameId || frameId === 'main' || frameId === tree.main.frameId) {
+          return tree.main;
+        }
+        return tree.frames().find((f) => (f as { frameId?: string }).frameId === frameId) ?? tree.main;
+      },
+      resolveContentFrame: async (info) => {
+        const tree = this.frameTreeOf();
+        await tree.refresh().catch(() => {});
+        const frames = tree.frames().filter((f) => f !== tree.main);
+        if (info.name) {
+          const byName = frames.find((f) => f.name() === info.name);
+          if (byName) return byName;
+        }
+        if (info.id) {
+          const byId = frames.find((f) => f.name() === info.id);
+          if (byId) return byId;
+        }
+        if (info.src) {
+          const byUrl = frames.find((f) => f.url() === info.src || f.url().endsWith(info.src!));
+          if (byUrl) return byUrl;
+        }
+        return frames.length === 1 ? frames[0] : null;
+      },
+    };
+    return this.cachedHandleHost;
   }
 
   /**
@@ -2330,6 +2318,9 @@ export class PageImpl implements Page {
     fn: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R> {
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost<R, Arg>(this.handleHost(), fn, arg);
+    }
     await this.waitDialogReady();
     const wrapBox = typeof fn === 'function' || arg !== undefined;
     const rawExpr =
@@ -2362,6 +2353,44 @@ export class PageImpl implements Page {
       }
     }
     return rawPayload as R;
+  }
+
+  async evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>> {
+    return evalHandleOnHost<R, Arg>(this.handleHost(), pageFunction, arg);
+  }
+
+  async $(selector: string): Promise<ElementHandle | null> {
+    return queryHandleOnHost(this.handleHost(), selector);
+  }
+
+  async $$(selector: string): Promise<ElementHandle[]> {
+    return queryHandlesOnHost(this.handleHost(), selector);
+  }
+
+  async $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    return dollarEvalOnHost<R, Arg>(this.handleHost(), selector, pageFunction, arg);
+  }
+
+  async $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R> {
+    return doubleDollarEvalOnHost<R, Arg>(this.handleHost(), selector, pageFunction, arg);
+  }
+
+  async waitForSelector(
+    selector: string,
+    options?: WaitForSelectorOptions
+  ): Promise<ElementHandle | null> {
+    return waitForSelectorOnHost(this.handleHost(), selector, options);
   }
 
   waitForFunction<R, Arg>(
@@ -4222,7 +4251,8 @@ ${rawExpr}
       (u) => {
         this.currentUrl = u;
       },
-      this.locatorHandlerHooks
+      this.locatorHandlerHooks,
+      this.handleHost()
     );
   }
 

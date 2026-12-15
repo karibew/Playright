@@ -598,6 +598,101 @@ pub enum Command {
     SetEngine {
         engine: EngineKind,
     },
+    /// Evaluates a JS expression/function and returns either a `RemoteHandleDescriptor`
+    /// (`return_by_value: false`) or `{ "value": <json>, "undefined": bool }` (`return_by_value: true`).
+    EvalHandle {
+        expression: String,
+        #[serde(default)]
+        args: Vec<HandleArg>,
+        #[serde(default)]
+        return_by_value: bool,
+        #[serde(default = "default_true")]
+        await_promise: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Calls `function_declaration` with `this` bound to `handle_id` and `args` as arguments.
+    CallOnHandle {
+        handle_id: String,
+        function_declaration: String,
+        #[serde(default)]
+        args: Vec<HandleArg>,
+        #[serde(default)]
+        return_by_value: bool,
+        #[serde(default = "default_true")]
+        await_promise: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    /// Returns own enumerable properties of `handle_id` as `Vec<HandlePropertyEntry>`.
+    GetHandleProperties {
+        handle_id: String,
+    },
+    /// Releases a previously allocated remote handle.
+    ReleaseHandle {
+        handle_id: String,
+    },
+    /// Queries a single DOM element (by CSS/Playwright selector or `LocatorChain`) as an `ElementHandle`.
+    QueryHandle {
+        #[serde(default)]
+        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_handle_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator: Option<LocatorChain>,
+    },
+    /// Queries all matching DOM elements (by CSS/Playwright selector or `LocatorChain`) as `ElementHandle`s.
+    QueryHandles {
+        #[serde(default)]
+        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_handle_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator: Option<LocatorChain>,
+    },
+}
+
+/// An argument passed to `EvalHandle` or `CallOnHandle`: a JSON value, a remote handle ID, or `undefined`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HandleArg {
+    Value { value: serde_json::Value },
+    Handle { handle_id: String },
+    Undefined,
+}
+
+/// Wire description of a live remote `JSHandle` or `ElementHandle` allocated in a browser page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RemoteHandleDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_id: Option<String>,
+    #[serde(default)]
+    pub is_element: bool,
+    #[serde(default)]
+    pub js_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unserializable_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+}
+
+/// A single own property entry returned by `GetHandleProperties`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HandlePropertyEntry {
+    pub name: String,
+    pub descriptor: RemoteHandleDescriptor,
 }
 
 fn default_diff_threshold() -> f64 {

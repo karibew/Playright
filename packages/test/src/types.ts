@@ -401,7 +401,14 @@ export interface WaitForFunctionOptions {
   timeout?: number;
 }
 
-/** A handle to a value resolved in the page (returned by `page.waitForFunction`). */
+export interface WaitForSelectorOptions extends TimeoutOption {
+  state?: 'attached' | 'detached' | 'visible' | 'hidden';
+  strict?: boolean;
+}
+
+export type ElementState = 'visible' | 'hidden' | 'stable' | 'enabled' | 'disabled' | 'editable';
+
+/** A handle to an in-page JavaScript object or primitive value. */
 export interface JSHandle<T = unknown> {
   /** Returns a JSON representation of the resolved value. */
   jsonValue(): Promise<T>;
@@ -412,14 +419,77 @@ export interface JSHandle<T = unknown> {
     fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R>;
+  /** Evaluates `fn(value, arg)` in the page and returns the result as a `JSHandle`. */
+  evaluateHandle<R, Arg = unknown>(
+    fn: ((value: T, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
   /** Returns a single property of the handled object as a new handle. */
   getProperty(propertyName: string): Promise<JSHandle<unknown>>;
   /** Returns a map of own enumerable properties of the handled object. */
   getProperties(): Promise<Map<string, JSHandle<unknown>>>;
-  /** Always `null` (element handles are not exposed). */
-  asElement(): null;
+  /** Returns an `ElementHandle` if this handle points to a DOM Element, otherwise `null`. */
+  asElement(): ElementHandle | null;
   /** Returns a string representation of the handle. */
   toString(): string;
+}
+
+/** A handle to an in-page DOM element. */
+export interface ElementHandle<T = any> extends JSHandle<T> {
+  $(selector: string): Promise<ElementHandle | null>;
+  $$(selector: string): Promise<ElementHandle[]>;
+  $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  waitForSelector(selector: string, options?: WaitForSelectorOptions): Promise<ElementHandle | null>;
+  click(options?: ClickOptions): Promise<void>;
+  dblclick(options?: ClickOptions): Promise<void>;
+  fill(value: string, options?: TimeoutOption): Promise<void>;
+  type(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
+  press(key: string, options?: PressOptions): Promise<void>;
+  hover(options?: HoverOptions): Promise<void>;
+  focus(): Promise<void>;
+  blur(): Promise<void>;
+  check(options?: ForceTimeoutOptions): Promise<void>;
+  uncheck(options?: ForceTimeoutOptions): Promise<void>;
+  selectOption(
+    values:
+      | string
+      | string[]
+      | ElementHandle
+      | ElementHandle[]
+      | SelectOptionInput
+      | SelectOptionInput[],
+    options?: TimeoutOption
+  ): Promise<string[]>;
+  setInputFiles(
+    files: string | FilePayload | Array<string | FilePayload>,
+    options?: TimeoutOption
+  ): Promise<void>;
+  scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void>;
+  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
+  textContent(): Promise<string | null>;
+  innerText(): Promise<string>;
+  innerHTML(): Promise<string>;
+  getAttribute(name: string): Promise<string | null>;
+  inputValue(options?: TimeoutOption): Promise<string>;
+  isVisible(): Promise<boolean>;
+  isHidden(): Promise<boolean>;
+  isEnabled(): Promise<boolean>;
+  isDisabled(): Promise<boolean>;
+  isChecked(): Promise<boolean>;
+  isEditable(): Promise<boolean>;
+  waitForElementState(state: ElementState, options?: TimeoutOption): Promise<void>;
+  contentFrame(): Promise<Frame | null>;
+  ownerFrame(): Promise<Frame | null>;
 }
 
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
@@ -645,6 +715,16 @@ export interface Locator {
     fn: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R>;
+  /** Runs `fn(element, arg)` in the page on the single matching element and returns a `JSHandle`. */
+  evaluateHandle<R, Arg = unknown>(
+    fn: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+    options?: TimeoutOption
+  ): Promise<JSHandle<Awaited<R>>>;
+  /** Resolves to the `ElementHandle` for the single matching element (waits until attached). */
+  elementHandle(options?: TimeoutOption): Promise<ElementHandle | null>;
+  /** Resolves to `ElementHandle`s for all matching elements (no waiting). */
+  elementHandles(): Promise<ElementHandle[]>;
 }
 
 export interface FrameLocator {
@@ -677,6 +757,23 @@ export interface Frame {
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<R>;
+  evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
+  $(selector: string): Promise<ElementHandle | null>;
+  $$(selector: string): Promise<ElementHandle[]>;
+  $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  waitForSelector(selector: string, options?: WaitForSelectorOptions): Promise<ElementHandle | null>;
   goto(
     url: string,
     options?: {
@@ -1074,6 +1171,23 @@ export interface Page {
   /** The page's viewport size, or `null` when it has none. */
   viewportSize(): ViewportSize | null;
   evaluate<R, Arg = unknown>(fn: ((arg: Arg) => R | Promise<R>) | string, arg?: Arg): Promise<R>;
+  evaluateHandle<R, Arg = unknown>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<JSHandle<Awaited<R>>>;
+  $(selector: string): Promise<ElementHandle | null>;
+  $$(selector: string): Promise<ElementHandle[]>;
+  $eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  $$eval<R, Arg = unknown>(
+    selector: string,
+    pageFunction: ((elements: any[], arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg
+  ): Promise<R>;
+  waitForSelector(selector: string, options?: WaitForSelectorOptions): Promise<ElementHandle | null>;
   waitForFunction<R, Arg>(
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg: Arg,
