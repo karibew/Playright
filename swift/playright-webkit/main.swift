@@ -174,6 +174,7 @@ struct TrackedWebKitFrame {
     let parentFrameId: String?
     var name: String
     var url: String
+    var docId: String
     var frameInfo: WKFrameInfo?
     let isMain: Bool
     let order: Int
@@ -421,6 +422,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             parentFrameId: nil,
             name: "",
             url: "about:blank",
+            docId: "main",
             frameInfo: nil,
             isMain: true,
             order: 0
@@ -1082,6 +1084,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             if (!mh) return;
             const isMain = (window === window.top);
             if (isMain) return;
+            const docId = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
             const getName = () => {
               try { if (window.name) return String(window.name); } catch (_) {}
               try {
@@ -1094,6 +1097,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               try {
                 mh.postMessage({
                   event: ev,
+                  docId: docId,
                   name: getName(),
                   url: String(location.href || ''),
                   isMain: false
@@ -2643,6 +2647,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func handleFrameMessage(_ message: WKScriptMessage, dict: [String: Any]) {
         guard !isDisposed else { return }
         let ev = dict["event"] as? String ?? ""
+        let docId = Self.clip(dict["docId"] as? String ?? "", 64)
         let name = Self.clip(dict["name"] as? String ?? "", 256)
         let url = Self.clip(dict["url"] as? String ?? "", 4096)
         let info = message.frameInfo
@@ -2653,10 +2658,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
         pruneExpiredPendingFrameNavs()
 
-        // Locate existing tracked entry by exact WKFrameInfo identity, or (for incoming
-        // navigations only) an active pending `navigate_frame` target. Never collide two
-        // distinct live sibling iframes that happen to share a `name`.
+        // Locate existing tracked entry by per-document `docId` (stable across all messages
+        // from the same document even though WebKit mints fresh WKFrameInfo wrappers), or
+        // exact WKFrameInfo identity, or (for incoming navigations only) an active pending
+        // `navigate_frame` target. Never collide two distinct live sibling iframes sharing `name`.
         func findFrameId(matchPendingNav: Bool) -> String? {
+            if !docId.isEmpty,
+               let byDoc = trackedFrames.values.first(where: { !$0.isMain && $0.docId == docId }) {
+                return byDoc.frameId
+            }
             if let byRef = trackedFrames.values.first(where: { !$0.isMain && $0.frameInfo === info }) {
                 return byRef.frameId
             }
@@ -2680,6 +2690,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             if let existingId = findFrameId(matchPendingNav: true) {
                 pendingFrameNavs.removeValue(forKey: existingId)
                 trackedFrames[existingId]?.frameInfo = info
+                if !docId.isEmpty { trackedFrames[existingId]?.docId = docId }
                 if !name.isEmpty { trackedFrames[existingId]?.name = name }
                 if !url.isEmpty { trackedFrames[existingId]?.url = url }
             } else {
@@ -2692,6 +2703,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     parentFrameId: "main",
                     name: name,
                     url: url,
+                    docId: docId,
                     frameInfo: info,
                     isMain: false,
                     order: order
@@ -2712,6 +2724,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 pendingFrameNavs.removeValue(forKey: existingId)
                 fid = existingId
                 trackedFrames[fid]?.frameInfo = info
+                if !docId.isEmpty { trackedFrames[fid]?.docId = docId }
                 if !name.isEmpty { trackedFrames[fid]?.name = name }
                 trackedFrames[fid]?.url = url
             } else {
@@ -2724,6 +2737,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     parentFrameId: "main",
                     name: name,
                     url: url,
+                    docId: docId,
                     frameInfo: info,
                     isMain: false,
                     order: order
@@ -2751,14 +2765,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             guard let fid = findFrameId(matchPendingNav: false) else { return }
             // If `navigate_frame` is actively navigating this frame, keep it for the incoming document.
             if pendingFrameNavs[fid] != nil { return }
-            let oldInfo = trackedFrames[fid]?.frameInfo
+            let oldDocId = trackedFrames[fid]?.docId ?? ""
             // Defer briefly so an in-place navigation (pagehide followed immediately by attached)
             // doesn't spuriously emit frame_detached.
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self = self, !self.isDisposed else { return }
                     if self.pendingFrameNavs[fid] != nil { return }
-                    guard let cur = self.trackedFrames[fid], cur.frameInfo === oldInfo else { return }
+                    guard let cur = self.trackedFrames[fid], cur.docId == oldDocId else { return }
                     self.trackedFrames.removeValue(forKey: fid)
                     self.server?.emitEvent(event: "telemetry", pageId: self.pageId, payload: [
                         "kind": ["type": "frame_detached", "frame_id": fid]

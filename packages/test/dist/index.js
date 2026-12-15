@@ -5526,9 +5526,11 @@ class PageImpl {
         this.frameSeq = Math.max(this.frameSeq, ev.seq);
         tree.applyEvent(ev.kind);
       }
-      await tree.refresh().catch(() => {
-        return;
-      });
+      const snapResp = await feed.send(this.sessionId, "list_frames", {}, { privileged: true }).catch(() => null);
+      const snap = snapResp?.data?.payload;
+      if (Array.isArray(snap) && snap.length > 0) {
+        tree.applySnapshot(snap);
+      }
     }).catch(() => {
       return;
     });

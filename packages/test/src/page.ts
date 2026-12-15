@@ -1916,9 +1916,16 @@ export class PageImpl implements Page {
               this.frameSeq = Math.max(this.frameSeq, ev.seq);
               tree.applyEvent(ev.kind);
             }
-            // Seed from daemon snapshot so frames attached before any ring eviction
-            // are present in FrameTree when `framedetached` arrives.
-            await tree.refresh().catch(() => undefined);
+            // Seed from daemon snapshot via the dedicated feed socket (never `this.client`,
+            // whose `before` hook awaits `this.frameReady` and would deadlock) so frames
+            // attached before any ring eviction are present when `framedetached` arrives.
+            const snapResp = await feed
+              .send(this.sessionId, 'list_frames', {}, { privileged: true })
+              .catch(() => null);
+            const snap = snapResp?.data?.payload;
+            if (Array.isArray(snap) && snap.length > 0) {
+              tree.applySnapshot(snap as DaemonFrameSnapshot[]);
+            }
           })
           .catch(() => undefined);
     this.syncSessionHook();
