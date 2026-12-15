@@ -10,8 +10,9 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
-    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot, SettleStateSnapshot,
+    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, HitGuard, HitTarget,
+    InteractiveElementRaw, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals,
+    OriginStorageSnapshot, ScreencastFrame, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
     ConsoleArg, ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
@@ -1417,6 +1418,7 @@ impl EngineContext for ChromiumContext {
             user_agent: self.user_agent.clone(),
             http_credentials: self.http_credentials.clone(),
             javascript_enabled: self.javascript_enabled,
+            screencast_task: Mutex::new(None),
         }))
     }
 
@@ -2095,6 +2097,7 @@ pub struct ChromiumPage {
     user_agent: Option<String>,
     http_credentials: Option<HttpCredentialsSpec>,
     javascript_enabled: bool,
+    screencast_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
@@ -3861,6 +3864,108 @@ impl EnginePage for ChromiumPage {
         base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| EngineError::Internal(format!("PDF base64 decode error: {e}")))
+    }
+
+    async fn start_screencast(
+        &self,
+        max_width: u32,
+        max_height: u32,
+        quality: u8,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<ScreencastFrame>>, EngineError> {
+        let _ = self.stop_screencast().await;
+        let mut raw_rx = self.conn.subscribe_events();
+        let (tx, rx) = tokio::sync::mpsc::channel::<ScreencastFrame>(64);
+        let conn = self.conn.clone();
+        let cdp_sid = self.cdp_session_id.clone();
+        let started_at = std::time::Instant::now();
+        let fallback_w = max_width.max(1);
+        let fallback_h = max_height.max(1);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                match raw_rx.recv().await {
+                    Ok(ev) => {
+                        if ev.session_id.as_deref() != Some(cdp_sid.as_str())
+                            || ev.method != "Page.screencastFrame"
+                        {
+                            continue;
+                        }
+                        if let Some(frame_sid) = ev.params["sessionId"].as_i64() {
+                            let ack_conn = conn.clone();
+                            let ack_sid = cdp_sid.clone();
+                            tokio::spawn(async move {
+                                let _ = ack_conn
+                                    .call(
+                                        Some(&ack_sid),
+                                        "Page.screencastFrameAck",
+                                        Some(json!({ "sessionId": frame_sid })),
+                                    )
+                                    .await;
+                            });
+                        }
+                        let Some(b64) = ev.params["data"].as_str() else {
+                            continue;
+                        };
+                        let Ok(jpeg_bytes) =
+                            base64::engine::general_purpose::STANDARD.decode(b64)
+                        else {
+                            continue;
+                        };
+                        let width = ev.params["metadata"]["deviceWidth"]
+                            .as_f64()
+                            .map(|v| v.round().max(1.0) as u32)
+                            .unwrap_or(fallback_w);
+                        let height = ev.params["metadata"]["deviceHeight"]
+                            .as_f64()
+                            .map(|v| v.round().max(1.0) as u32)
+                            .unwrap_or(fallback_h);
+                        let timestamp_ms = started_at.elapsed().as_millis() as u64;
+                        let frame = ScreencastFrame {
+                            jpeg_bytes,
+                            width,
+                            height,
+                            timestamp_ms,
+                        };
+                        match tx.try_send(frame) {
+                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        let params = json!({
+            "format": "jpeg",
+            "quality": quality.clamp(1, 100),
+            "maxWidth": max_width.max(1),
+            "maxHeight": max_height.max(1),
+            "everyNthFrame": 1,
+        });
+        if let Err(e) = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.startScreencast", Some(params))
+            .await
+        {
+            handle.abort();
+            return Err(e);
+        }
+
+        *self.screencast_task.lock().await = Some(handle);
+        Ok(Some(rx))
+    }
+
+    async fn stop_screencast(&self) -> Result<(), EngineError> {
+        if let Some(handle) = self.screencast_task.lock().await.take() {
+            handle.abort();
+        }
+        let _ = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.stopScreencast", None)
+            .await;
+        Ok(())
     }
 
     async fn capture_page_state(

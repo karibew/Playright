@@ -513,6 +513,19 @@ pub struct HttpCredentialsSpec {
     pub send: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VideoSizeSpec {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordVideoSpec {
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<VideoSizeSpec>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseContextOpts {
     #[serde(default)]
@@ -545,6 +558,8 @@ pub struct LeaseContextOpts {
     pub http_credentials: Option<HttpCredentialsSpec>,
     #[serde(default = "default_true")]
     pub javascript_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_video: Option<RecordVideoSpec>,
 }
 
 impl Default for LeaseContextOpts {
@@ -565,6 +580,7 @@ impl Default for LeaseContextOpts {
             has_touch: false,
             http_credentials: None,
             javascript_enabled: true,
+            record_video: None,
         }
     }
 }

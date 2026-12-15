@@ -1043,6 +1043,23 @@ async fn dispatch_command(
             drop(entry);
             (res, None)
         }
+        Command::StopVideo => {
+            let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+            let res = if let Some(arc) = arc_opt {
+                let mut entry = arc.lock().await;
+                if let Some(mut rec) = entry.video_recorder.take() {
+                    let path = rec.finalize().await;
+                    Ok(ResponsePayload::QueryResult(serde_json::json!({
+                        "path": path.to_string_lossy().to_string(),
+                    })))
+                } else {
+                    Ok(ResponsePayload::QueryResult(serde_json::Value::Null))
+                }
+            } else {
+                Ok(ResponsePayload::QueryResult(serde_json::Value::Null))
+            };
+            (res, None)
+        }
         Command::SetContent(opts) => {
             let arc = state.get_or_create_session(&session_id).await;
             let mut entry = arc.lock().await;
@@ -2051,6 +2068,7 @@ async fn dispatch_command(
             entry.user_agent = opts.user_agent.clone();
             entry.http_credentials = opts.http_credentials.clone();
             entry.javascript_enabled = opts.javascript_enabled;
+            entry.record_video = opts.record_video.clone();
             entry.sync_meta();
             let res = async {
                 let _ = state
@@ -2090,10 +2108,31 @@ async fn dispatch_command(
                     )
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                let page_arc = Arc::clone(&live.page);
+                let vp = entry.viewport.clone();
                 entry.test_emulation = Some((opts.color_scheme, opts.locale, opts.timezone_id));
+                let video_path = if let Some(ref rv) = opts.record_video {
+                    match crate::video::VideoRecorder::start(page_arc, rv, &vp).await {
+                        Ok(rec) => {
+                            let p = rec.output_path().to_string_lossy().to_string();
+                            entry.video_recorder = Some(rec);
+                            Some(p)
+                        }
+                        Err(e) => {
+                            return Err(CodedAppError::simple(
+                                ErrorCode::InvalidRequest,
+                                format!("failed to start video recording: {e}"),
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: test_sid.clone(),
-                    viewport: Some(entry.viewport.clone()),
+                    viewport: Some(vp),
+                    video_path,
                 })
             }
             .await;
@@ -3837,9 +3876,22 @@ async fn dispatch_command(
                 let child_sid = state
                     .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                     .await?;
+                let video_path = {
+                    let opt = { state.sessions.lock().await.get(&child_sid).cloned() };
+                    if let Some(child_arc) = opt {
+                        let child_entry = child_arc.lock().await;
+                        child_entry
+                            .video_recorder
+                            .as_ref()
+                            .map(|r| r.output_path().to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                };
                 Ok(ResponsePayload::LeaseCreated {
                     session_id: child_sid,
                     viewport: Some(vp),
+                    video_path,
                 })
             }
             .await;
@@ -3872,10 +3924,28 @@ async fn dispatch_command(
                             let child_sid = state
                                 .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                                 .await;
-                            child_sid.map(|sid| ResponsePayload::LeaseCreated {
-                                session_id: sid,
-                                viewport: Some(vp),
-                            })
+                            match child_sid {
+                                Ok(sid) => {
+                                    let video_path = {
+                                        let opt = { state.sessions.lock().await.get(&sid).cloned() };
+                                        if let Some(child_arc) = opt {
+                                            let child_entry = child_arc.lock().await;
+                                            child_entry
+                                                .video_recorder
+                                                .as_ref()
+                                                .map(|r| r.output_path().to_string_lossy().to_string())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    Ok(ResponsePayload::LeaseCreated {
+                                        session_id: sid,
+                                        viewport: Some(vp),
+                                        video_path,
+                                    })
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                         Ok(None) => Ok(ResponsePayload::QueryResult(serde_json::Value::Null)),
                         Err(e) => Err(CodedAppError::from_engine(e)),

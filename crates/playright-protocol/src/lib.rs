@@ -11,8 +11,9 @@ pub use locator::{
     IndexedDbStoreSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
     LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
-    PageAssertionKind, RouteResolution, ScreenshotAnimations, ScreenshotCaret, ScreenshotClip,
-    ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher, WorkerTargetInfo,
+    PageAssertionKind, RecordVideoSpec, RouteResolution, ScreenshotAnimations, ScreenshotCaret,
+    ScreenshotClip, ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher,
+    VideoSizeSpec, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -578,6 +579,9 @@ pub enum Command {
     /// markup and waits for the requested load state (`"load"`, `"domcontentloaded"`, `"commit"`,
     /// `"networkidle"`, or `"smart"`).
     SetContent(SetContentOpts),
+    /// Stops and finalizes video recording for this page session, returning `{ "path": ... }`
+    /// (or `null` when video recording was not active).
+    StopVideo,
     ContextStorageState {
         #[serde(default)]
         indexed_db: bool,
@@ -886,6 +890,9 @@ pub enum ResponsePayload {
         /// The viewport the leased page emulates (absent from older daemons).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewport: Option<ViewportConfig>,
+        /// Target `.webm` video file path when `record_video` is enabled for this page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_path: Option<String>,
     },
     QueryResult(serde_json::Value),
     RouteIntercepted(Option<InterceptedRequestPayload>),

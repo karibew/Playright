@@ -1,6 +1,6 @@
 // src/worker.ts
 import { createHash, randomUUID } from "node:crypto";
-import fsSync from "node:fs";
+import fsSync2 from "node:fs";
 import fs5 from "node:fs/promises";
 import path5 from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2585,6 +2585,7 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 ]);
 
 // src/page.ts
+import fsSync from "node:fs";
 import fs3 from "node:fs/promises";
 import https from "node:https";
 import path3 from "node:path";
@@ -4706,6 +4707,59 @@ class WorkerImpl {
     }
   }
 }
+
+class VideoImpl {
+  finalizedPath = null;
+  deleted = false;
+  resolveFinalized;
+  rejectFinalized;
+  finalizedPromise;
+  targetPath;
+  constructor(targetPath) {
+    this.targetPath = path3.resolve(targetPath);
+    this.finalizedPromise = new Promise((resolve, reject) => {
+      this.resolveFinalized = resolve;
+      this.rejectFinalized = reject;
+    });
+    this.finalizedPromise.catch(() => {});
+  }
+  markFinalized(actualPath) {
+    if (this.finalizedPath !== null)
+      return;
+    this.finalizedPath = path3.resolve(actualPath);
+    this.resolveFinalized(this.finalizedPath);
+  }
+  markFailed(err) {
+    if (this.finalizedPath !== null)
+      return;
+    this.rejectFinalized(err);
+  }
+  isFinalized() {
+    return this.finalizedPath !== null;
+  }
+  async path() {
+    return await this.finalizedPromise;
+  }
+  async saveAs(targetPath) {
+    const src = await this.finalizedPromise;
+    const dest = path3.resolve(targetPath);
+    await fs3.mkdir(path3.dirname(dest), { recursive: true });
+    await fs3.copyFile(src, dest);
+  }
+  async delete() {
+    const src = await this.finalizedPromise;
+    if (this.deleted)
+      return;
+    this.deleted = true;
+    try {
+      await fs3.unlink(src);
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+}
 function viewportOf(raw) {
   const vp = raw;
   return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
@@ -4777,6 +4831,8 @@ class PageImpl {
   claimedResponseSeqs = new Set;
   claimedRequestSeqs = new Set;
   viewport = null;
+  videoImpl;
+  videoStopPromise = null;
   keyboard;
   mouse;
   constructor(client, socketPath, sessionId, options) {
@@ -4797,6 +4853,7 @@ class PageImpl {
     this.isPrimary = options.isPrimary !== false;
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
+    this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
     onPageUrl(sessionId, {
       listener: (url, seq) => {
         if (seq > this.pageUrlSeq) {
@@ -5219,7 +5276,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this);
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this, payload.video_path ?? null);
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -6736,9 +6793,55 @@ ${rawExpr}
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
+    await this.finalizeVideo();
     if (this.ownsClient) {
       this.client.close();
     }
+  }
+  video() {
+    return this.videoImpl;
+  }
+  videoHandle() {
+    return this.videoImpl;
+  }
+  async finalizeVideo() {
+    if (!this.videoImpl)
+      return;
+    if (this.videoStopPromise) {
+      await this.videoStopPromise;
+      return;
+    }
+    const video = this.videoImpl;
+    this.videoStopPromise = (async () => {
+      if (video.isFinalized())
+        return;
+      const stopClient = new DaemonSocketClient(this.socketPath);
+      try {
+        const resp = await Promise.race([
+          stopClient.send(this.sessionId, "stop_video", undefined, { privileged: true }),
+          new Promise((resolve) => setTimeout(() => resolve(null), 15000))
+        ]);
+        const payload = resp?.data?.payload;
+        if (payload && typeof payload.path === "string" && payload.path.length > 0) {
+          video.markFinalized(payload.path);
+          return;
+        }
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFinalized(video.targetPath);
+        }
+      } catch (err) {
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFailed(err instanceof Error ? err : new Error(String(err)));
+        }
+      } finally {
+        stopClient.close();
+      }
+    })();
+    await this.videoStopPromise;
   }
   markClosed() {
     if (this.closed)
@@ -7237,6 +7340,7 @@ class BrowserContextImpl {
   request;
   primaryPage;
   openPages;
+  recordedVideos = [];
   listeners = new Map;
   onceListeners = new Map;
   pageForwarders = new Map;
@@ -7308,6 +7412,10 @@ class BrowserContextImpl {
   constructor(page) {
     this.primaryPage = page;
     this.openPages = [page];
+    const primaryVideo = page.videoHandle();
+    if (primaryVideo) {
+      this.recordedVideos.push(primaryVideo);
+    }
     if (page.initOptions.actionTimeout !== undefined) {
       this.defaultTimeoutOverride = page.initOptions.actionTimeout;
     }
@@ -7316,7 +7424,10 @@ class BrowserContextImpl {
     }
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId, viewport, opener = null) {
+  videos() {
+    return [...this.recordedVideos];
+  }
+  async attachChildSession(sessionId, viewport, opener = null, videoPath = null) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -7327,8 +7438,13 @@ class BrowserContextImpl {
       ownsClient: true,
       isPrimary: false,
       viewport,
-      opener
+      opener,
+      videoPath
     });
+    const childVideo = child.videoHandle();
+    if (childVideo) {
+      this.recordedVideos.push(childVideo);
+    }
     child.setBrowserContext(this);
     this.openPages.push(child);
     try {
@@ -7451,7 +7567,7 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport), null, payload.video_path ?? null);
   }
   pages() {
     return this.activePages();
@@ -8186,15 +8302,23 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "runRouteLoop",
   "syncFetchPatterns",
   "waitDialogReady",
-  "cleanup"
+  "cleanup",
+  "finalizeVideo",
+  "videoHandle"
 ]);
 instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "attachChildSession",
   "syncPageRoutes",
   "syncServiceWorkers",
-  "flushServiceWorkers"
+  "flushServiceWorkers",
+  "videos"
 ]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
+instrumentApi(VideoImpl.prototype, "video", undefined, [
+  "markFinalized",
+  "markFailed",
+  "isFinalized"
+]);
 
 // src/expect.ts
 function setActiveExpectContext(ctx) {
@@ -10428,7 +10552,39 @@ async function loadStorageState(state2, configDir) {
   }
   return state2;
 }
-async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
+function resolveVideoConfig(raw) {
+  if (!raw)
+    return { mode: "off" };
+  if (typeof raw === "string") {
+    const mode = raw;
+    if (mode === "off" || mode === "on" || mode === "retain-on-failure" || mode === "on-first-retry" || mode === "on-all-retries") {
+      return { mode };
+    }
+    return { mode: "off" };
+  }
+  if (typeof raw === "object" && "mode" in raw && typeof raw.mode === "string") {
+    return {
+      mode: raw.mode,
+      size: raw.size
+    };
+  }
+  return { mode: "off" };
+}
+function shouldRecordVideo(mode, retry) {
+  switch (mode) {
+    case "on":
+    case "retain-on-failure":
+      return true;
+    case "on-first-retry":
+      return retry === 1;
+    case "on-all-retries":
+      return retry >= 1;
+    case "off":
+    default:
+      return false;
+  }
+}
+async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir, recordVideo) {
   const rawLease = client.send("default", "lease_test_context", {
     engine,
     viewport: useOpts.viewport ? {
@@ -10448,7 +10604,11 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     is_mobile: !!useOpts.isMobile,
     has_touch: !!useOpts.hasTouch,
     http_credentials: useOpts.httpCredentials ?? undefined,
-    javascript_enabled: useOpts.javaScriptEnabled ?? true
+    javascript_enabled: useOpts.javaScriptEnabled ?? true,
+    record_video: recordVideo ? {
+      dir: path5.resolve(recordVideo.dir),
+      ...recordVideo.size ? { size: recordVideo.size } : {}
+    } : undefined
   }, { privileged: true });
   let leaseAborted = false;
   let leaseResp;
@@ -10475,7 +10635,8 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     viewport: viewportOf(leased.viewport),
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
-    settleMode: useOpts.settleMode
+    settleMode: useOpts.settleMode,
+    videoPath: leased.video_path ?? null
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
@@ -10520,9 +10681,11 @@ function makeBrowser(args) {
     newContext: async (o = {}) => {
       const ctxOpts = { ...args.baseUse() };
       for (const [k, v] of Object.entries(o)) {
-        ctxOpts[k] = v;
+        if (k !== "recordVideo") {
+          ctxOpts[k] = v;
+        }
       }
-      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir);
+      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir, o.recordVideo);
       extra.context.deferPrimaryPage();
       extra.context.onClose(async () => {
         try {
@@ -11403,7 +11566,7 @@ async function main() {
               attachments: [],
               outputPath: (...segments) => {
                 const target = path5.join(outputDir, ...segments);
-                fsSync.mkdirSync(path5.dirname(target), { recursive: true });
+                fsSync2.mkdirSync(path5.dirname(target), { recursive: true });
                 return target;
               },
               attach: async (name, options) => {
@@ -11496,6 +11659,8 @@ async function main() {
               const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000) * (t.slow ? 3 : 1);
               if (t.slow)
                 testInfo.__slowApplied = true;
+              const videoCfg2 = resolveVideoConfig(useOpts.video);
+              const recordMainVideo = shouldRecordVideo(videoCfg2.mode, attempt);
               const createBrowserFixtures = async (resolvedOpts) => {
                 const ctxUse = { ...useOpts };
                 for (const k of CONTEXT_OPTION_KEYS) {
@@ -11503,7 +11668,8 @@ async function main() {
                     ctxUse[k] = resolvedOpts[k];
                 }
                 effectiveUse = ctxUse;
-                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir);
+                const mainRecordVideo = recordMainVideo ? { dir: outputDir, ...videoCfg2.size ? { size: videoCfg2.size } : {} } : undefined;
+                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir, mainRecordVideo);
                 sessionId = leased.sessionId;
                 context = leased.context;
                 mainContext = leased.context;
@@ -11577,7 +11743,7 @@ ${softSummary}`);
                   failureSomPath = path5.join(outputDir, "failure-som.webp");
                   const occupied = (p) => {
                     try {
-                      fsSync.lstatSync(p);
+                      fsSync2.lstatSync(p);
                       return true;
                     } catch {
                       return false;
@@ -11596,16 +11762,37 @@ ${softSummary}`);
                 telemetryEvents = relResp.data?.payload ?? [];
               } catch {}
             }
-            if (failureSomPath && !fsSync.existsSync(failureSomPath))
+            if (failureSomPath && !fsSync2.existsSync(failureSomPath))
               failureSomPath = undefined;
             const preserveOutput = config.preserveOutput ?? "always";
             const attemptFailed = !skippedDynamic && !!failedErr;
+            const videoCfg = resolveVideoConfig(useOpts.video);
+            const madeCtxForVideo = context;
+            if (madeCtxForVideo && shouldRecordVideo(videoCfg.mode, attempt)) {
+              for (const video of madeCtxForVideo.videos()) {
+                if (videoCfg.mode === "retain-on-failure" && !attemptFailed) {
+                  await video.delete().catch(() => {});
+                } else if (!skippedDynamic) {
+                  try {
+                    const vp = await video.path();
+                    if (vp && fsSync2.existsSync(vp)) {
+                      testInfo.attachments.push({
+                        name: "video",
+                        contentType: "video/webm",
+                        path: vp
+                      });
+                    }
+                  } catch {}
+                }
+              }
+            }
             if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
               await fs5.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === "never") {
                 failureSomPath = undefined;
               }
             }
+            const reportedAttachments = testInfo.attachments.filter((a) => typeof a.path === "string" && fsSync2.existsSync(a.path)).map((a) => ({ name: a.name, contentType: a.contentType, path: a.path }));
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {
@@ -11618,7 +11805,8 @@ ${softSummary}`);
                 engine,
                 status: "skipped",
                 durationMs,
-                telemetryEvents: []
+                telemetryEvents: [],
+                ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
               };
               break;
             }
@@ -11634,7 +11822,8 @@ ${softSummary}`);
                 status: "passed",
                 retry: attempt,
                 durationMs,
-                telemetryEvents: []
+                telemetryEvents: [],
+                ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
               };
               break;
             }
@@ -11659,7 +11848,8 @@ ${softSummary}`);
               nearMatches: expectCtx.lastNearMatches ?? rpcErr?.nearMatches,
               failureSomPath,
               diffPaths: expectCtx.lastDiffPaths,
-              telemetryEvents
+              telemetryEvents,
+              ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
             };
             if (/A snapshot doesn't exist at /.test(errMsg))
               break;

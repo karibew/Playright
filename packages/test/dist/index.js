@@ -2529,6 +2529,7 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 ]);
 
 // src/page.ts
+import fsSync from "node:fs";
 import fs3 from "node:fs/promises";
 import https from "node:https";
 import path3 from "node:path";
@@ -4650,6 +4651,59 @@ class WorkerImpl {
     }
   }
 }
+
+class VideoImpl {
+  finalizedPath = null;
+  deleted = false;
+  resolveFinalized;
+  rejectFinalized;
+  finalizedPromise;
+  targetPath;
+  constructor(targetPath) {
+    this.targetPath = path3.resolve(targetPath);
+    this.finalizedPromise = new Promise((resolve, reject) => {
+      this.resolveFinalized = resolve;
+      this.rejectFinalized = reject;
+    });
+    this.finalizedPromise.catch(() => {});
+  }
+  markFinalized(actualPath) {
+    if (this.finalizedPath !== null)
+      return;
+    this.finalizedPath = path3.resolve(actualPath);
+    this.resolveFinalized(this.finalizedPath);
+  }
+  markFailed(err) {
+    if (this.finalizedPath !== null)
+      return;
+    this.rejectFinalized(err);
+  }
+  isFinalized() {
+    return this.finalizedPath !== null;
+  }
+  async path() {
+    return await this.finalizedPromise;
+  }
+  async saveAs(targetPath) {
+    const src = await this.finalizedPromise;
+    const dest = path3.resolve(targetPath);
+    await fs3.mkdir(path3.dirname(dest), { recursive: true });
+    await fs3.copyFile(src, dest);
+  }
+  async delete() {
+    const src = await this.finalizedPromise;
+    if (this.deleted)
+      return;
+    this.deleted = true;
+    try {
+      await fs3.unlink(src);
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+}
 function viewportOf(raw) {
   const vp = raw;
   return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
@@ -4721,6 +4775,8 @@ class PageImpl {
   claimedResponseSeqs = new Set;
   claimedRequestSeqs = new Set;
   viewport = null;
+  videoImpl;
+  videoStopPromise = null;
   keyboard;
   mouse;
   constructor(client, socketPath, sessionId, options) {
@@ -4741,6 +4797,7 @@ class PageImpl {
     this.isPrimary = options.isPrimary !== false;
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
+    this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
     onPageUrl(sessionId, {
       listener: (url, seq) => {
         if (seq > this.pageUrlSeq) {
@@ -5163,7 +5220,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this);
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this, payload.video_path ?? null);
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -6680,9 +6737,55 @@ ${rawExpr}
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
+    await this.finalizeVideo();
     if (this.ownsClient) {
       this.client.close();
     }
+  }
+  video() {
+    return this.videoImpl;
+  }
+  videoHandle() {
+    return this.videoImpl;
+  }
+  async finalizeVideo() {
+    if (!this.videoImpl)
+      return;
+    if (this.videoStopPromise) {
+      await this.videoStopPromise;
+      return;
+    }
+    const video = this.videoImpl;
+    this.videoStopPromise = (async () => {
+      if (video.isFinalized())
+        return;
+      const stopClient = new DaemonSocketClient(this.socketPath);
+      try {
+        const resp = await Promise.race([
+          stopClient.send(this.sessionId, "stop_video", undefined, { privileged: true }),
+          new Promise((resolve) => setTimeout(() => resolve(null), 15000))
+        ]);
+        const payload = resp?.data?.payload;
+        if (payload && typeof payload.path === "string" && payload.path.length > 0) {
+          video.markFinalized(payload.path);
+          return;
+        }
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFinalized(video.targetPath);
+        }
+      } catch (err) {
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFailed(err instanceof Error ? err : new Error(String(err)));
+        }
+      } finally {
+        stopClient.close();
+      }
+    })();
+    await this.videoStopPromise;
   }
   markClosed() {
     if (this.closed)
@@ -7181,6 +7284,7 @@ class BrowserContextImpl {
   request;
   primaryPage;
   openPages;
+  recordedVideos = [];
   listeners = new Map;
   onceListeners = new Map;
   pageForwarders = new Map;
@@ -7252,6 +7356,10 @@ class BrowserContextImpl {
   constructor(page) {
     this.primaryPage = page;
     this.openPages = [page];
+    const primaryVideo = page.videoHandle();
+    if (primaryVideo) {
+      this.recordedVideos.push(primaryVideo);
+    }
     if (page.initOptions.actionTimeout !== undefined) {
       this.defaultTimeoutOverride = page.initOptions.actionTimeout;
     }
@@ -7260,7 +7368,10 @@ class BrowserContextImpl {
     }
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId, viewport, opener = null) {
+  videos() {
+    return [...this.recordedVideos];
+  }
+  async attachChildSession(sessionId, viewport, opener = null, videoPath = null) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -7271,8 +7382,13 @@ class BrowserContextImpl {
       ownsClient: true,
       isPrimary: false,
       viewport,
-      opener
+      opener,
+      videoPath
     });
+    const childVideo = child.videoHandle();
+    if (childVideo) {
+      this.recordedVideos.push(childVideo);
+    }
     child.setBrowserContext(this);
     this.openPages.push(child);
     try {
@@ -7395,7 +7511,7 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport), null, payload.video_path ?? null);
   }
   pages() {
     return this.activePages();
@@ -8130,15 +8246,23 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "runRouteLoop",
   "syncFetchPatterns",
   "waitDialogReady",
-  "cleanup"
+  "cleanup",
+  "finalizeVideo",
+  "videoHandle"
 ]);
 instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "attachChildSession",
   "syncPageRoutes",
   "syncServiceWorkers",
-  "flushServiceWorkers"
+  "flushServiceWorkers",
+  "videos"
 ]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
+instrumentApi(VideoImpl.prototype, "video", undefined, [
+  "markFinalized",
+  "markFailed",
+  "isFinalized"
+]);
 
 // src/expect.ts
 function getActiveExpectContext() {

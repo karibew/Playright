@@ -132,8 +132,47 @@ export interface PlayRightUseOptions {
   snapshotDir?: string;
   /** Accepted for Playwright config compatibility; traces are not recorded. */
   trace?: string | Record<string, unknown>;
-  /** Accepted for Playwright config compatibility; videos are not recorded. */
-  video?: string | Record<string, unknown>;
+  /** Whether to record video for each test. */
+  video?: VideoOptions;
+}
+
+export type VideoMode =
+  | 'off'
+  | 'on'
+  | 'retain-on-failure'
+  | 'on-first-retry'
+  | 'on-all-retries';
+
+export type VideoOptions =
+  | VideoMode
+  | {
+      mode: VideoMode;
+      size?: { width: number; height: number };
+    };
+
+export interface RecordVideoOptions {
+  /** Path to the directory to put videos into. */
+  dir: string;
+  /** Optional dimensions of the recorded videos. */
+  size?: { width: number; height: number };
+}
+
+/** A video recording of a page (`page.video()`). */
+export interface Video {
+  /**
+   * Returns the file system path this video is recorded to.
+   * Waits for the video to be finalized after the page or context closes.
+   */
+  path(): Promise<string>;
+  /**
+   * Saves the video to a user-specified path, creating parent directories as needed.
+   * Waits for the video to be finalized first.
+   */
+  saveAs(path: string): Promise<void>;
+  /**
+   * Deletes the video file. Waits for the video to be finalized first.
+   */
+  delete(): Promise<void>;
 }
 
 export interface Geolocation {
@@ -1103,6 +1142,8 @@ export interface Page {
   removeLocatorHandler(locator: Locator): Promise<void>;
   close(): Promise<void>;
   isClosed(): boolean;
+  /** Video object associated with this page, or `null` if video recording is disabled. */
+  video(): Video | null;
   context(): BrowserContext;
   /** The context's API request context (shares its cookies). */
   readonly request: APIRequestContext;
@@ -1407,6 +1448,8 @@ export interface NewContextOptions {
   hasTouch?: boolean;
   httpCredentials?: HttpCredentials;
   javaScriptEnabled?: boolean;
+  /** Enables video recording for all pages in this context into the specified directory. */
+  recordVideo?: RecordVideoOptions;
 }
 
 export interface Browser {

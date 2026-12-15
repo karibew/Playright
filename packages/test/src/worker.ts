@@ -43,7 +43,9 @@ import type {
   NewContextOptions,
   PlayRightConfig,
   PlayRightUseOptions,
+  RecordVideoOptions,
   TestInfo,
+  VideoMode,
   WorkerInfo,
 } from './types.ts';
 
@@ -124,6 +126,7 @@ interface TestResultEvent {
   failureSomPath?: string;
   diffPaths?: { expected: string; actual: string; diff?: string };
   telemetryEvents: Array<Record<string, unknown>>;
+  attachments?: Array<{ name: string; contentType: string; path?: string }>;
 }
 
 /**
@@ -216,13 +219,58 @@ async function loadStorageState(
   return state;
 }
 
+type ResolvedVideoConfig = {
+  mode: VideoMode;
+  size?: { width: number; height: number };
+};
+
+function resolveVideoConfig(raw: PlayRightUseOptions['video']): ResolvedVideoConfig {
+  if (!raw) return { mode: 'off' };
+  if (typeof raw === 'string') {
+    const mode = raw as VideoMode;
+    if (
+      mode === 'off' ||
+      mode === 'on' ||
+      mode === 'retain-on-failure' ||
+      mode === 'on-first-retry' ||
+      mode === 'on-all-retries'
+    ) {
+      return { mode };
+    }
+    return { mode: 'off' };
+  }
+  if (typeof raw === 'object' && 'mode' in raw && typeof raw.mode === 'string') {
+    return {
+      mode: raw.mode as VideoMode,
+      size: raw.size,
+    };
+  }
+  return { mode: 'off' };
+}
+
+function shouldRecordVideo(mode: VideoMode, retry: number): boolean {
+  switch (mode) {
+    case 'on':
+    case 'retain-on-failure':
+      return true;
+    case 'on-first-retry':
+      return retry === 1;
+    case 'on-all-retries':
+      return retry >= 1;
+    case 'off':
+    default:
+      return false;
+  }
+}
+
 /** Leases a browser context from the daemon with the test's options and seeds its storage. */
 async function leaseBrowserContext(
   client: DaemonSocketClient,
   socketPath: string,
   engine: 'chromium' | 'webkit',
   useOpts: PlayRightUseOptions,
-  configDir: string
+  configDir: string,
+  recordVideo?: RecordVideoOptions
 ): Promise<{ sessionId: string; page: PageImpl; context: BrowserContextImpl }> {
   const rawLease = client.send(
     'default',
@@ -249,6 +297,12 @@ async function leaseBrowserContext(
       has_touch: !!useOpts.hasTouch,
       http_credentials: useOpts.httpCredentials ?? undefined,
       javascript_enabled: useOpts.javaScriptEnabled ?? true,
+      record_video: recordVideo
+        ? {
+            dir: path.resolve(recordVideo.dir),
+            ...(recordVideo.size ? { size: recordVideo.size } : {}),
+          }
+        : undefined,
     },
     { privileged: true }
   );
@@ -269,7 +323,11 @@ async function leaseBrowserContext(
       .catch(() => undefined);
     throw err;
   }
-  const leased = leaseResp.data?.payload as { session_id: string; viewport?: unknown };
+  const leased = leaseResp.data?.payload as {
+    session_id: string;
+    viewport?: unknown;
+    video_path?: string | null;
+  };
   const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
@@ -278,6 +336,7 @@ async function leaseBrowserContext(
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,
+    videoPath: leased.video_path ?? null,
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
@@ -340,9 +399,18 @@ function makeBrowser(args: {
     newContext: async (o: NewContextOptions = {}) => {
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
       for (const [k, v] of Object.entries(o)) {
-        (ctxOpts as Record<string, unknown>)[k] = v;
+        if (k !== 'recordVideo') {
+          (ctxOpts as Record<string, unknown>)[k] = v;
+        }
       }
-      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir);
+      const extra = await leaseBrowserContext(
+        args.client,
+        args.socketPath,
+        args.engine,
+        ctxOpts,
+        args.configDir,
+        o.recordVideo
+      );
       extra.context.deferPrimaryPage();
       extra.context.onClose(async () => {
         try {
@@ -1534,13 +1602,25 @@ async function main(): Promise<void> {
               const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
               // A `test.slow()` inside the body must not triple it a second time.
               if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
+              const videoCfg = resolveVideoConfig(useOpts.video);
+              const recordMainVideo = shouldRecordVideo(videoCfg.mode, attempt);
               const createBrowserFixtures = async (resolvedOpts: Record<string, unknown>) => {
                 const ctxUse: PlayRightUseOptions = { ...useOpts };
                 for (const k of CONTEXT_OPTION_KEYS) {
                   if (k in resolvedOpts) (ctxUse as Record<string, unknown>)[k] = resolvedOpts[k];
                 }
                 effectiveUse = ctxUse;
-                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir);
+                const mainRecordVideo: RecordVideoOptions | undefined = recordMainVideo
+                  ? { dir: outputDir, ...(videoCfg.size ? { size: videoCfg.size } : {}) }
+                  : undefined;
+                const leased = await leaseBrowserContext(
+                  client,
+                  job.socketPath,
+                  engine,
+                  ctxUse,
+                  configDir,
+                  mainRecordVideo
+                );
                 sessionId = leased.sessionId;
                 context = leased.context;
                 mainContext = leased.context;
@@ -1659,6 +1739,28 @@ async function main(): Promise<void> {
             if (failureSomPath && !fsSync.existsSync(failureSomPath)) failureSomPath = undefined;
             const preserveOutput = config.preserveOutput ?? 'always';
             const attemptFailed = !skippedDynamic && !!failedErr;
+            const videoCfg = resolveVideoConfig(useOpts.video);
+            const madeCtxForVideo = context as BrowserContextImpl | null;
+            if (madeCtxForVideo && shouldRecordVideo(videoCfg.mode, attempt)) {
+              for (const video of madeCtxForVideo.videos()) {
+                if (videoCfg.mode === 'retain-on-failure' && !attemptFailed) {
+                  await video.delete().catch(() => {});
+                } else if (!skippedDynamic) {
+                  try {
+                    const vp = await video.path();
+                    if (vp && fsSync.existsSync(vp)) {
+                      testInfo.attachments.push({
+                        name: 'video',
+                        contentType: 'video/webm',
+                        path: vp,
+                      });
+                    }
+                  } catch {
+                    // Best-effort video attachment
+                  }
+                }
+              }
+            }
             if (
               preserveOutput === 'never' ||
               (preserveOutput === 'failures-only' && !attemptFailed)
@@ -1668,6 +1770,9 @@ async function main(): Promise<void> {
                 failureSomPath = undefined;
               }
             }
+            const reportedAttachments = testInfo.attachments
+              .filter((a) => typeof a.path === 'string' && fsSync.existsSync(a.path))
+              .map((a) => ({ name: a.name, contentType: a.contentType, path: a.path }));
             const durationMs = Date.now() - started;
 
             if (skippedDynamic) {
@@ -1682,6 +1787,7 @@ async function main(): Promise<void> {
                 status: 'skipped',
                 durationMs,
                 telemetryEvents: [],
+                ...(reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}),
               };
               break;
             }
@@ -1699,6 +1805,7 @@ async function main(): Promise<void> {
                 retry: attempt,
                 durationMs,
                 telemetryEvents: [],
+                ...(reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}),
               };
               break;
             }
@@ -1733,6 +1840,7 @@ async function main(): Promise<void> {
               failureSomPath,
               diffPaths: expectCtx.lastDiffPaths,
               telemetryEvents,
+              ...(reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}),
             };
             // A baseline written by this attempt would make the retry compare the page with
             // itself and report a pass: the first run must stay failed.
