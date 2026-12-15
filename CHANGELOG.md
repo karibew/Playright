@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-14
+
+### Added
+- **Full `JSHandle`, `ElementHandle` & selector APIs**: added dual-engine remote `JSHandle` and `ElementHandle` lifecycle across Chromium (CDP) and WebKit (per-page unguessable non-configurable registry, 2048-handle cap, automatic cleanup on navigation/dispose), direct & nested handle-argument marshaling in `evaluate` / `evaluateHandle`, `page.$` / `$$` / `$eval` / `$$eval` / `waitForSelector`, `frame.*` equivalents, `locator.elementHandle(s)` / `evaluateHandle` (with OOPIF `FrameLocator` resolution), and subframe-aware `ElementHandle` bounding boxes/actions (#32).
+- **Playwright-compatible tracing & `playright show-trace`**: added `use.trace` (`'off'` | `'on'` | `'retain-on-failure'` | `'on-first-retry'` | `'on-all-retries'` | `'retain-on-first-failure'` | `{ mode, screenshots, snapshots, sources }`), `context.tracing` (`start`, `startChunk`, `stopChunk`, `stop`, `group`, `groupEnd`), Playwright Trace Viewer v7 `.zip` archives with secret redaction and bounded resource/frame caps, and the built-in local `playright show-trace` viewer with pure-Rust ZIP/RFC 1951 DEFLATE decompression and sandboxed `/resources/*` CSP (#65).
+- **Browser launch options, channels, browser CDP session & Chrome tracing**: added `use.channel` (10 macOS/Linux Chromium channels), `use.launchOptions` (`args`, `ignoreDefaultArgs`, `devtools`, `env`, `proxy`, `slowMo`, `timeout`, `executablePath`), `browser.newBrowserCDPSession()`, and `browser.startTracing()` / `stopTracing()` on Chromium with bounded buffers and WebKit `UnsupportedByEngine` rejection (#56).
+- **UI Mode, `--debug`, `codegen` & `page.pause()`**: added `playright test --ui` local HTTP dashboard (CSRF-guarded, flag-injection-safe, graceful Ctrl+C child cleanup), `playright test --debug` (`workers=1`, `timeout=0`, `PWDEBUG=1`, headed), `playright codegen`, and interactive `page.pause()` with live stderr forwarding (#74).
+- **Realistic E2E benchmark suite & snapshot bench split**: committed the clean `trials/realistic-suite/` benchmark app & spec suite with `playwright.config.*` / `@playwright/test` runner fallback (`make test-realistic`) (#89), and split the strict 35ms Retina WebKit snapshot budget into `#[ignore]` `test_retina_snapshot_strict_35ms_budget` (`make bench-snapshot`) while keeping CI/niced/debug acceptance ceilings reliable (#111).
+
 ## [0.3.15] - 2026-12-14
 
 ### Added
