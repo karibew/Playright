@@ -18,6 +18,7 @@ import {
   isTestAbortedError,
 } from './ipc.ts';
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
+import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { warmEngine } from './warmup.ts';
 import {
   APIRequestContextImpl,
@@ -40,7 +41,10 @@ import type {
   AddCookieInput,
   APIRequestNewContextOptions,
   Browser,
+  BrowserTracingOptions,
+  CDPSession,
   NewContextOptions,
+  Page,
   PlayRightConfig,
   PlayRightUseOptions,
   RecordVideoOptions,
@@ -337,6 +341,7 @@ async function leaseBrowserContext(
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,
     videoPath: leased.video_path ?? null,
+    slowMo: useOpts.launchOptions?.slowMo,
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
@@ -398,6 +403,7 @@ function makeBrowser(args: {
   mainContext: () => BrowserContextImpl | null;
   extraContexts: BrowserContextImpl[];
 }): Browser {
+  let tracingPath: string | null = null;
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
@@ -436,6 +442,50 @@ function makeBrowser(args: {
     browserType: () => ({ name: () => args.engine }),
     version: () => '',
     isConnected: () => true,
+    newBrowserCDPSession: async (): Promise<CDPSession> => {
+      return BrowserCDPSessionImpl.attach({
+        client: args.client,
+        socketPath: args.socketPath,
+        engine: args.engine,
+      });
+    },
+    startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
+      // Support both standard `startTracing(page?, options?)` and `startTracing(options)` if someone omits `page`.
+      let opts = options;
+      if (
+        opts === undefined &&
+        page !== undefined &&
+        typeof page === 'object' &&
+        page !== null &&
+        !('goto' in page)
+      ) {
+        opts = page as unknown as BrowserTracingOptions;
+      }
+      await args.client.send('default', 'browser_start_tracing', {
+        engine: args.engine,
+        screenshots: !!opts?.screenshots,
+        ...(opts?.categories ? { categories: opts.categories } : {}),
+      });
+      tracingPath = opts?.path ?? null;
+    },
+    stopTracing: async (): Promise<Buffer> => {
+      const outPath = tracingPath;
+      tracingPath = null;
+      const resp = await args.client.send('default', 'browser_stop_tracing', {
+        engine: args.engine,
+      });
+      const b64 = (resp.data?.payload as { base64?: string } | undefined)?.base64;
+      if (typeof b64 !== 'string') {
+        throw new Error('browser.stopTracing: playrightd returned no trace payload');
+      }
+      const buf = Buffer.from(b64, 'base64');
+      if (outPath) {
+        const resolved = path.resolve(outPath);
+        await fs.mkdir(path.dirname(resolved), { recursive: true });
+        await fs.writeFile(resolved, buf);
+      }
+      return buf;
+    },
   };
   return browser;
 }

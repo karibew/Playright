@@ -133,6 +133,9 @@ impl CdpConnection {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
 
         let child_in_raw = child_read_fd.as_raw_fd();
         let child_out_raw = child_write_fd.as_raw_fd();

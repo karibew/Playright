@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use playright_cdp::IgnoreDefaultArgs;
 use playright_protocol::ViewportConfig;
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +137,7 @@ pub struct EnginesConfig {
 #[serde(default)]
 pub struct ChromiumEngineConfig {
     pub binary_path: String,
+    pub channel: Option<String>,
     pub headless: bool,
     pub renderer_process_limit: u32,
     pub js_max_old_space_mb: u32,
@@ -143,18 +146,33 @@ pub struct ChromiumEngineConfig {
     /// rendering saves the ~250 MB the GPU process holds. A headed browser always uses it.
     pub gpu: bool,
     pub default_viewport: ViewportConfig,
+    pub extra_args: Vec<String>,
+    pub devtools: bool,
+    pub env: BTreeMap<String, String>,
+    pub ignore_default_args: IgnoreDefaultArgs,
+    pub proxy_server: Option<String>,
+    pub proxy_bypass: Option<String>,
+    pub launch_timeout_ms: Option<u64>,
 }
 
 impl Default for ChromiumEngineConfig {
     fn default() -> Self {
         Self {
             binary_path: "auto".to_string(),
+            channel: None,
             headless: true,
             renderer_process_limit: 6,
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 256,
             gpu: false,
             default_viewport: ViewportConfig::default(),
+            extra_args: Vec::new(),
+            devtools: false,
+            env: BTreeMap::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: None,
         }
     }
 }
@@ -237,6 +255,93 @@ impl PlayRightConfig {
         }
         if std::env::var("PLAYRIGHT_NO_HIBERNATE").as_deref() == Ok("1") {
             cfg.memory.hibernate_after_secs = 0;
+        }
+        if let Ok(raw) = std::env::var("PLAYRIGHT_LAUNCH_OPTIONS_JSON") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(exe) = v.get("executablePath").and_then(|x| x.as_str()) {
+                    if !exe.is_empty() {
+                        cfg.engines.chromium.binary_path = exe.to_string();
+                    }
+                }
+                if let Some(ch) = v.get("channel").and_then(|x| x.as_str()) {
+                    if !ch.is_empty() {
+                        cfg.engines.chromium.channel = Some(ch.to_string());
+                    }
+                }
+                let explicit_headless = v.get("headless").and_then(|x| x.as_bool());
+                if let Some(h) = explicit_headless {
+                    cfg.engines.chromium.headless = h;
+                }
+                if let Some(dt) = v.get("devtools").and_then(|x| x.as_bool()) {
+                    cfg.engines.chromium.devtools = dt;
+                    if dt && explicit_headless.is_none() {
+                        cfg.engines.chromium.headless = false;
+                    }
+                }
+                if let Some(args) = v.get("args").and_then(|x| x.as_array()) {
+                    cfg.engines.chromium.extra_args = args
+                        .iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect();
+                }
+                if let Some(env_obj) = v.get("env").and_then(|x| x.as_object()) {
+                    for (k, val) in env_obj {
+                        let s = match val {
+                            serde_json::Value::String(s) => s.clone(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            _ => continue,
+                        };
+                        cfg.engines.chromium.env.insert(k.clone(), s);
+                    }
+                }
+                if let Some(timeout) = v.get("timeout").and_then(|x| x.as_u64()) {
+                    cfg.engines.chromium.launch_timeout_ms = Some(timeout);
+                }
+                if let Some(ida) = v.get("ignoreDefaultArgs") {
+                    match ida {
+                        serde_json::Value::Bool(true) => {
+                            cfg.engines.chromium.ignore_default_args = IgnoreDefaultArgs::All;
+                        }
+                        serde_json::Value::Bool(false) => {
+                            cfg.engines.chromium.ignore_default_args = IgnoreDefaultArgs::None;
+                        }
+                        serde_json::Value::Array(arr) => {
+                            let list: Vec<String> = arr
+                                .iter()
+                                .filter_map(|item| item.as_str().map(ToString::to_string))
+                                .collect();
+                            cfg.engines.chromium.ignore_default_args =
+                                IgnoreDefaultArgs::Filter(list);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(proxy) = v.get("proxy").and_then(|x| x.as_object()) {
+                    if let Some(server) = proxy.get("server").and_then(|x| x.as_str()) {
+                        if !server.is_empty() {
+                            cfg.engines.chromium.proxy_server = Some(server.to_string());
+                        }
+                    }
+                    if let Some(bypass) = proxy.get("bypass").and_then(|x| x.as_str()) {
+                        if !bypass.is_empty() {
+                            cfg.engines.chromium.proxy_bypass = Some(bypass.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(ch) = std::env::var("PLAYRIGHT_CHROME_CHANNEL") {
+            let trimmed = ch.trim();
+            if !trimmed.is_empty() {
+                cfg.engines.chromium.channel = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(p) = std::env::var("PLAYRIGHT_CHROME_PATH") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                cfg.engines.chromium.binary_path = trimmed.to_string();
+            }
         }
         if matches!(
             std::env::var("PLAYRIGHT_HEADED").as_deref(),

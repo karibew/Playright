@@ -491,6 +491,51 @@ pub trait BrowserEngine: Send + Sync {
     async fn health_check(&self) -> Result<EngineHealth, EngineError>;
     async fn claim_context(&self, opts: ContextOptions) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn shutdown(&self) -> Result<(), EngineError>;
+
+    /// `browser.newBrowserCDPSession()`: opens a browser-level raw CDP session (`sessionId: None`).
+    /// Chromium only; other engines reject with `ErrorCode::UnsupportedByEngine`.
+    async fn browser_cdp_session_attach(&self) -> Result<String, EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Sends a browser-level CDP command (`sessionId: None`) on an attached browser CDP session.
+    async fn browser_cdp_session_send(
+        &self,
+        _cdp_session_id: &str,
+        _method: &str,
+        _params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Polls browser-level CDP events (`sessionId: None`) after `after_seq`, waiting up to `timeout_ms`.
+    async fn browser_cdp_session_poll(
+        &self,
+        _cdp_session_id: &str,
+        _after_seq: u64,
+        _timeout_ms: u64,
+    ) -> Result<(Vec<serde_json::Value>, bool), EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// Detaches a browser-level CDP session.
+    async fn browser_cdp_session_detach(&self, _cdp_session_id: &str) -> Result<(), EngineError> {
+        Err(cdp_sessions_unsupported())
+    }
+
+    /// `browser.startTracing()`: starts CDP browser tracing (`Tracing.start`). Chromium only.
+    async fn browser_start_tracing(
+        &self,
+        _screenshots: bool,
+        _categories: Option<Vec<String>>,
+    ) -> Result<(), EngineError> {
+        Err(browser_tracing_unsupported())
+    }
+
+    /// `browser.stopTracing()`: stops CDP browser tracing (`Tracing.end`) and returns JSON trace bytes.
+    async fn browser_stop_tracing(&self) -> Result<Vec<u8>, EngineError> {
+        Err(browser_tracing_unsupported())
+    }
 }
 
 #[async_trait]
@@ -1089,6 +1134,14 @@ fn cdp_sessions_unsupported() -> EngineError {
     EngineError::coded(
         ErrorCode::UnsupportedByEngine,
         "CDP sessions are only available on Chromium".to_string(),
+        false,
+    )
+}
+
+fn browser_tracing_unsupported() -> EngineError {
+    EngineError::coded(
+        ErrorCode::UnsupportedByEngine,
+        "browser tracing (startTracing/stopTracing) is only available on Chromium".to_string(),
         false,
     )
 }

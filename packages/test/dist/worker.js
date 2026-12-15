@@ -145,6 +145,25 @@ async function runHooks(hooks, phase) {
   }
 }
 var DEADLINE_SLACK_MS = 250;
+var SLOW_MO_COMMANDS = new Set([
+  "open",
+  "navigate_history",
+  "navigate_frame",
+  "set_content",
+  "locator_action",
+  "press",
+  "keyboard_down",
+  "keyboard_up",
+  "keyboard_type",
+  "keyboard_insert_text",
+  "mouse_move",
+  "mouse_down",
+  "mouse_up",
+  "mouse_click_at",
+  "mouse_wheel",
+  "bring_to_front",
+  "set_viewport"
+]);
 
 class DaemonSocketClient {
   socketPath;
@@ -259,6 +278,14 @@ class DaemonSocketClient {
     }
   }
   sessionHooks = new Map;
+  sessionSlowMo = new Map;
+  setSessionSlowMo(sessionId, slowMoMs) {
+    if (typeof slowMoMs === "number" && Number.isFinite(slowMoMs) && slowMoMs > 0) {
+      this.sessionSlowMo.set(sessionId, slowMoMs);
+    } else {
+      this.sessionSlowMo.delete(sessionId);
+    }
+  }
   setSessionHook(sessionId, hook, key = "default") {
     let hooks = this.sessionHooks.get(sessionId);
     if (hook) {
@@ -273,15 +300,25 @@ class DaemonSocketClient {
   }
   async send(sessionId, cmdType, args, opts) {
     const hooks = this.sessionHooks.get(sessionId);
-    if (!hooks || hooks.size === 0)
-      return this.sendRaw(sessionId, cmdType, args, opts);
-    const list = [...hooks.values()];
-    await runHooks(list, "before");
-    try {
-      return await this.sendRaw(sessionId, cmdType, args, opts);
-    } finally {
-      await runHooks(list, "after");
+    let resp;
+    if (!hooks || hooks.size === 0) {
+      resp = await this.sendRaw(sessionId, cmdType, args, opts);
+    } else {
+      const list = [...hooks.values()];
+      await runHooks(list, "before");
+      try {
+        resp = await this.sendRaw(sessionId, cmdType, args, opts);
+      } finally {
+        await runHooks(list, "after");
+      }
     }
+    if (!opts?.privileged && SLOW_MO_COMMANDS.has(cmdType)) {
+      const slowMo = this.sessionSlowMo.get(sessionId);
+      if (slowMo && slowMo > 0) {
+        await abortableDelay(slowMo);
+      }
+    }
+    return resp;
   }
   async sendRaw(sessionId, cmdType, args, opts) {
     if (this.closed) {
@@ -2722,6 +2759,143 @@ class CDPSessionImpl {
       return;
     this.detached = true;
     this.host.client.setSessionHook(this.host.sessionId, null, this.hookKey);
+    this.loopClient.close();
+    this.drainClient.close();
+  }
+}
+
+class BrowserCDPSessionImpl {
+  host;
+  id;
+  loopClient;
+  drainClient;
+  listeners = new Map;
+  delivered = 0;
+  detached = false;
+  static async attach(host) {
+    const resp = await host.client.send("default", "browser_cdp_session_attach", {
+      engine: host.engine
+    });
+    const id = resp.data?.payload?.cdp_session_id;
+    if (!id)
+      throw new Error("newBrowserCDPSession: playrightd returned no CDP session id");
+    return new BrowserCDPSessionImpl(host, id);
+  }
+  constructor(host, id) {
+    this.host = host;
+    this.id = id;
+    this.loopClient = new DaemonSocketClient(host.socketPath);
+    this.drainClient = new DaemonSocketClient(host.socketPath);
+    this.runLoop();
+  }
+  async send(method, params) {
+    if (this.detached) {
+      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
+    }
+    const resp = await this.host.client.send("default", "browser_cdp_session_send", {
+      engine: this.host.engine,
+      cdp_session_id: this.id,
+      method,
+      params: params ?? {}
+    });
+    await this.read(this.drainClient, 0).catch(() => {
+      return;
+    });
+    return resp.data?.payload ?? {};
+  }
+  on(event, listener) {
+    return this.add(event, listener, false);
+  }
+  addListener(event, listener) {
+    return this.add(event, listener, false);
+  }
+  once(event, listener) {
+    return this.add(event, listener, true);
+  }
+  off(event, listener) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return this;
+    const i = list.findIndex((l) => l.fn === listener);
+    if (i >= 0)
+      list.splice(i, 1);
+    if (list.length === 0)
+      this.listeners.delete(event);
+    return this;
+  }
+  removeListener(event, listener) {
+    return this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    if (event === undefined)
+      this.listeners.clear();
+    else
+      this.listeners.delete(event);
+    return this;
+  }
+  async detach() {
+    if (this.detached)
+      return;
+    this.stop();
+    await this.host.client.send("default", "browser_cdp_session_detach", {
+      engine: this.host.engine,
+      cdp_session_id: this.id
+    }, { privileged: true });
+  }
+  add(event, fn, once) {
+    let list = this.listeners.get(event);
+    if (!list)
+      this.listeners.set(event, list = []);
+    list.push({ fn, once });
+    return this;
+  }
+  async runLoop() {
+    while (!this.detached) {
+      try {
+        await this.read(this.loopClient, POLL_WAIT_MS);
+      } catch {
+        break;
+      }
+    }
+    this.stop();
+  }
+  async read(client, timeoutMs) {
+    if (this.detached)
+      return;
+    const resp = await client.send("default", "browser_cdp_session_poll", {
+      engine: this.host.engine,
+      cdp_session_id: this.id,
+      after_seq: this.delivered,
+      timeout_ms: timeoutMs
+    });
+    const payload = resp.data?.payload;
+    for (const ev of payload?.events ?? []) {
+      if (this.detached)
+        return;
+      if (ev.seq <= this.delivered)
+        continue;
+      this.delivered = ev.seq;
+      this.emit(ev.method, ev.params);
+    }
+    if (payload?.detached)
+      this.stop();
+  }
+  emit(event, params) {
+    const list = this.listeners.get(event);
+    if (!list)
+      return;
+    for (const l of [...list]) {
+      if (l.once)
+        this.off(event, l.fn);
+      try {
+        l.fn(params);
+      } catch {}
+    }
+  }
+  stop() {
+    if (this.detached)
+      return;
+    this.detached = true;
     this.loopClient.close();
     this.drainClient.close();
   }
@@ -6907,8 +7081,12 @@ class PageImpl {
       baseURL: options.baseURL,
       actionTimeout: options.actionTimeout,
       navigationTimeout: options.navigationTimeout,
-      settleMode: options.settleMode
+      settleMode: options.settleMode,
+      slowMo: options.slowMo
     };
+    if (options.slowMo && options.slowMo > 0) {
+      this.client.setSessionSlowMo(sessionId, options.slowMo);
+    }
     this.baseURL = options.baseURL;
     this.initialActionTimeout = options.actionTimeout;
     this.initialNavigationTimeout = options.navigationTimeout;
@@ -8862,6 +9040,7 @@ ${rawExpr}
   }
   async cleanup() {
     onPageUrl(this.sessionId, null);
+    this.client.setSessionSlowMo(this.sessionId, undefined);
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
     this.popupLoopActive = false;
@@ -12858,7 +13037,8 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
     settleMode: useOpts.settleMode,
-    videoPath: leased.video_path ?? null
+    videoPath: leased.video_path ?? null,
+    slowMo: useOpts.launchOptions?.slowMo
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
@@ -12902,6 +13082,7 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
   return { sessionId, page, context };
 }
 function makeBrowser(args) {
+  let tracingPath = null;
   const browser = {
     newContext: async (o = {}) => {
       const ctxOpts = { ...args.baseUse() };
@@ -12930,7 +13111,44 @@ function makeBrowser(args) {
     },
     browserType: () => ({ name: () => args.engine }),
     version: () => "",
-    isConnected: () => true
+    isConnected: () => true,
+    newBrowserCDPSession: async () => {
+      return BrowserCDPSessionImpl.attach({
+        client: args.client,
+        socketPath: args.socketPath,
+        engine: args.engine
+      });
+    },
+    startTracing: async (page, options) => {
+      let opts = options;
+      if (opts === undefined && page !== undefined && typeof page === "object" && page !== null && !("goto" in page)) {
+        opts = page;
+      }
+      await args.client.send("default", "browser_start_tracing", {
+        engine: args.engine,
+        screenshots: !!opts?.screenshots,
+        ...opts?.categories ? { categories: opts.categories } : {}
+      });
+      tracingPath = opts?.path ?? null;
+    },
+    stopTracing: async () => {
+      const outPath = tracingPath;
+      tracingPath = null;
+      const resp = await args.client.send("default", "browser_stop_tracing", {
+        engine: args.engine
+      });
+      const b64 = resp.data?.payload?.base64;
+      if (typeof b64 !== "string") {
+        throw new Error("browser.stopTracing: playrightd returned no trace payload");
+      }
+      const buf = Buffer.from(b64, "base64");
+      if (outPath) {
+        const resolved = path6.resolve(outPath);
+        await fs6.mkdir(path6.dirname(resolved), { recursive: true });
+        await fs6.writeFile(resolved, buf);
+      }
+      return buf;
+    }
   };
   return browser;
 }

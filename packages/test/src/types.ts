@@ -128,9 +128,66 @@ export interface LocatorChainPayload {
   steps: LocatorStepPayload[];
 }
 
+export type BrowserChannel =
+  | 'chrome'
+  | 'chrome-beta'
+  | 'chrome-dev'
+  | 'chrome-canary'
+  | 'msedge'
+  | 'msedge-beta'
+  | 'msedge-dev'
+  | 'msedge-canary'
+  | 'chromium'
+  | 'chromium-headless-shell';
+
+export interface ProxySettings {
+  server: string;
+  bypass?: string;
+  username?: string;
+  password?: string;
+}
+
+export interface LaunchOptions {
+  /** Slows down PlayRight operations by the specified amount of milliseconds. */
+  slowMo?: number;
+  /** Additional arguments to pass to the browser instance. */
+  args?: string[];
+  /** Path to a browser executable to run instead of the bundled one. */
+  executablePath?: string;
+  /** Browser distribution channel (e.g. `'chrome'`, `'msedge'`). */
+  channel?: BrowserChannel | (string & {});
+  /** Whether to run browser in headless mode. Defaults to `true`. */
+  headless?: boolean;
+  /** Whether to auto-open a DevTools panel for each tab (implies `headless: false`). */
+  devtools?: boolean;
+  /** Specify environment variables that will be visible to the browser. */
+  env?: Record<string, string | number | boolean>;
+  /** Maximum time in milliseconds to wait for the browser instance to start. */
+  timeout?: number;
+  /** If `true`, do not pass default arguments; if `string[]`, filter out matching default arguments. */
+  ignoreDefaultArgs?: boolean | string[];
+  /** Network proxy settings. */
+  proxy?: ProxySettings;
+}
+
+export interface BrowserTracingOptions {
+  /** Path to write the JSON trace file to when `stopTracing()` is called. */
+  path?: string;
+  /** Whether to capture screenshots in the trace. */
+  screenshots?: boolean;
+  /** Custom Chromium tracing categories to record. */
+  categories?: string[];
+}
+
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
+  /** Browser distribution channel (e.g. `'chrome'`, `'chrome-beta'`, `'msedge'`). */
+  channel?: BrowserChannel | (string & {});
+  /** Whether to run browser in headless mode. */
+  headless?: boolean;
+  /** Browser launch options (`slowMo`, `args`, `executablePath`, `channel`, `headless`, `devtools`, `env`, `timeout`, `ignoreDefaultArgs`, `proxy`). */
+  launchOptions?: LaunchOptions;
   as?: string;
   viewport?: { width: number; height: number };
   deviceScaleFactor?: number;
@@ -1561,6 +1618,19 @@ export interface Browser {
   browserType(): { name(): 'chromium' | 'webkit' };
   version(): string;
   isConnected(): boolean;
+  /**
+   * Creates a browser-level Chrome DevTools Protocol session (`sessionId: undefined`).
+   * Chromium only; rejects with `UnsupportedByEngine` on WebKit.
+   */
+  newBrowserCDPSession(): Promise<CDPSession>;
+  /**
+   * Starts Chromium tracing (`Tracing.start`). Chromium only; rejects with `UnsupportedByEngine` on WebKit.
+   */
+  startTracing(page?: Page, options?: BrowserTracingOptions): Promise<void>;
+  /**
+   * Stops Chromium tracing (`Tracing.end`), writes to `options.path` if provided, and returns the JSON trace buffer.
+   */
+  stopTracing(): Promise<Buffer>;
 }
 
 export interface Selectors {

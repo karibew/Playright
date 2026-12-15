@@ -10,12 +10,12 @@ use playright_daemon::retention::{self, Kind};
 use playright_daemon::web_server::{self, Address, Reply, Request};
 use playright_protocol::framing::{read_frame, write_frame, WireFormat::MsgPack};
 use tokio::net::UnixStream;
-use playright_protocol::{Command, EngineKind, ResponsePayload};
+use playright_protocol::{Command, DaemonLaunchInfo, EngineKind, ResponsePayload};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 
-use crate::client::{connect, send_command};
+use crate::client::{connect, send_command, send_command_no_retry};
 
 #[derive(Debug, Clone)]
 pub struct TestCmdOpts {
@@ -146,6 +146,300 @@ struct LoadedConfigMeta {
     /// Set by the loader when any project declares `grep` / `grepInvert`.
     #[serde(rename = "__hasProjectGrep", default)]
     has_project_grep: bool,
+    #[serde(default)]
+    r#use: Option<serde_json::Value>,
+}
+
+/// Launch-time-only Chromium options extracted from `use.channel` / `use.launchOptions`.
+/// (`slowMo` is applied per-context in workers and intentionally excluded here.)
+#[derive(Debug, Clone, Default)]
+struct RequestedLaunchOptions {
+    executable_path: Option<String>,
+    channel: Option<String>,
+    headless: Option<bool>,
+    devtools: Option<bool>,
+    args: Option<Vec<String>>,
+    env: Option<serde_json::Map<String, serde_json::Value>>,
+    timeout: Option<u64>,
+    ignore_default_args: Option<serde_json::Value>,
+    proxy_server: Option<String>,
+    proxy_bypass: Option<String>,
+}
+
+impl RequestedLaunchOptions {
+    fn merge_use_value(&mut self, use_val: &serde_json::Value) {
+        if let Some(ch) = use_val.get("channel").and_then(|v| v.as_str()) {
+            if !ch.is_empty() {
+                self.channel = Some(ch.to_string());
+            }
+        }
+        if let Some(h) = use_val.get("headless").and_then(|v| v.as_bool()) {
+            self.headless = Some(h);
+        }
+        let Some(lo) = use_val.get("launchOptions").and_then(|v| v.as_object()) else {
+            return;
+        };
+        if let Some(exe) = lo.get("executablePath").and_then(|v| v.as_str()) {
+            if !exe.is_empty() {
+                self.executable_path = Some(exe.to_string());
+            }
+        }
+        if let Some(ch) = lo.get("channel").and_then(|v| v.as_str()) {
+            if !ch.is_empty() {
+                self.channel = Some(ch.to_string());
+            }
+        }
+        if let Some(h) = lo.get("headless").and_then(|v| v.as_bool()) {
+            self.headless = Some(h);
+        }
+        if let Some(dt) = lo.get("devtools").and_then(|v| v.as_bool()) {
+            self.devtools = Some(dt);
+        }
+        if let Some(arr) = lo.get("args").and_then(|v| v.as_array()) {
+            let parsed: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+            self.args = Some(parsed);
+        }
+        if let Some(env_obj) = lo.get("env").and_then(|v| v.as_object()) {
+            if !env_obj.is_empty() {
+                self.env = Some(env_obj.clone());
+            }
+        }
+        if let Some(t) = lo.get("timeout").and_then(|v| v.as_u64()) {
+            self.timeout = Some(t);
+        }
+        if let Some(ida) = lo.get("ignoreDefaultArgs") {
+            if !ida.is_null() {
+                self.ignore_default_args = Some(ida.clone());
+            }
+        }
+        if let Some(proxy) = lo.get("proxy").and_then(|v| v.as_object()) {
+            if let Some(s) = proxy.get("server").and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    self.proxy_server = Some(s.to_string());
+                }
+            }
+            if let Some(b) = proxy.get("bypass").and_then(|v| v.as_str()) {
+                if !b.is_empty() {
+                    self.proxy_bypass = Some(b.to_string());
+                }
+            }
+        }
+    }
+
+    fn has_launch_time_options(&self) -> bool {
+        self.executable_path.is_some()
+            || self.channel.is_some()
+            || self.headless.is_some()
+            || self.devtools.is_some()
+            || self.args.is_some()
+            || self.env.is_some()
+            || self.timeout.is_some()
+            || self.ignore_default_args.is_some()
+            || self.proxy_server.is_some()
+            || self.proxy_bypass.is_some()
+    }
+
+    fn to_env_json(&self, resolved_channel_path: Option<&Path>) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(ref exe) = self.executable_path {
+            obj.insert("executablePath".to_string(), serde_json::Value::String(exe.clone()));
+        } else if let Some(p) = resolved_channel_path {
+            obj.insert(
+                "executablePath".to_string(),
+                serde_json::Value::String(p.to_string_lossy().to_string()),
+            );
+        }
+        if let Some(ref ch) = self.channel {
+            obj.insert("channel".to_string(), serde_json::Value::String(ch.clone()));
+        }
+        if let Some(h) = self.headless {
+            obj.insert("headless".to_string(), serde_json::Value::Bool(h));
+        }
+        if let Some(dt) = self.devtools {
+            obj.insert("devtools".to_string(), serde_json::Value::Bool(dt));
+        }
+        if let Some(ref args) = self.args {
+            obj.insert(
+                "args".to_string(),
+                serde_json::Value::Array(
+                    args.iter()
+                        .map(|a| serde_json::Value::String(a.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(ref env) = self.env {
+            obj.insert("env".to_string(), serde_json::Value::Object(env.clone()));
+        }
+        if let Some(t) = self.timeout {
+            obj.insert("timeout".to_string(), serde_json::json!(t));
+        }
+        if let Some(ref ida) = self.ignore_default_args {
+            obj.insert("ignoreDefaultArgs".to_string(), ida.clone());
+        }
+        if self.proxy_server.is_some() || self.proxy_bypass.is_some() {
+            let mut proxy = serde_json::Map::new();
+            if let Some(ref s) = self.proxy_server {
+                proxy.insert("server".to_string(), serde_json::Value::String(s.clone()));
+            }
+            if let Some(ref b) = self.proxy_bypass {
+                proxy.insert("bypass".to_string(), serde_json::Value::String(b.clone()));
+            }
+            obj.insert("proxy".to_string(), serde_json::Value::Object(proxy));
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    fn diff_against_running(&self, info: &DaemonLaunchInfo) -> Vec<&'static str> {
+        let mut diffs = Vec::new();
+        if let Some(ref ch) = self.channel {
+            if info.channel.as_deref() != Some(ch.as_str()) {
+                diffs.push("channel");
+            }
+        }
+        if let Some(ref exe) = self.executable_path {
+            if info.executable_path.as_deref() != Some(exe.as_str()) {
+                diffs.push("executablePath");
+            }
+        }
+        if let Some(h) = self.headless {
+            if info.headless != h {
+                diffs.push("headless");
+            }
+        }
+        if let Some(dt) = self.devtools {
+            if info.devtools != dt {
+                diffs.push("devtools");
+            }
+        }
+        if let Some(ref args) = self.args {
+            if info.args != *args {
+                diffs.push("args");
+            }
+        }
+        if self.proxy_server.is_some() || self.proxy_bypass.is_some() {
+            let server_diff = self.proxy_server.is_some()
+                && info.proxy_server.as_deref() != self.proxy_server.as_deref();
+            let bypass_diff = self.proxy_bypass.is_some()
+                && info.proxy_bypass.as_deref() != self.proxy_bypass.as_deref();
+            if server_diff || bypass_diff {
+                diffs.push("proxy");
+            }
+        }
+        if self.env.as_ref().is_some_and(|m| !m.is_empty()) && !info.has_custom_env {
+            diffs.push("env");
+        }
+        let wants_ignore = matches!(
+            self.ignore_default_args.as_ref(),
+            Some(serde_json::Value::Bool(true)) | Some(serde_json::Value::Array(_))
+        );
+        if wants_ignore && !info.has_ignore_default_args {
+            diffs.push("ignoreDefaultArgs");
+        }
+        diffs
+    }
+}
+
+fn extract_requested_launch_options(
+    cfg_meta: &LoadedConfigMeta,
+    project_filter: Option<&str>,
+) -> RequestedLaunchOptions {
+    let mut out = RequestedLaunchOptions::default();
+    if let Some(ref top_use) = cfg_meta.r#use {
+        out.merge_use_value(top_use);
+    }
+    if let Some(ref projects) = cfg_meta.projects {
+        if let Some(filter) = project_filter {
+            if let Some(p) = projects.iter().find(|p| p.name == filter) {
+                out.merge_use_value(&p.r#use);
+            }
+        } else if projects.len() == 1 {
+            out.merge_use_value(&projects[0].r#use);
+        } else {
+            for p in projects {
+                let mut proj_opts = RequestedLaunchOptions::default();
+                proj_opts.merge_use_value(&p.r#use);
+                if proj_opts.has_launch_time_options() {
+                    out.merge_use_value(&p.r#use);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn ensure_daemon_with_launch_options(
+    paths: &RuntimePaths,
+    requested: &RequestedLaunchOptions,
+) -> anyhow::Result<()> {
+    if let Some(ref exe) = requested.executable_path {
+        if !Path::new(exe).exists() {
+            anyhow::bail!("launchOptions.executablePath does not exist: {exe}");
+        }
+    }
+    let effective_headless = requested.headless.unwrap_or_else(|| {
+        !requested.devtools.unwrap_or(false)
+            && !matches!(
+                std::env::var("PLAYRIGHT_HEADED").as_deref(),
+                Ok("1") | Ok("true") | Ok("TRUE")
+            )
+    });
+    let resolved_channel_path = if requested.executable_path.is_none() {
+        if let Some(ref ch) = requested.channel {
+            let resolved =
+                playright_cdp::resolve_channel_binary(&paths.runtime_dir, ch, effective_headless)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(resolved)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let already_running = UnixStream::connect(&paths.socket_path).await.is_ok();
+    if !already_running && requested.has_launch_time_options() {
+        let json_val = requested.to_env_json(resolved_channel_path.as_deref());
+        std::env::set_var("PLAYRIGHT_LAUNCH_OPTIONS_JSON", json_val.to_string());
+        if let Some(ref ch) = requested.channel {
+            std::env::set_var("PLAYRIGHT_CHROME_CHANNEL", ch);
+        }
+        if let Some(ref exe) = requested.executable_path {
+            std::env::set_var("PLAYRIGHT_CHROME_PATH", exe);
+        } else if let Some(ref resolved) = resolved_channel_path {
+            std::env::set_var("PLAYRIGHT_CHROME_PATH", resolved);
+        }
+        if requested.headless == Some(false)
+            || (requested.devtools == Some(true) && requested.headless.is_none())
+        {
+            std::env::set_var("PLAYRIGHT_HEADED", "1");
+        }
+    }
+
+    let _ = connect(paths, true).await?;
+
+    if already_running && requested.has_launch_time_options() {
+        if let Ok(resp) = send_command_no_retry(paths, "default", Command::Status, false).await {
+            if let Some(ResponsePayload::Status(st)) = resp.data {
+                let info = st.launch_info.unwrap_or(DaemonLaunchInfo {
+                    headless: !st.headed,
+                    ..DaemonLaunchInfo::default()
+                });
+                let diffs = requested.diff_against_running(&info);
+                if !diffs.is_empty() {
+                    eprintln!(
+                        "[playright] warning: shared playrightd is already running with different launch options ({}); restart with `playright daemon stop` to apply them (slowMo is still applied per-context)",
+                        diffs.join(", ")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_slow_tests_config(
@@ -1102,7 +1396,8 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
     // Ensure warm playrightd is already running before spawning worker processes
     // (`--list` only loads spec files and never touches a browser or webServer).
     if !opts.list {
-        let _ = connect(paths, true).await?;
+        let requested_launch = extract_requested_launch_options(&cfg_meta, opts.project.as_deref());
+        ensure_daemon_with_launch_options(paths, &requested_launch).await?;
     }
 
     use playright_daemon::top::{Phase, Reporter as RunReporter};

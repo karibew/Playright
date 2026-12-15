@@ -572,6 +572,51 @@ pub enum Command {
     CdpSessionDetach {
         cdp_session_id: String,
     },
+    /// `browser.newBrowserCDPSession()`: opens a browser-level raw CDP session (`sessionId: None`,
+    /// Chromium only; WebKit rejects with `UnsupportedByEngine`). Replies `{ "cdp_session_id": … }`.
+    BrowserCdpSessionAttach {
+        #[serde(default)]
+        engine: EngineKind,
+    },
+    /// `browserCdpSession.send(method, params)` on the browser connection (`sessionId: None`).
+    BrowserCdpSessionSend {
+        #[serde(default)]
+        engine: EngineKind,
+        cdp_session_id: String,
+        method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
+    },
+    /// Polls browser-level CDP events (`sessionId: None`) for a browser CDP session.
+    BrowserCdpSessionPoll {
+        #[serde(default)]
+        engine: EngineKind,
+        cdp_session_id: String,
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default)]
+        timeout_ms: u64,
+    },
+    /// Detaches a browser-level CDP session.
+    BrowserCdpSessionDetach {
+        #[serde(default)]
+        engine: EngineKind,
+        cdp_session_id: String,
+    },
+    /// `browser.startTracing(page?, options?)`: starts Chromium CDP `Tracing.start` (Chromium only).
+    BrowserStartTracing {
+        #[serde(default)]
+        engine: EngineKind,
+        #[serde(default)]
+        screenshots: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        categories: Option<Vec<String>>,
+    },
+    /// `browser.stopTracing()`: ends Chromium CDP tracing (`Tracing.end`) and returns `{ "base64": … }`.
+    BrowserStopTracing {
+        #[serde(default)]
+        engine: EngineKind,
+    },
     /// `page.pdf(options)`: renders the current page as a PDF (Chromium only; WebKit rejects
     /// with `ErrorCode::UnsupportedByEngine`). Replies `{ "base64": … }`.
     PagePdf(PdfOpts),
@@ -1269,6 +1314,32 @@ pub struct DaemonStatus {
     pub headed: bool,
     #[serde(default)]
     pub daemon_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_info: Option<DaemonLaunchInfo>,
+}
+
+/// Summary of the launch-time Chromium options the running daemon was configured with,
+/// used by `playright test` to detect launch-option mismatches against a shared daemon.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonLaunchInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub devtools: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_bypass: Option<String>,
+    #[serde(default)]
+    pub has_custom_env: bool,
+    #[serde(default)]
+    pub has_ignore_default_args: bool,
 }
 
 /// Validates a session identifier against path traversal and control characters.
