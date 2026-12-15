@@ -10,6 +10,8 @@ export interface RpcErrorPayload {
     ref_id: number;
     role: string;
     name: string;
+    test_id?: string;
+    placeholder?: string;
   }>;
   snapshot_path?: string;
   expected?: string;
@@ -77,7 +79,13 @@ export class PlayRightRpcError extends Error {
   expected?: string;
   actual?: string;
   snapshotPath?: string;
-  nearMatches?: Array<{ ref_id: number; role: string; name: string }>;
+  nearMatches?: Array<{
+    ref_id: number;
+    role: string;
+    name: string;
+    test_id?: string;
+    placeholder?: string;
+  }>;
 
   constructor(err: RpcErrorPayload) {
     super(err.message);

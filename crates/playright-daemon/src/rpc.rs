@@ -5144,6 +5144,7 @@ fn build_cached_capsule(
             name: item.name.clone(),
             value: item.value.clone(),
             placeholder: item.placeholder.clone(),
+            test_id: crate::session::extract_test_id_from_css(&item.fallback_css),
             disabled: item.disabled,
             checked: item.checked,
             x: item.x,

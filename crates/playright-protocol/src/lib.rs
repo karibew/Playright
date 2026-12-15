@@ -1121,6 +1121,8 @@ pub struct ElementRefSummary {
     pub value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
     pub disabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,

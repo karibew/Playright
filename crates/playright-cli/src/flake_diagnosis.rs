@@ -1161,6 +1161,7 @@ mod tests {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
@@ -1300,6 +1301,8 @@ mod tests {
             ref_id: 7,
             role: "button".to_string(),
             name: "Sign in".to_string(),
+            test_id: None,
+            placeholder: None,
         }]);
         let d1 = diagnose(&drifted).expect("expected diagnosis");
         assert_eq!(d1.category, FlakeCategory::LocatorDrift);
