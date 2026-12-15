@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- **Self-healing locators & `playright fix`**: ranks ARIA/DOM near-matches (role+name, `data-testid`, text/label/placeholder, chained locator prefixes) into confidence-scored healing suggestions in `terminal`/`list`/`agent`/`json` failure outputs and persists them to `test-results/.playright-heal.json`; adds `playright fix [path] [--apply] [--dry-run] [--min-confidence <0.0..1.0>] [--json]` with unified diff preview, workspace-contained non-symlink validation, quote-preserving line-verified atomic patching, and URL secret redaction (#129).
+- **Evidence-backed flake diagnosis across all reporters**: classifies failed and flaky-on-retry tests into 8 actionable categories (`network`, `late-navigation`, `animation-or-stability`, `locator-drift`, `console-runtime-error`, `timeout-race`, `assertion-race`, `unknown`) with confidence scores, redacted telemetry/error evidence, and suggestions across `json`, `agent`, `list`, `terminal`, `html`, and `merge-reports` (#130).
+- **Built-in multi-session / multi-tab `playright mcp` stdio server**: zero-dep JSON-RPC 2.0 MCP server (`2025-03-26` / `2024-11-05`) backed by a single shared `playrightd` exposing 17 tools (`browser_session_{create,list,close}`, `browser_tab_{new,list,select,close}`, and `browser_{navigate,snapshot,click,fill,type,press,evaluate,screenshot,console,network}`) with bounded 4 MiB stdin framing, 32-session / 16-tabs-per-session caps, and clean EOF session teardown (#131).
+- **Static Playwright migration compatibility scanner (`playright migrate --report`)**: read-only static repository audit reporting compatibility score, supported vs. unsupported Playwright APIs, and migration guidance without starting `playrightd` (#124).
+- **Official composite GitHub Action (`action.yml`)**: turnkey GitHub Actions setup for installing PlayRight and running suites in CI (#125).
+- **Reproducible release benchmark harness (`scripts/benchmark-release.mjs`)**: automated benchmark runner comparing cold/warm execution and memory footprint across releases (#126).
+- **Structured documentation site (`docs/site/`)**: zero-dependency static documentation site and builder covering architecture, CLI, SDK, and migration guides (#127).
+
 ## [0.3.17] - 2026-12-14
 
 ### Fixed
