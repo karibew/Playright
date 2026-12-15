@@ -983,7 +983,7 @@ fn require_str<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("missing required string argument '{key}'"))
 }
 
-fn require_target<'a>(args: &'a Value) -> anyhow::Result<&'a str> {
+fn require_target(args: &Value) -> anyhow::Result<&str> {
     args.get("ref_or_selector")
         .or_else(|| args.get("target"))
         .and_then(Value::as_str)
