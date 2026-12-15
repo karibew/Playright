@@ -3802,14 +3802,12 @@ class FrameImpl {
   parent;
   isMain;
   tree;
-  frameLocatorRef;
   constructor(tree, frameId, parent, isMain, snapshot) {
     this.tree = tree;
     this.frameId = frameId;
     this.parent = parent;
     this.isMain = isMain;
     this.snapshot = snapshot;
-    this.frameLocatorRef = null;
   }
   update(snapshot) {
     if (snapshot.url !== undefined && (snapshot.url !== "" || this.snapshot.url === "")) {
@@ -3861,8 +3859,8 @@ class FrameImpl {
     if (this.isMain && !this.frameId) {
       return await this.page().evaluate(pageFunction, arg);
     }
-    const wrapBox = typeof pageFunction === "function";
     const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const wrapBox = typeof pageFunction === "function" || arg !== undefined || !/[;{}]/.test(rawExpr);
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const rawPayload = await this.tree.host.evalInFrame(this.frameId, expression, true, this.tree.host.defaultTimeout());
     if (wrapBox && rawPayload && typeof rawPayload === "object") {
@@ -3903,17 +3901,13 @@ class FrameImpl {
     if (this.isMain || !this.parent) {
       return this.page();
     }
-    if (!this.frameLocatorRef) {
-      const parentScope = this.parent.scope();
-      if (this.snapshot.name) {
-        const escaped = this.snapshot.name.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-        this.frameLocatorRef = parentScope.frameLocator(`iframe[name="${escaped}"], frame[name="${escaped}"], iframe[id="${escaped}"], frame[id="${escaped}"]`).first();
-      } else {
-        const idx = Math.max(0, this.parent.childList.indexOf(this));
-        this.frameLocatorRef = parentScope.frameLocator(FRAME_OWNERS).nth(idx);
-      }
+    const parentScope = this.parent.scope();
+    if (this.snapshot.name) {
+      const escaped = this.snapshot.name.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
+      return parentScope.frameLocator(`iframe[name="${escaped}"], frame[name="${escaped}"], iframe[id="${escaped}"], frame[id="${escaped}"]`).first();
     }
-    return this.frameLocatorRef;
+    const idx = Math.max(0, this.parent.childList.indexOf(this));
+    return parentScope.frameLocator(FRAME_OWNERS).nth(idx);
   }
   locator(selector, options) {
     return this.scope().locator(selector, options);
@@ -4040,8 +4034,16 @@ class FrameTree {
       const frame = this.byId.get(id);
       if (!frame || frame === this.main)
         return null;
-      frame.detached = true;
-      this.byId.delete(id);
+      const detachSubtree = (node) => {
+        node.detached = true;
+        this.byId.delete(node.frameId);
+        const kids = node.childList;
+        node.childList = [];
+        for (const child of kids) {
+          detachSubtree(child);
+        }
+      };
+      detachSubtree(frame);
       if (frame.parent) {
         frame.parent.childList = frame.parent.childList.filter((c) => c !== frame);
       }
@@ -5518,9 +5520,15 @@ class PageImpl {
       return;
     const feed = new DaemonSocketClient(this.socketPath);
     this.frameClient = feed;
-    this.frameReady = fromStart ? Promise.resolve() : this.readFrameEvents(feed, this.frameSeq).then((list) => {
-      for (const ev of list)
+    this.frameReady = fromStart ? Promise.resolve() : this.readFrameEvents(feed, this.frameSeq).then(async (list) => {
+      const tree = this.frameTreeOf();
+      for (const ev of list) {
         this.frameSeq = Math.max(this.frameSeq, ev.seq);
+        tree.applyEvent(ev.kind);
+      }
+      await tree.refresh().catch(() => {
+        return;
+      });
     }).catch(() => {
       return;
     });
@@ -5920,6 +5928,9 @@ ${rawExpr}
     }
     this.ensureBindingLoop();
   }
+  unregisterExposedBindingLocal(name) {
+    this.exposedBindings.delete(name);
+  }
   getOrCreateBindingControlClient() {
     if (!this.bindingControlClient) {
       this.bindingControlClient = new DaemonSocketClient(this.socketPath);
@@ -5956,8 +5967,15 @@ ${rawExpr}
         if (!payload || !payload.call_id)
           continue;
         this.handleExposedBindingCall(payload);
-      } catch {
-        break;
+      } catch (err) {
+        if (!this.bindingLoopActive || this.closed || this.bindingPollClient !== pollClient) {
+          break;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/SessionNotFound|closed|aborted|ECONNREFUSED|ENOENT/i.test(msg)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
       }
     }
     if (this.bindingPollClient === pollClient) {
@@ -5966,21 +5984,29 @@ ${rawExpr}
     }
     pollClient.close();
   }
-  resolveBindingFrame(isMainFrame, frameUrl, frameName) {
+  async resolveBindingFrame(isMainFrame, frameUrl, frameName) {
     if (isMainFrame)
       return this.mainFrame();
-    const all = this.frames();
-    if (frameName) {
-      const byName = all.find((f) => f !== this.mainFrame() && f.name() === frameName);
-      if (byName)
-        return byName;
-    }
-    if (frameUrl) {
-      const byUrl = all.find((f) => f !== this.mainFrame() && f.url() === frameUrl);
-      if (byUrl)
-        return byUrl;
-    }
-    return this.mainFrame();
+    const matchIn = (all) => {
+      if (frameName) {
+        const byName = all.find((f) => f !== this.mainFrame() && f.name() === frameName);
+        if (byName)
+          return byName;
+      }
+      if (frameUrl) {
+        const byUrl = all.find((f) => f !== this.mainFrame() && f.url() === frameUrl);
+        if (byUrl)
+          return byUrl;
+      }
+      return;
+    };
+    const cached = matchIn(this.frames());
+    if (cached)
+      return cached;
+    await this.frameTreeOf().refresh().catch(() => {
+      return;
+    });
+    return matchIn(this.frames()) ?? this.mainFrame();
   }
   async handleExposedBindingCall(payload) {
     const ctrl = this.getOrCreateBindingControlClient();
@@ -6002,7 +6028,7 @@ ${rawExpr}
       }
       return v;
     });
-    const frame = this.resolveBindingFrame(payload.is_main_frame !== false, payload.frame_url, payload.frame_name);
+    const frame = await this.resolveBindingFrame(payload.is_main_frame !== false, payload.frame_url, payload.frame_name);
     const source = {
       context: this.browserContext,
       page: this,
@@ -7661,14 +7687,19 @@ class BrowserContextImpl {
     }
     const needsHandle = !!options?.handle;
     this.contextBindings.set(name, { callback, needsHandle });
+    const registeredPages = [];
     try {
       for (const p of this.openPages) {
         if (!p.isClosed()) {
           await p.registerExposedBinding(name, callback, needsHandle, true);
+          registeredPages.push(p);
         }
       }
     } catch (err) {
       this.contextBindings.delete(name);
+      for (const p of registeredPages) {
+        p.unregisterExposedBindingLocal(name);
+      }
       throw err;
     }
   }

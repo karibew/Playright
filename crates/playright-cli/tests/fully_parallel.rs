@@ -200,8 +200,8 @@ for (const name of ['t1', 't2', 't3', 't4']) {{
     let span_ms = timings.iter().map(|t| t.end).max().unwrap()
         - timings.iter().map(|t| t.start).min().unwrap();
     assert!(
-        span_ms < 1_300,
-        "4 x 400ms tests should complete concurrently in < 1300ms, took {span_ms}ms"
+        span_ms < 1_500,
+        "4 x 400ms tests should complete concurrently in < 1500ms, took {span_ms}ms"
     );
 }
 

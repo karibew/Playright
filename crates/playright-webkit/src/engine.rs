@@ -26,7 +26,7 @@ use playright_engine::{
 use playright_protocol::{
     EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, InterceptedDialogPayload,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
-    PageAssertionKind, RouteResolution, SelectOptionSpec, ViewportConfig,
+    PageAssertionKind, RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -2909,6 +2909,7 @@ impl EnginePage for WebKitPage {
     ) -> Result<String, EngineError> {
         let total_ms = timeout_ms.unwrap_or(30_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
+        let mut events_rx = self.subscribe_events();
         self.transport
             .call_with_timeout(
                 "navigate_frame",
@@ -2924,8 +2925,25 @@ impl EnginePage for WebKitPage {
 
         let target_state = wait_until.unwrap_or("load");
         if target_state != "commit" {
-            // Brief settle tick so the outgoing document starts unloading before readyState poll.
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Wait for the incoming document to report `frame_navigated` before polling
+            // `document.readyState`, so we never read `"complete"` from the outgoing document.
+            loop {
+                match tokio::time::timeout_at(deadline, events_rx.recv()).await {
+                    Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::FrameNavigated {
+                        frame_id: fid,
+                        ..
+                    }))) if fid == frame_id => break,
+                    Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {
+                        return Err(EngineError::coded(
+                            ErrorCode::NavigationTimeout,
+                            format!("frame.goto({url}) timed out after {total_ms}ms"),
+                            true,
+                        ));
+                    }
+                }
+            }
             let remaining = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .as_millis() as u64;
@@ -2985,8 +3003,27 @@ impl EnginePage for WebKitPage {
                     "load" => ready == "complete",
                     "networkidle" => {
                         if ready == "complete" {
-                            let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
-                            since.elapsed() >= Duration::from_millis(500)
+                            let is_idle = match self
+                                .transport
+                                .call_with_timeout(
+                                    "settle_probe",
+                                    json!({ "page_id": self.page_id }),
+                                    Duration::from_millis(probe_ms.min(500)),
+                                )
+                                .await
+                            {
+                                Ok(probe) => probe["pending"]
+                                    .as_array()
+                                    .is_some_and(|pending| pending.is_empty()),
+                                Err(_) => false,
+                            };
+                            if is_idle {
+                                let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                                since.elapsed() >= Duration::from_millis(500)
+                            } else {
+                                idle_since = None;
+                                false
+                            }
                         } else {
                             idle_since = None;
                             false

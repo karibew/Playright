@@ -3686,8 +3686,18 @@ async fn dispatch_command(
         }
         Command::ListFrames => {
             let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
-            let res = match page_opt {
-                Some(page) => page
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
                     .list_frames()
                     .await
                     .map(|frames| {
@@ -3697,7 +3707,7 @@ async fn dispatch_command(
                         )
                     })
                     .map_err(CodedAppError::from_engine),
-                None => Ok(ResponsePayload::QueryResult(serde_json::json!([]))),
+                Err(e) => Err(e),
             };
             (res, None)
         }
@@ -3729,17 +3739,23 @@ async fn dispatch_command(
             timeout_ms,
         } => {
             let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
-            let res = match page_opt {
-                Some(page) => page
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
                     .eval_in_frame(&frame_id, &expression, await_promise, timeout_ms)
                     .await
                     .map(ResponsePayload::EvalResult)
                     .map_err(CodedAppError::from_engine),
-                None => Err(CodedAppError::simple(
-                    ErrorCode::SessionNotFound,
-                    "session is not hot for frame.evaluate()",
-                    false,
-                )),
+                Err(e) => Err(e),
             };
             (res, None)
         }
@@ -3750,19 +3766,25 @@ async fn dispatch_command(
             timeout_ms,
         } => {
             let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
-            let res = match page_opt {
-                Some(page) => page
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
                     .navigate_frame(&frame_id, &url, wait_until.as_deref(), timeout_ms)
                     .await
                     .map(|final_url| {
                         ResponsePayload::QueryResult(serde_json::json!({ "url": final_url }))
                     })
                     .map_err(CodedAppError::from_engine),
-                None => Err(CodedAppError::simple(
-                    ErrorCode::SessionNotFound,
-                    "session is not hot for frame.goto()",
-                    false,
-                )),
+                Err(e) => Err(e),
             };
             (res, None)
         }
@@ -3772,19 +3794,25 @@ async fn dispatch_command(
             timeout_ms,
         } => {
             let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
-            let res = match page_opt {
-                Some(page) => page
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
                     .wait_for_frame_load_state(&frame_id, &load_state, timeout_ms)
                     .await
                     .map(|()| ResponsePayload::Ack {
                         message: "frame load state reached".to_string(),
                     })
                     .map_err(CodedAppError::from_engine),
-                None => Err(CodedAppError::simple(
-                    ErrorCode::SessionNotFound,
-                    "session is not hot for frame.waitForLoadState()",
-                    false,
-                )),
+                Err(e) => Err(e),
             };
             (res, None)
         }

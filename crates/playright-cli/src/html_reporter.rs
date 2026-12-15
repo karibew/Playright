@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,8 @@ pub(crate) const DEFAULT_SHOW_REPORT_PORT: u16 = 9323;
 const REPORT_CONN_LIMIT: usize = 64;
 const MAX_REQUEST_HEADER_BYTES: usize = 32 * 1024;
 const REPORT_DATA_PLACEHOLDER: &str = "__PLAYRIGHT_REPORT_JSON__";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// When to automatically open the generated HTML report in a browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -245,6 +248,9 @@ pub(crate) fn write_html_report(
     })?;
 
     let data_dir = output_folder.join("data");
+    if data_dir.is_dir() {
+        let _ = fs::remove_dir_all(&data_dir);
+    }
     let html = build_html_report(
         results,
         elapsed_ms,
@@ -588,8 +594,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("index.html");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".playright-{}-{file_name}.tmp",
+        ".playright-{}-{seq}-{file_name}.tmp",
         std::process::id()
     ));
     let mut f = fs::File::create(&tmp)?;
@@ -655,16 +662,17 @@ pub async fn run_show_report(opts: ShowReportOpts) -> anyhow::Result<()> {
     };
 
     let bound_port = listener.local_addr()?.port();
-    let url = if opts.host.contains(':') {
-        format!("http://[{}]:{bound_port}", opts.host)
-    } else {
-        format!("http://{}:{bound_port}", opts.host)
-    };
+    let bind_url = format_host_url(&opts.host, bound_port);
+    let open_url = browser_open_url(&opts.host, bound_port);
 
-    println!("\n  Serving HTML report at {url}. Press Ctrl+C to quit.\n");
+    if open_url != bind_url {
+        println!("\n  Serving HTML report at {open_url} (listening on {bind_url}). Press Ctrl+C to quit.\n");
+    } else {
+        println!("\n  Serving HTML report at {bind_url}. Press Ctrl+C to quit.\n");
+    }
 
     if !opts.no_open && !is_headless_or_ci() {
-        open_in_os_browser(&url);
+        open_in_os_browser(&open_url);
     }
 
     let conn_sem = Arc::new(Semaphore::new(REPORT_CONN_LIMIT));
@@ -692,6 +700,24 @@ pub async fn run_show_report(opts: ShowReportOpts) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn format_host_url(host: &str, port: u16) -> String {
+    let stripped = host.trim_start_matches('[').trim_end_matches(']');
+    if stripped.contains(':') {
+        format!("http://[{stripped}]:{port}")
+    } else {
+        format!("http://{stripped}:{port}")
+    }
+}
+
+fn browser_open_url(host: &str, port: u16) -> String {
+    let stripped = host.trim_start_matches('[').trim_end_matches(']');
+    if stripped == "0.0.0.0" || stripped == "::" {
+        format!("http://localhost:{port}")
+    } else {
+        format_host_url(host, port)
+    }
 }
 
 fn is_headless_or_ci() -> bool {
@@ -729,8 +755,21 @@ fn open_in_os_browser(url: &str) {
 }
 
 async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow::Result<()> {
-    let Some((method, target)) = read_http_request_line(&mut stream).await? else {
-        return Ok(());
+    let (method, target) = match read_http_request_line(&mut stream).await? {
+        ParsedRequestLine::Eof => return Ok(()),
+        ParsedRequestLine::BadRequest => {
+            write_http_resp(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                &[],
+                b"Bad Request",
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+        ParsedRequestLine::Valid { method, target } => (method, target),
     };
 
     let is_head = match method.as_str() {
@@ -741,6 +780,7 @@ async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow:
                 &mut stream,
                 "405 Method Not Allowed",
                 "text/plain; charset=utf-8",
+                &[],
                 b"Method Not Allowed",
                 false,
             )
@@ -758,6 +798,7 @@ async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow:
             &mut stream,
             "404 Not Found",
             "text/plain; charset=utf-8",
+            &[],
             b"Not Found",
             is_head,
         )
@@ -765,13 +806,14 @@ async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow:
         return Ok(());
     };
 
-    let bytes = match fs::read(&file_path) {
+    let bytes = match tokio::fs::read(&file_path).await {
         Ok(b) => b,
         Err(_) => {
             write_http_resp(
                 &mut stream,
                 "404 Not Found",
                 "text/plain; charset=utf-8",
+                &[],
                 b"Not Found",
                 is_head,
             )
@@ -781,7 +823,23 @@ async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow:
     };
 
     let content_type = mime_type_for_path(&file_path);
-    write_http_resp(&mut stream, "200 OK", content_type, &bytes, is_head).await
+    let is_data_asset = file_path
+        .strip_prefix(canon_root)
+        .is_ok_and(|rel| rel.starts_with("data"));
+    let extra_headers: &[(&str, &str)] = if is_data_asset {
+        &[("Content-Security-Policy", "sandbox")]
+    } else {
+        &[]
+    };
+    write_http_resp(
+        &mut stream,
+        "200 OK",
+        content_type,
+        extra_headers,
+        &bytes,
+        is_head,
+    )
+    .await
 }
 
 /// Resolves a decoded URL path under `canon_root` while rejecting path traversal,
@@ -848,47 +906,73 @@ fn mime_type_for_ext(ext: &str) -> &'static str {
     }
 }
 
-async fn read_http_request_line(stream: &mut TcpStream) -> anyhow::Result<Option<(String, String)>> {
+enum ParsedRequestLine {
+    Eof,
+    BadRequest,
+    Valid { method: String, target: String },
+}
+
+async fn read_http_request_line(stream: &mut TcpStream) -> anyhow::Result<ParsedRequestLine> {
     let mut raw = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Ok(None);
+            return Ok(if raw.is_empty() {
+                ParsedRequestLine::Eof
+            } else {
+                ParsedRequestLine::BadRequest
+            });
         }
         raw.extend_from_slice(&tmp[..n]);
         if raw.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if raw.len() > MAX_REQUEST_HEADER_BYTES {
-            return Ok(None);
+            return Ok(ParsedRequestLine::BadRequest);
         }
     }
     let text = String::from_utf8_lossy(&raw);
-    let first_line = text.lines().next().unwrap_or("");
+    let Some(first_line) = text.lines().next().filter(|l| !l.trim().is_empty()) else {
+        return Ok(ParsedRequestLine::BadRequest);
+    };
     let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    Ok(Some((method, target)))
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(ParsedRequestLine::BadRequest);
+    };
+    if !version.starts_with("HTTP/") || parts.next().is_some() {
+        return Ok(ParsedRequestLine::BadRequest);
+    }
+    Ok(ParsedRequestLine::Valid {
+        method: method.to_string(),
+        target: target.to_string(),
+    })
 }
 
 async fn write_http_resp(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
+    extra_headers: &[(&str, &str)],
     body: &[u8],
     head_only: bool,
 ) -> anyhow::Result<()> {
-    let hdr = format!(
+    let mut hdr = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cache-Control: no-cache\r\n\
-         Connection: close\r\n\r\n",
+         Connection: close\r\n",
         body.len()
     );
+    for (k, v) in extra_headers {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hdr, "{k}: {v}\r\n");
+    }
+    hdr.push_str("\r\n");
     stream.write_all(hdr.as_bytes()).await?;
     if !head_only {
         stream.write_all(body).await?;
@@ -1882,6 +1966,20 @@ mod tests {
             assert!(report_dir.join(rel).is_file());
         }
 
+        // Re-writing with no attachments prunes stale files from `data/`.
+        let stale_path = report_dir.join(atts[0]["path"].as_str().unwrap());
+        assert!(stale_path.is_file());
+        write_html_report(
+            &report_dir,
+            &[sample_event("clean pass", "passed", 0)],
+            100,
+            None,
+            Path::new("/repo"),
+            &meta,
+        )
+        .unwrap();
+        assert!(!stale_path.exists());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1920,6 +2018,12 @@ mod tests {
         assert_eq!(mime_type_for_path(Path::new("snap.webp")), "image/webp");
         assert_eq!(mime_type_for_path(Path::new("trace.zip")), "application/zip");
         assert_eq!(mime_type_for_path(Path::new("unknown.xyz")), "application/octet-stream");
+
+        assert_eq!(browser_open_url("0.0.0.0", 9323), "http://localhost:9323");
+        assert_eq!(browser_open_url("::", 9323), "http://localhost:9323");
+        assert_eq!(browser_open_url("[::]", 9323), "http://localhost:9323");
+        assert_eq!(browser_open_url("127.0.0.1", 9323), "http://127.0.0.1:9323");
+        assert_eq!(browser_open_url("::1", 9323), "http://[::1]:9323");
 
         let _ = fs::remove_dir_all(&tmp);
     }

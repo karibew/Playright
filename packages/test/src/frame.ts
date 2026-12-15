@@ -91,8 +91,6 @@ export class FrameImpl implements Frame {
   readonly isMain: boolean;
 
   private readonly tree: FrameTree;
-  /** Cached same-origin locator scope; null for main frame. */
-  private frameLocatorRef: FrameLocator | null;
 
   constructor(
     tree: FrameTree,
@@ -106,7 +104,6 @@ export class FrameImpl implements Frame {
     this.parent = parent;
     this.isMain = isMain;
     this.snapshot = snapshot;
-    this.frameLocatorRef = null;
   }
 
   update(snapshot: { url?: string; name?: string }): void {
@@ -170,13 +167,14 @@ export class FrameImpl implements Frame {
     if (this.isMain && !this.frameId) {
       return await this.page().evaluate<R, Arg>(pageFunction, arg as Arg);
     }
-    const wrapBox = typeof pageFunction === 'function';
     const rawExpr =
       typeof pageFunction === 'function'
         ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
         : arg !== undefined
           ? `(${pageFunction})(${JSON.stringify(arg)})`
           : pageFunction;
+    const wrapBox =
+      typeof pageFunction === 'function' || arg !== undefined || !/[;{}]/.test(rawExpr);
     const expression = wrapBox
       ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
       : rawExpr;
@@ -237,19 +235,15 @@ export class FrameImpl implements Frame {
     if (this.isMain || !this.parent) {
       return this.page();
     }
-    if (!this.frameLocatorRef) {
-      const parentScope = this.parent.scope();
-      if (this.snapshot.name) {
-        const escaped = this.snapshot.name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        this.frameLocatorRef = parentScope
-          .frameLocator(`iframe[name="${escaped}"], frame[name="${escaped}"], iframe[id="${escaped}"], frame[id="${escaped}"]`)
-          .first();
-      } else {
-        const idx = Math.max(0, this.parent.childList.indexOf(this));
-        this.frameLocatorRef = parentScope.frameLocator(FRAME_OWNERS).nth(idx);
-      }
+    const parentScope = this.parent.scope();
+    if (this.snapshot.name) {
+      const escaped = this.snapshot.name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return parentScope
+        .frameLocator(`iframe[name="${escaped}"], frame[name="${escaped}"], iframe[id="${escaped}"], frame[id="${escaped}"]`)
+        .first();
     }
-    return this.frameLocatorRef;
+    const idx = Math.max(0, this.parent.childList.indexOf(this));
+    return parentScope.frameLocator(FRAME_OWNERS).nth(idx);
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
@@ -408,8 +402,16 @@ export class FrameTree {
     if (ev.type === 'frame_detached') {
       const frame = this.byId.get(id);
       if (!frame || frame === this.main) return null;
-      frame.detached = true;
-      this.byId.delete(id);
+      const detachSubtree = (node: FrameImpl) => {
+        node.detached = true;
+        this.byId.delete(node.frameId);
+        const kids = node.childList;
+        node.childList = [];
+        for (const child of kids) {
+          detachSubtree(child);
+        }
+      };
+      detachSubtree(frame);
       if (frame.parent) {
         frame.parent.childList = frame.parent.childList.filter((c) => c !== frame);
       }

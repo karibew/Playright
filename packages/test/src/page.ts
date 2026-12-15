@@ -1910,8 +1910,15 @@ export class PageImpl implements Page {
     this.frameReady = fromStart
       ? Promise.resolve()
       : this.readFrameEvents(feed, this.frameSeq)
-          .then((list) => {
-            for (const ev of list) this.frameSeq = Math.max(this.frameSeq, ev.seq);
+          .then(async (list) => {
+            const tree = this.frameTreeOf();
+            for (const ev of list) {
+              this.frameSeq = Math.max(this.frameSeq, ev.seq);
+              tree.applyEvent(ev.kind);
+            }
+            // Seed from daemon snapshot so frames attached before any ring eviction
+            // are present in FrameTree when `framedetached` arrives.
+            await tree.refresh().catch(() => undefined);
           })
           .catch(() => undefined);
     this.syncSessionHook();
@@ -2447,6 +2454,10 @@ ${rawExpr}
     this.ensureBindingLoop();
   }
 
+  unregisterExposedBindingLocal(name: string): void {
+    this.exposedBindings.delete(name);
+  }
+
   private getOrCreateBindingControlClient(): DaemonSocketClient {
     if (!this.bindingControlClient) {
       this.bindingControlClient = new DaemonSocketClient(this.socketPath);
@@ -2503,8 +2514,19 @@ ${rawExpr}
           | undefined;
         if (!payload || !payload.call_id) continue;
         void this.handleExposedBindingCall(payload);
-      } catch {
-        break;
+      } catch (err) {
+        if (
+          !this.bindingLoopActive ||
+          this.closed ||
+          this.bindingPollClient !== pollClient
+        ) {
+          break;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/SessionNotFound|closed|aborted|ECONNREFUSED|ENOENT/i.test(msg)) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
       }
     }
     if (this.bindingPollClient === pollClient) {
@@ -2514,22 +2536,27 @@ ${rawExpr}
     pollClient.close();
   }
 
-  private resolveBindingFrame(
+  private async resolveBindingFrame(
     isMainFrame: boolean,
     frameUrl: string | null | undefined,
     frameName: string | null | undefined
-  ): Frame {
+  ): Promise<Frame> {
     if (isMainFrame) return this.mainFrame();
-    const all = this.frames();
-    if (frameName) {
-      const byName = all.find((f) => f !== this.mainFrame() && f.name() === frameName);
-      if (byName) return byName;
-    }
-    if (frameUrl) {
-      const byUrl = all.find((f) => f !== this.mainFrame() && f.url() === frameUrl);
-      if (byUrl) return byUrl;
-    }
-    return this.mainFrame();
+    const matchIn = (all: Frame[]): Frame | undefined => {
+      if (frameName) {
+        const byName = all.find((f) => f !== this.mainFrame() && f.name() === frameName);
+        if (byName) return byName;
+      }
+      if (frameUrl) {
+        const byUrl = all.find((f) => f !== this.mainFrame() && f.url() === frameUrl);
+        if (byUrl) return byUrl;
+      }
+      return undefined;
+    };
+    const cached = matchIn(this.frames());
+    if (cached) return cached;
+    await this.frameTreeOf().refresh().catch(() => undefined);
+    return matchIn(this.frames()) ?? this.mainFrame();
   }
 
   private async handleExposedBindingCall(payload: {
@@ -2567,7 +2594,7 @@ ${rawExpr}
       return v;
     });
 
-    const frame = this.resolveBindingFrame(
+    const frame = await this.resolveBindingFrame(
       payload.is_main_frame !== false,
       payload.frame_url,
       payload.frame_name
@@ -4739,14 +4766,19 @@ export class BrowserContextImpl implements BrowserContext {
     }
     const needsHandle = !!options?.handle;
     this.contextBindings.set(name, { callback, needsHandle });
+    const registeredPages: PageImpl[] = [];
     try {
       for (const p of this.openPages) {
         if (!p.isClosed()) {
           await p.registerExposedBinding(name, callback, needsHandle, true);
+          registeredPages.push(p);
         }
       }
     } catch (err) {
       this.contextBindings.delete(name);
+      for (const p of registeredPages) {
+        p.unregisterExposedBindingLocal(name);
+      }
       throw err;
     }
   }

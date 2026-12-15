@@ -1672,9 +1672,10 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
 
     let any_parallel = cfg_meta.fully_parallel.unwrap_or(false)
         || project_runs.iter().any(|p| p.fully_parallel)
-        || spec_files
+        || project_runs
             .iter()
-            .any(|f| file_may_have_parallel_describe(&f.to_string_lossy()));
+            .flat_map(|p| &p.files)
+            .any(|f| file_may_have_parallel_describe(f));
     let worker_count = opts
         .workers
         .or(cfg_meta.workers)
@@ -1740,8 +1741,14 @@ pub async fn run_test_command(paths: &RuntimePaths, opts: TestCmdOpts) -> anyhow
         };
 
         let collected_units = if !parallel_candidates.is_empty() {
+            let single_line = if line_filters.len() == 1 && parallel_candidates.len() == 1 {
+                line_filters.get(&parallel_candidates[0]).copied()
+            } else {
+                None
+            };
             let mut collect_job = WorkerJobPayload {
                 spec_files: parallel_candidates.clone(),
+                line_filter: single_line,
                 project_name: run.name.clone(),
                 project_use: run.r#use.clone(),
                 include_tests: if run.unfiltered {

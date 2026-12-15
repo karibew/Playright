@@ -222,6 +222,10 @@ struct TrackedFrame {
     cdp_session_id: String,
     /// Default main-world execution context ID inside `cdp_session_id`.
     execution_context_id: Option<i64>,
+    /// Latest committed CDP `loaderId` for this frame.
+    loader_id: Option<String>,
+    /// Whether `TelemetryEventKind::FrameAttached` has already been emitted for this frame.
+    attached_emitted: bool,
     /// Monotonic insertion order for stable `page.frames()` ordering.
     order: u64,
 }
@@ -257,7 +261,7 @@ struct PageTelemetryState {
     exposed_bindings: HashSet<String>,
     cdp_binding_installed: bool,
     next_binding_call_id: u64,
-    pending_bindings: HashMap<String, (i64, u64)>,
+    pending_bindings: HashMap<String, (String, i64, u64)>,
     pending_binding_order: VecDeque<String>,
     binding_queue: VecDeque<ExposedBindingCallPayload>,
     binding_notify: Arc<Notify>,
@@ -297,6 +301,8 @@ struct PageTelemetryState {
     frame_order_seq: u64,
     /// Attached OOPIF flattened sessions (`cdp_session_id -> root frame_id`).
     oopif_sessions: HashMap<String, String>,
+    /// Whether JavaScript execution is enabled for this page (propagated to OOPIFs).
+    javascript_enabled: bool,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -469,6 +475,7 @@ impl PageTelemetryState {
             frame_tree: HashMap::new(),
             frame_order_seq: 1,
             oopif_sessions: HashMap::new(),
+            javascript_enabled: true,
         }
     }
 
@@ -485,6 +492,8 @@ impl PageTelemetryState {
                 url: "about:blank".to_string(),
                 cdp_session_id,
                 execution_context_id: None,
+                loader_id: None,
+                attached_emitted: true,
                 order: 0,
             },
         );
@@ -955,6 +964,7 @@ impl BrowserEngine for ChromiumEngine {
                 .await?;
         }
         if !opts.javascript_enabled {
+            ctx.telemetry.lock().await.javascript_enabled = false;
             ctx.conn
                 .call(
                     Some(&ctx.cdp_session_id),
@@ -1172,6 +1182,7 @@ impl ChromiumContext {
         telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
         telemetry_state.http_credentials = self.http_credentials.clone();
+        telemetry_state.javascript_enabled = self.javascript_enabled;
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
@@ -5283,7 +5294,7 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn expose_binding(&self, name: &str) -> Result<(), EngineError> {
-        let need_install = {
+        let (need_install, oopif_sids) = {
             let guard = self.telemetry.lock().await;
             if guard.exposed_bindings.contains(name) {
                 return Err(EngineError::coded(
@@ -5292,7 +5303,8 @@ impl EnginePage for ChromiumPage {
                     false,
                 ));
             }
-            !guard.cdp_binding_installed
+            let oopifs: Vec<String> = guard.oopif_sessions.keys().cloned().collect();
+            (!guard.cdp_binding_installed, oopifs)
         };
         if need_install {
             self.conn
@@ -5330,6 +5342,40 @@ impl EnginePage for ChromiumPage {
                 })),
             )
             .await;
+        // Propagate binding to any already-attached cross-origin iframe (OOPIF) sessions.
+        let short = Duration::from_millis(1500);
+        for osid in oopif_sids {
+            let _ = self
+                .conn
+                .call_with_timeout(
+                    Some(&osid),
+                    "Runtime.addBinding",
+                    Some(json!({ "name": CDP_INTERNAL_BINDING_NAME })),
+                    short,
+                )
+                .await;
+            let _ = self
+                .conn
+                .call_with_timeout(
+                    Some(&osid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": wrapper_js })),
+                    short,
+                )
+                .await;
+            let _ = self
+                .conn
+                .call_with_timeout(
+                    Some(&osid),
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": wrapper_js,
+                        "returnByValue": true,
+                    })),
+                    short,
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -5337,16 +5383,22 @@ impl EnginePage for ChromiumPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<ExposedBindingCallPayload>, EngineError> {
-        let mut item = {
-            let mut guard = self.telemetry.lock().await;
-            guard.binding_queue.pop_front()
-        };
-        if item.is_none() {
-            let notify = self.telemetry.lock().await.binding_notify.clone();
-            let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-            item = self.telemetry.lock().await.binding_queue.pop_front();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let notify = {
+                let mut guard = self.telemetry.lock().await;
+                if let Some(item) = guard.binding_queue.pop_front() {
+                    return Ok(Some(item));
+                }
+                Arc::clone(&guard.binding_notify)
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            if tokio::time::timeout_at(deadline, notify.notified()).await.is_err() {
+                return Ok(self.telemetry.lock().await.binding_queue.pop_front());
+            }
         }
-        Ok(item)
     }
 
     async fn resolve_exposed_binding(
@@ -5359,9 +5411,17 @@ impl EnginePage for ChromiumPage {
     ) -> Result<(), EngineError> {
         let entry = {
             let mut guard = self.telemetry.lock().await;
-            guard.pending_bindings.remove(call_id)
+            let removed = guard.pending_bindings.remove(call_id);
+            while let Some(front) = guard.pending_binding_order.front() {
+                if !guard.pending_bindings.contains_key(front) {
+                    guard.pending_binding_order.pop_front();
+                } else {
+                    break;
+                }
+            }
+            removed
         };
-        let Some((exec_ctx_id, page_seq)) = entry else {
+        let Some((caller_sid, exec_ctx_id, page_seq)) = entry else {
             return Ok(());
         };
         let result_json = match result {
@@ -5388,7 +5448,7 @@ impl EnginePage for ChromiumPage {
         }
         let _ = self
             .conn
-            .call(Some(&self.cdp_session_id), "Runtime.evaluate", Some(params))
+            .call(Some(&caller_sid), "Runtime.evaluate", Some(params))
             .await;
         Ok(())
     }
@@ -5691,25 +5751,25 @@ impl EnginePage for ChromiumPage {
         let started = tokio::time::Instant::now();
         let deadline = started + Duration::from_millis(total_ms);
 
-        let mut cdp_sid_opt = {
+        let mut frame_meta_opt = {
             self.telemetry
                 .lock()
                 .await
                 .frame_tree
                 .get(frame_id)
-                .map(|f| f.cdp_session_id.clone())
+                .map(|f| (f.cdp_session_id.clone(), f.loader_id.clone(), f.url.clone()))
         };
-        if cdp_sid_opt.is_none() {
+        if frame_meta_opt.is_none() {
             let _ = self.list_frames().await;
-            cdp_sid_opt = self
+            frame_meta_opt = self
                 .telemetry
                 .lock()
                 .await
                 .frame_tree
                 .get(frame_id)
-                .map(|f| f.cdp_session_id.clone());
+                .map(|f| (f.cdp_session_id.clone(), f.loader_id.clone(), f.url.clone()));
         }
-        let cdp_sid = cdp_sid_opt.ok_or_else(|| {
+        let (cdp_sid, prev_loader_id, prev_url) = frame_meta_opt.ok_or_else(|| {
             EngineError::coded(
                 ErrorCode::InvalidRequest,
                 format!("frame '{frame_id}' was detached or not found"),
@@ -5742,6 +5802,28 @@ impl EnginePage for ChromiumPage {
 
         let target_state = wait_until.unwrap_or("load");
         if target_state != "commit" {
+            // Wait for the new document to commit (loaderId or URL change) before polling
+            // `document.readyState`, so we do not return early on the outgoing document's "complete".
+            let expected_loader = nav_res["loaderId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if expected_loader.is_some() && expected_loader != prev_loader_id {
+                loop {
+                    let committed = {
+                        let guard = self.telemetry.lock().await;
+                        guard.frame_tree.get(frame_id).is_some_and(|f| {
+                            f.loader_id == expected_loader
+                                || (f.loader_id.is_some() && f.loader_id != prev_loader_id)
+                                || (!f.url.is_empty() && f.url != prev_url)
+                        })
+                    };
+                    if committed || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
             let remaining = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .as_millis() as u64;
@@ -5850,6 +5932,7 @@ fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value, cdp_sessio
                 .find(|(_, root_fid)| root_fid.as_str() == frame_id)
                 .map(|(sid, _)| sid.clone());
             let effective_sid = owned_by_oopif.unwrap_or_else(|| cdp_session_id.to_string());
+            let loader_id = frame_obj["loaderId"].as_str().map(ToString::to_string);
             if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
                 if parent_id.is_some() {
                     existing.parent_frame_id = parent_id;
@@ -5859,6 +5942,9 @@ fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value, cdp_sessio
                 }
                 if !full_url.is_empty() {
                     existing.url = full_url;
+                }
+                if loader_id.is_some() {
+                    existing.loader_id = loader_id;
                 }
                 existing.cdp_session_id = effective_sid;
             } else {
@@ -5872,6 +5958,8 @@ fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value, cdp_sessio
                         url: full_url,
                         cdp_session_id: effective_sid,
                         execution_context_id: None,
+                        loader_id,
+                        attached_emitted: true,
                         order,
                     },
                 );
@@ -6544,40 +6632,119 @@ async fn cdp_event_router(
                             .join(" ")
                     })
                     .unwrap_or_default();
-                let mut args = Vec::new();
-                if let Some(arr) = raw_args {
-                    args.reserve(arr.len().min(MAX_CONSOLE_ARGS));
-                    for a in arr.iter().take(MAX_CONSOLE_ARGS) {
+                let frame_origin = {
+                    let guard = state_arc.lock().await;
+                    if !guard.main_cdp_session_id.is_empty() && sid != guard.main_cdp_session_id {
+                        guard
+                            .oopif_sessions
+                            .get(&sid)
+                            .and_then(|fid| guard.frame_tree.get(fid))
+                            .and_then(|f| extract_url_origin(&f.url))
+                    } else {
+                        None
+                    }
+                };
+                let location = extract_cdp_console_location(&ev.params);
+                let raw_vec: Vec<Value> = raw_args
+                    .map(|arr| arr.iter().take(MAX_CONSOLE_ARGS).cloned().collect())
+                    .unwrap_or_default();
+                let needs_async = raw_vec
+                    .iter()
+                    .any(|a| a["type"].as_str() == Some("object") && a["objectId"].as_str().is_some());
+                if needs_async {
+                    let conn_c = Arc::clone(&conn);
+                    let sid_c = sid.clone();
+                    let state_c = Arc::clone(&state_arc);
+                    tokio::spawn(async move {
+                        let budget = tokio::time::Instant::now() + Duration::from_millis(250);
+                        let mut args = Vec::with_capacity(raw_vec.len());
+                        for a in &raw_vec {
+                            let rem = budget.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                args.push(ConsoleArg {
+                                    value: None,
+                                    preview: a["description"]
+                                        .as_str()
+                                        .or_else(|| a["type"].as_str())
+                                        .map(clip_preview),
+                                    unserializable: true,
+                                });
+                            } else {
+                                let extracted = tokio::time::timeout(
+                                    rem,
+                                    extract_cdp_console_arg(&conn_c, &sid_c, a),
+                                )
+                                .await
+                                .unwrap_or_else(|_| ConsoleArg {
+                                    value: None,
+                                    preview: a["description"]
+                                        .as_str()
+                                        .or_else(|| a["type"].as_str())
+                                        .map(clip_preview),
+                                    unserializable: true,
+                                });
+                                args.push(extracted);
+                            }
+                        }
+                        let kind = match level.as_str() {
+                            "error" => TelemetryEventKind::ConsoleError {
+                                message: args_txt,
+                                frame_origin,
+                                args,
+                                location,
+                            },
+                            "warning" => TelemetryEventKind::ConsoleWarn {
+                                message: args_txt,
+                                frame_origin,
+                                args,
+                                location,
+                            },
+                            _ => TelemetryEventKind::ConsoleInfo {
+                                level,
+                                message: args_txt,
+                                frame_origin,
+                                args,
+                                location,
+                            },
+                        };
+                        let _ = state_c
+                            .lock()
+                            .await
+                            .events_tx
+                            .send(EngineRawEvent::Telemetry(kind));
+                    });
+                } else {
+                    let mut args = Vec::with_capacity(raw_vec.len());
+                    for a in &raw_vec {
                         args.push(extract_cdp_console_arg(&conn, &sid, a).await);
                     }
+                    let kind = match level.as_str() {
+                        "error" => TelemetryEventKind::ConsoleError {
+                            message: args_txt,
+                            frame_origin,
+                            args,
+                            location,
+                        },
+                        "warning" => TelemetryEventKind::ConsoleWarn {
+                            message: args_txt,
+                            frame_origin,
+                            args,
+                            location,
+                        },
+                        _ => TelemetryEventKind::ConsoleInfo {
+                            level,
+                            message: args_txt,
+                            frame_origin,
+                            args,
+                            location,
+                        },
+                    };
+                    let _ = state_arc
+                        .lock()
+                        .await
+                        .events_tx
+                        .send(EngineRawEvent::Telemetry(kind));
                 }
-                let location = extract_cdp_console_location(&ev.params);
-                let kind = match level.as_str() {
-                    "error" => TelemetryEventKind::ConsoleError {
-                        message: args_txt,
-                        frame_origin: None,
-                        args,
-                        location,
-                    },
-                    "warning" => TelemetryEventKind::ConsoleWarn {
-                        message: args_txt,
-                        frame_origin: None,
-                        args,
-                        location,
-                    },
-                    _ => TelemetryEventKind::ConsoleInfo {
-                        level,
-                        message: args_txt,
-                        frame_origin: None,
-                        args,
-                        location,
-                    },
-                };
-                let _ = state_arc
-                    .lock()
-                    .await
-                    .events_tx
-                    .send(EngineRawEvent::Telemetry(kind));
             }
             "Runtime.exceptionThrown" => {
                 let desc = ev.params["exceptionDetails"]["exception"]["description"]
@@ -6682,6 +6849,13 @@ async fn cdp_event_router(
                         if guard.exposed_bindings.contains(&binding_name) {
                             let cid = format!("cdp-bind-{}", guard.next_binding_call_id);
                             guard.next_binding_call_id += 1;
+                            while let Some(front) = guard.pending_binding_order.front() {
+                                if !guard.pending_bindings.contains_key(front) {
+                                    guard.pending_binding_order.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
                             while guard.pending_bindings.len() >= 1024 {
                                 match guard.pending_binding_order.pop_front() {
                                     Some(oldest) => {
@@ -6690,10 +6864,15 @@ async fn cdp_event_router(
                                     None => break,
                                 }
                             }
+                            if guard.pending_binding_order.len() > 2048 {
+                                let live: HashSet<String> =
+                                    guard.pending_bindings.keys().cloned().collect();
+                                guard.pending_binding_order.retain(|k| live.contains(k));
+                            }
                             guard.pending_binding_order.push_back(cid.clone());
                             guard
                                 .pending_bindings
-                                .insert(cid.clone(), (exec_ctx_id, page_seq));
+                                .insert(cid.clone(), (sid.clone(), exec_ctx_id, page_seq));
                             guard.binding_queue.push_back(ExposedBindingCallPayload {
                                 call_id: cid,
                                 name: binding_name,
@@ -6795,7 +6974,7 @@ async fn cdp_event_router(
                         .write()
                         .await
                         .insert(iframe_sid.to_string(), Arc::clone(&state_arc));
-                    {
+                    let (js_enabled, exposed_names) = {
                         let mut guard = state_arc.lock().await;
                         guard
                             .oopif_sessions
@@ -6818,16 +6997,28 @@ async fn cdp_event_router(
                                 target_id.to_string(),
                                 TrackedFrame {
                                     frame_id: target_id.to_string(),
-                                    parent_frame_id: parent_id,
+                                    parent_frame_id: parent_id.clone(),
                                     name: String::new(),
-                                    url,
+                                    url: url.clone(),
                                     cdp_session_id: iframe_sid.to_string(),
                                     execution_context_id: None,
+                                    loader_id: None,
+                                    attached_emitted: true,
                                     order,
                                 },
                             );
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::FrameAttached {
+                                    frame_id: target_id.to_string(),
+                                    parent_frame_id: parent_id,
+                                    name: String::new(),
+                                    url,
+                                },
+                            ));
                         }
-                    }
+                        let names: Vec<String> = guard.exposed_bindings.iter().cloned().collect();
+                        (guard.javascript_enabled, names)
+                    };
                     let conn_f = Arc::clone(&conn);
                     let fsid = iframe_sid.to_string();
                     tokio::spawn(async move {
@@ -6851,6 +7042,48 @@ async fn cdp_event_router(
                                 short,
                             ),
                         );
+                        if !js_enabled {
+                            let _ = conn_f
+                                .call_with_timeout(
+                                    Some(&fsid),
+                                    "Emulation.setScriptExecutionDisabled",
+                                    Some(json!({ "value": true })),
+                                    short,
+                                )
+                                .await;
+                        }
+                        if !exposed_names.is_empty() {
+                            let _ = conn_f
+                                .call_with_timeout(
+                                    Some(&fsid),
+                                    "Runtime.addBinding",
+                                    Some(json!({ "name": CDP_INTERNAL_BINDING_NAME })),
+                                    short,
+                                )
+                                .await;
+                            for bname in &exposed_names {
+                                let wrapper_js = cdp_expose_binding_wrapper_js(bname);
+                                let _ = conn_f
+                                    .call_with_timeout(
+                                        Some(&fsid),
+                                        "Page.addScriptToEvaluateOnNewDocument",
+                                        Some(json!({ "source": wrapper_js })),
+                                        short,
+                                    )
+                                    .await;
+                                let _ = conn_f
+                                    .call_with_timeout(
+                                        Some(&fsid),
+                                        "Runtime.evaluate",
+                                        Some(json!({
+                                            "expression": wrapper_js,
+                                            "returnByValue": true,
+                                        })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                        }
                         if waiting {
                             let _ = conn_f
                                 .call_with_timeout(
@@ -6916,7 +7149,21 @@ async fn cdp_event_router(
                     guard.frames.insert(id.to_string());
                     if let Some(existing) = guard.frame_tree.get_mut(id) {
                         if parent_id.is_some() {
-                            existing.parent_frame_id = parent_id;
+                            existing.parent_frame_id = parent_id.clone();
+                        }
+                        if !existing.attached_emitted {
+                            existing.attached_emitted = true;
+                            let emit_parent = existing.parent_frame_id.clone();
+                            let emit_name = existing.name.clone();
+                            let emit_url = existing.url.clone();
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::FrameAttached {
+                                    frame_id: id.to_string(),
+                                    parent_frame_id: emit_parent,
+                                    name: emit_name,
+                                    url: emit_url,
+                                },
+                            ));
                         }
                     } else {
                         let order = guard.next_frame_order();
@@ -6929,6 +7176,8 @@ async fn cdp_event_router(
                                 url: String::new(),
                                 cdp_session_id: sid.clone(),
                                 execution_context_id: None,
+                                loader_id: None,
+                                attached_emitted: true,
                                 order,
                             },
                         );
@@ -6971,6 +7220,7 @@ async fn cdp_event_router(
                     };
                     let parent_id_raw = frame_obj["parentId"].as_str().map(ToString::to_string);
                     let name = frame_obj["name"].as_str().unwrap_or("").to_string();
+                    let loader_id = frame_obj["loaderId"].as_str().map(ToString::to_string);
 
                     let (is_main, seeds_arc_opt) = {
                         let mut guard = state_arc.lock().await;
@@ -6986,6 +7236,9 @@ async fn cdp_event_router(
                             }
                             existing.name = name.clone();
                             existing.url = full_url.clone();
+                            if loader_id.is_some() {
+                                existing.loader_id = loader_id;
+                            }
                             existing.cdp_session_id = sid.clone();
                             existing.parent_frame_id.clone()
                         } else {
@@ -6999,6 +7252,8 @@ async fn cdp_event_router(
                                     url: full_url.clone(),
                                     cdp_session_id: sid.clone(),
                                     execution_context_id: None,
+                                    loader_id,
+                                    attached_emitted: true,
                                     order,
                                 },
                             );

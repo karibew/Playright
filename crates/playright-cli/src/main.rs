@@ -375,10 +375,10 @@ enum Subcommands {
         /// Path to the HTML report directory (default: playwright-report or PLAYWRIGHT_HTML_REPORT)
         report_dir: Option<std::path::PathBuf>,
         /// Host to bind the local HTTP server to
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, env = "PLAYWRIGHT_HTML_HOST", default_value = "127.0.0.1")]
         host: String,
         /// Port to bind the local HTTP server to (falls back to an ephemeral port if in use)
-        #[arg(long, default_value_t = 9323)]
+        #[arg(long, env = "PLAYWRIGHT_HTML_PORT", default_value_t = 9323)]
         port: u16,
         /// Do not automatically open the report in the default browser
         #[arg(long)]
