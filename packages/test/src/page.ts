@@ -2906,6 +2906,172 @@ ${rawExpr}
     await abortableDelay(timeout);
   }
 
+  async pause(): Promise<void> {
+    if (this.closed) return;
+    const pwDebugRaw = process.env.PWDEBUG?.trim();
+    const pwDebug = Boolean(
+      pwDebugRaw && pwDebugRaw !== '0' && pwDebugRaw.toLowerCase() !== 'false'
+    );
+    const pauseFile = process.env.PLAYRIGHT_PAUSE_FILE?.trim() || '';
+    const isHeaded = process.env.PLAYRIGHT_HEADED === '1';
+    const hasTty = Boolean(process.stdin && process.stdin.isTTY);
+    const isCi = Boolean(
+      process.env.CI && process.env.CI !== '0' && process.env.CI.toLowerCase() !== 'false'
+    );
+
+    const shouldPause = pwDebug || Boolean(pauseFile) || (isHeaded && hasTty && !isCi);
+    if (!shouldPause) {
+      process.stderr.write(
+        '[playright] page.pause() skipped in non-interactive headless mode (run with --debug or PWDEBUG=1 to pause)\n'
+      );
+      return;
+    }
+
+    const url = this.url();
+    const hints: string[] = [];
+    if (hasTty) hints.push('press ENTER in this terminal');
+    if (isHeaded) hints.push('click "Resume" in the browser');
+    if (pauseFile) hints.push(`create "${pauseFile}"`);
+    const hintText = hints.length > 0 ? hints.join(', or ') : 'press Ctrl+C to abort';
+    process.stderr.write(`[playright] Paused at ${url} — ${hintText} to resume.\n`);
+
+    if (pauseFile && fsSync.existsSync(pauseFile)) {
+      process.stderr.write('[playright] Resuming execution (resume signal file present).\n');
+      return;
+    }
+
+    let bannerInjected = false;
+    if (isHeaded || pwDebug) {
+      try {
+        bannerInjected = await this.evaluate<boolean>(
+          `(() => {
+            window.__playrightPauseResumed = false;
+            const existing = document.getElementById('__playright_pause_banner__');
+            if (existing) existing.remove();
+            if (!document.body) return false;
+            const bar = document.createElement('div');
+            bar.id = '__playright_pause_banner__';
+            bar.setAttribute(
+              'style',
+              'position:fixed;top:12px;right:12px;z-index:2147483647;display:flex;align-items:center;gap:10px;' +
+              'padding:8px 12px;border-radius:999px;background:#0b1120;color:#f8fafc;' +
+              'border:1px solid #10b981;box-shadow:0 8px 24px rgba(0,0,0,0.45);' +
+              'font:600 12px/1 ui-sans-serif,-apple-system,BlinkMacSystemFont,sans-serif;'
+            );
+            const label = document.createElement('span');
+            label.textContent = 'PlayRight Paused';
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = 'Resume';
+            btn.setAttribute(
+              'style',
+              'cursor:pointer;border:none;border-radius:999px;padding:5px 12px;' +
+              'background:#10b981;color:#042f2e;font:700 12px/1 ui-sans-serif,sans-serif;'
+            );
+            btn.addEventListener('click', () => {
+              window.__playrightPauseResumed = true;
+              bar.remove();
+            });
+            bar.appendChild(label);
+            bar.appendChild(btn);
+            document.body.appendChild(bar);
+            return true;
+          })()`
+        );
+      } catch {
+        bannerInjected = false;
+      }
+    }
+
+    let fileTimer: ReturnType<typeof setInterval> | null = null;
+    let bannerTimer: ReturnType<typeof setInterval> | null = null;
+    let onStdinData: ((chunk: Buffer | string) => void) | null = null;
+    let stdinResumed = false;
+
+    const cleanup = () => {
+      if (fileTimer) {
+        clearInterval(fileTimer);
+        fileTimer = null;
+      }
+      if (bannerTimer) {
+        clearInterval(bannerTimer);
+        bannerTimer = null;
+      }
+      if (onStdinData && process.stdin) {
+        process.stdin.off('data', onStdinData);
+        onStdinData = null;
+      }
+      if (stdinResumed && process.stdin) {
+        process.stdin.pause();
+        stdinResumed = false;
+      }
+    };
+
+    try {
+      await raceTestAbort(
+        new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            cleanup();
+            resolve();
+          };
+
+          if (pauseFile) {
+            fileTimer = setInterval(() => {
+              if (this.closed || fsSync.existsSync(pauseFile)) {
+                finish();
+              }
+            }, 50);
+          }
+
+          if (hasTty && process.stdin) {
+            onStdinData = (chunk: Buffer | string) => {
+              const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+              if (s.includes('\n') || s.includes('\r')) {
+                finish();
+              }
+            };
+            process.stdin.on('data', onStdinData);
+            process.stdin.resume();
+            stdinResumed = true;
+          }
+
+          if (bannerInjected) {
+            let checking = false;
+            bannerTimer = setInterval(() => {
+              if (done || checking) return;
+              if (this.closed) {
+                finish();
+                return;
+              }
+              checking = true;
+              this.evaluate<boolean>('Boolean(window.__playrightPauseResumed)')
+                .then((resumed) => {
+                  if (resumed) finish();
+                })
+                .catch(() => {
+                  if (this.closed) finish();
+                })
+                .finally(() => {
+                  checking = false;
+                });
+            }, 250);
+          }
+        })
+      );
+    } finally {
+      cleanup();
+      if (bannerInjected && !this.closed) {
+        await this.evaluate(
+          `(() => { const el = document.getElementById('__playright_pause_banner__'); if (el) el.remove(); })()`
+        ).catch(() => undefined);
+      }
+      process.stderr.write('[playright] Resuming execution.\n');
+    }
+  }
+
   async waitForLoadState(state: LoadState = 'load', options?: TimeoutOption): Promise<void> {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, 'wait_for_load_state', {

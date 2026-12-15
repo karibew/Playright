@@ -1114,6 +1114,12 @@ export interface Page {
     options?: TimeoutOption
   ): Promise<void>;
   waitForTimeout(timeout: number): Promise<void>;
+  /**
+   * Pauses script execution when running with `PWDEBUG=1`, `playright test --debug`,
+   * `PLAYRIGHT_PAUSE_FILE`, or interactively in headed mode. In non-interactive headless
+   * mode without `PWDEBUG`, logs a notice and returns immediately.
+   */
+  pause(): Promise<void>;
   waitForLoadState(state?: LoadState, options?: TimeoutOption): Promise<void>;
   emulateMedia(options?: EmulateMediaOptions): Promise<void>;
   waitForResponse(
