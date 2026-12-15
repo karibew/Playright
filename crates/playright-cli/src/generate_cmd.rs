@@ -712,6 +712,11 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                 audit: None,
                 quarantine: false,
                 suppress_html_open: true,
+                impacted: false,
+                impact_base: None,
+                impact_map: None,
+                mock_mode: None,
+                mock_dir: None,
             },
         )
         .await?;

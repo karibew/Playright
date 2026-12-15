@@ -67,6 +67,8 @@ export type {
   LaunchOptions,
   Locator,
   LocatorWaitForOptions,
+  MockMode,
+  MockOptions,
   NewContextOptions,
   Page,
   PdfMargin,

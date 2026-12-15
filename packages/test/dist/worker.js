@@ -1,8 +1,8 @@
 // src/worker.ts
-import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
-import fsSync2 from "node:fs";
-import fs9 from "node:fs/promises";
-import path8 from "node:path";
+import { createHash as createHash4, randomUUID as randomUUID4 } from "node:crypto";
+import fsSync3 from "node:fs";
+import fs10 from "node:fs/promises";
+import path9 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/apiCall.ts
@@ -1939,11 +1939,468 @@ async function runConfiguredAudits(page, config) {
   };
 }
 
+// src/mock-vault.ts
+import { createHash, randomUUID } from "node:crypto";
+import fsSync from "node:fs";
+import fs2 from "node:fs/promises";
+import path from "node:path";
+var DEFAULT_VOLATILE_QUERY_PARAMS = new Set([
+  "_",
+  "t",
+  "ts",
+  "timestamp",
+  "nonce",
+  "state",
+  "cb",
+  "cachebust",
+  "cache_bust",
+  "requestid",
+  "request_id",
+  "correlationid",
+  "correlation_id",
+  "traceid",
+  "trace_id",
+  "x-request-id"
+]);
+var DEFAULT_VOLATILE_BODY_FIELDS = new Set([
+  "timestamp",
+  "createdat",
+  "updatedat",
+  "created_at",
+  "updated_at",
+  "nonce",
+  "requestid",
+  "request_id",
+  "correlationid",
+  "correlation_id",
+  "idempotencykey",
+  "idempotency_key",
+  "clienttimestamp",
+  "client_timestamp"
+]);
+var SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "x-session-token",
+  "x-access-token",
+  "api-key"
+]);
+var SENSITIVE_BODY_KEYS = new Set([
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "token",
+  "access_token",
+  "accesstoken",
+  "refresh_token",
+  "refreshtoken",
+  "id_token",
+  "idtoken",
+  "api_key",
+  "apikey",
+  "private_key",
+  "privatekey",
+  "client_secret",
+  "clientsecret",
+  "credit_card",
+  "creditcard",
+  "card_number",
+  "cardnumber",
+  "cvv",
+  "ssn"
+]);
+var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+var ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b/g;
+var EPOCH_MS_RE = /\b1[5-9]\d{11}\b/g;
+var INLINE_SECRET_PATTERNS = [
+  /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+  /\b(?:sk_live_|sk_test_|rk_live_)[A-Za-z0-9_]{8,}\b/g,
+  /\b(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{12,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+  /-----BEGIN(?: RSA)? PRIVATE KEY-----[\s\S]*?-----END(?: RSA)? PRIVATE KEY-----/g
+];
+var BEARER_RE = /\bBearer\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}/g;
+var STRIP_RESPONSE_HEADERS = new Set([
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+  "connection"
+]);
+function resolveMockConfig(useMock, envMode, envDir) {
+  const base = typeof useMock === "string" ? { mode: useMock } : useMock && typeof useMock === "object" ? { ...useMock } : {};
+  const rawMode = (envMode?.trim() || base.mode || "").toLowerCase();
+  if (!rawMode || rawMode === "off") {
+    return;
+  }
+  if (rawMode !== "record" && rawMode !== "replay" && rawMode !== "auto") {
+    throw new Error(`Invalid mock mode "${rawMode}". Expected one of: record, replay, auto, off`);
+  }
+  const dir = (envDir?.trim() || base.dir?.trim() || ".playright/mocks").trim();
+  return {
+    mode: rawMode,
+    dir,
+    url: base.url,
+    filter: base.filter === "all" ? "all" : "api",
+    strict: base.strict ?? true,
+    ignoreQueryParams: Array.isArray(base.ignoreQueryParams) ? base.ignoreQueryParams : [],
+    ignoreBodyFields: Array.isArray(base.ignoreBodyFields) ? base.ignoreBodyFields : []
+  };
+}
+function normalizeVolatileString(value) {
+  return value.replace(UUID_RE, "<uuid>").replace(ISO_TS_RE, "<timestamp>").replace(EPOCH_MS_RE, "<epoch>");
+}
+function canonicalizeUrl(rawUrl, extraIgnoreParams = []) {
+  const ignore = new Set(DEFAULT_VOLATILE_QUERY_PARAMS);
+  for (const p of extraIgnoreParams) {
+    ignore.add(p.toLowerCase());
+  }
+  const safeUrl = redactUrl(rawUrl);
+  let parsed;
+  try {
+    parsed = new URL(safeUrl);
+  } catch {
+    return redactInlineSecrets(normalizeVolatileString(safeUrl));
+  }
+  const host = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" ? "localhost" : parsed.host.toLowerCase();
+  const pathname = redactInlineSecrets(normalizeVolatileString(parsed.pathname));
+  const keptParams = [];
+  for (const [k, v] of parsed.searchParams.entries()) {
+    if (ignore.has(k.toLowerCase()))
+      continue;
+    keptParams.push([k, redactInlineSecrets(normalizeVolatileString(v))]);
+  }
+  keptParams.sort((a, b) => a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]));
+  const qs = keptParams.length > 0 ? `?${keptParams.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}` : "";
+  return `${host}${pathname}${qs}`;
+}
+function canonicalizeJsonValue(val, ignoreFields) {
+  if (val === null || val === undefined)
+    return val;
+  if (typeof val === "string")
+    return normalizeVolatileString(val);
+  if (typeof val !== "object")
+    return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => canonicalizeJsonValue(item, ignoreFields));
+  }
+  const obj = val;
+  const sorted = {};
+  for (const key of Object.keys(obj).sort()) {
+    if (ignoreFields.has(key.toLowerCase())) {
+      sorted[key] = "<volatile>";
+    } else {
+      sorted[key] = canonicalizeJsonValue(obj[key], ignoreFields);
+    }
+  }
+  return sorted;
+}
+function canonicalizeBody(rawBody, extraIgnoreFields = []) {
+  if (!rawBody)
+    return;
+  const ignore = new Set(DEFAULT_VOLATILE_BODY_FIELDS);
+  for (const f of extraIgnoreFields) {
+    ignore.add(f.toLowerCase());
+  }
+  let canonicalText;
+  try {
+    const parsed = JSON.parse(rawBody);
+    canonicalText = JSON.stringify(canonicalizeJsonValue(parsed, ignore));
+  } catch {
+    canonicalText = normalizeVolatileString(rawBody);
+  }
+  const hash = createHash("sha256").update(canonicalText).digest("hex").slice(0, 16);
+  return { hash, canonicalText };
+}
+function buildMockKey(method, rawUrl, rawBody, options) {
+  const m = method.toUpperCase();
+  const canonicalUrl = canonicalizeUrl(rawUrl, options?.ignoreQueryParams);
+  const body = canonicalizeBody(rawBody, options?.ignoreBodyFields);
+  const key = body ? `${m} ${canonicalUrl}#${body.hash}` : `${m} ${canonicalUrl}`;
+  return { key, canonicalUrl, bodyHash: body?.hash };
+}
+function redactHeaders(headers) {
+  const out = {};
+  for (const key of Object.keys(headers).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))) {
+    const kl = key.toLowerCase();
+    if (SENSITIVE_HEADERS.has(kl)) {
+      out[kl] = "<redacted>";
+    } else {
+      out[kl] = redactInlineSecrets(headers[key]);
+    }
+  }
+  return out;
+}
+function redactInlineSecrets(text) {
+  let out = text.replace(BEARER_RE, "Bearer <redacted>");
+  for (const re of INLINE_SECRET_PATTERNS) {
+    out = out.replace(re, "<redacted>");
+  }
+  return out;
+}
+function redactJsonValue(val) {
+  if (val === null || val === undefined)
+    return val;
+  if (typeof val === "string")
+    return redactInlineSecrets(val);
+  if (typeof val !== "object")
+    return val;
+  if (Array.isArray(val))
+    return val.map(redactJsonValue);
+  const obj = val;
+  const out = {};
+  for (const key of Object.keys(obj)) {
+    if (SENSITIVE_BODY_KEYS.has(key.toLowerCase())) {
+      out[key] = "<redacted>";
+    } else {
+      out[key] = redactJsonValue(obj[key]);
+    }
+  }
+  return out;
+}
+function redactBodyText(text, contentType) {
+  if (!text)
+    return text;
+  const ct = (contentType || "").toLowerCase();
+  const trimmed = text.trimStart();
+  if (ct.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(text);
+      return JSON.stringify(redactJsonValue(parsed));
+    } catch {}
+  }
+  if (ct.includes("form-urlencoded")) {
+    const params = new URLSearchParams(text);
+    const out = new URLSearchParams;
+    for (const [k, v] of params.entries()) {
+      if (SENSITIVE_BODY_KEYS.has(k.toLowerCase())) {
+        out.append(k, "<redacted>");
+      } else {
+        out.append(k, redactInlineSecrets(v));
+      }
+    }
+    return out.toString();
+  }
+  return redactInlineSecrets(text);
+}
+function vaultFileNameForTest(testId) {
+  const hash = createHash("sha256").update(testId).digest("hex").slice(0, 8);
+  const slug = testId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "test";
+  return `${slug}-${hash}.mock.json`;
+}
+function isTextContentType(ct) {
+  const lower = ct.toLowerCase();
+  return !lower || lower.startsWith("text/") || lower.includes("json") || lower.includes("xml") || lower.includes("javascript") || lower.includes("ecmascript") || lower.includes("form-urlencoded") || lower.includes("graphql");
+}
+
+class MockVaultSession {
+  vaultPath;
+  effectiveMode;
+  testId;
+  config;
+  recordedEntries = [];
+  replayIndex = new Map;
+  replayCursor = new Map;
+  flushed = false;
+  misses = [];
+  constructor(vaultPath, effectiveMode, testId, config, loaded) {
+    this.vaultPath = vaultPath;
+    this.effectiveMode = effectiveMode;
+    this.testId = testId;
+    this.config = config;
+    if (loaded) {
+      for (const entry of loaded.entries) {
+        const list = this.replayIndex.get(entry.key) ?? [];
+        list.push(entry);
+        this.replayIndex.set(entry.key, list);
+      }
+    }
+  }
+  static async attach(context, testId, cwd, config) {
+    const dir = path.isAbsolute(config.dir) ? config.dir : path.resolve(cwd, config.dir);
+    const vaultPath = path.join(dir, vaultFileNameForTest(testId));
+    let effectiveMode;
+    let loaded;
+    const loadVaultFile = async () => {
+      const st = await fs2.lstat(vaultPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refusing to load non-regular or symlinked mock vault at ${vaultPath}`);
+      }
+      const raw = await fs2.readFile(vaultPath, "utf8");
+      try {
+        return JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`Failed to parse PlayRight Mock Vault at ${vaultPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+    if (config.mode === "record") {
+      effectiveMode = "record";
+    } else if (config.mode === "replay") {
+      effectiveMode = "replay";
+      if (fsSync.existsSync(vaultPath)) {
+        loaded = await loadVaultFile();
+      } else if (config.strict) {
+        throw new Error(`PlayRight Mock Vault not found for "${testId}" at ${vaultPath}. Record it first with --mock=record or --mock=auto.`);
+      }
+    } else {
+      if (fsSync.existsSync(vaultPath)) {
+        effectiveMode = "replay";
+        loaded = await loadVaultFile();
+      } else {
+        effectiveMode = "record";
+      }
+    }
+    const session = new MockVaultSession(vaultPath, effectiveMode, testId, config, loaded);
+    const pattern = config.url ?? "**/*";
+    await context.route(pattern, (route, request) => session.handleRoute(route, request));
+    return session;
+  }
+  shouldIntercept(request) {
+    if (this.config.filter === "all")
+      return true;
+    const rt = request.resourceType();
+    return rt === "fetch" || rt === "xhr";
+  }
+  async handleRoute(route, request) {
+    if (!this.shouldIntercept(request)) {
+      await route.continue();
+      return;
+    }
+    const method = request.method();
+    const rawUrl = request.url();
+    const rawBody = request.postData();
+    const { key, canonicalUrl, bodyHash } = buildMockKey(method, rawUrl, rawBody, {
+      ignoreQueryParams: this.config.ignoreQueryParams,
+      ignoreBodyFields: this.config.ignoreBodyFields
+    });
+    if (this.effectiveMode === "replay") {
+      const bucket = this.replayIndex.get(key);
+      if (bucket && bucket.length > 0) {
+        const cursor = this.replayCursor.get(key) ?? 0;
+        const entry = bucket[Math.min(cursor, bucket.length - 1)];
+        this.replayCursor.set(key, cursor + 1);
+        const bodyBuf = entry.response.bodyEncoding === "base64" ? Buffer.from(entry.response.body, "base64") : Buffer.from(entry.response.body, "utf8");
+        const replayHeaders = {};
+        for (const [hk, hv] of Object.entries(entry.response.headers)) {
+          if (hv === "<redacted>")
+            continue;
+          if (!STRIP_RESPONSE_HEADERS.has(hk.toLowerCase())) {
+            replayHeaders[hk] = hv;
+          }
+        }
+        await route.fulfill({
+          status: entry.response.status,
+          headers: replayHeaders,
+          body: bodyBuf
+        });
+        return;
+      }
+      this.misses.push(key);
+      if (this.config.strict) {
+        await route.fulfill({
+          status: 502,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: "PlayRight Mock Vault miss",
+            key,
+            vault: this.vaultPath
+          })
+        });
+      } else {
+        await route.continue();
+      }
+      return;
+    }
+    let liveStatus;
+    let liveHeaders;
+    let liveBodyBuf;
+    try {
+      const apiResponse = await route.fetch();
+      liveStatus = apiResponse.status();
+      liveHeaders = apiResponse.headers();
+      liveBodyBuf = await apiResponse.body();
+    } catch {
+      await route.abort().catch(() => {});
+      return;
+    }
+    const contentType = liveHeaders["content-type"] || liveHeaders["Content-Type"] || "";
+    let storedBody;
+    let bodyEncoding;
+    if (isTextContentType(contentType)) {
+      storedBody = redactBodyText(liveBodyBuf.toString("utf8"), contentType);
+      bodyEncoding = "utf8";
+    } else {
+      storedBody = liveBodyBuf.toString("base64");
+      bodyEncoding = "base64";
+    }
+    const reqHeaders = await request.allHeaders().catch(() => request.headers());
+    const redactedPreview = rawBody ? redactBodyText(rawBody.slice(0, 2048), reqHeaders["content-type"]) : undefined;
+    this.recordedEntries.push({
+      key,
+      request: {
+        method: method.toUpperCase(),
+        url: redactUrl(rawUrl),
+        canonicalUrl,
+        headers: redactHeaders(reqHeaders),
+        ...bodyHash ? { bodyHash } : {},
+        ...redactedPreview ? { bodyPreview: redactedPreview } : {}
+      },
+      response: {
+        status: liveStatus,
+        headers: redactHeaders(liveHeaders),
+        body: storedBody,
+        bodyEncoding
+      }
+    });
+    const fulfillHeaders = {};
+    for (const [hk, hv] of Object.entries(liveHeaders)) {
+      if (!STRIP_RESPONSE_HEADERS.has(hk.toLowerCase())) {
+        fulfillHeaders[hk] = hv;
+      }
+    }
+    await route.fulfill({
+      status: liveStatus,
+      headers: fulfillHeaders,
+      body: liveBodyBuf
+    });
+  }
+  async flush() {
+    if (this.flushed || this.effectiveMode !== "record")
+      return;
+    this.flushed = true;
+    const dir = path.dirname(this.vaultPath);
+    await fs2.mkdir(dir, { recursive: true });
+    const payload = {
+      version: 1,
+      testId: this.testId,
+      recordedAt: new Date().toISOString(),
+      entries: this.recordedEntries
+    };
+    const json = JSON.stringify(payload, null, 2);
+    const tmp = `${this.vaultPath}.tmp.${process.pid}.${randomUUID()}`;
+    try {
+      await fs2.writeFile(tmp, json, { encoding: "utf8", mode: 384, flag: "wx" });
+      await fs2.chmod(tmp, 384).catch(() => {});
+      await fs2.rename(tmp, this.vaultPath);
+    } catch (err) {
+      await fs2.unlink(tmp).catch(() => {});
+      throw err;
+    }
+  }
+}
+
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs8 from "node:fs";
+import fs9 from "node:fs";
 import { STATUS_CODES } from "node:http";
-import path7 from "node:path";
+import path8 from "node:path";
 
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
@@ -3348,8 +3805,8 @@ function parseAriaTemplate(text) {
 }
 
 // src/locator.ts
-import fs3 from "node:fs/promises";
-import path2 from "node:path";
+import fs4 from "node:fs/promises";
+import path3 from "node:path";
 
 // src/selectors.ts
 var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
@@ -3367,8 +3824,8 @@ var selectors = {
 };
 
 // src/handles.ts
-import fs2 from "node:fs/promises";
-import path from "node:path";
+import fs3 from "node:fs/promises";
+import path2 from "node:path";
 var HANDLE_BRAND = Symbol.for("playright.JSHandleImpl");
 function normalizeFnSource(src) {
   const trimmed = src.trim();
@@ -4174,9 +4631,9 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
     const payloads = [];
     for (const item of list) {
       if (typeof item === "string") {
-        const resolved = path.resolve(item);
-        const bytes = await fs2.readFile(resolved);
-        const name = path.basename(resolved);
+        const resolved = path2.resolve(item);
+        const bytes = await fs3.readFile(resolved);
+        const name = path2.basename(resolved);
         payloads.push({
           name,
           mimeType: guessMimeType(name),
@@ -4545,7 +5002,7 @@ async function waitForSelectorOnHost(host, selector, options, opts) {
 function buildScreenshotQuery(options) {
   let type = options?.type ?? "png";
   if (!options?.type && options?.path) {
-    const ext = path2.extname(options.path).toLowerCase();
+    const ext = path3.extname(options.path).toLowerCase();
     if (ext === ".jpg" || ext === ".jpeg") {
       type = "jpeg";
     }
@@ -5145,7 +5602,7 @@ class LocatorImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setInputFiles requires non-empty file path string(s)");
       }
-      return path2.resolve(f);
+      return path3.resolve(f);
     });
     await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
   }
@@ -5246,8 +5703,8 @@ class LocatorImpl {
     const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs3.mkdir(path2.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, buf);
+      await fs4.mkdir(path3.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -5363,10 +5820,10 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 ]);
 
 // src/page.ts
-import fsSync from "node:fs";
-import fs7 from "node:fs/promises";
+import fsSync2 from "node:fs";
+import fs8 from "node:fs/promises";
 import https from "node:https";
-import path6 from "node:path";
+import path7 from "node:path";
 import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
@@ -6447,9 +6904,9 @@ function parseTime(time) {
 }
 
 // src/download.ts
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import { createReadStream } from "node:fs";
-import path3 from "node:path";
+import path4 from "node:path";
 async function readDownloadEvents(client, sessionId) {
   const resp = await client.send(sessionId, "get_downloads", { since_seq: 0 }, { privileged: true });
   const list = resp.data?.payload ?? [];
@@ -6527,8 +6984,8 @@ class DownloadImpl {
   }
   async saveAs(destination) {
     const source = await this.path();
-    await fs4.mkdir(path3.dirname(path3.resolve(destination)), { recursive: true });
-    await fs4.copyFile(source, destination);
+    await fs5.mkdir(path4.dirname(path4.resolve(destination)), { recursive: true });
+    await fs5.copyFile(source, destination);
   }
   async failure() {
     const f = await this.finished();
@@ -6543,7 +7000,7 @@ class DownloadImpl {
   async delete() {
     const f = await this.finished();
     if (f.path)
-      await fs4.rm(f.path, { force: true });
+      await fs5.rm(f.path, { force: true });
   }
   async cancel() {
     if (this.final)
@@ -6642,12 +7099,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path4 = c.path;
+      let path5 = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path4 = path4 ?? "/";
+        path5 = path5 ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -6656,7 +7113,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path4 ?? "/",
+        path: path5 ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -6749,9 +7206,9 @@ class CookieJar {
 }
 
 // src/har.ts
-import { createHash, randomUUID } from "node:crypto";
-import fs5 from "node:fs/promises";
-import path4 from "node:path";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import fs6 from "node:fs/promises";
+import path5 from "node:path";
 import zlib from "node:zlib";
 var CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -7146,14 +7603,14 @@ function getHeaderValue(headers, name) {
   return;
 }
 async function atomicWriteFile(targetPath, data) {
-  const dir = path4.dirname(targetPath);
-  await fs5.mkdir(dir, { recursive: true });
-  const tmpPath = path4.join(dir, `${path4.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
+  const dir = path5.dirname(targetPath);
+  await fs6.mkdir(dir, { recursive: true });
+  const tmpPath = path5.join(dir, `${path5.basename(targetPath)}.playright-${process.pid}-${randomUUID2()}.tmp`);
   try {
-    await fs5.writeFile(tmpPath, data);
-    await fs5.rename(tmpPath, targetPath);
+    await fs6.writeFile(tmpPath, data);
+    await fs6.rename(tmpPath, targetPath);
   } catch (err) {
-    await fs5.unlink(tmpPath).catch(() => {
+    await fs6.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -7225,15 +7682,15 @@ class HarRouter {
   usedIndices = new Set;
   constructor(harPath, entries, zipFiles, notFound) {
     this.harPath = harPath;
-    this.harDir = path4.dirname(harPath);
+    this.harDir = path5.dirname(harPath);
     this.entries = entries;
     this.parsedUrls = entries.map((e) => parseUrlForMatch(e.request?.url ?? ""));
     this.zipFiles = zipFiles;
     this.notFound = notFound;
   }
   static async create(harFilePath, options) {
-    const resolved = path4.resolve(harFilePath);
-    const raw = await fs5.readFile(resolved);
+    const resolved = path5.resolve(harFilePath);
+    const raw = await fs6.readFile(resolved);
     let zipFiles = null;
     let harJson;
     const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
@@ -7358,12 +7815,12 @@ class HarRouter {
         }
         return fromZip;
       }
-      const diskPath = path4.resolve(this.harDir, safeFile);
-      const baseWithSep = this.harDir.endsWith(path4.sep) ? this.harDir : this.harDir + path4.sep;
+      const diskPath = path5.resolve(this.harDir, safeFile);
+      const baseWithSep = this.harDir.endsWith(path5.sep) ? this.harDir : this.harDir + path5.sep;
       if (!diskPath.startsWith(baseWithSep)) {
         throw new Error(`Invalid HAR external file path: ${content._file}`);
       }
-      return await fs5.readFile(diskPath);
+      return await fs6.readFile(diskPath);
     }
     if (typeof content.text === "string") {
       if (content.encoding === "base64") {
@@ -7428,14 +7885,14 @@ class HarRecorder {
   pendingCaptures = new Set;
   flushPromise = null;
   constructor(config) {
-    this.targetPath = path4.resolve(config.path);
+    this.targetPath = path5.resolve(config.path);
     this.mode = config.mode;
     this.contentMode = config.content;
     this.urlFilter = config.urlFilter;
     this.browserName = config.browserName ?? "chromium";
   }
   static fromRecordHarOptions(options, baseDir, browserName) {
-    const resolvedPath = baseDir ? path4.resolve(baseDir, options.path) : path4.resolve(options.path);
+    const resolvedPath = baseDir ? path5.resolve(baseDir, options.path) : path5.resolve(options.path);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options.omitContent ? "omit" : options.content ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -7447,7 +7904,7 @@ class HarRecorder {
     });
   }
   static fromRouteUpdateOptions(harPath, options, browserName) {
-    const resolvedPath = path4.resolve(harPath);
+    const resolvedPath = path5.resolve(harPath);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options?.updateContent ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -7601,7 +8058,7 @@ class HarRecorder {
       } else if (this.contentMode === "attach") {
         content.size = body.length;
         if (body.length > 0) {
-          const hash = createHash("sha1").update(body).digest("hex");
+          const hash = createHash2("sha1").update(body).digest("hex");
           const ext = mimeToExt(item.mimeType);
           const fileName = `${hash}.${ext}`;
           content._file = fileName;
@@ -7644,10 +8101,10 @@ class HarRecorder {
       const zipBuf = createZipArchive(zipEntries);
       await atomicWriteFile(this.targetPath, zipBuf);
     } else {
-      const dir = path4.dirname(this.targetPath);
-      await fs5.mkdir(dir, { recursive: true });
+      const dir = path5.dirname(this.targetPath);
+      await fs6.mkdir(dir, { recursive: true });
       for (const [name, data] of attachedFiles.entries()) {
-        await atomicWriteFile(path4.join(dir, name), data);
+        await atomicWriteFile(path5.join(dir, name), data);
       }
       await atomicWriteFile(this.targetPath, harJson);
     }
@@ -7655,9 +8112,9 @@ class HarRecorder {
 }
 
 // src/tracing.ts
-import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import fs6 from "node:fs/promises";
-import path5 from "node:path";
+import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import fs7 from "node:fs/promises";
+import path6 from "node:path";
 var CAPTURE_METHODS = new Set([
   "page.goto",
   "page.reload",
@@ -7822,7 +8279,7 @@ function htmlToSnapshotTuple(html) {
   return root;
 }
 function sha1Hex(data) {
-  return createHash2("sha1").update(data).digest("hex");
+  return createHash3("sha1").update(data).digest("hex");
 }
 function detectImageExt(buf) {
   if (buf.length >= 4 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71) {
@@ -8004,15 +8461,15 @@ function parseQueryParams(rawUrl) {
   }
 }
 async function atomicWriteFile2(targetPath, data) {
-  const resolved = path5.resolve(targetPath);
-  const dir = path5.dirname(resolved);
-  await fs6.mkdir(dir, { recursive: true });
-  const tmpPath = path5.join(dir, `${path5.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
+  const resolved = path6.resolve(targetPath);
+  const dir = path6.dirname(resolved);
+  await fs7.mkdir(dir, { recursive: true });
+  const tmpPath = path6.join(dir, `${path6.basename(resolved)}.playright-${process.pid}-${randomUUID3()}.tmp`);
   try {
-    await fs6.writeFile(tmpPath, data);
-    await fs6.rename(tmpPath, resolved);
+    await fs7.writeFile(tmpPath, data);
+    await fs7.rename(tmpPath, resolved);
   } catch (err) {
-    await fs6.unlink(tmpPath).catch(() => {
+    await fs7.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -8478,10 +8935,10 @@ class TracingImpl {
     if (this.captureSources && chunk.sourceFiles.size > 0) {
       for (const filePath of chunk.sourceFiles) {
         try {
-          const stat = await fs6.stat(filePath);
+          const stat = await fs7.stat(filePath);
           if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES)
             continue;
-          const content = await fs6.readFile(filePath);
+          const content = await fs7.readFile(filePath);
           const key = `resources/src@${sha1Hex(filePath)}.txt`;
           addChunkResource(chunk, key, content);
         } catch {}
@@ -10181,7 +10638,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs7.readFile(path6.resolve(script.path), "utf8");
+      return await fs8.readFile(path7.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -10276,7 +10733,7 @@ class DialogImpl {
   }
 }
 function guessFileMimeType(name) {
-  const ext = path6.extname(name).toLowerCase();
+  const ext = path7.extname(name).toLowerCase();
   switch (ext) {
     case ".txt":
       return "text/plain";
@@ -10365,7 +10822,7 @@ class FileChooserImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setFiles requires non-empty file path string(s)");
       }
-      return path6.resolve(f);
+      return path7.resolve(f);
     });
     await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
       chooser_id: this.chooserId,
@@ -10521,7 +10978,7 @@ class VideoImpl {
   finalizedPromise;
   targetPath;
   constructor(targetPath) {
-    this.targetPath = path6.resolve(targetPath);
+    this.targetPath = path7.resolve(targetPath);
     this.finalizedPromise = new Promise((resolve, reject) => {
       this.resolveFinalized = resolve;
       this.rejectFinalized = reject;
@@ -10531,7 +10988,7 @@ class VideoImpl {
   markFinalized(actualPath) {
     if (this.finalizedPath !== null)
       return;
-    this.finalizedPath = path6.resolve(actualPath);
+    this.finalizedPath = path7.resolve(actualPath);
     this.resolveFinalized(this.finalizedPath);
   }
   markFailed(err) {
@@ -10547,9 +11004,9 @@ class VideoImpl {
   }
   async saveAs(targetPath) {
     const src = await this.finalizedPromise;
-    const dest = path6.resolve(targetPath);
-    await fs7.mkdir(path6.dirname(dest), { recursive: true });
-    await fs7.copyFile(src, dest);
+    const dest = path7.resolve(targetPath);
+    await fs8.mkdir(path7.dirname(dest), { recursive: true });
+    await fs8.copyFile(src, dest);
   }
   async delete() {
     const src = await this.finalizedPromise;
@@ -10557,7 +11014,7 @@ class VideoImpl {
       return;
     this.deleted = true;
     try {
-      await fs7.unlink(src);
+      await fs8.unlink(src);
     } catch (err) {
       if (err?.code !== "ENOENT") {
         throw err;
@@ -12095,8 +12552,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path6.resolve(options.path);
-      const raw = await fs7.readFile(absPath, "utf8");
+      const absPath = path7.resolve(options.path);
+      const raw = await fs8.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -12135,8 +12592,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path6.resolve(options.path);
-      const raw = await fs7.readFile(absPath, "utf8");
+      const absPath = path7.resolve(options.path);
+      const raw = await fs8.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -12214,7 +12671,7 @@ ${rawExpr}
     const hintText = hints.length > 0 ? hints.join(", or ") : "press Ctrl+C to abort";
     process.stderr.write(`[playright] Paused at ${url} — ${hintText} to resume.
 `);
-    if (pauseFile && fsSync.existsSync(pauseFile)) {
+    if (pauseFile && fsSync2.existsSync(pauseFile)) {
       process.stderr.write(`[playright] Resuming execution (resume signal file present).
 `);
       return;
@@ -12298,7 +12755,7 @@ ${rawExpr}
         };
         if (pauseFile) {
           fileTimer = setInterval(() => {
-            if (this.closed || fsSync.existsSync(pauseFile)) {
+            if (this.closed || fsSync2.existsSync(pauseFile)) {
               finish();
             }
           }, 50);
@@ -12946,13 +13403,13 @@ ${rawExpr}
           video.markFinalized(payload.path);
           return;
         }
-        if (fsSync.existsSync(video.targetPath)) {
+        if (fsSync2.existsSync(video.targetPath)) {
           video.markFinalized(video.targetPath);
         } else {
           video.markFailed(new Error(`Video recording timed out before finalizing ${video.targetPath}`));
         }
       } catch (err) {
-        if (fsSync.existsSync(video.targetPath)) {
+        if (fsSync2.existsSync(video.targetPath)) {
           video.markFinalized(video.targetPath);
         } else {
           video.markFailed(err instanceof Error ? err : new Error(String(err)));
@@ -13020,8 +13477,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs7.writeFile(options.path, bytes);
+      await fs8.mkdir(path7.dirname(options.path), { recursive: true });
+      await fs8.writeFile(options.path, bytes);
     }
     return bytes;
   }
@@ -13110,8 +13567,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs7.writeFile(options.path, buf);
+      await fs8.mkdir(path7.dirname(options.path), { recursive: true });
+      await fs8.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -14145,10 +14602,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs7.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs8.mkdir(path7.dirname(options.path), { recursive: true });
+      await fs8.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs7.chmod(options.path, 384);
+        await fs8.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -14308,10 +14765,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs7.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs7.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs8.mkdir(path7.dirname(options.path), { recursive: true });
+      await fs8.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs7.chmod(options.path, 384);
+        await fs8.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -15083,7 +15540,7 @@ function resolveAriaSnapshotPath(name, ctx) {
       throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
     }
     const last = rawSegments[rawSegments.length - 1];
-    if (!path7.extname(last)) {
+    if (!path8.extname(last)) {
       rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
     }
     segments = rawSegments;
@@ -15096,11 +15553,11 @@ function resolveAriaSnapshotPath(name, ctx) {
   if (typeof ctx?.testInfo.snapshotPath === "function") {
     return ctx.testInfo.snapshotPath(...segments);
   }
-  const specFile = ctx?.testInfo.file ?? path7.join(process.cwd(), "default.spec.ts");
-  const specDir = path7.dirname(specFile);
-  const specBase = path7.basename(specFile);
+  const specFile = ctx?.testInfo.file ?? path8.join(process.cwd(), "default.spec.ts");
+  const specDir = path8.dirname(specFile);
+  const specBase = path8.basename(specFile);
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-  return path7.join(specDir, snapshotDir, specBase, ...segments);
+  return path8.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -15331,10 +15788,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs8.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
-        fs8.writeFileSync(snapshotPath, normalized, "utf8");
+        fs9.mkdirSync(path8.dirname(snapshotPath), { recursive: true });
+        fs9.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs8.existsSync(snapshotPath)) {
+      if (!fs9.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -15353,7 +15810,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs8.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs9.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -15612,8 +16069,8 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path7.dirname(specFile);
-  const specBase = path7.basename(specFile);
+  const specDir = path8.dirname(specFile);
+  const specBase = path8.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -15623,15 +16080,15 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
-    baselinePath = path7.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    baselinePath = path8.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
     if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
       const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path7.sep);
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path8.sep);
       const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-      playwrightBaselinePath = path7.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+      playwrightBaselinePath = path8.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
-  const artifactDir = ctx?.testInfo.outputDir ?? path7.join(process.cwd(), "test-results", safeName);
+  const artifactDir = ctx?.testInfo.outputDir ?? path8.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -16027,28 +16484,28 @@ Matcher error: received value must be a string or Buffer
       if (typeof ctx?.testInfo.snapshotPath === "function") {
         snapshotPath = ctx.testInfo.snapshotPath(...segments);
       } else {
-        const specFile = ctx?.testInfo.file ?? path7.join(process.cwd(), "default.spec.ts");
-        const specDir = path7.dirname(specFile);
-        const specBase = path7.basename(specFile);
+        const specFile = ctx?.testInfo.file ?? path8.join(process.cwd(), "default.spec.ts");
+        const specDir = path8.dirname(specFile);
+        const specBase = path8.basename(specFile);
         const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-        snapshotPath = path7.join(specDir, snapshotDir, specBase, ...segments);
+        snapshotPath = path8.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs8.existsSync(snapshotPath)) {
-        fs8.mkdirSync(path7.dirname(snapshotPath), { recursive: true });
-        fs8.writeFileSync(snapshotPath, actualBuf);
+      if (!fs9.existsSync(snapshotPath)) {
+        fs9.mkdirSync(path8.dirname(snapshotPath), { recursive: true });
+        fs9.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs8.readFileSync(snapshotPath);
+      const expectedBuf = fs9.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs8.writeFileSync(snapshotPath, actualBuf);
+        fs9.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {
@@ -16878,9 +17335,9 @@ function sanitizeForFilePath(s) {
   return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
 }
 function expandSnapshotPathTemplate(opts) {
-  const relFile = path8.relative(opts.testDir, opts.absFile);
-  const testFileDir = path8.dirname(relFile);
-  const testFileName = path8.basename(opts.absFile);
+  const relFile = path9.relative(opts.testDir, opts.absFile);
+  const testFileDir = path9.dirname(relFile);
+  const testFileName = path9.basename(opts.absFile);
   const sanitizedProject = opts.projectName ? sanitizeForFilePath(opts.projectName) : "";
   const sanitizedTestName = sanitizeForFilePath(opts.titlePath.join("-"));
   const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter(Boolean);
@@ -16888,9 +17345,9 @@ function expandSnapshotPathTemplate(opts) {
   let ext = "";
   if (flat.length > 0) {
     const last = flat[flat.length - 1];
-    ext = path8.extname(last);
+    ext = path9.extname(last);
     const lastNoExt = ext ? last.slice(0, -ext.length) : last;
-    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path8.sep);
+    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path9.sep);
   }
   const values = {
     snapshotDir: opts.snapshotDir,
@@ -16911,13 +17368,13 @@ function expandSnapshotPathTemplate(opts) {
       return val ? `-${val}` : "";
     return val;
   });
-  return path8.resolve(opts.testDir, expanded);
+  return path9.resolve(opts.testDir, expanded);
 }
 async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
   if (typeof state2 === "string") {
-    return JSON.parse(await fs9.readFile(path8.resolve(configDir, state2), "utf8"));
+    return JSON.parse(await fs10.readFile(path9.resolve(configDir, state2), "utf8"));
   }
   return state2;
 }
@@ -17032,7 +17489,7 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     http_credentials: useOpts.httpCredentials ?? undefined,
     javascript_enabled: useOpts.javaScriptEnabled ?? true,
     record_video: recordVideo ? {
-      dir: path8.resolve(recordVideo.dir),
+      dir: path9.resolve(recordVideo.dir),
       ...recordVideo.size ? { size: recordVideo.size } : {}
     } : undefined
   }, { privileged: true });
@@ -17184,15 +17641,15 @@ function makeBrowser(args) {
       }
       const buf = Buffer.from(b64, "base64");
       if (outPath) {
-        const resolved = path8.resolve(outPath);
-        const dir = path8.dirname(resolved);
-        await fs9.mkdir(dir, { recursive: true });
-        const tmpPath = path8.join(dir, `${path8.basename(resolved)}.playright-${process.pid}-${randomUUID3()}.tmp`);
+        const resolved = path9.resolve(outPath);
+        const dir = path9.dirname(resolved);
+        await fs10.mkdir(dir, { recursive: true });
+        const tmpPath = path9.join(dir, `${path9.basename(resolved)}.playright-${process.pid}-${randomUUID4()}.tmp`);
         try {
-          await fs9.writeFile(tmpPath, buf);
-          await fs9.rename(tmpPath, resolved);
+          await fs10.writeFile(tmpPath, buf);
+          await fs10.rename(tmpPath, resolved);
         } catch (err) {
-          await fs9.unlink(tmpPath).catch(() => {
+          await fs10.unlink(tmpPath).catch(() => {
             return;
           });
           throw err;
@@ -17215,24 +17672,24 @@ function slugify(parts) {
 }
 async function writeAttachment(job, target, body) {
   if (!job.retentionDir) {
-    await fs9.writeFile(target, body);
+    await fs10.writeFile(target, body);
     return target;
   }
-  const file = await fs9.open(target, "wx", 384).catch((error) => {
+  const file = await fs10.open(target, "wx", 384).catch((error) => {
     if (error.code !== "EEXIST")
       throw error;
-    target += `-${randomUUID3()}`;
-    return fs9.open(target, "wx", 384);
+    target += `-${randomUUID4()}`;
+    return fs10.open(target, "wx", 384);
   });
   try {
     await file.writeFile(body);
     const stat = await file.stat({ bigint: true });
-    const absolute = await fs9.realpath(target);
-    const key = createHash3("sha256").update(absolute).digest("hex");
+    const absolute = await fs10.realpath(target);
+    const key = createHash4("sha256").update(absolute).digest("hex");
     const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
-    const tmp = path8.join(job.retentionDir, `${key}.${randomUUID3()}.new`);
-    await fs9.writeFile(tmp, record, { flag: "wx", mode: 384 });
-    await fs9.rename(tmp, path8.join(job.retentionDir, `${key}.json`));
+    const tmp = path9.join(job.retentionDir, `${key}.${randomUUID4()}.new`);
+    await fs10.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs10.rename(tmp, path9.join(job.retentionDir, `${key}.json`));
     return target;
   } finally {
     await file.close();
@@ -17279,7 +17736,8 @@ var CONTEXT_OPTION_KEYS = [
   "javaScriptEnabled",
   "recordHar",
   "trace",
-  "video"
+  "video",
+  "mock"
 ];
 function selectFixtures(t) {
   const defs = t.customFixtures;
@@ -17533,7 +17991,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
 }
 async function runGlobalHooks(hooks, config) {
   const loadDefault = async (file) => {
-    const mod = await import(pathToFileURL(path8.resolve(file)).href);
+    const mod = await import(pathToFileURL(path9.resolve(file)).href);
     const fn = mod.default ?? mod;
     if (typeof fn !== "function") {
       throw new Error(`${file} must export a default function`);
@@ -17589,7 +18047,7 @@ function selectTests(job, config, reg, absFile, rawFile) {
     if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
-    if (included && !included.some((inc) => path8.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
+    if (included && !included.some((inc) => path9.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
     const fullTitle = t.titlePath.join(" ");
@@ -17611,7 +18069,7 @@ async function collectTests(job, config) {
   const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
-    const absFile = path8.resolve(file);
+    const absFile = path9.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
@@ -17743,7 +18201,7 @@ async function main() {
   try {
     const loadedSuites = [];
     for (const file of job.specFiles) {
-      const absFile = path8.resolve(file);
+      const absFile = path9.resolve(file);
       const reg = resetRegistry(absFile);
       try {
         await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
@@ -17753,7 +18211,7 @@ async function main() {
           type: "test_result",
           file: absFile,
           line: 0,
-          title: `${path8.relative(process.cwd(), absFile)}: failed to load`,
+          title: `${path9.relative(process.cwd(), absFile)}: failed to load`,
           titlePath: [],
           projectName: job.projectName ?? engine,
           engine,
@@ -17778,7 +18236,7 @@ async function main() {
         continue;
       }
       const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
-      const fileConfigDir = job.configPath ? path8.dirname(job.configPath) : process.cwd();
+      const fileConfigDir = job.configPath ? path9.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
         const jar = new CookieJar;
@@ -18029,16 +18487,16 @@ async function main() {
           let finalEvent = null;
           for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
-            const slugParts = [path8.basename(absFile, ".ts"), ...t.titlePath, projectName];
+            const slugParts = [path9.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
-            const outputDir = path8.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
+            const outputDir = path9.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
             const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
-            const resolvedTestDir = config.testDir ? path8.resolve(fileConfigDir, config.testDir) : fileConfigDir;
+            const resolvedTestDir = config.testDir ? path9.resolve(fileConfigDir, config.testDir) : fileConfigDir;
             const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
-            const resolvedSnapshotDir = rawSnapshotDir ? path8.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
+            const resolvedSnapshotDir = rawSnapshotDir ? path9.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -18059,26 +18517,26 @@ async function main() {
                 projectName,
                 titlePath: t.titlePath,
                 segments
-              }) : path8.join(path8.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path8.basename(absFile), ...segments),
+              }) : path9.join(path9.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path9.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
               tags: [...t.tags],
               attachments: [],
               outputPath: (...segments) => {
-                const target = path8.join(outputDir, ...segments);
-                fsSync2.mkdirSync(path8.dirname(target), { recursive: true });
+                const target = path9.join(outputDir, ...segments);
+                fsSync3.mkdirSync(path9.dirname(target), { recursive: true });
                 return target;
               },
               attach: async (name, options) => {
                 const contentType = options.contentType ?? (options.path ? "application/octet-stream" : "text/plain");
                 if (options.path) {
-                  testInfo.attachments.push({ name, contentType, path: path8.resolve(options.path) });
+                  testInfo.attachments.push({ name, contentType, path: path9.resolve(options.path) });
                   return;
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
-                await fs9.mkdir(outputDir, { recursive: true });
-                const target = path8.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs10.mkdir(outputDir, { recursive: true });
+                const target = path9.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
                 const file2 = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file2, body });
               }
@@ -18118,12 +18576,30 @@ async function main() {
             let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
             let effectiveTraceCfg = resolveTraceConfig(useOpts.trace);
             let autoTracingStarted = false;
+            let mockVaultSession = null;
+            const visitedRoutes = new Set;
+            const recordVisitedRoute = (rawUrl, priority = false) => {
+              if (!rawUrl)
+                return;
+              if (!priority && visitedRoutes.size >= 64)
+                return;
+              if (priority && visitedRoutes.size >= 128)
+                return;
+              if (rawUrl.startsWith("about:") || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:"))
+                return;
+              try {
+                const u = new URL(rawUrl);
+                const p = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, "") : u.pathname;
+                if (p)
+                  visitedRoutes.add(p.toLowerCase());
+              } catch {}
+            };
             let failedErr = null;
             let skippedDynamic = false;
             let failureSomPath;
             let telemetryEvents = [];
             try {
-              const configDir = job.configPath ? path8.dirname(job.configPath) : process.cwd();
+              const configDir = job.configPath ? path9.dirname(job.configPath) : process.cwd();
               effectiveUse = { ...useOpts };
               let mainContext = null;
               const extraContexts = [];
@@ -18181,7 +18657,7 @@ async function main() {
                     if (retainExtra) {
                       const extraTracePath = testInfo.outputPath(`trace-context-${i + 1}.zip`);
                       await ctx.tracing.stop({ path: extraTracePath });
-                      if (fsSync2.existsSync(extraTracePath)) {
+                      if (fsSync3.existsSync(extraTracePath)) {
                         testInfo.attachments.push({
                           name: `trace-context-${i + 1}`,
                           contentType: "application/zip",
@@ -18229,6 +18705,20 @@ async function main() {
                 context = leased.context;
                 page = leased.page;
                 mainContext = leased.context;
+                leased.context.on("response", (res) => {
+                  const rt = res.request().resourceType();
+                  if (rt === "document") {
+                    recordVisitedRoute(res.url(), true);
+                  } else if (rt === "fetch" || rt === "xhr") {
+                    recordVisitedRoute(res.url(), false);
+                  }
+                });
+                const mockCfg = resolveMockConfig(ctxUse.mock, process.env.PLAYRIGHT_MOCK, process.env.PLAYRIGHT_MOCK_DIR);
+                if (mockCfg) {
+                  const relSpec = path9.relative(process.cwd(), absFile).replace(/\\/g, "/");
+                  const vaultTestId = `${relSpec}::${t.titlePath.join(" › ")}`;
+                  mockVaultSession = await MockVaultSession.attach(leased.context, vaultTestId, process.cwd(), mockCfg);
+                }
                 effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
                 if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
                   await leased.context.tracing.start({
@@ -18265,7 +18755,8 @@ async function main() {
                 javaScriptEnabled: useOpts.javaScriptEnabled,
                 recordHar: useOpts.recordHar,
                 trace: useOpts.trace,
-                video: useOpts.video
+                video: useOpts.video,
+                mock: useOpts.mock
               }, testInfo, effectiveTimeout, (err) => {
                 const ids = new Set;
                 if (sessionId)
@@ -18305,9 +18796,9 @@ async function main() {
                           auditTimer = setTimeout(() => reject(new Error(`Quality gate audit timed out after ${AUDIT_TIMEOUT_MS}ms`)), AUDIT_TIMEOUT_MS);
                         })
                       ]);
-                      await fs9.mkdir(outputDir, { recursive: true });
+                      await fs10.mkdir(outputDir, { recursive: true });
                       const auditBody = Buffer.from(JSON.stringify(auditReport, null, 2), "utf8");
-                      const auditPath = await writeAttachment(job, path8.join(outputDir, "playright-audit.json"), auditBody);
+                      const auditPath = await writeAttachment(job, path9.join(outputDir, "playright-audit.json"), auditBody);
                       testInfo.attachments.push({
                         name: "playright-audit",
                         contentType: "application/json",
@@ -18340,6 +18831,16 @@ ${warningText}
                   }
                 }
               }
+              if (page && !page.isClosed()) {
+                recordVisitedRoute(page.url(), true);
+              }
+              if (mockVaultSession && !skippedDynamic && failedErr === null && expectCtx.softErrors.length === 0) {
+                try {
+                  await mockVaultSession.flush();
+                } catch (mockErr) {
+                  failedErr = mockErr;
+                }
+              }
               selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras)
@@ -18351,7 +18852,7 @@ ${warningText}
                   if (!skippedDynamic && shouldRetainTrace(effectiveTraceCfg.mode, attempt, attemptFailedForTrace)) {
                     const tracePath = testInfo.outputPath("trace.zip");
                     await madeContext.tracing.stop({ path: tracePath });
-                    if (fsSync2.existsSync(tracePath)) {
+                    if (fsSync3.existsSync(tracePath)) {
                       testInfo.attachments.push({
                         name: "trace",
                         contentType: "application/zip",
@@ -18383,21 +18884,21 @@ ${softSummary}`);
             if (sessionId) {
               try {
                 if (failedErr && useOpts.screenshot !== "off") {
-                  await fs9.mkdir(outputDir, { recursive: true });
-                  failureSomPath = path8.join(outputDir, "failure-som.webp");
+                  await fs10.mkdir(outputDir, { recursive: true });
+                  failureSomPath = path9.join(outputDir, "failure-som.webp");
                   const occupied = (p) => {
                     try {
-                      fsSync2.lstatSync(p);
+                      fsSync3.lstatSync(p);
                       return true;
                     } catch {
                       return false;
                     }
                   };
                   if (job.retentionDir && occupied(failureSomPath)) {
-                    let candidate = path8.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let candidate = path9.join(outputDir, `${Date.now()}-failure-som.webp`);
                     let seq = 1;
                     while (occupied(candidate)) {
-                      candidate = path8.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                      candidate = path9.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
                     }
                     failureSomPath = candidate;
                   }
@@ -18406,7 +18907,7 @@ ${softSummary}`);
                 telemetryEvents = relResp.data?.payload ?? [];
               } catch {}
             }
-            if (failureSomPath && !fsSync2.existsSync(failureSomPath))
+            if (failureSomPath && !fsSync3.existsSync(failureSomPath))
               failureSomPath = undefined;
             const preserveOutput = config.preserveOutput ?? "always";
             const attemptFailed = !skippedDynamic && !!failedErr;
@@ -18418,7 +18919,7 @@ ${softSummary}`);
                 } else if (!skippedDynamic) {
                   try {
                     const vp = await video.path();
-                    if (vp && fsSync2.existsSync(vp)) {
+                    if (vp && fsSync3.existsSync(vp)) {
                       testInfo.attachments.push({
                         name: "video",
                         contentType: "video/webm",
@@ -18431,12 +18932,12 @@ ${softSummary}`);
             }
             const hasAuditWarning = testInfo.annotations.some((a) => a.type === "audit-warning");
             if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed && !hasAuditWarning) {
-              await fs9.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              await fs10.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === "never") {
                 failureSomPath = undefined;
               }
             }
-            const reportedAttachments = testInfo.attachments.filter((a) => typeof a.path === "string" && fsSync2.existsSync(a.path)).map((a) => ({ name: a.name, contentType: a.contentType, path: a.path }));
+            const reportedAttachments = testInfo.attachments.filter((a) => typeof a.path === "string" && fsSync3.existsSync(a.path)).map((a) => ({ name: a.name, contentType: a.contentType, path: a.path }));
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {
@@ -18467,6 +18968,7 @@ ${softSummary}`);
                 retry: attempt,
                 durationMs,
                 telemetryEvents: [],
+                ...visitedRoutes.size > 0 ? { visitedRoutes: [...visitedRoutes] } : {},
                 ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
               };
               break;
@@ -18493,6 +18995,7 @@ ${softSummary}`);
               failureSomPath,
               diffPaths: expectCtx.lastDiffPaths,
               telemetryEvents,
+              ...visitedRoutes.size > 0 ? { visitedRoutes: [...visitedRoutes] } : {},
               ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
             };
             if (/A snapshot doesn't exist at /.test(errMsg))

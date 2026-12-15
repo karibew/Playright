@@ -181,6 +181,7 @@ pub async fn run_watch_test_loop(paths: &RuntimePaths, mut base_opts: TestCmdOpt
     // Clear one-shot filters after the initial run so subsequent saves don't get stuck at 0 tests
     base_opts.last_failed = false;
     base_opts.only_changed = None;
+    base_opts.impacted = false;
 
     // Refresh snapshot AFTER the run so test-generated artifacts never trigger an infinite loop
     let mut prev = snapshot_mtimes_async(cwd.clone(), extra_skip.clone()).await;
