@@ -1,4 +1,4 @@
-.PHONY: build build-sdk install test clippy bench-snapshot test-realistic uninstall
+.PHONY: build build-sdk install test clippy bench-snapshot bench-release test-realistic uninstall
 
 PLAYRIGHT_BIN ?= $(CURDIR)/target/release/playright
 
@@ -19,6 +19,9 @@ clippy:
 
 bench-snapshot:
 	cargo test --release -p playright-cli --test phase3_acceptance test_retina_snapshot_strict_35ms_budget -- --ignored --nocapture
+
+bench-release:
+	node scripts/benchmark-release.mjs $(BENCH_ARGS)
 
 test-realistic: build
 	cd trials/realistic-suite && PLAYRIGHT_TEST_PKG_DIR="$(CURDIR)/packages/test" "$(PLAYRIGHT_BIN)" test
