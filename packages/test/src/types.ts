@@ -248,7 +248,7 @@ export interface MockOptions {
   mode: MockMode;
   /** Directory storing `.mock.json` vaults (default: `.playright/mocks`). */
   dir?: string;
-  /** Optional URL glob or RegExp to scope interception (default: `**/*`). */
+  /** Optional URL glob or RegExp to scope interception (default: all URLs). */
   url?: string | RegExp;
   /** Intercept only API calls (`fetch`/`xhr`, default) or `'all'` resource types. */
   filter?: 'api' | 'all';
