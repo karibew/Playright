@@ -1,5 +1,6 @@
 mod blob_report;
 mod client;
+mod flake_diagnosis;
 mod format;
 mod headful;
 mod html_reporter;

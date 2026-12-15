@@ -228,6 +228,8 @@ struct HtmlTestEntry {
     stdout: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stderr: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<crate::flake_diagnosis::FlakeDiagnosis>,
 }
 
 /// Generates a self-contained HTML report (`index.html` + copied attachments in `data/`)
@@ -451,6 +453,10 @@ pub(crate) fn build_html_report(
             telemetry,
             stdout,
             stderr,
+            diagnosis: r
+                .diagnosis
+                .clone()
+                .or_else(|| crate::flake_diagnosis::diagnose(r)),
         });
     }
 
@@ -1281,6 +1287,34 @@ const REPORT_HTML_TEMPLATE: &str = r##"<!doctype html>
     font-weight: 600;
   }
   .badge-retry { color: var(--flaky); border-color: rgba(245, 158, 11, 0.4); background: var(--flaky-bg); }
+  .badge-diag { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.1); }
+  .diag-card {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: var(--surface);
+    font-size: 12.5px;
+  }
+  .diag-header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .diag-summary { font-weight: 600; color: var(--text); }
+  .diag-evidence {
+    margin: 6px 0 6px 18px;
+    padding: 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .diag-evidence li { margin-bottom: 2px; }
+  .diag-suggestion {
+    color: var(--text);
+    font-size: 12px;
+    margin-top: 4px;
+  }
   .test-details {
     padding: 12px 16px 16px 48px;
     border-top: 1px dashed var(--border);
@@ -1546,6 +1580,7 @@ const REPORT_HTML_TEMPLATE: &str = r##"<!doctype html>
           t.projectName,
           t.errorMessage || '',
           t.errorLocation || '',
+          t.diagnosis ? (t.diagnosis.category + ' ' + (t.diagnosis.summary || '')) : '',
         ].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -1578,6 +1613,31 @@ const REPORT_HTML_TEMPLATE: &str = r##"<!doctype html>
     if (t.expected) addKv('Expected', t.expected);
     if (t.actual) addKv('Received', t.actual);
     if (metaGrid.childNodes.length > 0) wrap.appendChild(metaGrid);
+
+    if (t.diagnosis) {
+      const sec = el('div', 'detail-section');
+      sec.appendChild(el('div', 'detail-label', 'Flake Diagnosis'));
+      const card = el('div', 'diag-card');
+      const hdr = el('div', 'diag-header');
+      const pct = Math.round(Math.max(0, Math.min(1, Number(t.diagnosis.confidence) || 0)) * 100);
+      hdr.appendChild(el('span', 'badge badge-diag mono', t.diagnosis.category + ' · ' + pct + '%'));
+      if (t.diagnosis.summary) {
+        hdr.appendChild(el('span', 'diag-summary', t.diagnosis.summary));
+      }
+      card.appendChild(hdr);
+      if (Array.isArray(t.diagnosis.evidence) && t.diagnosis.evidence.length > 0) {
+        const ul = el('ul', 'diag-evidence mono');
+        t.diagnosis.evidence.forEach((item) => {
+          ul.appendChild(el('li', '', item));
+        });
+        card.appendChild(ul);
+      }
+      if (t.diagnosis.suggestion) {
+        card.appendChild(el('div', 'diag-suggestion', 'Suggestion: ' + t.diagnosis.suggestion));
+      }
+      sec.appendChild(card);
+      wrap.appendChild(sec);
+    }
 
     if (t.errorMessage) {
       const sec = el('div', 'detail-section');
@@ -1717,6 +1777,9 @@ const REPORT_HTML_TEMPLATE: &str = r##"<!doctype html>
         row.appendChild(left);
 
         const right = el('div', 'test-right mono');
+        if (t.diagnosis && t.diagnosis.category) {
+          right.appendChild(el('span', 'badge badge-diag', t.diagnosis.category));
+        }
         if (t.retry > 0) {
           right.appendChild(el('span', 'badge badge-retry', 'retry #' + t.retry));
         }
@@ -1812,6 +1875,7 @@ mod tests {
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 

@@ -496,6 +496,7 @@ mod tests {
             telemetry_events: Vec::new(),
             attachments: Vec::new(),
             repeat_each_index: 0,
+            diagnosis: None,
         }
     }
 
