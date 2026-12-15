@@ -2364,6 +2364,9 @@ pub async fn run_merge_reports_command(
         if r.diagnosis.is_none() {
             r.diagnosis = crate::flake_diagnosis::diagnose(r);
         }
+        if r.heal_suggestions.is_empty() {
+            crate::fix_cmd::enrich_test_results(std::slice::from_mut(r));
+        }
     }
 
     // As in Playwright, `merge-reports` only loads a config when `-c` / `--config` is given,

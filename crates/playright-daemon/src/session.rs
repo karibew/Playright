@@ -3158,30 +3158,24 @@ fn parse_role_target(spec: &str) -> Option<(String, Option<String>, bool)> {
     valid_role(spec).then(|| (spec.to_ascii_lowercase(), None, false))
 }
 
-/// Extracts a `data-testid` (or `data-test`/`data-cy`/`data-qa`) value from a generated
-/// `fallback_css` selector such as `[data-testid="save-btn"]`.
+/// Extracts a `data-testid` value from a generated `fallback_css` selector such as
+/// `[data-testid="save-btn"]`. Restricted to `data-testid` (PlayRight's default
+/// `testIdAttribute`) so `data-cy`/`data-qa`/`data-test` are not emitted as `getByTestId(...)`.
 pub(crate) fn extract_test_id_from_css(css: &str) -> Option<String> {
-    const ATTRS: &[&str] = &["data-testid", "data-test", "data-cy", "data-qa"];
-    for attr in ATTRS {
-        let needle = format!("[{attr}=\"");
-        if let Some(start) = css.find(&needle) {
-            let rest = &css[start + needle.len()..];
-            let mut out = String::new();
-            let mut chars = rest.chars();
-            while let Some(ch) = chars.next() {
-                if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
-                } else if ch == '"' {
-                    if !out.is_empty() {
-                        return Some(out);
-                    }
-                    break;
-                } else {
-                    out.push(ch);
-                }
+    let needle = "[data-testid=\"";
+    let start = css.find(needle)?;
+    let rest = &css[start + needle.len()..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
             }
+        } else if ch == '"' {
+            return (!out.is_empty()).then_some(out);
+        } else {
+            out.push(ch);
         }
     }
     None

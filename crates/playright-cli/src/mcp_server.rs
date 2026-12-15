@@ -21,12 +21,16 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Maximum concurrent isolated browser sessions owned by a single MCP server instance.
 pub const MAX_CONCURRENT_SESSIONS: usize = 32;
 
+/// Maximum open tabs allowed inside a single MCP session.
+pub const MAX_TABS_PER_SESSION: usize = 16;
+
 /// Maximum JSON-RPC request line size on stdin (4 MiB) to prevent unbounded memory growth.
 pub const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 const DEFAULT_SESSION_NAME: &str = "default";
 const INITIAL_TAB_ID: &str = "tab-1";
 const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Default)]
 pub struct McpServerConfig {
@@ -104,6 +108,7 @@ struct TabListItem {
 struct SessionManager {
     sessions: BTreeMap<String, ManagedSession>,
     max_sessions: usize,
+    max_tabs_per_session: usize,
     default_engine: Option<EngineKind>,
     headed: bool,
     prefix: String,
@@ -120,6 +125,7 @@ impl SessionManager {
         Self {
             sessions: BTreeMap::new(),
             max_sessions: MAX_CONCURRENT_SESSIONS,
+            max_tabs_per_session: MAX_TABS_PER_SESSION,
             default_engine: config.default_engine,
             headed: config.headed,
             prefix,
@@ -128,9 +134,10 @@ impl SessionManager {
     }
 
     #[cfg(test)]
-    fn with_max_sessions(config: McpServerConfig, max_sessions: usize) -> Self {
+    fn with_limits(config: McpServerConfig, max_sessions: usize, max_tabs_per_session: usize) -> Self {
         let mut mgr = Self::new(config);
         mgr.max_sessions = max_sessions;
+        mgr.max_tabs_per_session = max_tabs_per_session;
         mgr
     }
 
@@ -197,7 +204,13 @@ impl SessionManager {
         };
 
         let effective_engine = engine.or(self.default_engine);
-        let effective_headless = headless.unwrap_or(!self.headed);
+        let effective_headless = !self.headed;
+        if let Some(requested_headless) = headless.filter(|&req| req != effective_headless) {
+            anyhow::bail!(
+                "requested headless={requested_headless} conflicts with MCP server mode (headless={effective_headless}); restart `playright mcp` {} `--headed`",
+                if requested_headless { "without" } else { "with" }
+            );
+        }
         let daemon_session_id = self.allocate_daemon_session_id(&logical_name);
 
         let initial_tab = ManagedTab {
@@ -303,6 +316,20 @@ impl SessionManager {
         }
     }
 
+    fn ensure_can_add_tab(&self, session_name: &str) -> anyhow::Result<()> {
+        let entry = self
+            .sessions
+            .get(session_name)
+            .ok_or_else(|| anyhow::anyhow!("session '{session_name}' not found"))?;
+        if entry.tabs.len() >= self.max_tabs_per_session {
+            anyhow::bail!(
+                "tab limit reached for session '{session_name}' (max {} open tabs per session); close a tab with browser_tab_close first",
+                self.max_tabs_per_session
+            );
+        }
+        Ok(())
+    }
+
     fn add_tab(
         &mut self,
         session_name: &str,
@@ -310,6 +337,7 @@ impl SessionManager {
         url: String,
         title: String,
     ) -> anyhow::Result<ManagedTab> {
+        self.ensure_can_add_tab(session_name)?;
         let entry = self
             .sessions
             .get_mut(session_name)
@@ -359,6 +387,14 @@ impl SessionManager {
             .ok_or_else(|| {
                 anyhow::anyhow!("tab '{tab_id}' not found in session '{session_name}'")
             })?;
+        // In playrightd, closing the root session recursively closes all child pages and
+        // disposes the shared BrowserContext, so refuse closing root while siblings exist.
+        if entry.tabs[pos].is_root && entry.tabs.len() > 1 {
+            anyhow::bail!(
+                "cannot close root tab '{tab_id}' in session '{session_name}' while {} sibling tab(s) remain open; close child tabs first or call browser_session_close",
+                entry.tabs.len() - 1
+            );
+        }
         let removed = entry.tabs.remove(pos);
 
         if entry.tabs.is_empty() {
@@ -368,13 +404,6 @@ impl SessionManager {
                 session_closed: true,
                 next_active_tab_id: None,
             });
-        }
-
-        if removed.is_root {
-            if let Some(first) = entry.tabs.first_mut() {
-                first.is_root = true;
-                entry.root_daemon_session = first.daemon_session_id.clone();
-            }
         }
 
         if entry.active_tab_id == tab_id {
@@ -667,9 +696,20 @@ async fn write_jsonrpc_line<W: AsyncWriteExt + Unpin>(
 
 async fn cleanup_all_sessions(paths: &RuntimePaths, sessions: &mut SessionManager) {
     let daemon_ids = sessions.drain_all_daemon_sessions();
+    if daemon_ids.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_TOTAL_BUDGET;
     for daemon_sid in daemon_ids {
-        let _ = tokio::time::timeout(
-            SHUTDOWN_CLOSE_TIMEOUT,
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let step_timeout = remaining.min(SHUTDOWN_CLOSE_TIMEOUT);
+        match tokio::time::timeout(
+            step_timeout,
             send_command_no_retry(
                 paths,
                 &daemon_sid,
@@ -680,7 +720,12 @@ async fn cleanup_all_sessions(paths: &RuntimePaths, sessions: &mut SessionManage
                 false,
             ),
         )
-        .await;
+        .await
+        {
+            Ok(Ok(_)) => {}
+            // Daemon is unreachable, stopped, or hung — short-circuit remaining closes.
+            Ok(Err(_)) | Err(_) => break,
+        }
     }
 }
 
@@ -733,7 +778,17 @@ fn classify_jsonrpc_request(req: &Value) -> ControlDispatch {
         ));
     };
 
-    let id = obj.get("id").cloned();
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(v.clone()),
+        Some(_) => {
+            return ControlDispatch::Respond(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: 'id' must be a string, number, or null",
+            ));
+        }
+    };
     let method = match obj.get("method").and_then(Value::as_str) {
         Some(m) => m,
         None => {
@@ -1086,6 +1141,7 @@ async fn handle_tool_call(
         // --- Multi-tab management ---
         "browser_tab_new" => {
             let session_name = sessions.ensure_session_name(args.get("session").and_then(Value::as_str))?;
+            sessions.ensure_can_add_tab(&session_name)?;
             let root_sid = ensure_root_materialized(paths, sessions, &session_name).await?;
 
             let resp = send_command(paths, &root_sid, Command::ContextNewPage, true).await?;
@@ -1109,7 +1165,7 @@ async fn handle_tool_call(
                 .filter(|s| !s.is_empty())
             {
                 let (_, engine, viewport, _) = sessions.root_init_info(&session_name)?;
-                let nav_resp = send_command(
+                let nav_result = send_command(
                     paths,
                     &child_sid,
                     Command::Open(OpenOpts {
@@ -1127,20 +1183,36 @@ async fn handle_tool_call(
                     }),
                     true,
                 )
-                .await?;
-                if nav_resp.status == ResponseStatus::Error {
-                    let _ = send_command_no_retry(
-                        paths,
-                        &child_sid,
-                        Command::CloseSession {
-                            target_session: Some(child_sid.clone()),
-                            all: false,
-                        },
-                        false,
-                    )
-                    .await;
-                    anyhow::bail!("{}", format_response_human(&nav_resp, show_secrets));
-                }
+                .await;
+                let nav_resp = match nav_result {
+                    Ok(resp) if resp.status != ResponseStatus::Error => resp,
+                    Ok(resp) => {
+                        let _ = send_command_no_retry(
+                            paths,
+                            &child_sid,
+                            Command::CloseSession {
+                                target_session: Some(child_sid.clone()),
+                                all: false,
+                            },
+                            false,
+                        )
+                        .await;
+                        anyhow::bail!("{}", format_response_human(&resp, show_secrets));
+                    }
+                    Err(err) => {
+                        let _ = send_command_no_retry(
+                            paths,
+                            &child_sid,
+                            Command::CloseSession {
+                                target_session: Some(child_sid.clone()),
+                                all: false,
+                            },
+                            false,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                };
                 if let Some(ResponsePayload::Capsule(ref cap)) = nav_resp.data {
                     tab_url = cap.url.clone();
                     tab_title = cap.title.clone();
@@ -2007,22 +2079,51 @@ mod tests {
             }
             _ => panic!("expected invalid params error"),
         }
+        // Invalid JSON-RPC id types (object / array) must be rejected with -32600
+        match classify_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": { "bad": true },
+            "method": "ping"
+        })) {
+            ControlDispatch::Respond(resp) => {
+                assert_eq!(resp["id"], Value::Null);
+                assert_eq!(resp["error"]["code"], -32600);
+            }
+            _ => panic!("expected invalid request error for object id"),
+        }
+
+        match classify_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": [1, 2],
+            "method": "ping"
+        })) {
+            ControlDispatch::Respond(resp) => {
+                assert_eq!(resp["id"], Value::Null);
+                assert_eq!(resp["error"]["code"], -32600);
+            }
+            _ => panic!("expected invalid request error for array id"),
+        }
     }
 
     #[test]
     fn session_manager_multi_session_and_multi_tab_lifecycle() {
-        let mut mgr = SessionManager::with_max_sessions(
+        let mut mgr = SessionManager::with_limits(
             McpServerConfig {
                 default_engine: Some(EngineKind::Chromium),
                 headed: false,
             },
             3,
+            2,
         );
 
         // Implicit default session creation via resolve_target
         let def = mgr.resolve_target(None, None).unwrap();
         assert_eq!(def.session_name, "default");
         assert_eq!(def.tab_id, "tab-1");
+
+        // Conflicting headless mode rejected
+        let conflict = mgr.create_session(Some("headed-conflict"), None, None, Some(false));
+        assert!(conflict.is_err());
 
         // Explicit named session
         let s1 = mgr
@@ -2031,6 +2132,7 @@ mod tests {
         assert_eq!(s1.name, "checkout");
         assert_eq!(s1.tab_id, "tab-1");
         assert_eq!(s1.engine, Some(EngineKind::WebKit));
+        assert!(s1.headless);
 
         // Duplicate name rejected
         assert!(mgr.create_session(Some("checkout"), None, None, None).is_err());
@@ -2052,6 +2154,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tab2.tab_id, "tab-2");
+
+        // Per-session tab cap (2) enforced
+        assert!(mgr.ensure_can_add_tab("checkout").is_err());
+        assert!(mgr
+            .add_tab(
+                "checkout",
+                "daemon-child-3".to_string(),
+                "about:blank".to_string(),
+                String::new(),
+            )
+            .is_err());
 
         // Newly added tab is active
         let resolved_active = mgr.resolve_target(Some("checkout"), None).unwrap();
@@ -2076,15 +2189,19 @@ mod tests {
             "tab-1"
         );
 
-        // Closing root tab-1 promotes tab-2 to root and active
-        let closed_root = mgr.remove_tab("checkout", "tab-1").unwrap();
-        assert_eq!(closed_root.daemon_session_id, s1.daemon_session_id);
-        assert!(!closed_root.session_closed);
-        assert_eq!(closed_root.next_active_tab_id.as_deref(), Some("tab-2"));
+        // Closing root tab-1 while sibling tab-2 is open must be rejected so shared context is not destroyed
+        let root_err = mgr.remove_tab("checkout", "tab-1").unwrap_err();
+        assert!(root_err.to_string().contains("cannot close root tab"));
 
-        // Closing last tab removes the session cleanly
-        let closed_last = mgr.remove_tab("checkout", "tab-2").unwrap();
-        assert_eq!(closed_last.daemon_session_id, "daemon-child-2");
+        // Closing child tab-2 succeeds and keeps tab-1 active
+        let closed_child = mgr.remove_tab("checkout", "tab-2").unwrap();
+        assert_eq!(closed_child.daemon_session_id, "daemon-child-2");
+        assert!(!closed_child.session_closed);
+        assert_eq!(closed_child.next_active_tab_id.as_deref(), Some("tab-1"));
+
+        // Closing root tab-1 once it is the last tab removes the session cleanly
+        let closed_last = mgr.remove_tab("checkout", "tab-1").unwrap();
+        assert_eq!(closed_last.daemon_session_id, s1.daemon_session_id);
         assert!(closed_last.session_closed);
         assert!(mgr.list_tabs("checkout", false).is_err());
 

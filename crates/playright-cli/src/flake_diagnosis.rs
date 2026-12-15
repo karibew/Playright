@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::format::redact_url_secrets;
 use crate::test_runner::TestResultEvent;
 
+/// Upper bound on `error_message` bytes inspected during diagnosis to bound CPU/memory
+/// on very large DOM/JSON error dumps.
+const MAX_ERROR_INSPECT_BYTES: usize = 32 * 1024;
+/// Upper bound on characters compared by `string_similarity` to keep Levenshtein O(1)-bounded.
+const MAX_SIMILARITY_CHARS: usize = 256;
+
 /// Root-cause category for a failed or flaky test result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -250,7 +256,10 @@ pub(crate) fn diagnose(event: &TestResultEvent) -> Option<FlakeDiagnosis> {
         return None;
     }
 
-    let raw_err = event.error_message.as_deref().unwrap_or("");
+    let raw_err = truncate_utf8_bytes(
+        event.error_message.as_deref().unwrap_or(""),
+        MAX_ERROR_INSPECT_BYTES,
+    );
     let clean_err = strip_ansi(raw_err);
     let err_lower = clean_err.to_ascii_lowercase();
     let telemetry = TelemetrySignals::extract(&event.telemetry_events);
@@ -1015,7 +1024,7 @@ fn score_timeout_race(
 
 fn has_ambiguous_element_count(err_lower: &str) -> bool {
     for prefix in ["locator matched ", "resolved to "] {
-        if let Some(idx) = err_lower.find(prefix) {
+        for (idx, _) in err_lower.match_indices(prefix) {
             let rest = &err_lower[idx + prefix.len()..];
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(n) = digits.parse::<usize>() {
@@ -1026,6 +1035,17 @@ fn has_ambiguous_element_count(err_lower: &str) -> bool {
         }
     }
     false
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -1114,10 +1134,18 @@ fn extract_locator_label(locator: &str) -> String {
     locator.trim().to_string()
 }
 
-/// Normalized Levenshtein similarity in `0.0..=1.0` (case-insensitive).
+/// Normalized Levenshtein similarity in `0.0..=1.0` (case-insensitive, length-capped).
 fn string_similarity(a: &str, b: &str) -> f32 {
-    let a_chars: Vec<char> = a.to_ascii_lowercase().chars().collect();
-    let b_chars: Vec<char> = b.to_ascii_lowercase().chars().collect();
+    let a_chars: Vec<char> = a
+        .to_ascii_lowercase()
+        .chars()
+        .take(MAX_SIMILARITY_CHARS)
+        .collect();
+    let b_chars: Vec<char> = b
+        .to_ascii_lowercase()
+        .chars()
+        .take(MAX_SIMILARITY_CHARS)
+        .collect();
     let max_len = a_chars.len().max(b_chars.len());
     if max_len == 0 {
         return 1.0;
@@ -1430,5 +1458,24 @@ mod tests {
         assert!(!serialized.contains("tok_live_999"), "leaked token: {serialized}");
         assert!(serialized.contains("[REDACTED]"), "expected redaction marker: {serialized}");
         assert!(serialized.contains("page=2"), "harmless query param should be kept: {serialized}");
+    }
+
+    #[test]
+    fn handles_multi_occurrence_ambiguous_count_and_bounded_inputs() {
+        assert!(has_ambiguous_element_count(
+            "locator matched 1 element in header, then locator matched 3 elements in modal"
+        ));
+        assert!(!has_ambiguous_element_count("locator matched 1 element"));
+
+        // UTF-8 boundary truncation must never panic on multi-byte characters.
+        let multibyte = "é".repeat(20_000); // 40,000 bytes (> 32 KiB)
+        let truncated = truncate_utf8_bytes(&multibyte, MAX_ERROR_INSPECT_BYTES);
+        assert!(truncated.len() <= MAX_ERROR_INSPECT_BYTES);
+        assert!(truncated.is_char_boundary(truncated.len()));
+
+        // Long strings in string_similarity stay bounded and return 1.0 on identical prefixes.
+        let long_a = format!("{}tail-a", "x".repeat(500));
+        let long_b = format!("{}tail-b", "x".repeat(500));
+        assert!((string_similarity(&long_a, &long_b) - 1.0).abs() < f32::EPSILON);
     }
 }

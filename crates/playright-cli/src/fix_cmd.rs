@@ -222,12 +222,20 @@ pub(crate) fn rank_suggestions(
     if near_matches.is_empty() {
         return Vec::new();
     }
-    let parsed = parse_original_locator(original_locator);
+    let (chain_prefix, tail) = split_chained_locator(original_locator.trim());
+    let parsed = parse_original_locator(tail);
+    if chain_prefix.is_some() && matches!(parsed, OriginalLocatorKind::Other(_)) {
+        // Avoid replacing chained modifiers like `.first()`/`.filter(...)` with an unscoped locator.
+        return Vec::new();
+    }
     let orig_norm = normalize_locator_for_cmp(original_locator);
 
     let mut ranked: Vec<HealSuggestion> = Vec::new();
     for m in near_matches {
-        if let Some(suggestion) = score_near_match(&parsed, m) {
+        if let Some(mut suggestion) = score_near_match(&parsed, m) {
+            if let Some(prefix) = chain_prefix {
+                suggestion.locator_expr = format!("{prefix}.{}", suggestion.locator_expr);
+            }
             if normalize_locator_for_cmp(&suggestion.locator_expr) == orig_norm {
                 continue;
             }
@@ -275,10 +283,10 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 (Some(orig_name), Some(cand_name)) => {
                     let sim = string_similarity(orig_name, cand_name);
                     if same_role {
-                        let conf = if sim >= 0.5 {
-                            (0.76 + 0.22 * sim).clamp(0.0, 0.98)
+                        let conf = if sim >= 0.65 {
+                            (0.76 + 0.22 * sim).clamp(0.76, 0.98)
                         } else {
-                            (0.60 + 0.32 * sim).clamp(0.0, 0.76)
+                            (0.35 + 0.58 * sim).clamp(0.35, 0.72)
                         };
                         (
                             conf,
@@ -288,10 +296,10 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                             ),
                         )
                     } else {
-                        let conf = if sim >= 0.6 {
-                            (0.55 + 0.35 * sim).clamp(0.0, 0.90)
+                        let conf = if sim >= 0.65 {
+                            (0.55 + 0.30 * sim).clamp(0.55, 0.85)
                         } else {
-                            (0.35 + 0.35 * sim).clamp(0.0, 0.60)
+                            (0.25 + 0.45 * sim).clamp(0.25, 0.54)
                         };
                         (
                             conf,
@@ -303,7 +311,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                     }
                 }
                 (None, Some(cand_name)) => {
-                    let conf = if same_role { 0.80 } else { 0.45 };
+                    let conf = if same_role { 0.60 } else { 0.40 };
                     (
                         conf,
                         format!("matching role '{}' with accessible name '{cand_name}'", m.role),
@@ -311,7 +319,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 }
                 (_, None) => {
                     if same_role {
-                        (0.55, format!("same role '{}'", m.role))
+                        (0.50, format!("same role '{}'", m.role))
                     } else {
                         return None;
                     }
@@ -329,7 +337,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
         OriginalLocatorKind::TestId(orig_id) => {
             if let Some(ref tid) = test_id_opt {
                 let sim = string_similarity(orig_id, tid);
-                let conf = (0.60 + 0.38 * sim).clamp(0.0, 0.98);
+                let conf = if sim >= 0.65 {
+                    (0.68 + 0.30 * sim).clamp(0.75, 0.98)
+                } else {
+                    (0.30 + 0.65 * sim).clamp(0.30, 0.72)
+                };
                 return Some(HealSuggestion {
                     locator_expr: format!("getByTestId({})", js_single_quoted(tid)),
                     confidence: round_confidence(conf),
@@ -341,7 +353,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
             }
             let cand_name = name_opt.as_deref()?;
             let sim = string_similarity(orig_id, cand_name);
-            let conf = (0.50 + 0.40 * sim).clamp(0.0, 0.92);
+            let conf = if sim >= 0.65 {
+                (0.62 + 0.30 * sim).clamp(0.75, 0.92)
+            } else {
+                (0.25 + 0.65 * sim).clamp(0.25, 0.68)
+            };
             Some(HealSuggestion {
                 locator_expr: format_role_expr(&m.role, Some(cand_name)),
                 confidence: round_confidence(conf),
@@ -357,7 +373,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
         OriginalLocatorKind::Text(orig_text) => {
             let cand_name = name_opt.as_deref()?;
             let sim = string_similarity(orig_text, cand_name);
-            let conf = (0.55 + 0.42 * sim).clamp(0.0, 0.97);
+            let conf = if sim >= 0.65 {
+                (0.65 + 0.32 * sim).clamp(0.75, 0.97)
+            } else {
+                (0.30 + 0.65 * sim).clamp(0.30, 0.72)
+            };
             Some(HealSuggestion {
                 locator_expr: format!("getByText({})", js_single_quoted(cand_name)),
                 confidence: round_confidence(conf),
@@ -370,7 +390,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
         OriginalLocatorKind::Label(orig_label) => {
             let cand_name = name_opt.as_deref()?;
             let sim = string_similarity(orig_label, cand_name);
-            let conf = (0.55 + 0.42 * sim).clamp(0.0, 0.97);
+            let conf = if sim >= 0.65 {
+                (0.65 + 0.32 * sim).clamp(0.75, 0.97)
+            } else {
+                (0.30 + 0.65 * sim).clamp(0.30, 0.72)
+            };
             Some(HealSuggestion {
                 locator_expr: format!("getByLabel({})", js_single_quoted(cand_name)),
                 confidence: round_confidence(conf),
@@ -388,7 +412,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 .filter(|s| !s.is_empty())
             {
                 let sim = string_similarity(orig_ph, ph);
-                let conf = (0.58 + 0.39 * sim).clamp(0.0, 0.97);
+                let conf = if sim >= 0.65 {
+                    (0.65 + 0.32 * sim).clamp(0.75, 0.97)
+                } else {
+                    (0.30 + 0.65 * sim).clamp(0.30, 0.72)
+                };
                 return Some(HealSuggestion {
                     locator_expr: format!("getByPlaceholder({})", js_single_quoted(ph)),
                     confidence: round_confidence(conf),
@@ -400,7 +428,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
             }
             let cand_name = name_opt.as_deref()?;
             let sim = string_similarity(orig_ph, cand_name);
-            let conf = (0.50 + 0.40 * sim).clamp(0.0, 0.90);
+            let conf = if sim >= 0.65 {
+                (0.62 + 0.30 * sim).clamp(0.75, 0.90)
+            } else {
+                (0.25 + 0.65 * sim).clamp(0.25, 0.68)
+            };
             Some(HealSuggestion {
                 locator_expr: format_role_expr(&m.role, Some(cand_name)),
                 confidence: round_confidence(conf),
@@ -429,7 +461,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
 
             if let Some(ref tid) = test_id_opt {
                 if tid_sim >= name_sim && tid_sim > 0.0 {
-                    let conf = (0.55 + 0.42 * tid_sim).clamp(0.0, 0.96);
+                    let conf = if tid_sim >= 0.65 {
+                        (0.62 + 0.33 * tid_sim).clamp(0.75, 0.96)
+                    } else {
+                        (0.28 + 0.65 * tid_sim).clamp(0.28, 0.70)
+                    };
                     return Some(HealSuggestion {
                         locator_expr: format!("getByTestId({})", js_single_quoted(tid)),
                         confidence: round_confidence(conf),
@@ -441,7 +477,11 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 }
             }
             let cand_name = name_opt.as_deref()?;
-            let conf = (0.52 + 0.42 * name_sim).clamp(0.0, 0.95);
+            let conf = if name_sim >= 0.65 {
+                (0.62 + 0.33 * name_sim).clamp(0.75, 0.95)
+            } else {
+                (0.28 + 0.65 * name_sim).clamp(0.28, 0.70)
+            };
             Some(HealSuggestion {
                 locator_expr: format_role_expr(&m.role, Some(cand_name)),
                 confidence: round_confidence(conf),
@@ -543,11 +583,82 @@ fn extract_single_arg(expr: &str, prefix: &str) -> Option<String> {
     extract_js_string_literals(inner).into_iter().next()
 }
 
+/// Splits a chained locator expression like `locator('.modal').getByRole("button", { name: "Save" })`
+/// at its last top-level `.` (outside parentheses, quotes, and regex literals).
+fn split_chained_locator(expr: &str) -> (Option<&str>, &str) {
+    let mut paren_depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut in_regex = false;
+    let mut in_regex_class = false;
+    let mut escaped = false;
+    let mut last_dot: Option<usize> = None;
+
+    for (idx, ch) in expr.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if in_regex {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '[' {
+                in_regex_class = true;
+            } else if ch == ']' {
+                in_regex_class = false;
+            } else if ch == '/' && !in_regex_class {
+                in_regex = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '/' => in_regex = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '.' if paren_depth == 0 => last_dot = Some(idx),
+            _ => {}
+        }
+    }
+
+    match last_dot {
+        Some(dot) if dot > 0 && dot + 1 < expr.len() => (Some(&expr[..dot]), &expr[dot + 1..]),
+        _ => (None, expr),
+    }
+}
+
 fn extract_js_string_literals(s: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\'' || ch == '"' {
+        if ch == '/' {
+            // Skip JS regex literal `/pattern/flags` without interpreting quotes inside it.
+            let mut in_class = false;
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '[' {
+                    in_class = true;
+                } else if c == ']' {
+                    in_class = false;
+                } else if c == '/' && !in_class {
+                    break;
+                }
+            }
+            while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                chars.next();
+            }
+        } else if ch == '\'' || ch == '"' {
             let quote = ch;
             let mut val = String::new();
             let mut escaped = false;
@@ -575,12 +686,15 @@ fn extract_js_string_literals(s: &str) -> Vec<String> {
 }
 
 fn clean_selector_for_similarity(raw: &str) -> String {
-    // Extract readable identifier words from CSS selectors like `#old-submit` or `[data-testid="old-id"]`.
+    // Extract readable identifier words from CSS selectors like `#old-submit`,
+    // `[data-testid="old-id"]`, or `[data-testid='old-id']`.
     let trimmed = raw.trim();
-    if let Some(start) = trimmed.find("=\"") {
-        let rest = &trimmed[start + 2..];
-        if let Some(end) = rest.find('"') {
-            return rest[..end].to_string();
+    for (open, close) in [("=\"", '"'), ("='", '\'')] {
+        if let Some(start) = trimmed.find(open) {
+            let rest = &trimmed[start + open.len()..];
+            if let Some(end) = rest.find(close) {
+                return rest[..end].to_string();
+            }
         }
     }
     trimmed
@@ -596,12 +710,39 @@ fn normalize_locator_for_cmp(expr: &str) -> String {
         .join(" ")
 }
 
-/// Converts top-level JS string literals in a locator expression to use `target_quote` (`'` or `"`).
+/// Converts top-level JS string literals in a locator expression to use `target_quote` (`'` or `"`),
+/// preserving `/.../` regex literals verbatim.
 fn convert_js_quotes(expr: &str, target_quote: char) -> String {
     let mut out = String::with_capacity(expr.len());
-    let mut chars = expr.chars();
+    let mut chars = expr.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\'' || ch == '"' {
+        if ch == '/' {
+            out.push(ch);
+            let mut in_class = false;
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                out.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '[' {
+                    in_class = true;
+                } else if c == ']' {
+                    in_class = false;
+                } else if c == '/' && !in_class {
+                    break;
+                }
+            }
+            while let Some(&flag) = chars.peek() {
+                if flag.is_ascii_alphabetic() {
+                    out.push(flag);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+        } else if ch == '\'' || ch == '"' {
             let quote = ch;
             let mut val = String::new();
             let mut escaped = false;
@@ -632,6 +773,13 @@ fn convert_js_quotes(expr: &str, target_quote: char) -> String {
         }
     }
     out
+}
+
+fn is_word_prefix(shorter: &str, longer: &str) -> bool {
+    let Some(rest) = longer.strip_prefix(shorter) else {
+        return false;
+    };
+    rest.is_empty() || rest.chars().next().is_some_and(|c| !c.is_alphanumeric())
 }
 
 fn string_similarity(a: &str, b: &str) -> f64 {
@@ -666,8 +814,13 @@ fn string_similarity(a: &str, b: &str) -> f64 {
     };
 
     let min_len = a_chars.len().min(b_chars.len());
-    let sub_sim = if min_len >= 3 && (a_l.contains(&b_l) || b_l.contains(&a_l)) {
-        (min_len as f64 / max_len).max(0.75)
+    let (shorter, longer) = if a_l.len() <= b_l.len() {
+        (a_l.as_str(), b_l.as_str())
+    } else {
+        (b_l.as_str(), a_l.as_str())
+    };
+    let sub_sim = if min_len >= 3 && is_word_prefix(shorter, longer) {
+        0.55 + 0.45 * (min_len as f64 / max_len)
     } else {
         0.0
     };
@@ -878,8 +1031,12 @@ fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         ".{file_name}.playright-{}-{seq}.tmp",
         std::process::id()
     ));
+    let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
     let write_res = (|| -> anyhow::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(contents)?;
         f.sync_all()?;
         Ok(())
@@ -887,6 +1044,9 @@ fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    if let Some(perms) = orig_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
     }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -960,6 +1120,50 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
             });
             continue;
         };
+
+        if suggestion.locator_expr.contains("[REDACTED]") {
+            skipped_count += 1;
+            fixes.push(FixItemOutput {
+                file: entry.file.clone(),
+                line: entry.line,
+                status: "skipped".to_string(),
+                original_locator: entry.original_locator.clone(),
+                suggested_locator: Some(suggestion.locator_expr.clone()),
+                confidence: Some(suggestion.confidence),
+                reason: Some(suggestion.reason.clone()),
+                before_line: None,
+                after_line: None,
+                skip_reason: Some(
+                    "refusing to apply suggestion containing redacted secret placeholder"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+
+        if let (Some(orig_prefix), _) = split_chained_locator(entry.original_locator.trim()) {
+            let sugg_prefix = split_chained_locator(suggestion.locator_expr.trim()).0;
+            if sugg_prefix.map(normalize_locator_for_cmp)
+                != Some(normalize_locator_for_cmp(orig_prefix))
+            {
+                skipped_count += 1;
+                fixes.push(FixItemOutput {
+                    file: entry.file.clone(),
+                    line: entry.line,
+                    status: "skipped".to_string(),
+                    original_locator: entry.original_locator.clone(),
+                    suggested_locator: Some(suggestion.locator_expr.clone()),
+                    confidence: Some(suggestion.confidence),
+                    reason: Some(suggestion.reason.clone()),
+                    before_line: None,
+                    after_line: None,
+                    skip_reason: Some(
+                        "refusing to replace chained locator with unscoped suggestion".to_string(),
+                    ),
+                });
+                continue;
+            }
+        }
 
         let resolved_file = match validate_workspace_spec_path(&cwd_canon, &entry.file) {
             Ok(p) => p,
@@ -1456,5 +1660,71 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn false_positive_matches_stay_below_auto_apply_threshold() {
+        let cases = [
+            ("getByRole(\"button\", { name: \"add\" })", near(1, "button", "address", None)),
+            ("getByRole(\"button\", { name: \"log\" })", near(2, "button", "dialog", None)),
+            ("getByRole(\"button\", { name: \"save\" })", near(3, "button", "Do not save", None)),
+            ("getByRole(\"button\", { name: \"Edit\" })", near(4, "button", "Delete", None)),
+            ("getByRole(\"button\")", near(5, "button", "Submit", None)),
+            (
+                "getByTestId(\"user-delete\")",
+                near(6, "button", "Create", Some("user-create")),
+            ),
+        ];
+        for (orig, cand) in cases {
+            let ranked = rank_suggestions(orig, &[cand]);
+            if let Some(top) = ranked.first() {
+                assert!(
+                    top.confidence < DEFAULT_MIN_CONFIDENCE,
+                    "false positive {orig} -> {} scored {:.2} >= {DEFAULT_MIN_CONFIDENCE}",
+                    top.locator_expr,
+                    top.confidence
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chained_locators_preserve_scope_prefix() {
+        let matches = vec![near(1, "button", "Save changes", None)];
+        let ranked = rank_suggestions(
+            "locator('.modal').getByRole(\"button\", { name: \"Save\" })",
+            &matches,
+        );
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(
+            ranked[0].locator_expr,
+            "locator('.modal').getByRole('button', { name: 'Save changes' })"
+        );
+
+        // Chained modifier tail like `.first()` is not rewritten into an unscoped locator.
+        let modifier_ranked = rank_suggestions("locator('.modal').first()", &matches);
+        assert!(modifier_ranked.is_empty());
+    }
+
+    #[test]
+    fn convert_js_quotes_preserves_regex_literals_with_quotes() {
+        let expr = "getByRole('button', { name: /it's ok/i })";
+        assert_eq!(
+            convert_js_quotes(expr, '"'),
+            "getByRole(\"button\", { name: /it's ok/i })"
+        );
+        assert_eq!(extract_js_string_literals("'button', { name: /it's ok/i }"), vec!["button"]);
+    }
+
+    #[test]
+    fn clean_selector_supports_single_and_double_quoted_attributes() {
+        assert_eq!(
+            clean_selector_for_similarity("[data-testid='checkout-btn']"),
+            "checkout-btn"
+        );
+        assert_eq!(
+            clean_selector_for_similarity("[data-testid=\"checkout-btn\"]"),
+            "checkout-btn"
+        );
     }
 }
