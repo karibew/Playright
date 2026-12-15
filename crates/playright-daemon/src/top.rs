@@ -88,12 +88,21 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         Some(engine) => engine.renderer_pids().await.unwrap_or_default(),
         None => Vec::new(),
     };
-    let webkit_pid = state
+    let webkit_pid = match state
         .webkit_engine
         .read()
         .await
         .as_ref()
-        .and_then(|e| e.helper_pid());
+        .and_then(|e| e.helper_pid())
+    {
+        Some(pid) => Some(pid),
+        None => state
+            .ios_safari_engine
+            .read()
+            .await
+            .as_ref()
+            .and_then(|e| e.helper_pid()),
+    };
     let runs = state
         .runs
         .lock()

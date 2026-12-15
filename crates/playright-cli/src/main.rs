@@ -6,6 +6,7 @@ mod format;
 mod headful;
 mod html_reporter;
 mod init_cmd;
+mod ios_cmd;
 mod mcp_server;
 mod migrate_report;
 use playright_daemon::reaper;
@@ -52,7 +53,7 @@ struct Cli {
     #[arg(long, global = true, help = "Fail on settle timeout instead of returning partial capsule")]
     strict_settle: bool,
 
-    #[arg(long, global = true, value_enum, help = "Browser engine: chromium, webkit, or both (open only)")]
+    #[arg(long, global = true, value_enum, help = "Browser engine: chromium, webkit, ios-safari, or both (open only)")]
     engine: Option<EngineArg>,
 
     #[arg(long, global = true, help = "Run browser windows visibly (sets PLAYRIGHT_HEADED=1 when starting daemon)")]
@@ -92,6 +93,8 @@ fn parse_wait_duration_arg(raw: &str) -> Result<u64, String> {
 enum EngineArg {
     Chromium,
     Webkit,
+    #[value(name = "ios-safari", alias = "ios")]
+    IosSafari,
     Both,
 }
 
@@ -580,6 +583,11 @@ enum Subcommands {
         #[command(subcommand)]
         action: DaemonSubcommand,
     },
+    /// Manage macOS Xcode iOS Simulator devices and Mobile Safari
+    Ios {
+        #[command(subcommand)]
+        action: ios_cmd::IosSubcommand,
+    },
     /// Run built-in MCP server over stdio or install MCP configuration into IDE/agent clients
     Mcp {
         #[arg(long)]
@@ -941,6 +949,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::Install { .. }
             | Subcommands::Upgrade { .. }
             | Subcommands::Doctor
+            | Subcommands::Ios { .. }
             | Subcommands::MergeReports { .. }
             | Subcommands::ShowReport { .. }
             | Subcommands::ShowTrace { .. }
@@ -971,6 +980,10 @@ async fn real_main() -> anyhow::Result<()> {
         return handle_daemon_cmd(&paths, action, cli.json).await;
     }
 
+    if let Subcommands::Ios { action } = cli.command {
+        return ios_cmd::run_ios_command(action, cli.json, cli.quiet).await;
+    }
+
     if let Subcommands::Mcp { stdio, action } = cli.command {
         if stdio && action.is_some() {
             anyhow::bail!("cannot combine --stdio with mcp subcommands");
@@ -991,9 +1004,10 @@ async fn real_main() -> anyhow::Result<()> {
                 let default_engine = match cli.engine {
                     Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
                     Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+                    Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
                     Some(EngineArg::Both) => {
                         anyhow::bail!(
-                            "--engine both is not supported for `playright mcp`; use chromium or webkit"
+                            "--engine both is not supported for `playright mcp`; use chromium, webkit, or ios-safari"
                         );
                     }
                     None => None,
@@ -1216,6 +1230,7 @@ async fn real_main() -> anyhow::Result<()> {
         let engine_override = match cli.engine {
             Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+            Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
             _ => None,
         };
         if ui {
@@ -1341,6 +1356,7 @@ async fn real_main() -> anyhow::Result<()> {
     let explicit_single_engine = match selected_engine {
         Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
         Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
+        Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
         _ => None,
     };
 
@@ -1654,6 +1670,7 @@ async fn real_main() -> anyhow::Result<()> {
             })
         }
         Subcommands::Daemon { .. }
+        | Subcommands::Ios { .. }
         | Subcommands::Mcp { .. }
         | Subcommands::Install { .. }
         | Subcommands::Upgrade { .. }

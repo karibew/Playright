@@ -70,6 +70,7 @@ import type {
   DialogType,
   ElementHandle,
   EmulateMediaOptions,
+  EngineName,
   ExposeBindingOptions,
   FileChooser,
   FilePayload,
@@ -3564,7 +3565,11 @@ ${rawExpr}
             const fetcher = new APIRequestContextImpl({
               cookies: {
                 headerFor: async (url) => {
-                  if (sentCookies || this.browserContext.engineName !== 'webkit') {
+                  if (
+                    sentCookies ||
+                    (this.browserContext.engineName !== 'webkit' &&
+                      this.browserContext.engineName !== 'ios-safari')
+                  ) {
                     return undefined;
                   }
                   // Use a dedicated socket so cookie lookup never blocks behind an in-flight
@@ -4562,7 +4567,7 @@ export class BrowserContextImpl implements BrowserContext {
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
   /** The engine this context runs on (`browserName`). */
-  engineName: 'chromium' | 'webkit' = 'chromium';
+  engineName: EngineName = 'chromium';
 
   setDefaultTimeout(timeout: number): void {
     this.defaultTimeoutOverride = timeout;

@@ -913,9 +913,12 @@ fn parse_engine_arg(v: &Value) -> anyhow::Result<Option<EngineKind>> {
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "chromium" => Ok(Some(EngineKind::Chromium)),
             "webkit" => Ok(Some(EngineKind::WebKit)),
-            other => anyhow::bail!("invalid engine '{other}': expected 'chromium' or 'webkit'"),
+            "ios-safari" | "ios" => Ok(Some(EngineKind::IosSafari)),
+            other => anyhow::bail!(
+                "invalid engine '{other}': expected 'chromium', 'webkit', or 'ios-safari'"
+            ),
         },
-        _ => anyhow::bail!("invalid 'engine': expected string 'chromium' or 'webkit'"),
+        _ => anyhow::bail!("invalid 'engine': expected string 'chromium', 'webkit', or 'ios-safari'"),
     }
 }
 
