@@ -18,9 +18,10 @@ pub fn next_url_seq() -> u64 {
     URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 use playright_protocol::{
-    EngineKind, ErrorCode, GeolocationSpec, HttpCredentialsSpec, InterceptedRequestPayload,
-    LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton, PageAssertionKind,
-    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    EngineKind, ErrorCode, GeolocationSpec, HandleArg, HandlePropertyEntry, HttpCredentialsSpec,
+    InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
+    PageAssertionKind, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
+    TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1125,6 +1126,91 @@ pub trait EnginePage: Send + Sync {
         Err(EngineError::coded(
             ErrorCode::UnsupportedByEngine,
             "frame.waitForLoadState() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Evaluates a JS expression or function (with optional handle/value arguments) and returns
+    /// either a `RemoteHandleDescriptor` JSON value (`return_by_value == false`) or
+    /// `{ "value": <json>, "undefined": bool }` (`return_by_value == true`).
+    async fn eval_handle(
+        &self,
+        _expression: &str,
+        _args: &[HandleArg],
+        _return_by_value: bool,
+        _await_promise: bool,
+        _frame_id: Option<&str>,
+        _timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "evaluateHandle() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Invokes `function_declaration` with `this` bound to `handle_id` and `args` as arguments.
+    /// Returns either a `RemoteHandleDescriptor` JSON value (`return_by_value == false`) or
+    /// `{ "value": <json>, "undefined": bool }` (`return_by_value == true`).
+    async fn call_on_handle(
+        &self,
+        _handle_id: &str,
+        _function_declaration: &str,
+        _args: &[HandleArg],
+        _return_by_value: bool,
+        _await_promise: bool,
+        _timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "JSHandle.evaluate() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Returns own enumerable properties of `handle_id` as `Vec<HandlePropertyEntry>`.
+    async fn get_handle_properties(
+        &self,
+        _handle_id: &str,
+    ) -> Result<Vec<HandlePropertyEntry>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "JSHandle.getProperties() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Releases a previously allocated remote handle.
+    async fn release_handle(&self, _handle_id: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Queries a single DOM element as a `RemoteHandleDescriptor` (or `None` if not found).
+    async fn query_handle(
+        &self,
+        _selector: &str,
+        _parent_handle_id: Option<&str>,
+        _frame_id: Option<&str>,
+        _locator: Option<&LocatorChain>,
+    ) -> Result<Option<RemoteHandleDescriptor>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.$() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+
+    /// Queries all matching DOM elements as `Vec<RemoteHandleDescriptor>`.
+    async fn query_handles(
+        &self,
+        _selector: &str,
+        _parent_handle_id: Option<&str>,
+        _frame_id: Option<&str>,
+        _locator: Option<&LocatorChain>,
+    ) -> Result<Vec<RemoteHandleDescriptor>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.$$() is not supported by this engine".to_string(),
             false,
         ))
     }

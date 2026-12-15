@@ -4865,6 +4865,219 @@ async fn dispatch_command(
                 None,
             )
         }
+        Command::EvalHandle {
+            expression,
+            args,
+            return_by_value,
+            await_promise,
+            frame_id,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .eval_handle(
+                        &expression,
+                        &args,
+                        return_by_value,
+                        await_promise,
+                        frame_id.as_deref(),
+                        timeout_ms,
+                    )
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine),
+                Err(e) => Err(e),
+            };
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::CallOnHandle {
+            handle_id,
+            function_declaration,
+            args,
+            return_by_value,
+            await_promise,
+            timeout_ms,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .call_on_handle(
+                        &handle_id,
+                        &function_declaration,
+                        &args,
+                        return_by_value,
+                        await_promise,
+                        timeout_ms,
+                    )
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine),
+                Err(e) => Err(e),
+            };
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
+        Command::GetHandleProperties { handle_id } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .get_handle_properties(&handle_id)
+                    .await
+                    .map_err(CodedAppError::from_engine)
+                    .and_then(|props| {
+                        serde_json::to_value(props)
+                            .map(ResponsePayload::EvalResult)
+                            .map_err(|e| {
+                                CodedAppError::simple(
+                                    ErrorCode::ScriptEvaluationError,
+                                    format!("failed to serialize handle properties: {e}"),
+                                    false,
+                                )
+                            })
+                    }),
+                Err(e) => Err(e),
+            };
+            (res, None)
+        }
+        Command::ReleaseHandle { handle_id } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_opt = if let Some(page) = page_opt {
+                Some(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let entry = arc.lock().await;
+                entry.live.as_ref().map(|l| Arc::clone(&l.page))
+            };
+            let res = match page_opt {
+                Some(page) => page
+                    .release_handle(&handle_id)
+                    .await
+                    .map(|_| ResponsePayload::Ack {
+                        message: "released".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine),
+                None => Ok(ResponsePayload::Ack {
+                    message: "released".to_string(),
+                }),
+            };
+            (res, None)
+        }
+        Command::QueryHandle {
+            selector,
+            parent_handle_id,
+            frame_id,
+            locator,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .query_handle(
+                        &selector,
+                        parent_handle_id.as_deref(),
+                        frame_id.as_deref(),
+                        locator.as_ref(),
+                    )
+                    .await
+                    .map_err(CodedAppError::from_engine)
+                    .and_then(|opt| {
+                        serde_json::to_value(opt)
+                            .map(ResponsePayload::EvalResult)
+                            .map_err(|e| {
+                                CodedAppError::simple(
+                                    ErrorCode::ScriptEvaluationError,
+                                    format!("failed to serialize handle descriptor: {e}"),
+                                    false,
+                                )
+                            })
+                    }),
+                Err(e) => Err(e),
+            };
+            (res, None)
+        }
+        Command::QueryHandles {
+            selector,
+            parent_handle_id,
+            frame_id,
+            locator,
+        } => {
+            let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
+            let page_res = if let Some(page) = page_opt {
+                Ok(page)
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                state
+                    .ensure_session_hot(&mut entry, None, None, None, false)
+                    .await
+                    .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
+            };
+            let res = match page_res {
+                Ok(page) => page
+                    .query_handles(
+                        &selector,
+                        parent_handle_id.as_deref(),
+                        frame_id.as_deref(),
+                        locator.as_ref(),
+                    )
+                    .await
+                    .map_err(CodedAppError::from_engine)
+                    .and_then(|list| {
+                        serde_json::to_value(list)
+                            .map(ResponsePayload::EvalResult)
+                            .map_err(|e| {
+                                CodedAppError::simple(
+                                    ErrorCode::ScriptEvaluationError,
+                                    format!("failed to serialize handle descriptors: {e}"),
+                                    false,
+                                )
+                            })
+                    }),
+                Err(e) => Err(e),
+            };
+            (res, None)
+        }
     }
 }
 

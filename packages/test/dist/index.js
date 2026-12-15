@@ -1881,8 +1881,8 @@ function parseAriaTemplate(text) {
 }
 
 // src/locator.ts
-import fs from "node:fs/promises";
-import path from "node:path";
+import fs2 from "node:fs/promises";
+import path2 from "node:path";
 
 // src/selectors.ts
 var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
@@ -1899,11 +1899,1080 @@ var selectors = {
   }
 };
 
+// src/handles.ts
+import fs from "node:fs/promises";
+import path from "node:path";
+var HANDLE_BRAND = Symbol.for("playright.JSHandleImpl");
+function normalizeFnSource(src) {
+  const trimmed = src.trim();
+  if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("async ")) {
+    return `async function ${trimmed.slice(6)}`;
+  }
+  return `function ${trimmed}`;
+}
+function isJSHandleLike(val) {
+  return val instanceof RemoteJSHandleImpl || typeof val === "object" && val !== null && val[HANDLE_BRAND] === true;
+}
+function containsJSHandle(val, seen = new Set) {
+  if (isJSHandleLike(val))
+    return true;
+  if (!val || typeof val !== "object")
+    return false;
+  if (seen.has(val))
+    return false;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    return val.some((item) => containsJSHandle(item, seen));
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto === Object.prototype || proto === null) {
+    for (const v of Object.values(val)) {
+      if (containsJSHandle(v, seen))
+        return true;
+    }
+  }
+  return false;
+}
+function decodeUnserializable(raw) {
+  switch (raw) {
+    case "NaN":
+      return Number.NaN;
+    case "Infinity":
+      return Number.POSITIVE_INFINITY;
+    case "-Infinity":
+      return Number.NEGATIVE_INFINITY;
+    case "-0":
+      return -0;
+    default:
+      if (raw.endsWith("n")) {
+        try {
+          return BigInt(raw.slice(0, -1));
+        } catch {
+          return raw;
+        }
+      }
+      return raw;
+  }
+}
+function unwrapReturnByValue(payload) {
+  if (payload && typeof payload === "object") {
+    const rec = payload;
+    if (rec.undefined) {
+      return;
+    }
+    if ("value" in rec) {
+      return rec.value;
+    }
+  }
+  return payload;
+}
+function marshalSingleArg(arg) {
+  if (arg === undefined) {
+    return { wireArgs: [], needsHydration: false };
+  }
+  if (isJSHandleLike(arg)) {
+    arg.assertNotDisposed();
+    if (arg.handleId !== null) {
+      return {
+        wireArgs: [{ kind: "handle", handle_id: arg.handleId }],
+        needsHydration: false
+      };
+    }
+    return {
+      wireArgs: arg.localValue === undefined ? [{ kind: "undefined" }] : [{ kind: "value", value: arg.localValue }],
+      needsHydration: false
+    };
+  }
+  if (!containsJSHandle(arg)) {
+    return {
+      wireArgs: [{ kind: "value", value: arg }],
+      needsHydration: false
+    };
+  }
+  const handleArgs = [];
+  const walk = (v) => {
+    if (isJSHandleLike(v)) {
+      v.assertNotDisposed();
+      if (v.handleId !== null) {
+        const idx = handleArgs.length;
+        handleArgs.push({ kind: "handle", handle_id: v.handleId });
+        return { __pr_href: idx };
+      }
+      return v.localValue;
+    }
+    if (Array.isArray(v)) {
+      return v.map(walk);
+    }
+    if (v && typeof v === "object") {
+      const proto = Object.getPrototypeOf(v);
+      if (proto === Object.prototype || proto === null) {
+        const out = {};
+        for (const [k, item] of Object.entries(v)) {
+          out[k] = walk(item);
+        }
+        return out;
+      }
+    }
+    return v;
+  };
+  const tree = walk(arg);
+  return {
+    wireArgs: [{ kind: "value", value: tree }, ...handleArgs],
+    needsHydration: true,
+    tree
+  };
+}
+var HYDRATE_HELPER_SRC = `const __prHydrate = (v, handles) => {
+  if (!v || typeof v !== 'object') return v;
+  if ('__pr_href' in v && Object.keys(v).length === 1) return handles[v.__pr_href];
+  if (Array.isArray(v)) return v.map((x) => __prHydrate(x, handles));
+  const out = {};
+  for (const [k, val] of Object.entries(v)) out[k] = __prHydrate(val, handles);
+  return out;
+};`;
+function buildFnSource(fn) {
+  return typeof fn === "function" ? normalizeFnSource(fn.toString()) : fn;
+}
+var MIME_BY_EXT = {
+  txt: "text/plain",
+  html: "text/html",
+  htm: "text/html",
+  css: "text/css",
+  csv: "text/csv",
+  js: "text/javascript",
+  mjs: "text/javascript",
+  json: "application/json",
+  xml: "application/xml",
+  pdf: "application/pdf",
+  zip: "application/zip",
+  gz: "application/gzip",
+  md: "text/markdown",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  ico: "image/vnd.microsoft.icon",
+  bmp: "image/bmp",
+  avif: "image/avif"
+};
+function guessMimeType(name) {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+var ELEMENT_VISIBILITY_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  const style = window.getComputedStyle(this);
+  if (!style || style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none') {
+    return false;
+  }
+  const rect = this.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}`;
+var ELEMENT_ENABLED_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  if (this.disabled === true) return false;
+  if (this.getAttribute && this.getAttribute('aria-disabled') === 'true') return false;
+  let parent = this.parentElement;
+  while (parent) {
+    if (parent.tagName === 'FIELDSET' && parent.disabled) {
+      const legend = parent.querySelector(':scope > legend');
+      if (!legend || !legend.contains(this)) return false;
+    }
+    parent = parent.parentElement;
+  }
+  return true;
+}`;
+var ELEMENT_EDITABLE_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  const tag = this.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (this.disabled || this.readOnly) return false;
+    if (tag === 'INPUT') {
+      const t = (this.type || 'text').toLowerCase();
+      if (['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'hidden'].includes(t)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (this.isContentEditable) return true;
+  return false;
+}`;
+var ELEMENT_CHECKED_FN = `function() {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
+    return Boolean(this.checked);
+  }
+  const role = (this.getAttribute && this.getAttribute('role')) || '';
+  if (role === 'checkbox' || role === 'radio' || role === 'switch') {
+    return this.getAttribute('aria-checked') === 'true';
+  }
+  throw new Error('Not a checkbox or radio button');
+}`;
+var ELEMENT_FILL_FN = `function(value) {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  const tag = this.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (this.disabled) throw new Error('Element is disabled');
+    if (this.readOnly) throw new Error('Element is readonly');
+    this.focus();
+    const proto = tag === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(this, value);
+    else this.value = value;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+  if (this.isContentEditable) {
+    this.focus();
+    this.textContent = value;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    return;
+  }
+  throw new Error('Element is not an <input>, <textarea> or [contenteditable] element');
+}`;
+var ELEMENT_SELECT_OPTION_FN = `function(specs, values) {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  if (this.tagName !== 'SELECT') throw new Error('Element is not a <select> element');
+  const options = Array.from(this.options || []);
+  const selected = [];
+  const toMatch = [];
+  for (const v of values) toMatch.push({ value: v });
+  for (const s of specs) toMatch.push(s);
+  const matched = new Set();
+  for (const spec of toMatch) {
+    let found = null;
+    if (spec.index !== undefined && spec.index !== null) {
+      found = options[spec.index] || null;
+    } else if (spec.value !== undefined && spec.value !== null) {
+      found = options.find((o) => o.value === spec.value) || null;
+    } else if (spec.label !== undefined && spec.label !== null) {
+      found = options.find((o) => o.label === spec.label || (o.textContent || '').trim() === spec.label) || null;
+    }
+    if (found) matched.add(found);
+  }
+  for (const opt of options) {
+    if (this.multiple) {
+      opt.selected = matched.has(opt);
+    } else if (matched.has(opt) && selected.length === 0) {
+      opt.selected = true;
+    }
+    if (opt.selected) selected.push(opt.value);
+  }
+  this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return selected;
+}`;
+var ELEMENT_SET_INPUT_FILES_FN = `function(payloads) {
+  let input = this;
+  if (!input || !input.isConnected) return 'Element is not attached to the DOM';
+  if (input.nodeName !== 'INPUT') {
+    const label = input.closest && input.closest('label');
+    if (label && label.control) input = label.control;
+  }
+  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
+  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
+  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
+  const dt = new DataTransfer();
+  for (const p of payloads) {
+    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return null;
+}`;
+
+class RemoteJSHandleImpl {
+  [HANDLE_BRAND] = true;
+  host;
+  fallbackPage;
+  handleId;
+  frameId;
+  localValue;
+  localUnserializable;
+  unserializableValue;
+  preview;
+  disposed = false;
+  constructor(opts) {
+    this.host = opts.host ?? null;
+    this.fallbackPage = opts.fallbackPage ?? null;
+    this.handleId = opts.handleId ?? null;
+    this.frameId = opts.frameId ?? null;
+    this.localValue = opts.localValue;
+    this.localUnserializable = !!opts.localUnserializable;
+    this.unserializableValue = opts.unserializableValue ?? null;
+    this.preview = opts.preview ?? (this.localUnserializable ? "JSHandle@object" : `JSHandle@${String(this.localValue)}`);
+  }
+  assertNotDisposed() {
+    if (this.disposed) {
+      throw new Error("JSHandle is disposed!");
+    }
+  }
+  async jsonValue() {
+    this.assertNotDisposed();
+    if (this.unserializableValue !== null) {
+      return decodeUnserializable(this.unserializableValue);
+    }
+    if (this.handleId === null) {
+      if (this.localUnserializable) {
+        throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
+      }
+      return this.localValue;
+    }
+    if (!this.host) {
+      throw new Error("JSHandle.jsonValue: missing handle host");
+    }
+    const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+      handle_id: this.handleId,
+      function_declaration: "function() { return this; }",
+      args: [],
+      return_by_value: true,
+      await_promise: false
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  }
+  async dispose() {
+    if (this.disposed)
+      return;
+    this.disposed = true;
+    if (this.handleId !== null && this.host) {
+      await this.host.client.send(this.host.sessionId, "release_handle", { handle_id: this.handleId }).catch(() => {});
+    }
+  }
+  async evaluate(fn, arg) {
+    this.assertNotDisposed();
+    const fnSrc = buildFnSource(fn);
+    if (this.handleId !== null && this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: functionDeclaration,
+        args: wireArgs,
+        return_by_value: true,
+        await_promise: true
+      });
+      await this.host.syncUrlBestEffort();
+      return unwrapReturnByValue(resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
+    }
+    if (this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
+      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
+      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
+        expression,
+        args: [selfArg, ...wireArgs],
+        return_by_value: true,
+        await_promise: true,
+        frame_id: this.frameId ?? undefined
+      });
+      return unwrapReturnByValue(resp.data?.payload);
+    }
+    if (this.fallbackPage) {
+      const serializedArgs = arg !== undefined ? `${JSON.stringify(this.localValue)}, ${JSON.stringify(arg)}` : JSON.stringify(this.localValue);
+      return this.fallbackPage.evaluate(`() => ((${fnSrc})(${serializedArgs}))`);
+    }
+    throw new Error("JSHandle.evaluate: handle has no page host");
+  }
+  async evaluateHandle(fn, arg) {
+    this.assertNotDisposed();
+    const fnSrc = buildFnSource(fn);
+    if (this.handleId !== null && this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: functionDeclaration,
+        args: wireArgs,
+        return_by_value: false,
+        await_promise: true
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.evaluateHandle: value is not JSON-serializable");
+    }
+    if (this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
+      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
+      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
+        expression,
+        args: [selfArg, ...wireArgs],
+        return_by_value: false,
+        await_promise: true,
+        frame_id: this.frameId ?? undefined
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    const val = await this.evaluate(fn, arg);
+    return new RemoteJSHandleImpl({
+      fallbackPage: this.fallbackPage,
+      localValue: val
+    });
+  }
+  async getProperty(propertyName) {
+    this.assertNotDisposed();
+    if (this.handleId !== null && this.host) {
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: "function(k) { return this == null ? undefined : this[k]; }",
+        args: [{ kind: "value", value: propertyName }],
+        return_by_value: false,
+        await_promise: false
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
+    }
+    const propVal = this.localValue !== null && this.localValue !== undefined ? this.localValue[propertyName] : undefined;
+    return new RemoteJSHandleImpl({
+      host: this.host,
+      fallbackPage: this.fallbackPage,
+      localValue: propVal
+    });
+  }
+  async getProperties() {
+    this.assertNotDisposed();
+    if (this.handleId !== null && this.host) {
+      const resp = await this.host.client.send(this.host.sessionId, "get_handle_properties", {
+        handle_id: this.handleId
+      });
+      const entries = resp.data?.payload ?? [];
+      const map2 = new Map;
+      for (const entry of entries) {
+        map2.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
+      }
+      return map2;
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
+    }
+    const map = new Map;
+    if (this.localValue !== null && typeof this.localValue === "object") {
+      for (const [k, v] of Object.entries(this.localValue)) {
+        map.set(k, new RemoteJSHandleImpl({
+          host: this.host,
+          fallbackPage: this.fallbackPage,
+          localValue: v
+        }));
+      }
+    }
+    return map;
+  }
+  asElement() {
+    return null;
+  }
+  toString() {
+    if (this.disposed)
+      return "JSHandle@disposed";
+    return this.preview;
+  }
+}
+
+class ElementHandleImpl extends RemoteJSHandleImpl {
+  requireHost(method) {
+    this.assertNotDisposed();
+    if (!this.host || !this.handleId) {
+      throw new Error(`elementHandle.${method}: ElementHandle is not bound to a remote element`);
+    }
+    return { host: this.host, handleId: this.handleId };
+  }
+  asElement() {
+    return this;
+  }
+  async callSelf(fnDecl, args = [], awaitPromise = false) {
+    const { host, handleId } = this.requireHost("call");
+    const resp = await host.client.send(host.sessionId, "call_on_handle", {
+      handle_id: handleId,
+      function_declaration: fnDecl,
+      args,
+      return_by_value: true,
+      await_promise: awaitPromise
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  }
+  async $(selector) {
+    const { host, handleId } = this.requireHost("$");
+    return queryHandleOnHost(host, selector, { parentHandleId: handleId });
+  }
+  async $$(selector) {
+    const { host, handleId } = this.requireHost("$$");
+    return queryHandlesOnHost(host, selector, { parentHandleId: handleId });
+  }
+  async $eval(selector, pageFunction, arg) {
+    const { host, handleId } = this.requireHost("$eval");
+    return dollarEvalOnHost(host, selector, pageFunction, arg, {
+      parentHandleId: handleId
+    });
+  }
+  async $$eval(selector, pageFunction, arg) {
+    const { host, handleId } = this.requireHost("$$eval");
+    return doubleDollarEvalOnHost(host, selector, pageFunction, arg, {
+      parentHandleId: handleId
+    });
+  }
+  async waitForSelector(selector, options) {
+    const { host, handleId } = this.requireHost("waitForSelector");
+    return waitForSelectorOnHost(host, selector, options, { parentHandleId: handleId });
+  }
+  async scrollIntoViewIfNeeded(_options) {
+    this.requireHost("scrollIntoViewIfNeeded");
+    await this.callSelf(`function() {
+        if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+        const r = this.getBoundingClientRect();
+        const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+        if (!inView) this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      }`);
+  }
+  async boundingBox() {
+    this.requireHost("boundingBox");
+    return this.callSelf(`function() {
+        if (!this.isConnected) return null;
+        const r = this.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return null;
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      }`);
+  }
+  async clickPoint(method, options) {
+    const { host } = this.requireHost(method);
+    const timeout = options?.timeout ?? host.defaultTimeout();
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    while (true) {
+      if (!options?.force) {
+        const visible = await this.isVisible();
+        const enabled = await this.isEnabled();
+        if (visible && enabled) {
+          await this.scrollIntoViewIfNeeded();
+          const box = await this.boundingBox();
+          if (box && box.width > 0 && box.height > 0) {
+            return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          }
+        }
+      } else {
+        await this.scrollIntoViewIfNeeded();
+        const box = await this.boundingBox();
+        if (box) {
+          return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async withModifiers(modifiers, fn) {
+    const page = this.host.page();
+    const mods = modifiers ?? [];
+    for (const m of mods) {
+      await page.keyboard.down(m);
+    }
+    try {
+      await fn();
+    } finally {
+      for (let i = mods.length - 1;i >= 0; i--) {
+        await page.keyboard.up(mods[i]);
+      }
+    }
+  }
+  async click(options) {
+    const { host } = this.requireHost("click");
+    const pt = await this.clickPoint("click", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.click(pt.x, pt.y, {
+        button: options?.button ?? "left",
+        clickCount: options?.clickCount ?? 1
+      });
+    });
+    await host.syncUrlBestEffort();
+  }
+  async dblclick(options) {
+    const { host } = this.requireHost("dblclick");
+    const pt = await this.clickPoint("dblclick", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.dblclick(pt.x, pt.y, {
+        button: options?.button ?? "left"
+      });
+    });
+    await host.syncUrlBestEffort();
+  }
+  async hover(options) {
+    const { host } = this.requireHost("hover");
+    const pt = await this.clickPoint("hover", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.move(pt.x, pt.y);
+    });
+  }
+  async fill(value, _options) {
+    this.requireHost("fill");
+    await this.callSelf(ELEMENT_FILL_FN, [{ kind: "value", value }]);
+  }
+  async focus() {
+    this.requireHost("focus");
+    await this.callSelf(`function() {
+      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+      this.focus();
+    }`);
+  }
+  async blur() {
+    this.requireHost("blur");
+    await this.callSelf(`function() {
+      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+      this.blur();
+    }`);
+  }
+  async type(text, options) {
+    const { host } = this.requireHost("type");
+    await this.focus();
+    await host.page().keyboard.type(text, { delay: options?.delay });
+  }
+  async press(key, options) {
+    const { host } = this.requireHost("press");
+    await this.focus();
+    await host.page().keyboard.press(key);
+    if (!options?.noWaitAfter) {
+      await host.syncUrlBestEffort();
+    }
+  }
+  async check(options) {
+    this.requireHost("check");
+    if (await this.isChecked())
+      return;
+    await this.click({ force: options?.force, timeout: options?.timeout });
+    if (!await this.isChecked()) {
+      await this.callSelf(`function() {
+        if (this.tagName === 'INPUT') {
+          this.checked = true;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }`);
+    }
+  }
+  async uncheck(options) {
+    this.requireHost("uncheck");
+    if (!await this.isChecked())
+      return;
+    await this.click({ force: options?.force, timeout: options?.timeout });
+    if (await this.isChecked()) {
+      await this.callSelf(`function() {
+        if (this.tagName === 'INPUT') {
+          this.checked = false;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }`);
+    }
+  }
+  async selectOption(values, _options) {
+    this.requireHost("selectOption");
+    const rawArr = Array.isArray(values) ? values : [values];
+    const stringValues = [];
+    const specs = [];
+    for (const item of rawArr) {
+      if (typeof item === "string") {
+        stringValues.push(item);
+      } else if (isJSHandleLike(item)) {
+        const val = await item.getAttribute("value");
+        if (val !== null)
+          stringValues.push(val);
+      } else if (item && typeof item === "object") {
+        specs.push({ value: item.value, label: item.label, index: item.index });
+      }
+    }
+    return this.callSelf(ELEMENT_SELECT_OPTION_FN, [
+      { kind: "value", value: specs },
+      { kind: "value", value: stringValues }
+    ]);
+  }
+  async setInputFiles(files, _options) {
+    this.requireHost("setInputFiles");
+    const list = Array.isArray(files) ? files : [files];
+    const payloads = [];
+    for (const item of list) {
+      if (typeof item === "string") {
+        const resolved = path.resolve(item);
+        const bytes = await fs.readFile(resolved);
+        const name = path.basename(resolved);
+        payloads.push({
+          name,
+          mimeType: guessMimeType(name),
+          buffer: bytes.toString("base64")
+        });
+      } else if (item && typeof item === "object" && typeof item.name === "string") {
+        payloads.push({
+          name: item.name,
+          mimeType: item.mimeType || guessMimeType(item.name),
+          buffer: Buffer.from(item.buffer).toString("base64")
+        });
+      } else {
+        throw new Error("elementHandle.setInputFiles expects file path(s) or FilePayload(s)");
+      }
+    }
+    const errMsg = await this.callSelf(ELEMENT_SET_INPUT_FILES_FN, [
+      { kind: "value", value: payloads }
+    ]);
+    if (errMsg) {
+      throw new Error(`elementHandle.setInputFiles: ${errMsg}`);
+    }
+  }
+  async screenshot(options) {
+    const { host } = this.requireHost("screenshot");
+    await this.scrollIntoViewIfNeeded();
+    const box = await this.boundingBox();
+    if (!box || box.width <= 0 || box.height <= 0) {
+      throw new Error("elementHandle.screenshot: Element is not visible");
+    }
+    return host.page().screenshot({
+      ...options,
+      clip: box
+    });
+  }
+  async textContent() {
+    this.requireHost("textContent");
+    return this.callSelf("function() { return this.textContent; }");
+  }
+  async innerText() {
+    this.requireHost("innerText");
+    return this.callSelf('function() { return this.innerText ?? ""; }');
+  }
+  async innerHTML() {
+    this.requireHost("innerHTML");
+    return this.callSelf('function() { return this.innerHTML ?? ""; }');
+  }
+  async getAttribute(name) {
+    this.requireHost("getAttribute");
+    return this.callSelf("function(n) { return this.getAttribute(n); }", [
+      { kind: "value", value: name }
+    ]);
+  }
+  async inputValue(_options) {
+    this.requireHost("inputValue");
+    return this.callSelf(`function() {
+      const tag = this.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        throw new Error('Node is not an <input>, <textarea> or <select> element');
+      }
+      return String(this.value ?? '');
+    }`);
+  }
+  async isVisible() {
+    this.requireHost("isVisible");
+    return Boolean(await this.callSelf(ELEMENT_VISIBILITY_FN));
+  }
+  async isHidden() {
+    return !await this.isVisible();
+  }
+  async isEnabled() {
+    this.requireHost("isEnabled");
+    return Boolean(await this.callSelf(ELEMENT_ENABLED_FN));
+  }
+  async isDisabled() {
+    return !await this.isEnabled();
+  }
+  async isChecked() {
+    this.requireHost("isChecked");
+    return Boolean(await this.callSelf(ELEMENT_CHECKED_FN));
+  }
+  async isEditable() {
+    this.requireHost("isEditable");
+    return Boolean(await this.callSelf(ELEMENT_EDITABLE_FN));
+  }
+  async waitForElementState(state2, options) {
+    const { host } = this.requireHost("waitForElementState");
+    const timeout = options?.timeout ?? host.defaultTimeout();
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    let lastBox = null;
+    while (true) {
+      let satisfied = false;
+      try {
+        switch (state2) {
+          case "visible":
+            satisfied = await this.isVisible();
+            break;
+          case "hidden":
+            satisfied = await this.isHidden();
+            break;
+          case "enabled":
+            satisfied = await this.isEnabled();
+            break;
+          case "disabled":
+            satisfied = await this.isDisabled();
+            break;
+          case "editable":
+            satisfied = await this.isEditable();
+            break;
+          case "stable": {
+            const box = await this.boundingBox();
+            if (box && lastBox && Math.abs(box.x - lastBox.x) < 0.5 && Math.abs(box.y - lastBox.y) < 0.5 && Math.abs(box.width - lastBox.width) < 0.5 && Math.abs(box.height - lastBox.height) < 0.5) {
+              satisfied = true;
+            }
+            lastBox = box;
+            break;
+          }
+          default:
+            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state2)}`);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
+        if (state2 === "hidden")
+          return;
+        throw err;
+      }
+      if (satisfied)
+        return;
+      if (Date.now() >= deadline) {
+        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state2}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async contentFrame() {
+    const { host } = this.requireHost("contentFrame");
+    const info = await this.callSelf(`function() {
+        if (!this || !this.isConnected) return null;
+        if (this.tagName !== 'IFRAME' && this.tagName !== 'FRAME') return null;
+        let src = this.getAttribute('src') || '';
+        try {
+          if (this.contentWindow && this.contentWindow.location && this.contentWindow.location.href) {
+            src = this.contentWindow.location.href;
+          }
+        } catch {}
+        return { name: this.getAttribute('name') || '', id: this.id || '', src };
+      }`);
+    if (!info)
+      return null;
+    return host.resolveContentFrame(info);
+  }
+  async ownerFrame() {
+    const { host } = this.requireHost("ownerFrame");
+    return host.resolveFrameById(this.frameId);
+  }
+}
+function createHandleFromDescriptor(host, desc) {
+  if (!desc) {
+    return new RemoteJSHandleImpl({
+      host,
+      handleId: null,
+      localValue: undefined,
+      preview: "JSHandle@undefined"
+    });
+  }
+  if (desc.is_element && desc.handle_id) {
+    return new ElementHandleImpl({
+      host,
+      handleId: desc.handle_id,
+      frameId: desc.frame_id ?? null,
+      preview: desc.preview
+    });
+  }
+  return new RemoteJSHandleImpl({
+    host,
+    handleId: desc.handle_id ?? null,
+    frameId: desc.frame_id ?? null,
+    localValue: desc.value,
+    unserializableValue: desc.unserializable_value ?? null,
+    preview: desc.preview
+  });
+}
+async function evalWithHandlesOnHost(host, fn, arg, frameId) {
+  await host.waitDialogReady();
+  const fnSrc = buildFnSource(fn);
+  const { wireArgs, needsHydration } = marshalSingleArg(arg);
+  let expression;
+  let args;
+  if (typeof fn === "string" && arg === undefined) {
+    expression = fn;
+    args = [];
+  } else if (needsHydration) {
+    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    args = wireArgs;
+  } else if (wireArgs.length > 0) {
+    expression = fnSrc;
+    args = wireArgs;
+  } else {
+    expression = `(${fnSrc})()`;
+    args = [];
+  }
+  const resp = await host.client.send(host.sessionId, "eval_handle", {
+    expression,
+    args,
+    return_by_value: true,
+    await_promise: true,
+    frame_id: frameId || undefined,
+    timeout_ms: host.defaultTimeout() || undefined
+  });
+  await host.syncUrlBestEffort();
+  return unwrapReturnByValue(resp.data?.payload);
+}
+async function evalHandleOnHost(host, fn, arg, frameId) {
+  await host.waitDialogReady();
+  const fnSrc = buildFnSource(fn);
+  const { wireArgs, needsHydration } = marshalSingleArg(arg);
+  let expression;
+  let args;
+  if (typeof fn === "string" && arg === undefined) {
+    expression = fn;
+    args = [];
+  } else if (needsHydration) {
+    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    args = wireArgs;
+  } else if (wireArgs.length > 0) {
+    expression = fnSrc;
+    args = wireArgs;
+  } else {
+    expression = `(${fnSrc})()`;
+    args = [];
+  }
+  const resp = await host.client.send(host.sessionId, "eval_handle", {
+    expression,
+    args,
+    return_by_value: false,
+    await_promise: true,
+    frame_id: frameId || undefined,
+    timeout_ms: host.defaultTimeout() || undefined
+  });
+  return createHandleFromDescriptor(host, resp.data?.payload);
+}
+async function queryHandleOnHost(host, selector, opts) {
+  const resp = await host.client.send(host.sessionId, "query_handle", {
+    selector,
+    parent_handle_id: opts?.parentHandleId,
+    frame_id: opts?.frameId || undefined,
+    locator: opts?.locator
+  });
+  const desc = resp.data?.payload;
+  if (!desc || !desc.handle_id || !desc.is_element) {
+    return null;
+  }
+  return createHandleFromDescriptor(host, desc).asElement();
+}
+async function queryHandlesOnHost(host, selector, opts) {
+  const resp = await host.client.send(host.sessionId, "query_handles", {
+    selector,
+    parent_handle_id: opts?.parentHandleId,
+    frame_id: opts?.frameId || undefined,
+    locator: opts?.locator
+  });
+  const list = resp.data?.payload ?? [];
+  const out = [];
+  for (const desc of list) {
+    if (desc && desc.handle_id && desc.is_element) {
+      const el = createHandleFromDescriptor(host, desc).asElement();
+      if (el)
+        out.push(el);
+    }
+  }
+  return out;
+}
+async function dollarEvalOnHost(host, selector, pageFunction, arg, opts) {
+  const handle = await queryHandleOnHost(host, selector, opts);
+  if (!handle) {
+    throw new Error(`Failed to find element matching selector "${selector}"`);
+  }
+  try {
+    return await handle.evaluate(pageFunction, arg);
+  } finally {
+    await handle.dispose();
+  }
+}
+async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
+  const handles = await queryHandlesOnHost(host, selector, opts);
+  try {
+    const fnSrc = buildFnSource(pageFunction);
+    const { wireArgs: extraArgs, needsHydration } = marshalSingleArg(arg);
+    const elemArgs = handles.map((h) => ({
+      kind: "handle",
+      handle_id: h.handleId
+    }));
+    const count = elemArgs.length;
+    let expression;
+    let args;
+    if (needsHydration) {
+      expression = `(...__all) => { ${HYDRATE_HELPER_SRC} const __els = __all.slice(0, ${count}); const __tree = __all[${count}]; const __hs = __all.slice(${count + 1}); return (${fnSrc})(__els, __prHydrate(__tree, __hs)); }`;
+      args = [...elemArgs, ...extraArgs];
+    } else if (extraArgs.length > 0) {
+      expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
+      args = [...elemArgs, ...extraArgs];
+    } else {
+      expression = `(...__els) => (${fnSrc})(__els)`;
+      args = elemArgs;
+    }
+    const resp = await host.client.send(host.sessionId, "eval_handle", {
+      expression,
+      args,
+      return_by_value: true,
+      await_promise: true,
+      frame_id: opts?.frameId || undefined,
+      timeout_ms: host.defaultTimeout() || undefined
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  } finally {
+    await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
+  }
+}
+async function waitForSelectorOnHost(host, selector, options, opts) {
+  const state2 = options?.state ?? "visible";
+  if (state2 !== "attached" && state2 !== "detached" && state2 !== "visible" && state2 !== "hidden") {
+    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+  }
+  const rawTimeout = options?.timeout ?? host.defaultTimeout();
+  const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
+  const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeout;
+  while (true) {
+    try {
+      const handle = await queryHandleOnHost(host, selector, opts);
+      if (state2 === "detached") {
+        if (!handle)
+          return null;
+        await handle.dispose();
+      } else if (state2 === "hidden") {
+        if (!handle)
+          return null;
+        const hidden = await handle.isHidden();
+        await handle.dispose();
+        if (hidden)
+          return null;
+      } else if (state2 === "attached") {
+        if (handle)
+          return handle;
+      } else {
+        if (handle) {
+          if (await handle.isVisible())
+            return handle;
+          await handle.dispose();
+        }
+      }
+    } catch (err) {
+      if (isTestAbortedError(err))
+        throw err;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state2}`);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 // src/locator.ts
 function buildScreenshotQuery(options) {
   let type = options?.type ?? "png";
   if (!options?.type && options?.path) {
-    const ext = path.extname(options.path).toLowerCase();
+    const ext = path2.extname(options.path).toLowerCase();
     if (ext === ".jpg" || ext === ".jpeg") {
       type = "jpeg";
     }
@@ -1992,7 +3061,7 @@ var SET_INPUT_FILES_FN = `(input, payloads) => {
   input.dispatchEvent(new Event('change', { bubbles: true }));
   return null;
 }`;
-var MIME_BY_EXT = {
+var MIME_BY_EXT2 = {
   txt: "text/plain",
   html: "text/html",
   htm: "text/html",
@@ -2026,9 +3095,9 @@ var MIME_BY_EXT = {
   xls: "application/vnd.ms-excel",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 };
-function guessMimeType(name) {
+function guessMimeType2(name) {
   const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+  return MIME_BY_EXT2[ext] ?? "application/octet-stream";
 }
 var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
 function isLocatorLike(val) {
@@ -2058,10 +3127,11 @@ class LocatorImpl {
   beforeAction;
   onUrlUpdate;
   handlerHooks;
+  handleHost;
   get defaultTimeout() {
     return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
   }
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks) {
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks, handleHost) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
@@ -2070,9 +3140,10 @@ class LocatorImpl {
     this.beforeAction = beforeAction;
     this.onUrlUpdate = onUrlUpdate;
     this.handlerHooks = handlerHooks;
+    this.handleHost = handleHost;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks, this.handleHost);
   }
   locator(selector, options) {
     let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
@@ -2277,10 +3348,45 @@ class LocatorImpl {
     return this.runEvaluate("evaluate", fn, arg, 0, true);
   }
   async evaluate(fn, arg, options) {
+    if (arg !== undefined && containsJSHandle(arg) && this.handleHost) {
+      const handle = await this.elementHandle(options);
+      if (!handle) {
+        throw new Error(`${this.describe()}.evaluate: Element not found`);
+      }
+      try {
+        return await handle.evaluate(fn, arg);
+      } finally {
+        await handle.dispose();
+      }
+    }
     return this.runEvaluate("evaluate", fn, arg, options?.timeout);
   }
   async evaluateAll(fn, arg) {
     return this.runEvaluate("evaluate_all", fn, arg, 0);
+  }
+  async evaluateHandle(fn, arg, options) {
+    const handle = await this.elementHandle(options);
+    if (!handle) {
+      throw new Error(`${this.describe()}.evaluateHandle: Element not found`);
+    }
+    try {
+      return await handle.evaluateHandle(fn, arg);
+    } finally {
+      await handle.dispose();
+    }
+  }
+  async elementHandle(options) {
+    if (!this.handleHost) {
+      throw new Error("locator.elementHandle: missing handle host");
+    }
+    await this.waitFor({ state: "attached", timeout: options?.timeout });
+    return queryHandleOnHost(this.handleHost, "", { locator: this.chain });
+  }
+  async elementHandles() {
+    if (!this.handleHost) {
+      throw new Error("locator.elementHandles: missing handle host");
+    }
+    return queryHandlesOnHost(this.handleHost, "", { locator: this.chain });
   }
   async click(options) {
     await this.runAction({
@@ -2384,7 +3490,7 @@ class LocatorImpl {
         }
         return {
           name: f.name,
-          mimeType: f.mimeType || guessMimeType(f.name),
+          mimeType: f.mimeType || guessMimeType2(f.name),
           buffer: Buffer.from(f.buffer).toString("base64")
         };
       });
@@ -2405,7 +3511,7 @@ class LocatorImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setInputFiles requires non-empty file path string(s)");
       }
-      return path.resolve(f);
+      return path2.resolve(f);
     });
     await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
   }
@@ -2506,8 +3612,8 @@ class LocatorImpl {
     const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, buf);
+      await fs2.mkdir(path2.dirname(options.path), { recursive: true });
+      await fs2.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -2569,7 +3675,7 @@ class FrameLocatorImpl {
     this.frameOwner = frameOwner;
   }
   entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks);
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks, this.frameOwner.handleHost);
   }
   locator(selector, options) {
     return this.entered().locator(selector, options);
@@ -3707,9 +4813,9 @@ function parseTime(time) {
 }
 
 // src/download.ts
-import fs2 from "node:fs/promises";
+import fs3 from "node:fs/promises";
 import { createReadStream } from "node:fs";
-import path2 from "node:path";
+import path3 from "node:path";
 async function readDownloadEvents(client, sessionId) {
   const resp = await client.send(sessionId, "get_downloads", { since_seq: 0 }, { privileged: true });
   const list = resp.data?.payload ?? [];
@@ -3787,8 +4893,8 @@ class DownloadImpl {
   }
   async saveAs(destination) {
     const source = await this.path();
-    await fs2.mkdir(path2.dirname(path2.resolve(destination)), { recursive: true });
-    await fs2.copyFile(source, destination);
+    await fs3.mkdir(path3.dirname(path3.resolve(destination)), { recursive: true });
+    await fs3.copyFile(source, destination);
   }
   async failure() {
     const f = await this.finished();
@@ -3803,7 +4909,7 @@ class DownloadImpl {
   async delete() {
     const f = await this.finished();
     if (f.path)
-      await fs2.rm(f.path, { force: true });
+      await fs3.rm(f.path, { force: true });
   }
   async cancel() {
     if (this.final)
@@ -3902,12 +5008,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path3 = c.path;
+      let path4 = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path3 = path3 ?? "/";
+        path4 = path4 ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -3916,7 +5022,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path3 ?? "/",
+        path: path4 ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -4010,8 +5116,8 @@ class CookieJar {
 
 // src/har.ts
 import { createHash, randomUUID } from "node:crypto";
-import fs3 from "node:fs/promises";
-import path3 from "node:path";
+import fs4 from "node:fs/promises";
+import path4 from "node:path";
 import zlib from "node:zlib";
 var CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -4406,14 +5512,14 @@ function getHeaderValue(headers, name) {
   return;
 }
 async function atomicWriteFile(targetPath, data) {
-  const dir = path3.dirname(targetPath);
-  await fs3.mkdir(dir, { recursive: true });
-  const tmpPath = path3.join(dir, `${path3.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
+  const dir = path4.dirname(targetPath);
+  await fs4.mkdir(dir, { recursive: true });
+  const tmpPath = path4.join(dir, `${path4.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
   try {
-    await fs3.writeFile(tmpPath, data);
-    await fs3.rename(tmpPath, targetPath);
+    await fs4.writeFile(tmpPath, data);
+    await fs4.rename(tmpPath, targetPath);
   } catch (err) {
-    await fs3.unlink(tmpPath).catch(() => {
+    await fs4.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -4485,15 +5591,15 @@ class HarRouter {
   usedIndices = new Set;
   constructor(harPath, entries, zipFiles, notFound) {
     this.harPath = harPath;
-    this.harDir = path3.dirname(harPath);
+    this.harDir = path4.dirname(harPath);
     this.entries = entries;
     this.parsedUrls = entries.map((e) => parseUrlForMatch(e.request?.url ?? ""));
     this.zipFiles = zipFiles;
     this.notFound = notFound;
   }
   static async create(harFilePath, options) {
-    const resolved = path3.resolve(harFilePath);
-    const raw = await fs3.readFile(resolved);
+    const resolved = path4.resolve(harFilePath);
+    const raw = await fs4.readFile(resolved);
     let zipFiles = null;
     let harJson;
     const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
@@ -4618,12 +5724,12 @@ class HarRouter {
         }
         return fromZip;
       }
-      const diskPath = path3.resolve(this.harDir, safeFile);
-      const baseWithSep = this.harDir.endsWith(path3.sep) ? this.harDir : this.harDir + path3.sep;
+      const diskPath = path4.resolve(this.harDir, safeFile);
+      const baseWithSep = this.harDir.endsWith(path4.sep) ? this.harDir : this.harDir + path4.sep;
       if (!diskPath.startsWith(baseWithSep)) {
         throw new Error(`Invalid HAR external file path: ${content._file}`);
       }
-      return await fs3.readFile(diskPath);
+      return await fs4.readFile(diskPath);
     }
     if (typeof content.text === "string") {
       if (content.encoding === "base64") {
@@ -4688,14 +5794,14 @@ class HarRecorder {
   pendingCaptures = new Set;
   flushPromise = null;
   constructor(config) {
-    this.targetPath = path3.resolve(config.path);
+    this.targetPath = path4.resolve(config.path);
     this.mode = config.mode;
     this.contentMode = config.content;
     this.urlFilter = config.urlFilter;
     this.browserName = config.browserName ?? "chromium";
   }
   static fromRecordHarOptions(options, baseDir, browserName) {
-    const resolvedPath = baseDir ? path3.resolve(baseDir, options.path) : path3.resolve(options.path);
+    const resolvedPath = baseDir ? path4.resolve(baseDir, options.path) : path4.resolve(options.path);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options.omitContent ? "omit" : options.content ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -4707,7 +5813,7 @@ class HarRecorder {
     });
   }
   static fromRouteUpdateOptions(harPath, options, browserName) {
-    const resolvedPath = path3.resolve(harPath);
+    const resolvedPath = path4.resolve(harPath);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options?.updateContent ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -4904,10 +6010,10 @@ class HarRecorder {
       const zipBuf = createZipArchive(zipEntries);
       await atomicWriteFile(this.targetPath, zipBuf);
     } else {
-      const dir = path3.dirname(this.targetPath);
-      await fs3.mkdir(dir, { recursive: true });
+      const dir = path4.dirname(this.targetPath);
+      await fs4.mkdir(dir, { recursive: true });
       for (const [name, data] of attachedFiles.entries()) {
-        await atomicWriteFile(path3.join(dir, name), data);
+        await atomicWriteFile(path4.join(dir, name), data);
       }
       await atomicWriteFile(this.targetPath, harJson);
     }
@@ -5631,7 +6737,7 @@ var FRAME_CONTENT_JS = `(() => {
   const prefix = dt ? new XMLSerializer().serializeToString(dt) + '\\n' : '';
   return prefix + (document.documentElement ? document.documentElement.outerHTML : '');
 })()`;
-function normalizeFnSource(src) {
+function normalizeFnSource2(src) {
   const trimmed = src.trim();
   if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
     return trimmed;
@@ -5704,10 +6810,13 @@ class FrameImpl {
   }
   async evaluate(pageFunction, arg) {
     this.assertAttached("evaluate");
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost(this.tree.host.handleHost(), pageFunction, arg, this.isMain ? undefined : this.frameId);
+    }
     if (this.isMain && !this.frameId) {
       return await this.page().evaluate(pageFunction, arg);
     }
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const wrapBox = typeof pageFunction === "function" || arg !== undefined || !/[;{}]/.test(rawExpr);
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const rawPayload = await this.tree.host.evalInFrame(this.frameId, expression, true, this.tree.host.defaultTimeout());
@@ -5720,6 +6829,40 @@ class FrameImpl {
       }
     }
     return rawPayload;
+  }
+  async evaluateHandle(pageFunction, arg) {
+    this.assertAttached("evaluateHandle");
+    return evalHandleOnHost(this.tree.host.handleHost(), pageFunction, arg, this.isMain ? undefined : this.frameId);
+  }
+  async $(selector) {
+    this.assertAttached("$");
+    return queryHandleOnHost(this.tree.host.handleHost(), selector, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async $$(selector) {
+    this.assertAttached("$$");
+    return queryHandlesOnHost(this.tree.host.handleHost(), selector, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async $eval(selector, pageFunction, arg) {
+    this.assertAttached("$eval");
+    return dollarEvalOnHost(this.tree.host.handleHost(), selector, pageFunction, arg, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async $$eval(selector, pageFunction, arg) {
+    this.assertAttached("$$eval");
+    return doubleDollarEvalOnHost(this.tree.host.handleHost(), selector, pageFunction, arg, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
+  }
+  async waitForSelector(selector, options) {
+    this.assertAttached("waitForSelector");
+    return waitForSelectorOnHost(this.tree.host.handleHost(), selector, options, {
+      frameId: this.isMain ? undefined : this.frameId
+    });
   }
   async goto(url, options) {
     this.assertAttached("goto");
@@ -7233,7 +8376,7 @@ function sameUrlMatcher(a, b) {
     return a.source === b.source && a.flags === b.flags;
   return a === b;
 }
-function normalizeFnSource2(raw) {
+function normalizeFnSource3(raw) {
   const trimmed = raw.trim();
   if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed) || /^(?:async\s*)?\([^)]*\)\s*=>/.test(trimmed) || /^(?:async\s+)?function\b/.test(trimmed) || /^\(/.test(trimmed)) {
     return trimmed;
@@ -7250,7 +8393,7 @@ function normalizeFnSource2(raw) {
 }
 async function resolveInitScriptSource(script, arg) {
   if (typeof script === "function") {
-    return `(${normalizeFnSource2(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
+    return `(${normalizeFnSource3(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
   }
   if (arg !== undefined) {
     throw new Error("addInitScript only accepts an argument when script is a function");
@@ -7276,74 +8419,15 @@ function isNavInterruptedError(err) {
   return msg.includes("Execution context was destroyed") || msg.includes("Cannot find context") || msg.includes("Inspected target navigated or closed") || msg.includes("navigation committed during JS evaluation") || msg.includes("WebContent process terminated");
 }
 
-class JSHandleImpl {
-  page;
-  value;
-  unserializable;
-  preview;
-  disposed = false;
+class JSHandleImpl extends RemoteJSHandleImpl {
   constructor(page, value, unserializable = false, preview) {
-    this.page = page;
-    this.value = value;
-    this.unserializable = unserializable;
-    this.preview = preview;
-  }
-  assertNotDisposed() {
-    if (this.disposed) {
-      throw new Error("JSHandle is disposed!");
-    }
-  }
-  async jsonValue() {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
-    }
-    return this.value;
-  }
-  async dispose() {
-    this.disposed = true;
-  }
-  async evaluate(fn, arg) {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
-    }
-    const serializedArgs = arg !== undefined ? `${JSON.stringify(this.value)}, ${JSON.stringify(arg)}` : JSON.stringify(this.value);
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource2(fn.toString())})(${serializedArgs})` : `(${fn})(${serializedArgs})`;
-    return this.page.evaluate(`() => (${rawExpr})`, 0);
-  }
-  async getProperty(propertyName) {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
-    }
-    const propVal = this.value !== null && this.value !== undefined ? this.value[propertyName] : undefined;
-    return new JSHandleImpl(this.page, propVal);
-  }
-  async getProperties() {
-    this.assertNotDisposed();
-    if (this.unserializable) {
-      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
-    }
-    const map = new Map;
-    if (this.value !== null && typeof this.value === "object") {
-      for (const [k, v] of Object.entries(this.value)) {
-        map.set(k, new JSHandleImpl(this.page, v));
-      }
-    }
-    return map;
-  }
-  asElement() {
-    return null;
-  }
-  toString() {
-    if (this.disposed)
-      return "JSHandle@disposed";
-    if (this.preview !== undefined)
-      return this.preview;
-    if (this.unserializable)
-      return "JSHandle@object";
-    return `JSHandle@${String(this.value)}`;
+    super({
+      fallbackPage: page,
+      handleId: null,
+      localValue: value,
+      localUnserializable: unserializable,
+      preview
+    });
   }
 }
 function isPageLike(val) {
@@ -7545,7 +8629,7 @@ class WorkerImpl {
       throw new Error("worker.evaluate: Worker has been closed");
     }
     const wrapBox = typeof pageFunction === "function";
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval_in_worker", {
       worker_id: this.workerId,
@@ -7968,9 +9052,59 @@ class PageImpl {
         });
       },
       matchesUrl: matchesUrlPattern,
-      defaultTimeout: () => this.defaultTimeout
+      defaultTimeout: () => this.defaultTimeout,
+      handleHost: () => this.handleHost()
     });
     return this.frameTree;
+  }
+  cachedHandleHost = null;
+  handleHost() {
+    this.cachedHandleHost ??= {
+      client: this.client,
+      sessionId: this.sessionId,
+      page: () => this,
+      defaultTimeout: () => this.defaultTimeout,
+      waitDialogReady: () => this.waitDialogReady(),
+      syncUrlBestEffort: async () => {
+        try {
+          const uResp = await this.client.send(this.sessionId, "locator_query", {
+            query: { query: "page_url" }
+          });
+          if (uResp.data?.payload) {
+            this.currentUrl = String(uResp.data.payload);
+          }
+        } catch {}
+      },
+      resolveFrameById: (frameId) => {
+        const tree = this.frameTreeOf();
+        if (!frameId || frameId === "main" || frameId === tree.main.frameId) {
+          return tree.main;
+        }
+        return tree.frames().find((f) => f.frameId === frameId) ?? tree.main;
+      },
+      resolveContentFrame: async (info) => {
+        const tree = this.frameTreeOf();
+        await tree.refresh().catch(() => {});
+        const frames = tree.frames().filter((f) => f !== tree.main);
+        if (info.name) {
+          const byName = frames.find((f) => f.name() === info.name);
+          if (byName)
+            return byName;
+        }
+        if (info.id) {
+          const byId = frames.find((f) => f.name() === info.id);
+          if (byId)
+            return byId;
+        }
+        if (info.src) {
+          const byUrl = frames.find((f) => f.url() === info.src || f.url().endsWith(info.src));
+          if (byUrl)
+            return byUrl;
+        }
+        return frames.length === 1 ? frames[0] : null;
+      }
+    };
+    return this.cachedHandleHost;
   }
   async refreshFramesAfterNavigation() {
     const refresh = this.frameTreeOf().refresh().catch(() => {});
@@ -8860,9 +9994,12 @@ class PageImpl {
     return viewportOf(this.viewport);
   }
   async evaluate(fn, arg) {
+    if (arg !== undefined && containsJSHandle(arg)) {
+      return await evalWithHandlesOnHost(this.handleHost(), fn, arg);
+    }
     await this.waitDialogReady();
     const wrapBox = typeof fn === "function" || arg !== undefined;
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource2(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource3(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval", { expression });
     try {
@@ -8884,6 +10021,24 @@ class PageImpl {
     }
     return rawPayload;
   }
+  async evaluateHandle(pageFunction, arg) {
+    return evalHandleOnHost(this.handleHost(), pageFunction, arg);
+  }
+  async $(selector) {
+    return queryHandleOnHost(this.handleHost(), selector);
+  }
+  async $$(selector) {
+    return queryHandlesOnHost(this.handleHost(), selector);
+  }
+  async $eval(selector, pageFunction, arg) {
+    return dollarEvalOnHost(this.handleHost(), selector, pageFunction, arg);
+  }
+  async $$eval(selector, pageFunction, arg) {
+    return doubleDollarEvalOnHost(this.handleHost(), selector, pageFunction, arg);
+  }
+  async waitForSelector(selector, options) {
+    return waitForSelectorOnHost(this.handleHost(), selector, options);
+  }
   async waitForFunction(pageFunction, arg, options) {
     const polling = options?.polling ?? "raf";
     if (polling !== "raf") {
@@ -8896,7 +10051,7 @@ class PageImpl {
     const timeoutLabel = Math.max(0, rawTimeout);
     const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
     const intervalMs = polling === "raf" ? 16 : polling;
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
     const expression = `(async () => {
   const __v = await (
 ${rawExpr}
@@ -10524,7 +11679,7 @@ ${rawExpr}
   rootLocator() {
     return new LocatorImpl(this.client, this.sessionId, [], () => this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
       this.currentUrl = u;
-    }, this.locatorHandlerHooks);
+    }, this.locatorHandlerHooks, this.handleHost());
   }
   frameLocator(selector) {
     return new FrameLocatorImpl(this.locator(selector));
