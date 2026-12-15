@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+### Added
+- **Authenticated remote TCP daemon & SSH port-forward helper**: `playright daemon start|run --listen <host:port>` (plus `PLAYRIGHT_DAEMON_LISTEN` / `PLAYRIGHT_DAEMON_TOKEN`) serves the length-prefixed MessagePack/JSON RPC protocol over TCP with mandatory 256-bit hex bearer authentication (`0600` `O_NOFOLLOW` `runtime_dir/remote.token`), constant-time SHA-256 `ct_eq` verification, a 5s auth timeout, a 128-connection cap, and a loopback-only bind guard (`--allow-remote-bind` required for non-loopback addresses). All CLI commands and `@crewkit/playright` SDK workers support `--remote tcp://<host>:<port>` / `PLAYRIGHT_REMOTE` + `--remote-token-file` / `PLAYRIGHT_REMOTE_TOKEN` without auto-spawning a local daemon, and `playright daemon connect ssh://user@host[:port]` opens an argv-only local SSH tunnel without exposing firewall ports (#133).
+- **macOS iOS Simulator Safari support (`--engine ios-safari`)**: adds `playright ios <list|boot|shutdown|open|screenshot>` argv-only `xcrun simctl` device management (with strict target/URL/path validation and bounded timeouts), `EngineKind::IosSafari` (`ios` alias) across CLI/MCP/watch/UI/SDK (`EngineName = 'chromium' | 'webkit' | 'ios-safari'`), `IosSafariDriver` pairing `simctl` lifecycle + Mobile Safari `openurl` sync + optional Simulator screenshots with `WKWebView` iOS emulation (viewport, DPR, UA, touch, safe-area), isolated per-instance WebKit helper socket/SHM paths, and zero-warning `UnsupportedByEngine` stubs on Linux (#134).
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
