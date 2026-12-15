@@ -217,14 +217,14 @@ impl LoadedTrace {
             }
         }
 
+        let payload = parse_trace_streams(file_name, trace_bytes, network_data.unwrap_or(&[]))?;
+
         let mut resources = BTreeMap::new();
         for (name, data) in entries {
             if name.starts_with("resources/") {
                 resources.insert(name, data);
             }
         }
-
-        let payload = parse_trace_streams(file_name, trace_bytes, network_data.unwrap_or(&[]))?;
         let payload_json = serde_json::to_string(&payload)?;
         let safe_json = escape_json_for_script(&payload_json);
         let viewer_html = TRACE_VIEWER_HTML.replace(TRACE_DATA_PLACEHOLDER, &safe_json);
@@ -426,24 +426,22 @@ fn parse_trace_streams(
                         .unwrap_or(0),
                 });
             }
-            "event" => {
-                if ev.get("method").and_then(Value::as_str) == Some("pageError") {
-                    if let Some(err_val) = ev
-                        .get("params")
-                        .and_then(|p| p.get("error"))
-                        .and_then(|e| e.get("error").or(Some(e)))
-                    {
-                        let info = extract_error_info(err_val);
-                        console.push(TraceConsoleEntry {
-                            time: ev.get("time").and_then(Value::as_f64).unwrap_or(0.0),
-                            message_type: "error".to_string(),
-                            text: info.message.clone(),
-                            url: String::new(),
-                            line_number: 0,
-                            column_number: 0,
-                        });
-                        errors.push(info);
-                    }
+            "event" if ev.get("method").and_then(Value::as_str) == Some("pageError") => {
+                if let Some(err_val) = ev
+                    .get("params")
+                    .and_then(|p| p.get("error"))
+                    .and_then(|e| e.get("error").or(Some(e)))
+                {
+                    let info = extract_error_info(err_val);
+                    console.push(TraceConsoleEntry {
+                        time: ev.get("time").and_then(Value::as_f64).unwrap_or(0.0),
+                        message_type: "error".to_string(),
+                        text: info.message.clone(),
+                        url: String::new(),
+                        line_number: 0,
+                        column_number: 0,
+                    });
+                    errors.push(info);
                 }
             }
             "screencast-frame" => {
@@ -1250,9 +1248,9 @@ impl HuffmanTable {
             }
         }
         let mut left: i32 = 1;
-        for bits in 1..=15 {
+        for &count in counts.iter().skip(1) {
             left <<= 1;
-            left -= i32::from(counts[bits]);
+            left -= i32::from(count);
             if left < 0 {
                 bail!("oversubscribed DEFLATE Huffman tree");
             }

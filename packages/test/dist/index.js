@@ -2160,12 +2160,18 @@ var ELEMENT_SELECT_OPTION_FN = `function(specs, values) {
     }
     if (found) matched.add(found);
   }
+  let picked = false;
   for (const opt of options) {
     if (this.multiple) {
       opt.selected = matched.has(opt);
-    } else if (matched.has(opt) && selected.length === 0) {
+    } else if (matched.has(opt) && !picked) {
       opt.selected = true;
+      picked = true;
+    } else {
+      opt.selected = false;
     }
+  }
+  for (const opt of options) {
     if (opt.selected) selected.push(opt.value);
   }
   this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));

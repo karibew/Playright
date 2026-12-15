@@ -260,10 +260,12 @@ fn spawn_show_trace(env: &RunnerEnv, trace_zip: &Path) -> (ChildGuard, String) {
         }
         if let Some(pos) = line.find("http://127.0.0.1:") {
             let rest = &line[pos + "http://".len()..];
-            let host_port: String = rest
+            let host_port = rest
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
-                .collect();
+                .collect::<String>()
+                .trim_end_matches('.')
+                .to_string();
             if !host_port.is_empty() {
                 addr = Some(host_port);
                 break;
@@ -284,7 +286,7 @@ fn context_tracing_start_stop_chunks_groups_and_show_trace() {
 import { test, expect } from '@crewkit/playright';
 import fs from 'node:fs';
 
-test('records chunks, groups, console, network, screenshots, and snapshots', async ({ page, context }, testInfo) => {
+test('records chunks and groups', async ({ page, context }, testInfo) => {
   const chunk1 = testInfo.outputPath('chunk1.zip');
   const chunk2 = testInfo.outputPath('chunk2.zip');
 
@@ -459,7 +461,7 @@ test('failing test retains trace', async ({ page }) => {
     }
 
     // Verify JSON report attaches `trace` only on failed tests.
-    let results = report["results"].as_array().unwrap();
+    let results = report["tests"].as_array().unwrap();
     for r in results {
         let status = r["status"].as_str().unwrap_or("");
         let has_trace_att = r["attachments"]

@@ -3506,6 +3506,11 @@ async fn run_single_worker(
         let mut buf = String::new();
         let mut reader = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = reader.next_line().await {
+            if line.starts_with("[playright] ") {
+                use std::io::Write;
+                let mut err = std::io::stderr();
+                let _ = writeln!(err, "{line}").and_then(|()| err.flush());
+            }
             buf.push_str(&line);
             buf.push('\n');
         }
