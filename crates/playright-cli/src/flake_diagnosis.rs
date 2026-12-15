@@ -10,6 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::format::redact_url_secrets;
 use crate::test_runner::TestResultEvent;
 
 /// Root-cause category for a failed or flaky test result.
@@ -343,6 +344,13 @@ pub(crate) fn diagnose(event: &TestResultEvent) -> Option<FlakeDiagnosis> {
         chosen
             .evidence
             .push(format!("Failed across {} {label}", event.retry));
+    }
+
+    // Defense-in-depth: never leak URL credentials or sensitive query params in diagnosis output.
+    chosen.summary = redact_url_secrets(&chosen.summary);
+    chosen.suggestion = redact_url_secrets(&chosen.suggestion);
+    for line in &mut chosen.evidence {
+        *line = redact_url_secrets(line);
     }
 
     Some(chosen)
@@ -1032,14 +1040,15 @@ fn is_ignorable_asset_url(url: &str) -> bool {
 }
 
 fn display_url_path(url: &str) -> String {
-    if let Some(scheme_idx) = url.find("://") {
-        let after_scheme = &url[scheme_idx + 3..];
+    let redacted = redact_url_secrets(url);
+    if let Some(scheme_idx) = redacted.find("://") {
+        let after_scheme = &redacted[scheme_idx + 3..];
         if let Some(slash_idx) = after_scheme.find('/') {
             let path = &after_scheme[slash_idx..];
             return clean_snippet(path, 96);
         }
     }
-    clean_snippet(url, 96)
+    clean_snippet(&redacted, 96)
 }
 
 fn first_non_empty_line(s: &str) -> &str {
@@ -1047,7 +1056,8 @@ fn first_non_empty_line(s: &str) -> &str {
 }
 
 fn clean_snippet(s: &str, max_chars: usize) -> String {
-    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = redact_url_secrets(s);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = collapsed.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -1377,5 +1387,45 @@ mod tests {
         let val = serde_json::to_value(&diag).unwrap();
         assert_eq!(val["category"], "console-runtime-error");
         assert_eq!(diag.compact_line(), "Diagnosis [console-runtime-error, 91%]: Page emitted a JavaScript runtime error.");
+    }
+
+    #[test]
+    fn redacts_url_credentials_and_secret_query_params() {
+        let mut ev = base_event("failed");
+        ev.error_message = Some(
+            "Timeout waiting after redirect to https://alice:supersecret@api.example.com/cb?token=tok_live_999"
+                .to_string(),
+        );
+        ev.telemetry_events = vec![
+            serde_json::json!({
+                "seq": 1,
+                "timestamp_ms": 1000,
+                "kind": {
+                    "type": "http_failure",
+                    "method": "GET",
+                    "url": "https://alice:supersecret@api.example.com/cb?token=tok_live_999&page=2",
+                    "status": 500
+                }
+            }),
+            serde_json::json!({
+                "seq": 2,
+                "timestamp_ms": 1050,
+                "kind": {
+                    "type": "request_failed",
+                    "method": "POST",
+                    "url": "https://bob:hunter2@auth.example.com",
+                    "error_text": "net::ERR_CONNECTION_REFUSED"
+                }
+            }),
+        ];
+
+        let diag = diagnose(&ev).expect("expected diagnosis");
+        assert_eq!(diag.category, FlakeCategory::Network);
+        let serialized = serde_json::to_string(&diag).unwrap();
+        assert!(!serialized.contains("supersecret"), "leaked password: {serialized}");
+        assert!(!serialized.contains("hunter2"), "leaked password: {serialized}");
+        assert!(!serialized.contains("tok_live_999"), "leaked token: {serialized}");
+        assert!(serialized.contains("[REDACTED]"), "expected redaction marker: {serialized}");
+        assert!(serialized.contains("page=2"), "harmless query param should be kept: {serialized}");
     }
 }
