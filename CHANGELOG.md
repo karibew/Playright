@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-14
+
+### Added
+- **Host function exposure**: added `page.exposeFunction()`, `page.exposeBinding()`, `context.exposeFunction()`, and `context.exposeBinding()` across Chromium (including OOPIFs) and WebKit, with `{ handle: true }`, `{ context, page, frame }` source, concurrent calls, error propagation, and child/popup propagation (#36).
+- **Cross-origin iframes & live frame lifecycle**: added live `page.on('frameattached' | 'framenavigated' | 'framedetached')` (#45) and cross-origin iframe discovery + frame actions (`frame.evaluate()`, `frame.goto()`, `frame.waitForLoadState()`, `frame.content()`, `frame.title()`, `parentFrame()`, `childFrames()`, `isDetached()`) via CDP OOPIF targets on Chromium and isolated-world `WKFrameInfo` tracking on WebKit (#52).
+- **Console message args & location**: populated `ConsoleMessage.args()` (`JSHandle[]`) and `ConsoleMessage.location()` (0-based line/column) on both Chromium and WebKit (#47).
+- **Self-contained HTML reporter & `playright show-report`**: added the `html` reporter (`outputFolder`/`PLAYWRIGHT_HTML_REPORT`, `open`/`PLAYWRIGHT_HTML_OPEN`, `host`/`port`, XSS-safe embedded report, copied `data/` attachments) and `playright show-report` local HTTP server with path-traversal protection and sandboxed `/data/*` CSP (#67).
+- **Script-disabled contexts (`javaScriptEnabled: false`)**: implemented `use.javaScriptEnabled: false` and `browser.newContext({ javaScriptEnabled: false })` on Chromium (`Emulation.setScriptExecutionDisabled` + OOPIF propagation) and WebKit (`WKWebpagePreferences.allowsContentJavaScript = false`) with Rust-side polling fallbacks for DOM/locator assertions (#73).
+
+### Fixed
+- **Per-test parallel scheduling (`fullyParallel`)**: `fullyParallel: true`, `test.describe.parallel()`, and `test.describe.configure({ mode: 'parallel' })` now schedule individual tests within a single spec file concurrently across available workers while preserving `describe.serial`, declaration order, retries, `--shard`, and `--repeat-each` (#116).
+- **`--list` dependency closure agreement**: `playright test --list --grep-invert` now uses the same `resolve_dependency_closure()` logic as test execution so listed tests always match what runs for dependency projects (#117).
+
 ## [0.3.13] - 2026-12-14
 
 ### Added
