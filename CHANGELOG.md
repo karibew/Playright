@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Added
+- **Interactive Visual Review UI (`playright review`)**: adds a zero-dependency local web studio to inspect, accept, reject, and undo `toHaveScreenshot` / `toMatchScreenshot` visual diffs instead of running `-u` blindly. Test runs with visual diffs atomically write `test-results/.playright-visual.json` (with URL secret redaction, flaky-pass retry exclusion, stale manifest cleanup on clean runs, and pixel diff metrics via `image`) and print a stderr hint; `playright review [path] [--host] [--port] [--no-open] [--json]` loads `.playright-visual.json` or `results.json` without starting `playrightd`, exposes an agent-friendly `--json` mode, and serves a CSP-hardened, zero-`innerHTML` 4-mode UI (Side-by-Side `[1]`, draggable pointer-capture Swipe `[2]`, Onion Skin `[3]`, Diff `[4]`, checkerboard `[C]`, `Fit`/`100%`/`200%` zoom, dark/light toggle, project/status/search filters, keyboard shortcuts `a`/`r`/`u`/`j`/`k`, and `Accept All Pending`) with atomic baseline backups (`test-results/.playright-visual-backups/`) for full Undo (including deleting newly created baselines), CSRF `Origin`/`Sec-Fetch-Site` checks, `Host` DNS-rebinding guard, and strict workspace/backup symlink containment (#136).
+
 ## [0.5.0] - 2026-12-15
 
 ### Added
