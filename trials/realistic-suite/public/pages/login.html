@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Acme Tasks</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main id="main-content" class="auth-page">
+    <h1>Sign in to Acme Tasks</h1>
+    <p id="signed-out-notice" role="status" hidden>You have been signed out.</p>
+    <div id="login-error" class="alert" role="alert" hidden></div>
+    <form id="login-form" novalidate aria-labelledby="login-form-title">
+      <h2 id="login-form-title" class="visually-hidden">Account details</h2>
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username" placeholder="you@company.com" aria-describedby="email-error">
+        <p id="email-error" class="field-error"></p>
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="password-error">
+        <p id="password-error" class="field-error"></p>
+      </div>
+      <div class="field">
+        <label><input id="remember" name="remember" type="checkbox"> Remember me</label>
+      </div>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+    <p><a href="/help">Trouble signing in?</a></p>
+  </main>
+  <script type="module" src="/assets/login.js"></script>
+</body>
+</html>

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chart preview</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <figure>
+    <svg id="chart" role="img" aria-labelledby="chart-caption" viewBox="0 0 220 120" width="220" height="120"></svg>
+    <figcaption id="chart-caption">Tasks by status</figcaption>
+  </figure>
+  <label><input type="checkbox" id="highlight-open"> Highlight open tasks</label>
+  <script>
+    const svg = document.getElementById('chart');
+    const NS = 'http://www.w3.org/2000/svg';
+    function bar(x, value, color, label) {
+      const g = document.createElementNS(NS, 'g');
+      g.setAttribute('data-testid', `bar-${label.toLowerCase()}`);
+      g.setAttribute('aria-label', `${label}: ${value}`);
+      const rect = document.createElementNS(NS, 'rect');
+      const h = value * 8;
+      rect.setAttribute('x', x); rect.setAttribute('y', 110 - h);
+      rect.setAttribute('width', 60); rect.setAttribute('height', h);
+      rect.setAttribute('fill', color);
+      const text = document.createElementNS(NS, 'text');
+      text.setAttribute('x', x + 30); text.setAttribute('y', 105 - h);
+      text.setAttribute('text-anchor', 'middle');
+      text.textContent = `${label} ${value}`;
+      g.append(rect, text);
+      return g;
+    }
+    fetch('/api/stats').then((r) => r.json()).then((stats) => {
+      svg.append(bar(20, stats.completedTasks, '#16a34a', 'Completed'), bar(120, stats.openTasks, '#2563eb', 'Open'));
+      document.getElementById('chart-caption').textContent =
+        `Tasks by status: ${stats.completedTasks} completed, ${stats.openTasks} open`;
+    });
+    document.getElementById('highlight-open').addEventListener('change', (e) => {
+      svg.querySelector('[data-testid="bar-open"]')?.classList.toggle('highlighted', e.target.checked);
+    });
+  </script>
+</body>
+</html>

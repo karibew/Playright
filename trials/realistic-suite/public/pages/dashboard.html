@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard · Acme Tasks</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main id="main-content">
+    <h1>Dashboard</h1>
+    <p class="today" data-testid="today-widget">
+      <span id="greeting"></span>. Today is <time id="today-date"></time>.
+    </p>
+
+    <section aria-labelledby="stats-heading">
+      <h2 id="stats-heading">At a glance</h2>
+      <div id="stats-error" class="alert" role="alert" hidden>
+        Could not load statistics. <button type="button" class="secondary" id="stats-retry">Retry</button>
+      </div>
+      <ul class="stats" aria-busy="true">
+        <li class="stat" data-testid="stat-open"><span class="stat-label">Open tasks</span><span class="stat-value">–</span></li>
+        <li class="stat" data-testid="stat-completed"><span class="stat-label">Completed tasks</span><span class="stat-value">–</span></li>
+        <li class="stat" data-testid="stat-active"><span class="stat-label">Active projects</span><span class="stat-value">–</span></li>
+      </ul>
+      <p id="sprint-countdown" data-testid="sprint-countdown"></p>
+    </section>
+
+    <section aria-labelledby="projects-heading">
+      <h2 id="projects-heading">Projects</h2>
+      <div class="field">
+        <label for="project-search">Search projects</label>
+        <input id="project-search" type="search" placeholder="Filter by name or owner" aria-describedby="search-hint" autocomplete="off">
+        <p id="search-hint" class="hint">Results update as you type.</p>
+      </div>
+      <p id="result-count" aria-live="polite"></p>
+      <table id="projects-table" aria-labelledby="projects-heading" aria-describedby="table-hint">
+        <thead>
+          <tr>
+            <th scope="col" aria-sort="none"><button type="button" data-sort="name">Name</button></th>
+            <th scope="col" aria-sort="none"><button type="button" data-sort="owner">Owner</button></th>
+            <th scope="col" aria-sort="none"><button type="button" data-sort="status">Status</button></th>
+            <th scope="col" aria-sort="none"><button type="button" data-sort="due">Due</button></th>
+            <th scope="col" aria-sort="none"><button type="button" data-sort="openTaskCount">Open tasks</button></th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <p id="table-hint" class="hint">Right-click a row for more actions.</p>
+      <p id="projects-empty" hidden>No projects match your search.</p>
+      <ul id="row-menu" class="menu context-menu" role="menu" aria-label="Project actions" hidden>
+        <li role="none"><button role="menuitem" type="button" data-action="open">Open project</button></li>
+        <li role="none"><button role="menuitem" type="button" data-action="copy">Copy link</button></li>
+        <li role="none"><button role="menuitem" type="button" data-action="done">Mark as done</button></li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="team-heading">
+      <h2 id="team-heading">Team</h2>
+      <div role="tablist" aria-label="Team views">
+        <button role="tab" type="button" id="tab-overview" aria-selected="true" aria-controls="panel-overview">Overview</button>
+        <button role="tab" type="button" id="tab-activity" aria-selected="false" aria-controls="panel-activity" tabindex="-1">Activity</button>
+        <button role="tab" type="button" id="tab-members" aria-selected="false" aria-controls="panel-members" tabindex="-1">Members</button>
+      </div>
+      <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
+        <p>Three teams share this workspace: Design, Platform and Customer Success.</p>
+      </div>
+      <div role="tabpanel" id="panel-activity" aria-labelledby="tab-activity" hidden>
+        <ol>
+          <li>Alice Martin completed “Audit current pages”</li>
+          <li>Carla Diaz completed “Design checklist widget”</li>
+          <li>Bob Chen created “Mobile app launch”</li>
+        </ol>
+      </div>
+      <div role="tabpanel" id="panel-members" aria-labelledby="tab-members" hidden>
+        <ul>
+          <li>Alice Martin — Product lead</li>
+          <li>Bob Chen — Engineering manager</li>
+          <li>Carla Diaz — Customer success</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="/assets/dashboard.js"></script>
+</body>
+</html>

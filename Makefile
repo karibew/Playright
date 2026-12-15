@@ -1,4 +1,6 @@
-.PHONY: build build-sdk install test clippy uninstall
+.PHONY: build build-sdk install test clippy bench-snapshot test-realistic uninstall
+
+PLAYRIGHT_BIN ?= $(CURDIR)/target/release/playright
 
 build: build-sdk
 	cargo build --release
@@ -14,6 +16,12 @@ test:
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
+
+bench-snapshot:
+	cargo test --release -p playright-cli --test phase3_acceptance test_retina_snapshot_strict_35ms_budget -- --ignored --nocapture
+
+test-realistic: build
+	cd trials/realistic-suite && "$(PLAYRIGHT_BIN)" test
 
 uninstall:
 	rm -f "$(HOME)/.local/bin/playright" "$(HOME)/.local/bin/playright-webkit"
