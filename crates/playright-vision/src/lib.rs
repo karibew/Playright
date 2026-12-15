@@ -870,6 +870,56 @@ pub fn prepare_screenshot_frame(
     })
 }
 
+/// Decodes a `CapturedFrame`, scales it to fit within `max_width x max_height` (preserving aspect
+/// ratio when oversized, or keeping native CSS size), and encodes it as JPEG for video recording.
+pub fn encode_video_frame_jpeg(
+    frame: &CapturedFrame,
+    max_width: u32,
+    max_height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), VisionError> {
+    let (mut img, _, _) = decode_captured_frame(frame)?;
+    let target_w = max_width.max(1);
+    let target_h = max_height.max(1);
+    let (w, h) = img.dimensions();
+    if w > target_w || h > target_h {
+        let scale_w = target_w as f64 / w.max(1) as f64;
+        let scale_h = target_h as f64 / h.max(1) as f64;
+        let scale = scale_w.min(scale_h);
+        let new_w = ((w as f64 * scale).round() as u32).max(1);
+        let new_h = ((h as f64 * scale).round() as u32).max(1);
+        img = image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
+    }
+    let (width, height) = img.dimensions();
+    let mut rgb = image::RgbImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels() {
+        let a = px[3] as u32;
+        let inv_a = 255 - a;
+        let r = ((px[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+        let g = ((px[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+        let b = ((px[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
+    let mut buf = Vec::new();
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+    encoder.encode_image(&rgb)?;
+    Ok((buf, width, height))
+}
+
+/// Encodes a solid white JPEG frame of `width x height` as a last-resort fallback when a page
+/// closes before any real frame could be captured.
+pub fn encode_solid_jpeg(width: u32, height: u32, quality: u8) -> Result<Vec<u8>, VisionError> {
+    let w = width.clamp(2, 4096);
+    let h = height.clamp(2, 4096);
+    let rgb = image::RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
+    let mut buf = Vec::new();
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+    encoder.encode_image(&rgb)?;
+    Ok(buf)
+}
+
 /// Cross-engine visual diff that normalizes `actual` onto `expected` dimensions if needed.
 pub fn diff_webp_images_normalized(
     expected_webp: &[u8],

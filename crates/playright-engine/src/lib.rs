@@ -209,6 +209,15 @@ pub enum CapturedFrame {
     },
 }
 
+/// A single JPEG frame produced by a push screencast (CDP `Page.startScreencast`).
+#[derive(Debug, Clone)]
+pub struct ScreencastFrame {
+    pub jpeg_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NavigationOutcome {
     pub final_url: String,
@@ -798,6 +807,23 @@ pub trait EnginePage: Send + Sync {
             "page.pdf() is only supported on Chromium".to_string(),
             false,
         ))
+    }
+
+    /// Starts a push screencast stream (e.g. CDP `Page.startScreencast`) yielding JPEG frames.
+    /// Engines that do not support push screencast return `Ok(None)` and the daemon uses
+    /// periodic `capture_frame` polling instead.
+    async fn start_screencast(
+        &self,
+        _max_width: u32,
+        _max_height: u32,
+        _quality: u8,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<ScreencastFrame>>, EngineError> {
+        Ok(None)
+    }
+
+    /// Stops any active push screencast on this page.
+    async fn stop_screencast(&self) -> Result<(), EngineError> {
+        Ok(())
     }
 
     // Phase 2 engine-side locator, assertion, visual prep, and interception APIs
