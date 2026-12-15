@@ -185,6 +185,13 @@ impl ReportBuilder {
                 issue: issue.map(ToOwned::to_owned),
                 locations: BTreeSet::new(),
             });
+        if status < entry.status {
+            entry.status = status;
+            entry.message = message.to_string();
+        }
+        if entry.issue.is_none() {
+            entry.issue = issue.map(ToOwned::to_owned);
+        }
         entry.locations.insert(Location {
             file: file.to_string(),
             line,
@@ -1460,7 +1467,7 @@ pub fn format_report_human(report: &MigrationReport) -> String {
         report.summary.unsupported_count
     ));
 
-    if report.summary.total_files_scanned == 0 {
+    if report.summary.total_files_scanned == 0 && report.findings.is_empty() {
         out.push_str("\nNo Playwright config or test files were found in this directory.\n");
     } else {
         append_section(
