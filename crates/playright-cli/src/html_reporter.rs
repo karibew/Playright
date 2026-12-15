@@ -1807,6 +1807,7 @@ mod tests {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
@@ -1933,6 +1934,8 @@ mod tests {
             ref_id: 3,
             role: "button".to_string(),
             name: "Sign in".to_string(),
+            test_id: None,
+            placeholder: None,
         }]);
         failed.failure_som_path = Some(som_file.to_string_lossy().to_string());
         failed.diff_paths = Some(DiffPathsMeta {

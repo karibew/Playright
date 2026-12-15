@@ -1643,6 +1643,7 @@ impl DaemonState {
                 name: item.name.clone(),
                 value: item.value.clone(),
                 placeholder: item.placeholder.clone(),
+                test_id: extract_test_id_from_css(&item.fallback_css),
                 disabled: item.disabled,
                 checked: item.checked,
                 x: item.x,
@@ -3157,6 +3158,35 @@ fn parse_role_target(spec: &str) -> Option<(String, Option<String>, bool)> {
     valid_role(spec).then(|| (spec.to_ascii_lowercase(), None, false))
 }
 
+/// Extracts a `data-testid` (or `data-test`/`data-cy`/`data-qa`) value from a generated
+/// `fallback_css` selector such as `[data-testid="save-btn"]`.
+pub(crate) fn extract_test_id_from_css(css: &str) -> Option<String> {
+    const ATTRS: &[&str] = &["data-testid", "data-test", "data-cy", "data-qa"];
+    for attr in ATTRS {
+        let needle = format!("[{attr}=\"");
+        if let Some(start) = css.find(&needle) {
+            let rest = &css[start + needle.len()..];
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if ch == '"' {
+                    if !out.is_empty() {
+                        return Some(out);
+                    }
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn summary_at(elements: &[InteractiveElementRaw], idx: usize) -> ElementRefSummary {
     let el = &elements[idx];
     ElementRefSummary {
@@ -3165,6 +3195,7 @@ fn summary_at(elements: &[InteractiveElementRaw], idx: usize) -> ElementRefSumma
         name: el.name.clone(),
         value: el.value.clone(),
         placeholder: el.placeholder.clone(),
+        test_id: extract_test_id_from_css(&el.fallback_css),
         disabled: el.disabled,
         checked: el.checked,
         x: el.x,
@@ -3580,28 +3611,50 @@ fn compute_near_matches(elements: &[InteractiveElementRaw], query: &str) -> Vec<
         .filter_map(|(i, el)| {
             let name_l = el.name.to_lowercase();
             let role_l = el.role.to_lowercase();
+            let test_id_l = extract_test_id_from_css(&el.fallback_css).map(|t| t.to_lowercase());
             let mut score = 0i32;
             if !phrase.is_empty() && name_l == phrase {
                 score += 40;
             } else if phrase.len() >= 2 && name_l.contains(&phrase) {
                 score += 20;
             }
+            if let Some(ref tid) = test_id_l {
+                if !phrase.is_empty() && *tid == phrase {
+                    score += 40;
+                } else if phrase.len() >= 2 && (tid.contains(&phrase) || phrase.contains(tid.as_str())) {
+                    score += 20;
+                }
+            }
             let name_words: Vec<&str> = name_l
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
                 .collect();
+            let tid_words: Vec<&str> = test_id_l
+                .as_deref()
+                .map(|t| {
+                    t.split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             for w in &words {
                 let long = w.chars().count() >= 4;
                 // Short words ("in", "to") only count as whole words: as substrings they
                 // match half the page.
-                if name_words.contains(&w.as_str()) || (long && name_l.contains(w.as_str())) {
+                if name_words.contains(&w.as_str())
+                    || (long && name_l.contains(w.as_str()))
+                    || tid_words.contains(&w.as_str())
+                    || (long && test_id_l.as_deref().is_some_and(|t| t.contains(w.as_str())))
+                {
                     score += 6;
                 } else if *w == role_l {
                     score += 2;
                 } else if long {
                     // Tolerate typos / inflections: a shared 4-char stem with any name word.
                     let stem: String = w.chars().take(4).collect();
-                    if name_words.iter().any(|nw| nw.starts_with(&stem)) {
+                    if name_words.iter().any(|nw| nw.starts_with(&stem))
+                        || tid_words.iter().any(|tw| tw.starts_with(&stem))
+                    {
                         score += 3;
                     }
                 }

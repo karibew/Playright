@@ -1237,6 +1237,8 @@ pub(crate) struct TestResultEvent {
     pub(crate) expected: Option<String>,
     pub(crate) actual: Option<String>,
     pub(crate) near_matches: Option<Vec<NearMatchMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) heal_suggestions: Vec<crate::fix_cmd::HealSuggestion>,
     pub(crate) failure_som_path: Option<String>,
     pub(crate) diff_paths: Option<DiffPathsMeta>,
     #[serde(default)]
@@ -1286,6 +1288,7 @@ impl TestResultEvent {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
@@ -1349,6 +1352,7 @@ impl TestBegin {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
@@ -1363,6 +1367,10 @@ pub(crate) struct NearMatchMeta {
     pub(crate) ref_id: u32,
     pub(crate) role: String,
     pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2242,7 +2250,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         Err(_) => None,
     };
 
+    crate::fix_cmd::enrich_test_results(&mut all_results);
     save_last_run(&results_dir, &all_results, stop.is_stopped());
+    crate::fix_cmd::save_heal_report(&results_dir, &all_results);
 
     for reporter_kind in &reporters {
         render_report(
@@ -4914,6 +4924,16 @@ fn render_report(
                             .collect();
                         forward_line(machine_stdout, &format!("        Near matches: {}", listed.join(", ")));
                     }
+                    if let Some(top) = r.heal_suggestions.first() {
+                        forward_line(
+                            machine_stdout,
+                            &format!(
+                                "        Heal suggestion ({:.0}%): {} — run `playright fix` to apply",
+                                top.confidence * 100.0,
+                                top.locator_expr
+                            ),
+                        );
+                    }
                     if let Some(ref dp) = r.diff_paths {
                         forward_line(machine_stdout, &format!("        expected: {}", dp.expected));
                         forward_line(machine_stdout, &format!("        actual:   {}", dp.actual));
@@ -5078,6 +5098,13 @@ fn render_report(
                             }
                         }
                     }
+                    if let Some(top) = r.heal_suggestions.first() {
+                        println!(
+                            "  Heal suggestion ({:.0}%): {} — run `playright fix` to apply",
+                            top.confidence * 100.0,
+                            top.locator_expr
+                        );
+                    }
                     if r.failure_som_path.is_some() || r.diff_paths.is_some() {
                         println!("\n  Visual Evidence:");
                         if let Some(ref som) = r.failure_som_path {
@@ -5168,6 +5195,13 @@ fn render_report(
                             .map(|m| format!("[{}] {:?}", m.role, m.name))
                             .collect();
                         println!("        Near matches: {}", listed.join(", "));
+                    }
+                    if let Some(top) = r.heal_suggestions.first() {
+                        println!(
+                            "        Heal suggestion ({:.0}%): {} — run `playright fix` to apply",
+                            top.confidence * 100.0,
+                            top.locator_expr
+                        );
                     }
                     if let Some(ref dp) = r.diff_paths {
                         println!("        expected: {}", dp.expected);
@@ -5339,6 +5373,7 @@ mod tests {
             expected: None,
             actual: None,
             near_matches: None,
+            heal_suggestions: Vec::new(),
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
