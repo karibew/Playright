@@ -708,7 +708,7 @@ export interface JSHandle<T = unknown> {
   /** Returns a single property of the handled object as a new handle. */
   getProperty(propertyName: string): Promise<JSHandle<unknown>>;
   /** Returns a map of own enumerable properties of the handled object. */
-  getProperties(): Promise<Map<string, JSHandle<unknown>>>;
+  getProperties(): Promise<PropertyMap<string, JSHandle<unknown>>>;
   /** Returns an `ElementHandle` if this handle points to a DOM Element, otherwise `null`. */
   asElement(): ElementHandle | null;
   /** Returns a string representation of the handle. */
@@ -2004,7 +2004,7 @@ export interface Browser {
   /**
    * Stops Chromium tracing (`Tracing.end`), writes to `options.path` if provided, and returns the JSON trace buffer.
    */
-  stopTracing(): Promise<Buffer>;
+  stopTracing(): Promise<BinaryBuffer>;
 }
 
 export interface Selectors {
@@ -2063,6 +2063,23 @@ export interface TestDetails {
  * self-contained (the values are `Buffer`s at run time).
  */
 export type BinaryBuffer = typeof globalThis extends { Buffer: { prototype: infer B } } ? B : Uint8Array;
+
+/**
+ * Structural `Map<K, V>` contract returned by `jsHandle.getProperties()`, kept self-contained
+ * so declarations typecheck cleanly even without ES2015 lib flags (the runtime value is a `Map`).
+ */
+export interface PropertyMap<K, V> {
+  readonly size: number;
+  get(key: K): V | undefined;
+  has(key: K): boolean;
+  set(key: K, value: V): this;
+  delete(key: K): boolean;
+  clear(): void;
+  forEach(callbackfn: (value: V, key: K, map: PropertyMap<K, V>) => void, thisArg?: any): void;
+  keys(): { next(): { value: K; done?: false } | { value: undefined; done: true } };
+  values(): { next(): { value: V; done?: false } | { value: undefined; done: true } };
+  entries(): { next(): { value: [K, V]; done?: false } | { value: undefined; done: true } };
+}
 
 /** The Node `Readable` that `download.createReadStream()` returns, typed without `@types/node`. */
 export type DownloadReadStream = {

@@ -109,7 +109,9 @@ fn start_server() -> String {
             });
         }
     });
-    format!("http://{addr}")
+    // RFC 6761 `*.localhost` resolves to 127.0.0.1 locally while still routing through
+    // macOS `WKWebsiteDataStore.proxyConfigurations` (which hard-bypasses bare `127.0.0.1`).
+    format!("http://playright-test.localhost:{}", addr.port())
 }
 
 struct RunnerEnv {
@@ -264,15 +266,22 @@ test('context.setExtraHTTPHeaders updates page, child page, and context.request'
 });
 
 test('context.setOffline toggles offline mode', async ({ page, context, browserName }) => {
-  if (browserName === 'webkit') {
-    await expectRejects(context.setOffline(true), /not supported by the WebKit engine/i);
-    return;
-  }
   await page.goto('/plain');
-  expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  if (browserName === 'chromium') {
+    expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  }
 
-  await context.setOffline(true);
-  expect(await page.evaluate(() => navigator.onLine)).toBe(false);
+  try {
+    await context.setOffline(true);
+  } catch (err) {
+    if (browserName === 'webkit' && /requires macOS 14\+/i.test(String(err))) {
+      return;
+    }
+    throw err;
+  }
+  if (browserName === 'chromium') {
+    expect(await page.evaluate(() => navigator.onLine)).toBe(false);
+  }
   const failed = await page.evaluate(async () => {
     try {
       await fetch('/ping');
@@ -284,7 +293,9 @@ test('context.setOffline toggles offline mode', async ({ page, context, browserN
   expect(failed).toBe(true);
 
   await context.setOffline(false);
-  expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  if (browserName === 'chromium') {
+    expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  }
   const text = await page.evaluate(async () => (await fetch('/ping')).text());
   expect(text).toBe('pong');
 });
@@ -392,18 +403,18 @@ test('use.isMobile and use.hasTouch emulate mobile/touch and survive setViewport
 });
 
 test('use.httpCredentials handles 401 challenge, wrong creds, origin scoping, and send: always', async ({ browser, browserName }) => {
-  if (browserName === 'webkit') {
-    await expectRejects(
-      browser.newContext({ httpCredentials: { username: 'alice', password: 's3cr3t' } }),
-      /not supported by the WebKit engine/i
-    );
-    return;
-  }
-
   // 1. Challenge-response with valid credentials
-  const okCtx = await browser.newContext({
-    httpCredentials: { username: 'alice', password: 's3cr3t' },
-  });
+  let okCtx;
+  try {
+    okCtx = await browser.newContext({
+      httpCredentials: { username: 'alice', password: 's3cr3t' },
+    });
+  } catch (err) {
+    if (browserName === 'webkit' && /requires macOS 14\+/i.test(String(err))) {
+      return;
+    }
+    throw err;
+  }
   const okPage = await okCtx.newPage();
   const okResp = await okPage.goto('/auth');
   expect(okResp?.status()).toBe(200);

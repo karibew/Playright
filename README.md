@@ -388,7 +388,7 @@ playright open http://localhost:3000 --engine ios-safari  # or set engine: 'ios-
 
 <a id="quality-gates-and-ci-turbo"></a>
 
-## Built-in Quality Gates, Flake Quarantine, Autonomous QA & CI Turbo (`v0.6.0`–`v0.7.0`)
+## Quality Gates, Matrix Visual Review, Time-Travel Debugging & Autonomous QA (`v0.6.0`–`v0.9.0`)
 
 <p align="center">
   <img src="./docs/assets/v06-v07-capabilities.svg" alt="PlayRight v0.6–v0.7 capabilities: built-in accessibility/performance/security quality gates, flake scoring and instant watch mode, autonomous explore and generate QA commands, and 4-layer --impacted smart test selection with deterministic mock vaults." width="100%" />
@@ -396,15 +396,20 @@ playright open http://localhost:3000 --engine ios-safari  # or set engine: 'ios-
 
 - **Built-in Quality Gates (`--audit=a11y,perf,security|all`)**: Zero-dependency dual-engine assertions (`toPassAccessibilityAudit` with 16 WCAG 2.1 rules + Shadow DOM + CSS Color 4 contrast, `toMeetPerformanceBudget` for CWV CLS/LCP/FCP/TTFB, and `toPassSecurityAudit` with 8 passive checks and secret redaction).
 - **Flake History, Quarantine & Instant Watch (`playright flakes`, `--quarantine`, `--watch`)**: Atomic `0600` `.playright/history.jsonl` flake scoring (0–100), git `first_flaky_sha` blame, automatic `READY TO UNQUARANTINE` detection after 5 clean passes, and hot-daemon watch-on-save.
-- **Autonomous QA (`playright explore <url>` & `playright generate "<prompt>"`)**: Same-origin BFS bug hunter with destructive-URL protection, XSS-safe HTML reports, and `--emit-tests`, paired with a deterministic EN/FR test generator verified live via `LocatorAction`.
-- **Smart Test Selection & Deterministic Mock Vault (`--impacted`, `playright mock`, `--mock`)**: 4-layer git/import/route/config test selection backed by `.playright/impact-map.json`, plus canonicalized, secret-redacted `.mock.json` API replay vaults with `playright mock verify` leak scanning:
+- **Smart Test Selection & Deterministic Mock Vault (`--impacted`, `playright mock`, `--mock`)**: 4-layer git/import/route/config test selection backed by `.playright/impact-map.json`, plus canonicalized, secret-redacted `.mock.json` API replay vaults with `playright mock verify` leak scanning.
+- **Cross-Viewport & Theme Matrix (`--matrix`) & Unified Matrix Grid (`playright review`) (`v0.8.0`)**: Run specs across `desktop,mobile x light,dark x chromium,webkit` on the warm daemon (64-cell cap, graceful non-macOS WebKit skip, collision-free baselines) and inspect viewport × theme × engine diffs side-by-side in `playright review` `[5] Matrix Grid` (CSP-hardened, zero-`innerHTML`, keyboard `a`/`r`/`u`/`j`/`k`/`1-5`/`c`, `--json`).
+- **Time-Travel Debugger & Redacted "Copy Prompt for AI" (`playright show-trace`) (`v0.9.0`)**: Frame-by-frame scrubber with synchronized screenshots, locator highlight bounding-box overlays, DOM/ARIA snapshots, console, and network events, plus 1-click secret-scrubbed Markdown prompt export.
+- **Autonomous QA (`playright explore` & `playright generate`) (`v0.6.2`–`v0.9.0`)**: Same-origin BFS bug hunter with `--audit`, dual-engine YIQ visual drift (`--engines chromium,webkit`), `0600` redacted WebP bug captures (`--capture-bugs`), XSS-safe HTML reports, and `--emit-tests`; paired with `playright generate` (deterministic EN/FR default + opt-in `--llm` / `--llm-model` with Anthropic/OpenAI/Ollama, strict URL/size/timeout guardrails, API key redaction, and allowlisted live-verified codegen):
 
 ```bash
 playright test --audit=all                         # enforce WCAG 2.1, CWV budgets & passive security
 playright flakes && playright test --quarantine    # score flakes and isolate quarantined CI failures
 playright test --watch                             # instant targeted re-run on warm playrightd
-playright explore http://localhost:3000 --emit-tests
-playright generate "Open /login, sign in and verify dashboard" --verify
+playright test --matrix                            # desktop,mobile x light,dark x chromium,webkit
+playright review                                   # visual review studio with [5] Matrix Grid
+playright show-trace test-results/app/trace.zip    # time-travel scrubber + redacted Copy Prompt for AI
+playright explore http://localhost:3000 --audit=all --engines=chromium,webkit --capture-bugs --emit-tests
+playright generate "Open /login, sign in and verify dashboard" --llm --verify
 playright test --impacted --mock=auto              # run only impacted specs with 0ms redacted mocks
 playright mock verify                              # fail CI if any vault contains unredacted secrets
 ```
@@ -518,13 +523,14 @@ Global flags on every command: `--session <id>` · `--json` · `--quiet` · `--t
 | `fix` | `[path] [--apply \| --dry-run] [--min-confidence <f>] [--json]` | Preview or apply self-healing locator fixes from the last test run |
 | `codemod` | `[transform] [path] [--dir <path>] [--dry-run] [--keep-playwright]` | Automated codemod for specs, `playwright.config.*`, `package.json`, CI workflows & `.gitignore` |
 | `migrate` | `[path] [--dir <path>] [--report] [--dry-run] [--keep-playwright] [--json]` | Migrate Playwright repo to `@crewkit/playright`, or run read-only compatibility audit with `--report` |
-| `test` | `[paths...] [--workers <n>] [--grep <re>] [--grep-invert <re>] [--reporter <mode>] [--audit <a11y,perf,security\|all>] [--quarantine] [--watch] [--repeat-each <n>] [--last-failed] [--only-changed [ref]] [--list] [--fail-on-flaky-tests] [--pass-with-no-tests] [-x \| --max-failures <n>] [--global-timeout <ms>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts (with optional quality gates, quarantine, and watch-on-save) |
+| `test` | `[paths...] [--workers <n>] [--matrix[=<spec>]] [--impacted] [--mock <mode>] [--audit <a11y,perf,security\|all>] [--quarantine] [--watch] [--grep <re>] [--grep-invert <re>] [--reporter <mode>] [--repeat-each <n>] [--last-failed] [--only-changed [ref]] [--list] [--fail-on-flaky-tests] [--pass-with-no-tests] [-x \| --max-failures <n>] [--global-timeout <ms>] [--forbid-only] [-u]` | Run `@crewkit/playright` `.spec.ts` suites against warm daemon contexts (matrix, impact selection, mocks, quality gates, quarantine, watch-on-save) |
 | `flakes` | `[report\|quarantine\|unquarantine\|list-quarantine\|reset] [--limit <n>] [--all] [--json]` | Inspect local flake scores, first-flaky commits, and manage `.playright/quarantine.json` |
-| `explore` | `<url> [--as <profile>] [--max-pages <n>] [--max-depth <n>] [--include/--exclude <glob>] [--emit-tests <spec>] [--out-dir <dir>] [--fail-on-bugs]` | Autonomously crawl a site on `playrightd` to catch console/network/layout/a11y bugs and emit smoke specs |
-| `generate` | `"<prompt>" [--url <url>] [--as <profile>] [-o <out.spec.ts>] [--plan-only] [--verify]` | Compile a natural-language user journey into a live-verified, zero-AI-runtime `@crewkit/playright` spec |
-| `review` | `[path] [--host <host>] [--port <port>] [--no-open] [--json]` | Open local Visual Review UI (Side-by-Side, Swipe, Onion Skin, Diff; shortcuts `a`/`r`/`u`; atomic backups + undo; `--json` agent mode) |
+| `mock` | `<list\|inspect\|verify\|clean> [--mock-dir <path>] [--json]` | Inspect `.playright/mocks/` replay vaults and scan for unredacted secrets (`verify`) |
+| `explore` | `<url> [--as <profile>] [--max-pages <n>] [--max-depth <n>] [--audit <gates>] [--engines <list>] [--capture-bugs] [--include/--exclude <glob>] [--emit-tests <spec>] [--out-dir <dir>] [--fail-on-bugs]` | Autonomously crawl a site on `playrightd` with quality gates, dual-engine YIQ visual drift, redacted WebP bug captures, and smoke spec emission |
+| `generate` | `"<prompt>" [--url <url>] [--as <profile>] [--llm] [--llm-model <m>] [-o <out.spec.ts>] [--plan-only] [--verify]` | Compile a natural-language journey into a live-verified, zero-AI-runtime `@crewkit/playright` spec (deterministic EN/FR default; opt-in `--llm`) |
+| `review` | `[path] [--host <host>] [--port <port>] [--no-open] [--json]` | Open local Visual Review UI (Side-by-Side, Swipe, Onion Skin, Diff, `[5] Matrix Grid`; shortcuts `a`/`r`/`u`; atomic backups + undo; `--json`) |
 | `show-report` | `[report-dir] [--host <host>] [--port <port>]` | Serve a self-contained HTML test report generated by `--reporter=html` |
-| `show-trace` | `<trace.zip> [--host <host>] [--port <port>]` | Open a local viewer for Playwright Trace Viewer v7 `.zip` archives |
+| `show-trace` | `<trace.zip> [--host <host>] [--port <port>]` | Open local Time-Travel Debugger for Trace Viewer v7 `.zip` archives (frame scrubber, locator highlight overlay, 1-click redacted "Copy Prompt for AI") |
 | `merge-reports` | `<blob-dir> [--reporter <mode>]` | Merge sharded `blob` reporter archives into unified terminal/HTML/JUnit/JSON reports |
 | `codegen` | `[url] [-o <out.spec.ts>] [--as <profile>]` | Interactive headful code generator producing clean `@crewkit/playright` specs |
 | `export-test` | `[out.spec.ts] [--session <id>] [--name <title>] [--no-assertions]` | Compile exploratory session actions into clean TypeScript E2E specs |

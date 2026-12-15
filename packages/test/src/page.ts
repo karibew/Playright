@@ -900,6 +900,7 @@ export class PageImpl implements Page {
   private fileChooserControlClient: DaemonSocketClient | null = null;
   private fileChooserLoopActive = false;
   private fileChooserEnablePromise: Promise<void> | null = null;
+  private fileChooserToggleChain: Promise<void> = Promise.resolve();
   private fileChooserWaiters: Array<(fileChooser: FileChooser) => Promise<void> | void> = [];
   private exposedBindings: Map<
     string,
@@ -1269,10 +1270,15 @@ export class PageImpl implements Page {
   private ensureFileChooserLoop(): Promise<void> {
     const ctrl = this.getOrCreateFileChooserControlClient();
     if (!this.fileChooserEnablePromise) {
-      this.fileChooserEnablePromise = ctrl
-        .send(this.sessionId, 'set_file_chooser_interception', { enabled: true })
-        .then(() => undefined)
-        .catch(() => undefined);
+      const enableOp = this.fileChooserToggleChain.then(() => {
+        if (this.closed || !this.hasFileChooserConsumers()) return;
+        return ctrl
+          .send(this.sessionId, 'set_file_chooser_interception', { enabled: true })
+          .then(() => undefined)
+          .catch(() => undefined);
+      });
+      this.fileChooserToggleChain = enableOp;
+      this.fileChooserEnablePromise = enableOp;
     }
     if (!this.fileChooserLoopActive && !this.closed) {
       this.fileChooserLoopActive = true;
@@ -1315,7 +1321,10 @@ export class PageImpl implements Page {
             }
           | null
           | undefined;
-        if (!payload || !payload.chooser_id) continue;
+        if (!payload || !payload.chooser_id) {
+          if (!this.hasFileChooserConsumers()) break;
+          continue;
+        }
 
         const fileChooser = new FileChooserImpl(
           this.getOrCreateFileChooserControlClient(),
@@ -1359,15 +1368,21 @@ export class PageImpl implements Page {
   }
 
   private stopFileChooserLoop(): void {
-    this.fileChooserLoopActive = false;
     this.fileChooserEnablePromise = null;
-    const fcp = this.fileChooserPollClient;
-    this.fileChooserPollClient = null;
-    fcp?.close();
-    if (this.fileChooserControlClient) {
-      void this.fileChooserControlClient
-        .send(this.sessionId, 'set_file_chooser_interception', { enabled: false })
-        .catch(() => undefined);
+    // Do not close fileChooserPollClient while poll_file_chooser may be in flight:
+    // closing it mid-poll leaves an orphaned daemon poll that steals the next
+    // fileChooserOpened event. The loop exits cleanly when its current poll returns
+    // and no consumers remain, or reuses the same pollClient if a new consumer arrives.
+    const ctrl = this.fileChooserControlClient;
+    if (ctrl) {
+      const disableOp = this.fileChooserToggleChain.then(() => {
+        if (this.closed || this.hasFileChooserConsumers()) return;
+        return ctrl
+          .send(this.sessionId, 'set_file_chooser_interception', { enabled: false })
+          .then(() => undefined)
+          .catch(() => undefined);
+      });
+      this.fileChooserToggleChain = disableOp;
     }
   }
 

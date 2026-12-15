@@ -4213,8 +4213,9 @@ class RemoteJSHandleImpl {
       return unwrapReturnByValue(resp.data?.payload);
     }
     if (this.fallbackPage) {
-      const serializedArgs = arg !== undefined ? `${JSON.stringify(this.localValue)}, ${JSON.stringify(arg)}` : JSON.stringify(this.localValue);
-      return this.fallbackPage.evaluate(`() => ((${fnSrc})(${serializedArgs}))`);
+      const selfLit = this.localValue === undefined ? "undefined" : JSON.stringify(this.localValue);
+      const serializedArgs = arg !== undefined ? `${selfLit}, ${JSON.stringify(arg)}` : selfLit;
+      return this.fallbackPage.evaluate(`((${fnSrc})(${serializedArgs}))`);
     }
     throw new Error("JSHandle.evaluate: handle has no page host");
   }
@@ -11274,6 +11275,7 @@ class PageImpl {
   fileChooserControlClient = null;
   fileChooserLoopActive = false;
   fileChooserEnablePromise = null;
+  fileChooserToggleChain = Promise.resolve();
   fileChooserWaiters = [];
   exposedBindings = new Map;
   bindingPollClient = null;
@@ -11581,11 +11583,17 @@ class PageImpl {
   ensureFileChooserLoop() {
     const ctrl = this.getOrCreateFileChooserControlClient();
     if (!this.fileChooserEnablePromise) {
-      this.fileChooserEnablePromise = ctrl.send(this.sessionId, "set_file_chooser_interception", { enabled: true }).then(() => {
-        return;
-      }).catch(() => {
-        return;
+      const enableOp = this.fileChooserToggleChain.then(() => {
+        if (this.closed || !this.hasFileChooserConsumers())
+          return;
+        return ctrl.send(this.sessionId, "set_file_chooser_interception", { enabled: true }).then(() => {
+          return;
+        }).catch(() => {
+          return;
+        });
       });
+      this.fileChooserToggleChain = enableOp;
+      this.fileChooserEnablePromise = enableOp;
     }
     if (!this.fileChooserLoopActive && !this.closed) {
       this.fileChooserLoopActive = true;
@@ -11612,8 +11620,11 @@ class PageImpl {
           break;
         }
         const payload = resp.data?.payload;
-        if (!payload || !payload.chooser_id)
+        if (!payload || !payload.chooser_id) {
+          if (!this.hasFileChooserConsumers())
+            break;
           continue;
+        }
         const fileChooser = new FileChooserImpl(this.getOrCreateFileChooserControlClient(), this.sessionId, this, payload);
         const waiters = [...this.fileChooserWaiters];
         for (const waiter of waiters) {
@@ -11646,15 +11657,19 @@ class PageImpl {
     pollClient.close();
   }
   stopFileChooserLoop() {
-    this.fileChooserLoopActive = false;
     this.fileChooserEnablePromise = null;
-    const fcp = this.fileChooserPollClient;
-    this.fileChooserPollClient = null;
-    fcp?.close();
-    if (this.fileChooserControlClient) {
-      this.fileChooserControlClient.send(this.sessionId, "set_file_chooser_interception", { enabled: false }).catch(() => {
-        return;
+    const ctrl = this.fileChooserControlClient;
+    if (ctrl) {
+      const disableOp = this.fileChooserToggleChain.then(() => {
+        if (this.closed || this.hasFileChooserConsumers())
+          return;
+        return ctrl.send(this.sessionId, "set_file_chooser_interception", { enabled: false }).then(() => {
+          return;
+        }).catch(() => {
+          return;
+        });
       });
+      this.fileChooserToggleChain = disableOp;
     }
   }
   hasWorkerListeners() {

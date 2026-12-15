@@ -510,11 +510,11 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
       return unwrapReturnByValue<R>(resp.data?.payload);
     }
     if (this.fallbackPage) {
+      const selfLit =
+        this.localValue === undefined ? 'undefined' : JSON.stringify(this.localValue);
       const serializedArgs =
-        arg !== undefined
-          ? `${JSON.stringify(this.localValue)}, ${JSON.stringify(arg)}`
-          : JSON.stringify(this.localValue);
-      return this.fallbackPage.evaluate<R>(`() => ((${fnSrc})(${serializedArgs}))`);
+        arg !== undefined ? `${selfLit}, ${JSON.stringify(arg)}` : selfLit;
+      return this.fallbackPage.evaluate<R>(`((${fnSrc})(${serializedArgs}))`);
     }
     throw new Error('JSHandle.evaluate: handle has no page host');
   }
