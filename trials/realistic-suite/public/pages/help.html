@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Help center · Acme Tasks</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main id="main-content">
+    <h1>Help center</h1>
+    <p>Answers to common questions. Still stuck? Email <a href="mailto:support@acme.test">support@acme.test</a>.</p>
+    <h2>Frequently asked questions</h2>
+    <div class="accordion">
+      <h3><button type="button" aria-expanded="false" aria-controls="faq-1" id="faq-1-trigger">How do I invite a teammate?</button></h3>
+      <div id="faq-1" role="region" aria-labelledby="faq-1-trigger" hidden>
+        <p>Open Settings, then Members, and send an invitation by email.</p>
+      </div>
+      <h3><button type="button" aria-expanded="false" aria-controls="faq-2" id="faq-2-trigger">Can I export my projects?</button></h3>
+      <div id="faq-2" role="region" aria-labelledby="faq-2-trigger" hidden>
+        <p>Yes. Use <strong>Export CSV</strong> on the Files page to download every project.</p>
+      </div>
+      <h3><button type="button" aria-expanded="false" aria-controls="faq-3" id="faq-3-trigger">How do I reset my preferences?</button></h3>
+      <div id="faq-3" role="region" aria-labelledby="faq-3-trigger" hidden>
+        <p>Settings → Danger zone → Reset preferences.</p>
+      </div>
+    </div>
+  </main>
+  <script>
+    document.querySelectorAll('.accordion button[aria-expanded]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const expanded = btn.getAttribute('aria-expanded') === 'true';
+        btn.setAttribute('aria-expanded', String(!expanded));
+        document.getElementById(btn.getAttribute('aria-controls')).hidden = expanded;
+      });
+    });
+  </script>
+</body>
+</html>

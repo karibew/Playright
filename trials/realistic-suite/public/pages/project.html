@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project · Acme Tasks</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main id="main-content">
+    <nav aria-label="Breadcrumb">
+      <ol class="breadcrumb">
+        <li><a href="/dashboard">Dashboard</a></li>
+        <li><span id="crumb-current" aria-current="page"></span></li>
+      </ol>
+    </nav>
+    <div id="load-error" class="alert" role="alert" hidden></div>
+    <div id="project-view" hidden>
+      <header class="project-header">
+        <h1 id="project-title" title="Double-click to rename"></h1>
+        <span id="project-status" class="badge"></span>
+        <img id="owner-avatar" src="/assets/avatar.svg" alt="" width="40" height="40">
+      </header>
+
+      <section aria-labelledby="edit-heading">
+        <h2 id="edit-heading">Edit project</h2>
+        <form id="project-form" novalidate>
+          <div class="field">
+            <label for="name">Project name</label>
+            <input id="name" name="name" required maxlength="80" aria-describedby="name-error">
+            <p id="name-error" class="field-error"></p>
+          </div>
+          <div class="field">
+            <label for="status">Status</label>
+            <select id="status" name="status">
+              <option value="planned">Planned</option>
+              <option value="active">Active</option>
+              <option value="on-hold">On hold</option>
+              <option value="done">Done</option>
+            </select>
+          </div>
+          <fieldset class="field">
+            <legend>Priority</legend>
+            <label><input type="radio" name="priority" value="low"> Low</label>
+            <label><input type="radio" name="priority" value="medium"> Medium</label>
+            <label><input type="radio" name="priority" value="high"> High</label>
+          </fieldset>
+          <div class="field">
+            <label for="due">Due date</label>
+            <input id="due" name="due" type="date">
+          </div>
+          <div class="field">
+            <label for="tags">Tags</label>
+            <select id="tags" name="tags" multiple size="4">
+              <option value="design">Design</option>
+              <option value="web">Web</option>
+              <option value="mobile">Mobile</option>
+              <option value="backend">Backend</option>
+              <option value="payments">Payments</option>
+              <option value="support">Support</option>
+              <option value="data">Data</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="description">Description</label>
+            <textarea id="description" name="description" rows="4" maxlength="500" aria-describedby="description-count"></textarea>
+            <p id="description-count" class="hint"></p>
+          </div>
+          <div class="form-actions">
+            <button class="primary" type="submit" disabled>Save changes</button>
+            <button class="secondary" type="button" id="discard" disabled>Discard changes</button>
+          </div>
+        </form>
+      </section>
+
+      <section aria-labelledby="tasks-heading">
+        <h2 id="tasks-heading">Tasks</h2>
+        <p><progress id="task-progress" aria-label="Task completion" max="1" value="0"></progress> <span id="task-summary"></span></p>
+        <ul id="task-list" class="task-list" aria-labelledby="tasks-heading"></ul>
+        <p id="tasks-empty" hidden>No tasks yet.</p>
+        <form id="new-task-form" class="field">
+          <label for="new-task">New task</label>
+          <input id="new-task" placeholder="What needs to be done?" autocomplete="off">
+          <button class="secondary" type="submit">Add task</button>
+        </form>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/assets/project.js"></script>
+</body>
+</html>
