@@ -386,6 +386,31 @@ playright open http://localhost:3000 --engine ios-safari  # or set engine: 'ios-
 
 ---
 
+<a id="quality-gates-and-ci-turbo"></a>
+
+## Built-in Quality Gates, Flake Quarantine, Autonomous QA & CI Turbo (`v0.6.0`–`v0.7.0`)
+
+<p align="center">
+  <img src="./docs/assets/v06-v07-capabilities.svg" alt="PlayRight v0.6–v0.7 capabilities: built-in accessibility/performance/security quality gates, flake scoring and instant watch mode, autonomous explore and generate QA commands, and 4-layer --impacted smart test selection with deterministic mock vaults." width="100%" />
+</p>
+
+- **Built-in Quality Gates (`--audit=a11y,perf,security|all`)**: Zero-dependency dual-engine assertions (`toPassAccessibilityAudit` with 16 WCAG 2.1 rules + Shadow DOM + CSS Color 4 contrast, `toMeetPerformanceBudget` for CWV CLS/LCP/FCP/TTFB, and `toPassSecurityAudit` with 8 passive checks and secret redaction).
+- **Flake History, Quarantine & Instant Watch (`playright flakes`, `--quarantine`, `--watch`)**: Atomic `0600` `.playright/history.jsonl` flake scoring (0–100), git `first_flaky_sha` blame, automatic `READY TO UNQUARANTINE` detection after 5 clean passes, and hot-daemon watch-on-save.
+- **Autonomous QA (`playright explore <url>` & `playright generate "<prompt>"`)**: Same-origin BFS bug hunter with destructive-URL protection, XSS-safe HTML reports, and `--emit-tests`, paired with a deterministic EN/FR test generator verified live via `LocatorAction`.
+- **Smart Test Selection & Deterministic Mock Vault (`--impacted`, `playright mock`, `--mock`)**: 4-layer git/import/route/config test selection backed by `.playright/impact-map.json`, plus canonicalized, secret-redacted `.mock.json` API replay vaults with `playright mock verify` leak scanning:
+
+```bash
+playright test --audit=all                         # enforce WCAG 2.1, CWV budgets & passive security
+playright flakes && playright test --quarantine    # score flakes and isolate quarantined CI failures
+playright test --watch                             # instant targeted re-run on warm playrightd
+playright explore http://localhost:3000 --emit-tests
+playright generate "Open /login, sign in and verify dashboard" --verify
+playright test --impacted --mock=auto              # run only impacted specs with 0ms redacted mocks
+playright mock verify                              # fail CI if any vault contains unredacted secrets
+```
+
+---
+
 <a id="dual-engine"></a>
 
 ## Zero-Download Dual-Engine: Chromium + Native macOS `WKWebView`

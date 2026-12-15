@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" role="img" aria-labelledby="v07-title v07-desc">
+  <title id="v07-title">PlayRight v0.6–v0.7 Capabilities — Quality Gates, Flake Quarantine, Autonomous QA, Smart Test Selection &amp; Mock Vault</title>
+  <desc id="v07-desc">Four-card overview of PlayRight v0.6.0 through v0.7.0 capabilities: built-in Accessibility/Performance/Security quality gates, flake history scoring and instant watch mode, autonomous explore and generate QA commands, and 4-layer --impacted smart test selection with deterministic network mock vaults.</desc>
+  <defs>
+    <clipPath id="v07-clip">
+      <rect x="0" y="0" width="1200" height="430" rx="16"/>
+    </clipPath>
+    <radialGradient id="v07-glow" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#060911" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#v07-clip)">
+    <rect x="0" y="0" width="1200" height="430" fill="#060911"/>
+    <rect x="0" y="0" width="1200" height="430" fill="url(#v07-glow)"/>
+
+    <!-- Title Strip -->
+    <text x="28" y="32" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#38BDF8" letter-spacing="1.1">v0.6.0 → v0.7.0 · QUALITY GATES · FLAKES &amp; WATCH · AUTONOMOUS QA · CI TURBO</text>
+    <text x="1172" y="32" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748B">--audit · flakes · explore · generate · --impacted · mock</text>
+
+    <!-- CARD 1: QUALITY GATES (x=28, y=54, w=274, h=348) -->
+    <g transform="translate(28, 54)">
+      <rect x="0" y="0" width="274" height="348" rx="12" fill="#0B1120" stroke="#34D399" stroke-width="1.4" stroke-opacity="0.65"/>
+      <rect x="0" y="0" width="274" height="36" rx="12" fill="#071F19"/>
+      <rect x="0" y="24" width="274" height="12" fill="#071F19"/>
+      <line x1="0" y1="36" x2="274" y2="36" stroke="#134E4A" stroke-width="1"/>
+      <circle cx="18" cy="18" r="4.5" fill="#34D399"/>
+      <text x="32" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#6EE7B7">1. Quality Gates (v0.6.0)</text>
+
+      <text x="14" y="58" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">Zero-dep dual-engine assertions &amp;</text>
+      <text x="14" y="74" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">automatic --audit post-test gates:</text>
+
+      <rect x="14" y="92" width="246" height="58" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="111" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#34D399">toPassAccessibilityAudit()</text>
+      <text x="24" y="128" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">16 WCAG 2.1 rules · Shadow DOM</text>
+      <text x="24" y="142" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">CSS Color 4 contrast · strict CSP</text>
+
+      <rect x="14" y="160" width="246" height="58" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="179" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#38BDF8">toMeetPerformanceBudget()</text>
+      <text x="24" y="196" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">CWV CLS (1s/5s) · LCP · FCP · TTFB</text>
+      <text x="24" y="210" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">Transfer/script bytes &amp; req count</text>
+
+      <rect x="14" y="228" width="246" height="58" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="247" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FBBF24">toPassSecurityAudit()</text>
+      <text x="24" y="264" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">8 passive checks · secret redaction</text>
+      <text x="24" y="278" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">0600 playright-audit.json report</text>
+
+      <rect x="14" y="300" width="246" height="32" rx="6" fill="#071F19" stroke="#134E4A" stroke-width="1"/>
+      <text x="24" y="320" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#6EE7B7">playright test --audit=all</text>
+    </g>
+
+    <!-- CARD 2: FLAKES, QUARANTINE & WATCH (x=318, y=54, w=274, h=348) -->
+    <g transform="translate(318, 54)">
+      <rect x="0" y="0" width="274" height="348" rx="12" fill="#0B1120" stroke="#F59E0B" stroke-width="1.4" stroke-opacity="0.65"/>
+      <rect x="0" y="0" width="274" height="36" rx="12" fill="#1F1607"/>
+      <rect x="0" y="24" width="274" height="12" fill="#1F1607"/>
+      <line x1="0" y1="36" x2="274" y2="36" stroke="#451A03" stroke-width="1"/>
+      <circle cx="18" cy="18" r="4.5" fill="#F59E0B"/>
+      <text x="32" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#FCD34D">2. Flakes &amp; Watch (v0.6.1)</text>
+
+      <text x="14" y="58" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">Persistent flake scoring, quarantine</text>
+      <text x="14" y="74" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">&amp; warm-daemon instant watch:</text>
+
+      <rect x="14" y="92" width="246" height="92" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="111" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FCD34D">.playright/history.jsonl (0600)</text>
+      <text x="24" y="129" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Weighted flake score (0–100)</text>
+      <text x="24" y="145" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Git blame: first_flaky_sha</text>
+      <text x="24" y="161" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#34D399">• READY TO UNQUARANTINE (5× pass)</text>
+      <text x="24" y="177" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• flock-protected, 200-run rotation</text>
+
+      <rect x="14" y="196" width="246" height="90" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="215" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#FB923C">playright test --watch</text>
+      <text x="24" y="233" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Keeps playrightd hot on save</text>
+      <text x="24" y="249" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Targeted spec re-run (150ms)</text>
+      <text x="24" y="265" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Auto-ignores test artifacts</text>
+      <text x="24" y="280" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• --quarantine isolates CI exits</text>
+
+      <rect x="14" y="300" width="246" height="32" rx="6" fill="#1F1607" stroke="#451A03" stroke-width="1"/>
+      <text x="24" y="320" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#FCD34D">playright flakes · --quarantine</text>
+    </g>
+
+    <!-- CARD 3: AUTONOMOUS QA (x=608, y=54, w=274, h=348) -->
+    <g transform="translate(608, 54)">
+      <rect x="0" y="0" width="274" height="348" rx="12" fill="#0B1120" stroke="#A78BFA" stroke-width="1.4" stroke-opacity="0.65"/>
+      <rect x="0" y="0" width="274" height="36" rx="12" fill="#17102A"/>
+      <rect x="0" y="24" width="274" height="12" fill="#17102A"/>
+      <line x1="0" y1="36" x2="274" y2="36" stroke="#3B256B" stroke-width="1"/>
+      <circle cx="18" cy="18" r="4.5" fill="#A78BFA"/>
+      <text x="32" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#DDD6FE">3. Autonomous QA (v0.6.2)</text>
+
+      <text x="14" y="58" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">Same-origin bug hunting &amp; live-</text>
+      <text x="14" y="74" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">verified test generation (EN/FR):</text>
+
+      <rect x="14" y="92" width="246" height="92" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="111" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#C4B5FD">playright explore &lt;url&gt;</text>
+      <text x="24" y="129" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Same-origin BFS + Auth Vault</text>
+      <text x="24" y="145" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Destructive-URL safety guard</text>
+      <text x="24" y="161" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Console, HTTP ≥400, broken img</text>
+      <text x="24" y="177" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• XSS-safe HTML + --emit-tests</text>
+
+      <rect x="14" y="196" width="246" height="90" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="215" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#E879F9">playright generate "&lt;prompt&gt;"</text>
+      <text x="24" y="233" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Deterministic EN/FR NLP parser</text>
+      <text x="24" y="249" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Live LocatorAction verification</text>
+      <text x="24" y="265" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Zero-AI-runtime .spec.ts output</text>
+      <text x="24" y="280" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• --plan-only &amp; --verify flags</text>
+
+      <rect x="14" y="300" width="246" height="32" rx="6" fill="#17102A" stroke="#3B256B" stroke-width="1"/>
+      <text x="24" y="320" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#DDD6FE">explore --emit-tests · generate</text>
+    </g>
+
+    <!-- CARD 4: CI TURBO & MOCK VAULT (x=898, y=54, w=274, h=348) -->
+    <g transform="translate(898, 54)">
+      <rect x="0" y="0" width="274" height="348" rx="12" fill="#0B1120" stroke="#38BDF8" stroke-width="1.4" stroke-opacity="0.65"/>
+      <rect x="0" y="0" width="274" height="36" rx="12" fill="#081C2E"/>
+      <rect x="0" y="24" width="274" height="12" fill="#081C2E"/>
+      <line x1="0" y1="36" x2="274" y2="36" stroke="#0C4A6E" stroke-width="1"/>
+      <circle cx="18" cy="18" r="4.5" fill="#38BDF8"/>
+      <text x="32" y="22" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#7DD3FC">4. CI Turbo &amp; Mocks (v0.7.0)</text>
+
+      <text x="14" y="58" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">Run only affected specs &amp; replay</text>
+      <text x="14" y="74" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="11.5" fill="#CBD5E1">redacted API traffic in 0 ms:</text>
+
+      <rect x="14" y="92" width="246" height="92" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="111" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#38BDF8">playright test --impacted</text>
+      <text x="24" y="129" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">1. Direct changed spec files</text>
+      <text x="24" y="145" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">2. Transitive ES/CJS import graph</text>
+      <text x="24" y="161" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">3. Route map (.playright/impact-map)</text>
+      <text x="24" y="177" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#34D399">4. Config/lockfile full-suite fallback</text>
+
+      <rect x="14" y="196" width="246" height="90" rx="8" fill="#05080F" stroke="#1E293B" stroke-width="1"/>
+      <text x="24" y="215" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700" fill="#60A5FA">playright mock · --mock=auto</text>
+      <text x="24" y="233" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Canonical UUID/time/port keys</text>
+      <text x="24" y="249" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• Full URL/header/JSON redaction</text>
+      <text x="24" y="265" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#94A3B8">• 0600 atomic .mock.json vaults</text>
+      <text x="24" y="280" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#FBBF24">• playright mock verify leak scan</text>
+
+      <rect x="14" y="300" width="246" height="32" rx="6" fill="#081C2E" stroke="#0C4A6E" stroke-width="1"/>
+      <text x="24" y="320" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#7DD3FC">--impacted · --mock=replay</text>
+    </g>
+  </g>
+</svg>

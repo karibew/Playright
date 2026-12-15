@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Added
+- **Smart Test Selection (`playright test --impacted [--base <ref>] [--impact-map <path>]`)**: selects only specs affected by a git diff using a 4-layer impact engine (`crates/playright-cli/src/impact.rs`): direct spec changes, transitive static ES/CJS import graph (`.ts/.tsx/.js/.jsx/.mjs/.cjs` + `/index.*` with cycle guard), route-to-source mapping backed by passive `visitedRoutes` tracking in `.playright/impact-map.json` (`flock` + `O_NOFOLLOW` + `0600` permissions), and a global config/lockfile safety net (`playright.config.*`, `package.json`, lockfiles, `tsconfig.json`) that falls back to running the full suite. Includes git `-z`/option-injection protection.
+- **Deterministic Network Mock Vault (`playright test --mock=record|replay|auto|off`, `use.mock`, `playright mock`)**: records API traffic per test into atomic `0600` `.playright/mocks/<slug>-<hash8>.mock.json` vaults (`packages/test/src/mock-vault.ts`) with canonical request matching (normalizing UUIDs, timestamps, and dynamic localhost ports) and FIFO replay, plus full secret redaction across URLs, headers, JSON bodies, and form-urlencoded payloads. Adds `playright mock <list|inspect|verify|clean> [--mock-dir <path>] [--json]` (`crates/playright-cli/src/mock_cmd.rs`) with an automated secret-leak scanner (`verify`) that exits non-zero on any unredacted credential finding.
+
 ## [0.6.2] - 2026-12-15
 
 ### Added
