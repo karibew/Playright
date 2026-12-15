@@ -931,10 +931,21 @@ pub(crate) struct TestResultEvent {
     pub(crate) diff_paths: Option<DiffPathsMeta>,
     #[serde(default)]
     pub(crate) telemetry_events: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attachments: Vec<TestAttachmentMeta>,
     /// Which repetition this is under `--repeat-each` / `repeatEach`; left out when 0, as in
     /// Playwright's reports.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) repeat_each_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TestAttachmentMeta {
+    pub(crate) name: String,
+    pub(crate) content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -968,6 +979,7 @@ impl TestResultEvent {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            attachments: Vec::new(),
             repeat_each_index: 0,
         }
     }
@@ -1030,6 +1042,7 @@ impl TestBegin {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            attachments: Vec::new(),
             repeat_each_index: 0,
         }
     }
@@ -4958,6 +4971,7 @@ mod tests {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            attachments: Vec::new(),
             repeat_each_index: 0,
         }
     }

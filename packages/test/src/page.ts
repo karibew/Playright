@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import https from 'node:https';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
 import { CookieJar } from './cookieJar.ts';
+import { HarRecorder, HarRouter } from './har.ts';
 import {
   FrameTree,
   type DaemonFrameSnapshot,
@@ -27,6 +29,12 @@ import {
   LocatorImpl,
   type LocatorHandlerHooks,
 } from './locator.ts';
+import {
+  WS_ROUTE_BINDING_NAME,
+  WS_ROUTE_INIT_SCRIPT,
+  WsRouteManager,
+  type WsRouteEntry,
+} from './ws_route.ts';
 import type {
   AddCookieInput,
   AddLocatorHandlerOptions,
@@ -62,18 +70,22 @@ import type {
   Mouse,
   Page,
   PdfOptions,
+  RecordHarOptions,
   Request,
   Response,
   Route,
+  RouteFromHAROptions,
   RouteFulfillOptions,
   ScreenshotOptions,
   BinaryBuffer,
   StorageState,
   StorageStateOptions,
   TimeoutOption,
+  Video,
   ViewportSize,
   WaitForEventOptions,
   WaitForFunctionOptions,
+  WebSocketRoute,
   Worker,
 } from './types.ts';
 
@@ -801,6 +813,63 @@ class WorkerImpl implements Worker {
   }
 }
 
+export class VideoImpl implements Video {
+  private finalizedPath: string | null = null;
+  private deleted = false;
+  private resolveFinalized!: (p: string) => void;
+  private rejectFinalized!: (err: Error) => void;
+  private readonly finalizedPromise: Promise<string>;
+  readonly targetPath: string;
+
+  constructor(targetPath: string) {
+    this.targetPath = path.resolve(targetPath);
+    this.finalizedPromise = new Promise<string>((resolve, reject) => {
+      this.resolveFinalized = resolve;
+      this.rejectFinalized = reject;
+    });
+    this.finalizedPromise.catch(() => {});
+  }
+
+  markFinalized(actualPath: string): void {
+    if (this.finalizedPath !== null) return;
+    this.finalizedPath = path.resolve(actualPath);
+    this.resolveFinalized(this.finalizedPath);
+  }
+
+  markFailed(err: Error): void {
+    if (this.finalizedPath !== null) return;
+    this.rejectFinalized(err);
+  }
+
+  isFinalized(): boolean {
+    return this.finalizedPath !== null;
+  }
+
+  async path(): Promise<string> {
+    return this.finalizedPath ?? this.targetPath;
+  }
+
+  async saveAs(targetPath: string): Promise<void> {
+    const src = await this.finalizedPromise;
+    const dest = path.resolve(targetPath);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await fs.copyFile(src, dest);
+  }
+
+  async delete(): Promise<void> {
+    const src = await this.finalizedPromise;
+    if (this.deleted) return;
+    this.deleted = true;
+    try {
+      await fs.unlink(src);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+}
+
 export interface PageInitOptions {
   baseURL?: string;
   actionTimeout?: number;
@@ -812,6 +881,8 @@ export interface PageInitOptions {
   viewport?: ViewportSize | null;
   /** The page that opened this popup, if any. */
   opener?: PageImpl | null;
+  /** Target `.webm` video file path when video recording is active for this page. */
+  videoPath?: string | null;
 }
 
 /** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
@@ -869,6 +940,7 @@ export class PageImpl implements Page {
   private closed = false;
   private browserContext!: BrowserContextImpl;
   private routes: RouteEntry[] = [];
+  private harRecorders: HarRecorder[] = [];
   private routeClient: DaemonSocketClient | null = null;
   /**
    * Sends route patterns only. The daemon answers one request at a time per connection: the
@@ -898,6 +970,8 @@ export class PageImpl implements Page {
   > = new Map();
   private bindingPollClient: DaemonSocketClient | null = null;
   private bindingControlClient: DaemonSocketClient | null = null;
+  private wsRouteManager: WsRouteManager | null = null;
+  private wsRouteInstalled = false;
   private bindingLoopActive = false;
   private workerClient: DaemonSocketClient | null = null;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
@@ -918,6 +992,8 @@ export class PageImpl implements Page {
 
   /** The size the engine emulates, kept in sync by `setViewportSize`. */
   private viewport: ViewportSize | null = null;
+  private readonly videoImpl: VideoImpl | null;
+  private videoStopPromise: Promise<void> | null = null;
 
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
@@ -946,6 +1022,7 @@ export class PageImpl implements Page {
     this.isPrimary = options.isPrimary !== false;
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
+    this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
     // Like Playwright, `page.url()` follows navigations the page makes on its own (a redirect
     // after an async request, the History API), not only those of our commands.
     onPageUrl(sessionId, {
@@ -1456,14 +1533,15 @@ export class PageImpl implements Page {
         });
         if (!this.popupLoopActive || this.closed || this.popupClient !== pollClient) break;
         const payload = resp.data?.payload as
-          | { session_id?: string; viewport?: unknown }
+          | { session_id?: string; viewport?: unknown; video_path?: string | null }
           | null
           | undefined;
         if (payload?.session_id) {
           const child = await this.browserContext.attachChildSession(
             payload.session_id,
             viewportOf(payload.viewport),
-            this
+            this,
+            payload.video_path ?? null
           );
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
@@ -3098,6 +3176,20 @@ ${rawExpr}
     throw new Error(`waitForRequest timed out after ${timeout}ms`);
   }
 
+  async flushNetworkNow(): Promise<void> {
+    if (this.networkClient && !this.closed) {
+      await this.flushNetwork();
+    }
+  }
+
+  async flushHarRecorders(): Promise<void> {
+    if (this.harRecorders.length === 0) return;
+    const recorders = this.harRecorders.splice(0);
+    for (const recorder of recorders) {
+      await recorder.flush();
+    }
+  }
+
   async route(
     url: UrlMatcher,
     handler: (route: Route, request: Request) => Promise<void> | void
@@ -3108,6 +3200,67 @@ ${rawExpr}
       handler,
     });
     await this.syncFetchPatterns();
+  }
+
+  async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    const pattern = options?.url ?? '**/*';
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(
+        har,
+        options,
+        this.browserContext?.engineName
+      );
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
+  }
+
+  private getOrCreateWsRouteManager(): WsRouteManager {
+    if (!this.wsRouteManager) {
+      this.wsRouteManager = new WsRouteManager(
+        () => this.browserContext?.wsRouteEntries() ?? [],
+        matchesUrlPattern
+      );
+    }
+    return this.wsRouteManager;
+  }
+
+  async ensureWsRouteInstalled(skipInitScript = false): Promise<void> {
+    if (this.wsRouteInstalled) return;
+    this.wsRouteInstalled = true;
+    const manager = this.getOrCreateWsRouteManager();
+    try {
+      if (!this.hasExposedBinding(WS_ROUTE_BINDING_NAME)) {
+        await this.registerExposedBinding(
+          WS_ROUTE_BINDING_NAME,
+          (_source, action: string, payload: Record<string, unknown>) =>
+            manager.handleBridgeCall(action, payload ?? {}),
+          false,
+          false
+        );
+      }
+      if (!skipInitScript) {
+        await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+      }
+      await this.evaluate(WS_ROUTE_INIT_SCRIPT).catch(() => undefined);
+    } catch (err) {
+      this.wsRouteInstalled = false;
+      throw err;
+    }
+  }
+
+  async routeWebSocket(
+    url: UrlMatcher,
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void> {
+    if (typeof handler !== 'function') {
+      throw new Error('page.routeWebSocket: handler must be a function');
+    }
+    this.getOrCreateWsRouteManager().addPageRoute({ matcher: url, handler });
+    await this.ensureWsRouteInstalled(false);
   }
 
   async unroute(
@@ -3200,10 +3353,26 @@ ${rawExpr}
             const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === 'cookie');
             const fetcher = new APIRequestContextImpl({
               cookies: {
-                headerFor: async (url) =>
-                  sentCookies || this.browserContext.engineName !== 'webkit'
-                    ? undefined
-                    : contextStore.headerFor(url),
+                headerFor: async (url) => {
+                  if (sentCookies || this.browserContext.engineName !== 'webkit') {
+                    return undefined;
+                  }
+                  // Use a dedicated socket so cookie lookup never blocks behind an in-flight
+                  // `page.evaluate()` / navigation on `primaryPage.client`.
+                  const sock = new DaemonSocketClient(this.socketPath);
+                  try {
+                    const resp = await sock.send(this.sessionId, 'context_get_cookies', {
+                      urls: [url],
+                    });
+                    const list = (resp.data?.payload as Cookie[] | undefined) ?? [];
+                    const header = list.map((c) => `${c.name}=${c.value}`).join('; ');
+                    return header || undefined;
+                  } catch {
+                    return undefined;
+                  } finally {
+                    sock.close();
+                  }
+                },
                 store: async (url, setCookies) => {
                   void contextStore.store(url, setCookies).catch(() => {});
                 },
@@ -3394,6 +3563,8 @@ ${rawExpr}
     const fcp = this.fileChooserPollClient;
     this.fileChooserPollClient = null;
     fcp?.close();
+    this.wsRouteManager?.dispose();
+    this.wsRouteManager = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -3407,9 +3578,56 @@ ${rawExpr}
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
+    await this.finalizeVideo();
     if (this.ownsClient) {
       this.client.close();
     }
+  }
+
+  video(): Video | null {
+    return this.videoImpl;
+  }
+
+  videoHandle(): VideoImpl | null {
+    return this.videoImpl;
+  }
+
+  async finalizeVideo(): Promise<void> {
+    if (!this.videoImpl) return;
+    if (this.videoStopPromise) {
+      await this.videoStopPromise;
+      return;
+    }
+    const video = this.videoImpl;
+    this.videoStopPromise = (async () => {
+      if (video.isFinalized()) return;
+      const stopClient = new DaemonSocketClient(this.socketPath);
+      try {
+        const resp = await Promise.race([
+          stopClient.send(this.sessionId, 'stop_video', undefined, { privileged: true }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000)),
+        ]);
+        const payload = resp?.data?.payload as { path?: string } | null | undefined;
+        if (payload && typeof payload.path === 'string' && payload.path.length > 0) {
+          video.markFinalized(payload.path);
+          return;
+        }
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFailed(new Error(`Video recording timed out before finalizing ${video.targetPath}`));
+        }
+      } catch (err) {
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFailed(err instanceof Error ? err : new Error(String(err)));
+        }
+      } finally {
+        stopClient.close();
+      }
+    })();
+    await this.videoStopPromise;
   }
 
   markClosed(): void {
@@ -3417,6 +3635,8 @@ ${rawExpr}
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopFileChooserLoop();
+    this.wsRouteManager?.dispose();
+    this.wsRouteManager = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -3433,6 +3653,8 @@ ${rawExpr}
 
   async close(): Promise<void> {
     if (this.closed) return;
+    await this.flushNetworkNow().catch(() => undefined);
+    await this.flushHarRecorders();
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
@@ -4064,12 +4286,16 @@ export class BrowserContextImpl implements BrowserContext {
   request!: APIRequestContext;
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
+  private recordedVideos: VideoImpl[] = [];
   private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
   private pageForwarders: Map<PageImpl, Map<string, (...args: any[]) => unknown>> = new Map();
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
   private contextRoutes: RouteEntry[] = [];
+  private harRecorders: HarRecorder[] = [];
+  private contextWsRoutes: WsRouteEntry[] = [];
+  private contextWsInitScriptAdded = false;
   private contextBindings: Map<
     string,
     {
@@ -4124,6 +4350,10 @@ export class BrowserContextImpl implements BrowserContext {
     return this.contextRoutes;
   }
 
+  wsRouteEntries(): WsRouteEntry[] {
+    return this.contextWsRoutes;
+  }
+
   /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
   async route(
     url: UrlMatcher,
@@ -4131,6 +4361,46 @@ export class BrowserContextImpl implements BrowserContext {
   ): Promise<void> {
     this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
     await this.syncPageRoutes();
+  }
+
+  /** Serves matching requests from a HAR archive, or records live traffic when `options.update` is true. */
+  async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    const pattern = options?.url ?? '**/*';
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.engineName);
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
+  }
+
+  /** Internal: starts HAR recording for `recordHar` context / `use.recordHar` options. */
+  startHarRecording(options: RecordHarOptions, baseDir?: string): void {
+    const recorder = HarRecorder.fromRecordHarOptions(options, baseDir, this.engineName);
+    this.harRecorders.push(recorder);
+    this.on('response', (res) => recorder.recordResponseEvent(res));
+  }
+
+  /** Intercepts WebSocket connections across every page in this context, pages opened later included. */
+  async routeWebSocket(
+    url: UrlMatcher,
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void> {
+    if (typeof handler !== 'function') {
+      throw new Error('browserContext.routeWebSocket: handler must be a function');
+    }
+    this.contextWsRoutes.push({ matcher: url, handler });
+    if (!this.contextWsInitScriptAdded) {
+      this.contextWsInitScriptAdded = true;
+      await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        await p.ensureWsRouteInstalled(true);
+      }
+    }
   }
 
   async unroute(
@@ -4170,6 +4440,10 @@ export class BrowserContextImpl implements BrowserContext {
   constructor(page: PageImpl) {
     this.primaryPage = page;
     this.openPages = [page];
+    const primaryVideo = page.videoHandle();
+    if (primaryVideo) {
+      this.recordedVideos.push(primaryVideo);
+    }
     if (page.initOptions.actionTimeout !== undefined) {
       this.defaultTimeoutOverride = page.initOptions.actionTimeout;
     }
@@ -4179,11 +4453,16 @@ export class BrowserContextImpl implements BrowserContext {
     page.setBrowserContext(this);
   }
 
+  videos(): VideoImpl[] {
+    return [...this.recordedVideos];
+  }
+
   /** `viewport` is the one the daemon reported for the child session. */
   async attachChildSession(
     sessionId: string,
     viewport: ViewportSize | null,
-    opener: PageImpl | null = null
+    opener: PageImpl | null = null,
+    videoPath: string | null = null
   ): Promise<PageImpl> {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
@@ -4196,7 +4475,12 @@ export class BrowserContextImpl implements BrowserContext {
       isPrimary: false,
       viewport,
       opener,
+      videoPath,
     });
+    const childVideo = child.videoHandle();
+    if (childVideo) {
+      this.recordedVideos.push(childVideo);
+    }
     child.setBrowserContext(this);
     this.openPages.push(child);
     try {
@@ -4210,6 +4494,7 @@ export class BrowserContextImpl implements BrowserContext {
       // Best-effort initial URL sync for freshly spawned popup/tab
     }
     if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
+    if (this.contextWsRoutes.length > 0) await child.ensureWsRouteInstalled(true);
     for (const [name, entry] of this.contextBindings) {
       await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
     }
@@ -4339,11 +4624,18 @@ export class BrowserContextImpl implements BrowserContext {
       this.primaryPage.sessionId,
       'context_new_page'
     );
-    const payload = resp.data?.payload as { session_id?: string; viewport?: unknown } | undefined;
+    const payload = resp.data?.payload as
+      | { session_id?: string; viewport?: unknown; video_path?: string | null }
+      | undefined;
     if (!payload?.session_id) {
       throw new Error('context_new_page did not return a child session_id');
     }
-    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
+    return await this.attachChildSession(
+      payload.session_id,
+      viewportOf(payload.viewport),
+      null,
+      payload.video_path ?? null
+    );
   }
 
   pages(): Page[] {
@@ -4832,6 +5124,31 @@ export class BrowserContextImpl implements BrowserContext {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    let harFlushError: unknown = null;
+    if (this.harRecorders.length > 0) {
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          await p.flushNetworkNow().catch(() => undefined);
+        }
+      }
+      const recorders = this.harRecorders.splice(0);
+      for (const recorder of recorders) {
+        try {
+          await recorder.flush();
+        } catch (err) {
+          if (harFlushError === null) harFlushError = err;
+        }
+      }
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        try {
+          await p.flushHarRecorders();
+        } catch (err) {
+          if (harFlushError === null) harFlushError = err;
+        }
+      }
+    }
     this.closed = true;
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
@@ -4841,6 +5158,7 @@ export class BrowserContextImpl implements BrowserContext {
     for (const forwarded of FORWARDED_PAGE_EVENTS) {
       this.detachForwarderFromAllPages(forwarded);
     }
+    this.contextWsRoutes = [];
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -4855,6 +5173,9 @@ export class BrowserContextImpl implements BrowserContext {
     this.emit('close', this);
     this.listeners.clear();
     this.onceListeners.clear();
+    if (harFlushError !== null) {
+      throw harFlushError;
+    }
   }
 }
 
@@ -5304,13 +5625,25 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'syncTelemetryWatermark',
   'runRouteLoop',
   'syncFetchPatterns',
+  'ensureWsRouteInstalled',
   'waitDialogReady',
+  'flushNetworkNow',
+  'flushHarRecorders',
   'cleanup',
+  'finalizeVideo',
+  'videoHandle',
 ]);
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'attachChildSession',
   'syncPageRoutes',
   'syncServiceWorkers',
   'flushServiceWorkers',
+  'videos',
+  'startHarRecording',
 ]);
 instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');
+instrumentApi(VideoImpl.prototype, 'video', undefined, [
+  'markFinalized',
+  'markFailed',
+  'isFinalized',
+]);

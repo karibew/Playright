@@ -343,6 +343,16 @@ pub(crate) fn build_html_report(
                     }
                 }
             }
+            for item in &r.attachments {
+                if let Some(ref src_path) = item.path {
+                    if let Some(mut att) = copy_attachment_to_data(src_path, &item.name, data_dir) {
+                        if !item.content_type.is_empty() {
+                            att.content_type = item.content_type.clone();
+                        }
+                        attachments.push(att);
+                    }
+                }
+            }
         }
 
         let mut telemetry = Vec::new();
@@ -1630,6 +1640,15 @@ const REPORT_HTML_TEMPLATE: &str = r##"<!doctype html>
             lightbox.classList.add('open');
           });
           card.appendChild(img);
+        } else if (att.contentType && att.contentType.startsWith('video/')) {
+          const vid = document.createElement('video');
+          vid.src = att.path;
+          vid.controls = true;
+          vid.preload = 'metadata';
+          vid.style.width = '100%';
+          vid.style.maxHeight = '240px';
+          vid.style.background = '#000';
+          card.appendChild(vid);
         }
         const info = el('div', 'att-info');
         const link = el('a', '', att.name);
@@ -1791,6 +1810,7 @@ mod tests {
             failure_som_path: None,
             diff_paths: None,
             telemetry_events: Vec::new(),
+            attachments: Vec::new(),
             repeat_each_index: 0,
         }
     }

@@ -8,6 +8,7 @@ pub mod rpc;
 pub mod session;
 pub mod settle;
 pub mod top;
+pub mod video;
 pub mod web_server;
 
 use std::sync::Arc;

@@ -1,8 +1,8 @@
 // src/worker.ts
-import { createHash, randomUUID } from "node:crypto";
-import fsSync from "node:fs";
-import fs5 from "node:fs/promises";
-import path5 from "node:path";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import fsSync2 from "node:fs";
+import fs6 from "node:fs/promises";
+import path6 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/apiCall.ts
@@ -436,9 +436,9 @@ function pendingApiCall() {
 
 // src/expect.ts
 import assert from "node:assert/strict";
-import fs4 from "node:fs";
+import fs5 from "node:fs";
 import { STATUS_CODES } from "node:http";
-import path4 from "node:path";
+import path5 from "node:path";
 
 // src/ariaTemplate.ts
 function unshiftAriaTemplate(snapshot) {
@@ -2585,10 +2585,11 @@ instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
 ]);
 
 // src/page.ts
-import fs3 from "node:fs/promises";
+import fsSync from "node:fs";
+import fs4 from "node:fs/promises";
 import https from "node:https";
-import path3 from "node:path";
-import zlib from "node:zlib";
+import path4 from "node:path";
+import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
 var POLL_WAIT_MS = 500;
@@ -3832,6 +3833,912 @@ class CookieJar {
   }
 }
 
+// src/har.ts
+import { createHash, randomUUID } from "node:crypto";
+import fs3 from "node:fs/promises";
+import path3 from "node:path";
+import zlib from "node:zlib";
+var CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0;i < 256; i++) {
+    let c = i;
+    for (let k = 0;k < 8; k++) {
+      c = (c & 1) !== 0 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(data) {
+  let c = 4294967295;
+  for (let i = 0;i < data.length; i++) {
+    c = CRC32_TABLE[(c ^ data[i]) & 255] ^ c >>> 8;
+  }
+  return (c ^ 4294967295) >>> 0;
+}
+function validateZipEntryName(rawName) {
+  if (!rawName || rawName.includes("\x00")) {
+    throw new Error(`Invalid ZIP entry path: ${JSON.stringify(rawName)}`);
+  }
+  const normalized = rawName.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    throw new Error(`Invalid ZIP entry path (absolute): ${rawName}`);
+  }
+  const segments = normalized.split("/");
+  const clean = [];
+  for (const seg of segments) {
+    if (seg === "..") {
+      throw new Error(`Invalid ZIP entry path (traversal): ${rawName}`);
+    }
+    if (seg === "" || seg === ".")
+      continue;
+    clean.push(seg);
+  }
+  if (clean.length === 0) {
+    throw new Error(`Invalid ZIP entry path (empty): ${rawName}`);
+  }
+  return clean.join("/");
+}
+function dosDateTime(date) {
+  const year = Math.max(1980, date.getFullYear());
+  const dosDate = year - 1980 << 9 | date.getMonth() + 1 << 5 | date.getDate();
+  const time = date.getHours() << 11 | date.getMinutes() << 5 | date.getSeconds() >> 1;
+  return { time, dosDate };
+}
+function createZipArchive(files) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const { time, dosDate } = dosDateTime(new Date);
+  for (const file of files) {
+    const safeName = validateZipEntryName(file.name);
+    const nameBuf = Buffer.from(safeName, "utf8");
+    const raw = file.data;
+    const checksum = crc32(raw);
+    let method = 0;
+    let payload = raw;
+    if (raw.length > 0) {
+      const deflated = zlib.deflateRawSync(raw);
+      if (deflated.length < raw.length) {
+        method = 8;
+        payload = deflated;
+      }
+    }
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(67324752, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(2048, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt16LE(time, 10);
+    lfh.writeUInt16LE(dosDate, 12);
+    lfh.writeUInt32LE(checksum, 14);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(raw.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, payload);
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(33639248, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(2048, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt16LE(time, 12);
+    cdh.writeUInt16LE(dosDate, 14);
+    cdh.writeUInt32LE(checksum, 16);
+    cdh.writeUInt32LE(payload.length, 20);
+    cdh.writeUInt32LE(raw.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    centralParts.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + payload.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(101010256, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+var MAX_ZIP_ENTRY_BYTES = 64 * 1024 * 1024;
+var MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
+function readZipArchive(buf) {
+  if (buf.length < 22) {
+    throw new Error("Invalid ZIP archive: file too short");
+  }
+  const minPos = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let pos2 = buf.length - 22;pos2 >= minPos; pos2--) {
+    if (buf.readUInt32LE(pos2) === 101010256) {
+      const commentLen = buf.readUInt16LE(pos2 + 20);
+      if (pos2 + 22 + commentLen === buf.length) {
+        eocdOffset = pos2;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("Invalid ZIP archive: End of Central Directory not found");
+  }
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries === 65535 || cdSize === 4294967295 || cdOffset === 4294967295) {
+    throw new Error("Unsupported ZIP64 archive");
+  }
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > buf.length) {
+    throw new Error("Invalid ZIP archive: Central Directory out of bounds");
+  }
+  const result = new Map;
+  let totalDecompressed = 0;
+  let pos = cdOffset;
+  for (let i = 0;i < totalEntries; i++) {
+    if (pos + 46 > cdEnd || buf.readUInt32LE(pos) !== 33639248) {
+      throw new Error(`Invalid ZIP archive: bad Central Directory header at offset ${pos}`);
+    }
+    const method = buf.readUInt16LE(pos + 10);
+    const expectedCrc = buf.readUInt32LE(pos + 16);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const uncompSize = buf.readUInt32LE(pos + 24);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    if (compSize === 4294967295 || uncompSize === 4294967295 || localOffset === 4294967295) {
+      throw new Error("Unsupported ZIP64 entry");
+    }
+    const nameEnd = pos + 46 + nameLen;
+    const nextPos = nameEnd + extraLen + commentLen;
+    if (nameEnd > cdEnd || nextPos > cdEnd) {
+      throw new Error("Invalid ZIP archive: Central Directory entry out of bounds");
+    }
+    const rawName = buf.subarray(pos + 46, nameEnd).toString("utf8");
+    pos = nextPos;
+    if (rawName.endsWith("/"))
+      continue;
+    const safeName = validateZipEntryName(rawName);
+    if (uncompSize > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error(`ZIP entry "${safeName}" exceeds max size (${MAX_ZIP_ENTRY_BYTES} bytes)`);
+    }
+    if (totalDecompressed + uncompSize > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP archive exceeds max total decompressed size (${MAX_ZIP_TOTAL_BYTES} bytes)`);
+    }
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 67324752) {
+      throw new Error(`Invalid ZIP archive: bad Local File Header for "${safeName}"`);
+    }
+    const lfhNameLen = buf.readUInt16LE(localOffset + 26);
+    const lfhExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lfhNameLen + lfhExtraLen;
+    if (dataStart + compSize > buf.length) {
+      throw new Error(`Invalid ZIP archive: entry "${safeName}" data out of bounds`);
+    }
+    const compSlice = buf.subarray(dataStart, dataStart + compSize);
+    let raw;
+    if (method === 0) {
+      raw = Buffer.from(compSlice);
+    } else if (method === 8) {
+      raw = zlib.inflateRawSync(compSlice, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${method} for "${safeName}"`);
+    }
+    if (raw.length !== uncompSize) {
+      throw new Error(`Invalid ZIP archive: entry "${safeName}" size mismatch (expected ${uncompSize}, got ${raw.length})`);
+    }
+    totalDecompressed += raw.length;
+    if (totalDecompressed > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP archive exceeds max total decompressed size (${MAX_ZIP_TOTAL_BYTES} bytes)`);
+    }
+    if ((expectedCrc !== 0 || raw.length > 0) && crc32(raw) !== expectedCrc) {
+      throw new Error(`ZIP CRC32 mismatch for "${safeName}"`);
+    }
+    result.set(safeName, raw);
+  }
+  return result;
+}
+function globToRegex(glob) {
+  let out = "";
+  for (let i = 0;i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "*" && glob[i + 1] === "*") {
+      if (glob[i + 2] === "/") {
+        out += "(?:.*/)?";
+        i += 2;
+      } else {
+        out += ".*";
+        i++;
+      }
+    } else if (ch === "*") {
+      out += "[^/]*";
+    } else if (ch === "?") {
+      out += ".";
+    } else if ("/.+^$()[]{}|\\".includes(ch)) {
+      out += "\\" + ch;
+    } else {
+      out += ch;
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+function matchesHarUrl(url, pattern) {
+  if (pattern instanceof RegExp) {
+    pattern.lastIndex = 0;
+    return pattern.test(url);
+  }
+  if (!pattern.includes("*") && !pattern.includes("?")) {
+    return url.includes(pattern);
+  }
+  const rx = globToRegex(pattern);
+  if (rx.test(url))
+    return true;
+  if (pattern.startsWith("/")) {
+    try {
+      const parsed = new URL(url);
+      return rx.test(`${parsed.pathname}${parsed.search}`);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+function isHttpUrl(url) {
+  return /^https?:\/\//i.test(url);
+}
+var HOP_BY_HOP_HEADERS = new Set([
+  "content-encoding",
+  "transfer-encoding",
+  "content-length",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade"
+]);
+var REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+function isTextMimeType(mimeType) {
+  const lower = mimeType.toLowerCase().split(";")[0].trim();
+  if (!lower)
+    return true;
+  if (lower.startsWith("text/"))
+    return true;
+  if (lower === "application/json" || lower === "application/javascript" || lower === "application/ecmascript" || lower === "application/xml" || lower === "application/xhtml+xml" || lower === "application/x-www-form-urlencoded" || lower === "image/svg+xml") {
+    return true;
+  }
+  if (lower.endsWith("+json") || lower.endsWith("+xml"))
+    return true;
+  return false;
+}
+function mimeToExt(mimeType) {
+  const lower = mimeType.toLowerCase().split(";")[0].trim();
+  switch (lower) {
+    case "text/html":
+      return "html";
+    case "text/css":
+      return "css";
+    case "text/plain":
+      return "txt";
+    case "text/javascript":
+    case "application/javascript":
+      return "js";
+    case "application/json":
+      return "json";
+    case "application/xml":
+    case "text/xml":
+      return "xml";
+    case "image/png":
+      return "png";
+    case "image/jpeg":
+      return "jpg";
+    case "image/gif":
+      return "gif";
+    case "image/webp":
+      return "webp";
+    case "image/svg+xml":
+      return "svg";
+    case "application/pdf":
+      return "pdf";
+    case "font/woff2":
+      return "woff2";
+    case "font/woff":
+      return "woff";
+    default:
+      if (lower.endsWith("+json"))
+        return "json";
+      if (lower.endsWith("+xml"))
+        return "xml";
+      return "bin";
+  }
+}
+function parseQueryString(url) {
+  try {
+    const u = new URL(url);
+    const params = [];
+    u.searchParams.forEach((value, name) => {
+      params.push({ name, value });
+    });
+    return params;
+  } catch {
+    return [];
+  }
+}
+function parseCookieHeader(cookieHeader) {
+  if (!cookieHeader)
+    return [];
+  const out = [];
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0)
+      continue;
+    const name = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (name)
+      out.push({ name, value });
+  }
+  return out;
+}
+function parseSetCookieHeaders(headers) {
+  const out = [];
+  for (const h of headers) {
+    if (h.name.toLowerCase() !== "set-cookie")
+      continue;
+    for (const line of h.value.split(`
+`)) {
+      const first = line.split(";")[0] ?? "";
+      const idx = first.indexOf("=");
+      if (idx < 0)
+        continue;
+      const name = first.slice(0, idx).trim();
+      const value = first.slice(idx + 1).trim();
+      if (name)
+        out.push({ name, value });
+    }
+  }
+  return out;
+}
+function headersRecordToHar(record) {
+  const out = [];
+  for (const [name, value] of Object.entries(record)) {
+    if (name.toLowerCase() === "set-cookie" && value.includes(`
+`)) {
+      for (const line of value.split(`
+`)) {
+        if (line)
+          out.push({ name, value: line });
+      }
+    } else {
+      out.push({ name, value: String(value) });
+    }
+  }
+  return out;
+}
+function getHeaderValue(headers, name) {
+  const lower = name.toLowerCase();
+  for (const h of headers) {
+    if (h.name.toLowerCase() === lower)
+      return h.value;
+  }
+  return;
+}
+async function atomicWriteFile(targetPath, data) {
+  const dir = path3.dirname(targetPath);
+  await fs3.mkdir(dir, { recursive: true });
+  const tmpPath = path3.join(dir, `${path3.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
+  try {
+    await fs3.writeFile(tmpPath, data);
+    await fs3.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs3.unlink(tmpPath).catch(() => {
+      return;
+    });
+    throw err;
+  }
+}
+function parseUrlForMatch(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const withoutHash = u.toString();
+    const base = `${u.origin}${u.pathname}`;
+    const pairs = [...u.searchParams.entries()].sort((a, b) => a[0] === b[0] ? a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0 : a[0] < b[0] ? -1 : 1);
+    const sortedQuery = pairs.map(([k, v]) => `${k}=${v}`).join("&");
+    return { withoutHash, base, sortedQuery };
+  } catch {
+    const noHash = rawUrl.split("#")[0] ?? rawUrl;
+    const [base, qs = ""] = noHash.split("?");
+    return { withoutHash: noHash, base, sortedQuery: qs };
+  }
+}
+function postDataMatches(reqPostData, reqContentType, entryPostData) {
+  const reqText = reqPostData ?? "";
+  const entryText = entryPostData?.text ?? "";
+  if (!reqText && !entryText)
+    return true;
+  if (reqText === entryText)
+    return true;
+  if (!reqText || !entryText)
+    return false;
+  const ct = (reqContentType ?? entryPostData?.mimeType ?? "").toLowerCase();
+  if (ct.includes("application/x-www-form-urlencoded")) {
+    const a = [...new URLSearchParams(reqText).entries()].sort().map((p) => `${p[0]}=${p[1]}`).join("&");
+    const b = [...new URLSearchParams(entryText).entries()].sort().map((p) => `${p[0]}=${p[1]}`).join("&");
+    if (a === b)
+      return true;
+  }
+  if (ct.includes("application/json")) {
+    try {
+      if (JSON.stringify(JSON.parse(reqText)) === JSON.stringify(JSON.parse(entryText))) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+function headerMatchScore(reqHeaders, entryHeaders) {
+  const reqLower = new Map;
+  for (const [k, v] of Object.entries(reqHeaders)) {
+    reqLower.set(k.toLowerCase(), v);
+  }
+  let score = 0;
+  for (const h of entryHeaders) {
+    const name = h.name.toLowerCase();
+    const val = reqLower.get(name);
+    if (val !== undefined && val === h.value) {
+      score += 1;
+    }
+  }
+  return score;
+}
+
+class HarRouter {
+  harPath;
+  harDir;
+  entries;
+  parsedUrls;
+  zipFiles;
+  notFound;
+  usedIndices = new Set;
+  constructor(harPath, entries, zipFiles, notFound) {
+    this.harPath = harPath;
+    this.harDir = path3.dirname(harPath);
+    this.entries = entries;
+    this.parsedUrls = entries.map((e) => parseUrlForMatch(e.request?.url ?? ""));
+    this.zipFiles = zipFiles;
+    this.notFound = notFound;
+  }
+  static async create(harFilePath, options) {
+    const resolved = path3.resolve(harFilePath);
+    const raw = await fs3.readFile(resolved);
+    let zipFiles = null;
+    let harJson;
+    const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
+    if (isZip) {
+      zipFiles = readZipArchive(raw);
+      let harBuf = zipFiles.get("har.har");
+      if (!harBuf) {
+        for (const [name, data] of zipFiles.entries()) {
+          if (name.toLowerCase().endsWith(".har")) {
+            harBuf = data;
+            break;
+          }
+        }
+      }
+      if (!harBuf) {
+        throw new Error(`No .har file found inside ZIP archive: ${resolved}`);
+      }
+      harJson = harBuf.toString("utf8");
+    } else {
+      harJson = raw.toString("utf8");
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(harJson);
+    } catch (err) {
+      throw new Error(`Failed to parse HAR file "${resolved}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const entries = Array.isArray(parsed?.log?.entries) ? parsed.log.entries : [];
+    return new HarRouter(resolved, entries, zipFiles, options?.notFound ?? "abort");
+  }
+  findMatchingEntryIndex(url, method, headers, postData) {
+    const reqUrl = parseUrlForMatch(url);
+    const reqMethod = method.toUpperCase();
+    const reqContentType = Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type")?.[1];
+    const candidates = [];
+    for (let i = 0;i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (!entry?.request)
+        continue;
+      if ((entry.request.method ?? "GET").toUpperCase() !== reqMethod)
+        continue;
+      const entryUrl = this.parsedUrls[i];
+      if (entryUrl.base !== reqUrl.base)
+        continue;
+      if (entryUrl.sortedQuery !== reqUrl.sortedQuery)
+        continue;
+      if (reqMethod !== "GET" && reqMethod !== "HEAD") {
+        if (!postDataMatches(postData, reqContentType, entry.request.postData))
+          continue;
+      }
+      const exactUrl = entryUrl.withoutHash === reqUrl.withoutHash;
+      const hScore = headerMatchScore(headers, entry.request.headers ?? []);
+      candidates.push({ index: i, exactUrl, headerScore: hScore });
+    }
+    if (candidates.length === 0)
+      return -1;
+    const hasExactUrl = candidates.some((c) => c.exactUrl);
+    const urlFiltered = hasExactUrl ? candidates.filter((c) => c.exactUrl) : candidates;
+    let bestScore = -1;
+    for (const c of urlFiltered) {
+      if (c.headerScore > bestScore)
+        bestScore = c.headerScore;
+    }
+    const bestCandidates = urlFiltered.filter((c) => c.headerScore === bestScore);
+    for (const c of bestCandidates) {
+      if (!this.usedIndices.has(c.index)) {
+        this.usedIndices.add(c.index);
+        return c.index;
+      }
+    }
+    return bestCandidates[bestCandidates.length - 1].index;
+  }
+  lookupWithRedirects(url, method, headers, postData) {
+    let curUrl = url;
+    let curMethod = method.toUpperCase();
+    let curPostData = postData;
+    let lastEntry = null;
+    const visitedUrls = new Set;
+    for (let hop = 0;hop < 20; hop++) {
+      const visitKey = `${curMethod} ${parseUrlForMatch(curUrl).withoutHash}`;
+      if (visitedUrls.has(visitKey)) {
+        return lastEntry;
+      }
+      visitedUrls.add(visitKey);
+      const idx = this.findMatchingEntryIndex(curUrl, curMethod, headers, curPostData);
+      if (idx < 0) {
+        return lastEntry;
+      }
+      const entry = this.entries[idx];
+      lastEntry = entry;
+      const status = entry.response?.status ?? 0;
+      if (!REDIRECT_STATUSES.has(status)) {
+        return entry;
+      }
+      const location = getHeaderValue(entry.response?.headers ?? [], "location") || entry.response?.redirectURL || "";
+      if (!location) {
+        return entry;
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, curUrl).toString();
+      } catch {
+        return entry;
+      }
+      if ((status === 301 || status === 302) && curMethod === "POST" || status === 303 && curMethod !== "GET" && curMethod !== "HEAD") {
+        curMethod = "GET";
+        curPostData = null;
+      }
+      curUrl = nextUrl;
+    }
+    return lastEntry;
+  }
+  async resolveResponseBody(content) {
+    if (!content)
+      return Buffer.alloc(0);
+    if (typeof content._file === "string" && content._file.length > 0) {
+      const safeFile = validateZipEntryName(content._file);
+      if (this.zipFiles) {
+        const fromZip = this.zipFiles.get(safeFile);
+        if (!fromZip) {
+          throw new Error(`HAR ZIP archive "${this.harPath}" is missing attached file "${safeFile}"`);
+        }
+        return fromZip;
+      }
+      const diskPath = path3.resolve(this.harDir, safeFile);
+      const baseWithSep = this.harDir.endsWith(path3.sep) ? this.harDir : this.harDir + path3.sep;
+      if (!diskPath.startsWith(baseWithSep)) {
+        throw new Error(`Invalid HAR external file path: ${content._file}`);
+      }
+      return await fs3.readFile(diskPath);
+    }
+    if (typeof content.text === "string") {
+      if (content.encoding === "base64") {
+        return Buffer.from(content.text, "base64");
+      }
+      return Buffer.from(content.text, "utf8");
+    }
+    return Buffer.alloc(0);
+  }
+  async handleRoute(route, request) {
+    const url = request.url();
+    if (!isHttpUrl(url)) {
+      await route.fallback();
+      return;
+    }
+    const entry = this.lookupWithRedirects(url, request.method(), request.headers(), request.postData());
+    if (!entry) {
+      if (this.notFound === "fallback") {
+        await route.fallback();
+      } else {
+        await route.abort();
+      }
+      return;
+    }
+    const res = entry.response;
+    if (!res || res._failureText || res.status <= 0) {
+      await route.abort();
+      return;
+    }
+    const headers = {};
+    for (const h of res.headers ?? []) {
+      const lower = h.name.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lower))
+        continue;
+      if (lower in headers) {
+        headers[lower] = lower === "set-cookie" ? `${headers[lower]}
+${h.value}` : `${headers[lower]}, ${h.value}`;
+      } else {
+        headers[lower] = h.value;
+      }
+    }
+    const mimeType = res.content?.mimeType;
+    if (!("content-type" in headers) && mimeType && mimeType !== "x-unknown") {
+      headers["content-type"] = mimeType;
+    }
+    const body = await this.resolveResponseBody(res.content);
+    await route.fulfill({
+      status: res.status,
+      headers,
+      body
+    });
+  }
+}
+
+class HarRecorder {
+  targetPath;
+  mode;
+  contentMode;
+  urlFilter;
+  browserName;
+  items = [];
+  pendingCaptures = new Set;
+  flushPromise = null;
+  constructor(config) {
+    this.targetPath = path3.resolve(config.path);
+    this.mode = config.mode;
+    this.contentMode = config.content;
+    this.urlFilter = config.urlFilter;
+    this.browserName = config.browserName ?? "chromium";
+  }
+  static fromRecordHarOptions(options, baseDir, browserName) {
+    const resolvedPath = baseDir ? path3.resolve(baseDir, options.path) : path3.resolve(options.path);
+    const isZip = resolvedPath.toLowerCase().endsWith(".zip");
+    const content = options.omitContent ? "omit" : options.content ?? (isZip ? "attach" : "embed");
+    return new HarRecorder({
+      path: resolvedPath,
+      mode: options.mode ?? "full",
+      content,
+      urlFilter: options.urlFilter,
+      browserName
+    });
+  }
+  static fromRouteUpdateOptions(harPath, options, browserName) {
+    const resolvedPath = path3.resolve(harPath);
+    const isZip = resolvedPath.toLowerCase().endsWith(".zip");
+    const content = options?.updateContent ?? (isZip ? "attach" : "embed");
+    return new HarRecorder({
+      path: resolvedPath,
+      mode: options?.updateMode ?? "minimal",
+      content,
+      urlFilter: options?.url,
+      browserName
+    });
+  }
+  buildEntry(params) {
+    const reqHeadersHar = headersRecordToHar(params.requestHeaders);
+    const resHeadersHar = headersRecordToHar(params.responseHeaders);
+    const reqContentType = getHeaderValue(reqHeadersHar, "content-type") ?? "";
+    const resContentType = getHeaderValue(resHeadersHar, "content-type") ?? "application/octet-stream";
+    const mimeType = resContentType.split(";")[0].trim() || "application/octet-stream";
+    const redirectURL = getHeaderValue(resHeadersHar, "location") ?? "";
+    const isMinimal = this.mode === "minimal";
+    const bodySize = params.body ? params.body.length : 0;
+    const postDataSize = params.postData ? Buffer.byteLength(params.postData, "utf8") : 0;
+    const harRequest = {
+      method: params.method.toUpperCase(),
+      url: params.url,
+      httpVersion: "HTTP/1.1",
+      cookies: isMinimal ? [] : parseCookieHeader(getHeaderValue(reqHeadersHar, "cookie")),
+      headers: reqHeadersHar,
+      queryString: parseQueryString(params.url),
+      headersSize: -1,
+      bodySize: params.postData ? postDataSize : -1
+    };
+    if (params.postData !== null && params.postData !== undefined && params.postData.length > 0) {
+      harRequest.postData = {
+        mimeType: reqContentType || "application/octet-stream",
+        text: params.postData
+      };
+    }
+    const harResponse = {
+      status: params.status,
+      statusText: params.statusText,
+      httpVersion: "HTTP/1.1",
+      cookies: isMinimal ? [] : parseSetCookieHeaders(resHeadersHar),
+      headers: resHeadersHar,
+      content: {
+        size: bodySize,
+        mimeType
+      },
+      redirectURL,
+      headersSize: -1,
+      bodySize: isMinimal ? -1 : bodySize
+    };
+    const entry = {
+      startedDateTime: params.startedDateTime,
+      time: isMinimal ? -1 : params.time,
+      request: harRequest,
+      response: harResponse,
+      cache: {},
+      timings: isMinimal ? { send: -1, wait: -1, receive: -1 } : { send: 0, wait: params.time, receive: 0 }
+    };
+    return { entry, body: params.body, mimeType };
+  }
+  async handleUpdateRoute(route, request) {
+    const url = request.url();
+    if (!isHttpUrl(url)) {
+      await route.fallback();
+      return;
+    }
+    const startedMs = Date.now();
+    const startedDateTime = new Date(startedMs).toISOString();
+    let response;
+    try {
+      response = await route.fetch();
+    } catch {
+      await route.abort();
+      return;
+    }
+    const body = Buffer.from(await response.body());
+    const elapsed = Math.max(0, Date.now() - startedMs);
+    const item = this.buildEntry({
+      startedDateTime,
+      time: elapsed,
+      url,
+      method: request.method(),
+      requestHeaders: request.headers(),
+      postData: request.postData(),
+      status: response.status(),
+      statusText: response.statusText(),
+      responseHeaders: response.headers(),
+      body
+    });
+    this.items.push(item);
+    await route.fulfill({ response, body });
+  }
+  recordResponseEvent(response) {
+    const url = response.url();
+    if (!isHttpUrl(url))
+      return;
+    if (this.urlFilter && !matchesHarUrl(url, this.urlFilter))
+      return;
+    const req = response.request();
+    const startedDateTime = new Date().toISOString();
+    const item = this.buildEntry({
+      startedDateTime,
+      time: 0,
+      url,
+      method: req.method(),
+      requestHeaders: req.headers(),
+      postData: req.postData(),
+      status: response.status(),
+      statusText: response.statusText(),
+      responseHeaders: response.headers()
+    });
+    this.items.push(item);
+    if (this.contentMode !== "omit") {
+      const p = response.body().then((raw) => {
+        const buf = Buffer.from(raw);
+        item.body = buf;
+        item.entry.response.content.size = buf.length;
+        if (this.mode === "full") {
+          item.entry.response.bodySize = buf.length;
+        }
+      }).catch(() => {}).finally(() => {
+        this.pendingCaptures.delete(p);
+      });
+      this.pendingCaptures.add(p);
+    }
+  }
+  async flush() {
+    if (this.flushPromise)
+      return this.flushPromise;
+    this.flushPromise = this.writeArchive();
+    return this.flushPromise;
+  }
+  async writeArchive() {
+    if (this.pendingCaptures.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingCaptures]),
+        new Promise((resolve) => setTimeout(resolve, 5000))
+      ]);
+    }
+    const isZip = this.targetPath.toLowerCase().endsWith(".zip");
+    const attachedFiles = new Map;
+    const entries = [];
+    for (const item of this.items) {
+      const body = item.body;
+      const content = item.entry.response.content;
+      if (this.contentMode === "omit" || !body) {
+        content.size = body ? body.length : 0;
+        delete content.text;
+        delete content.encoding;
+        delete content._file;
+      } else if (this.contentMode === "attach") {
+        content.size = body.length;
+        if (body.length > 0) {
+          const hash = createHash("sha1").update(body).digest("hex");
+          const ext = mimeToExt(item.mimeType);
+          const fileName = `${hash}.${ext}`;
+          content._file = fileName;
+          delete content.text;
+          delete content.encoding;
+          attachedFiles.set(fileName, body);
+        }
+      } else {
+        content.size = body.length;
+        delete content._file;
+        const looksText = isTextMimeType(item.mimeType) && !body.includes(0);
+        const decoded = looksText ? body.toString("utf8") : null;
+        if (decoded !== null && Buffer.from(decoded, "utf8").equals(body)) {
+          content.text = decoded;
+          delete content.encoding;
+        } else {
+          content.text = body.toString("base64");
+          content.encoding = "base64";
+        }
+      }
+      entries.push(item.entry);
+    }
+    const log = {
+      version: "1.2",
+      creator: {
+        name: "PlayRight",
+        version: "0.3.15"
+      },
+      ...this.mode === "full" ? { browser: { name: this.browserName, version: "" } } : {},
+      entries
+    };
+    const harJson = JSON.stringify({ log }, null, 2);
+    if (isZip) {
+      const zipEntries = [
+        { name: "har.har", data: Buffer.from(harJson, "utf8") }
+      ];
+      for (const [name, data] of attachedFiles.entries()) {
+        zipEntries.push({ name, data });
+      }
+      const zipBuf = createZipArchive(zipEntries);
+      await atomicWriteFile(this.targetPath, zipBuf);
+    } else {
+      const dir = path3.dirname(this.targetPath);
+      await fs3.mkdir(dir, { recursive: true });
+      for (const [name, data] of attachedFiles.entries()) {
+        await atomicWriteFile(path3.join(dir, name), data);
+      }
+      await atomicWriteFile(this.targetPath, harJson);
+    }
+  }
+}
+
 // src/frame.ts
 var FRAME_OWNERS = "iframe, frame";
 var FRAME_CONTENT_JS = `(() => {
@@ -4160,6 +5067,1161 @@ class FrameTree {
 }
 instrumentApi(FrameImpl.prototype, "frame");
 
+// src/ws_route.ts
+import crypto from "node:crypto";
+import net2 from "node:net";
+import tls from "node:tls";
+var WS_ROUTE_BINDING_NAME = "__pr_ws_route_bridge";
+var WS_PROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+var MAX_HANDSHAKE_BYTES = 64 * 1024;
+var MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+var MAX_CLOSE_REASON_BYTES = 123;
+var MAX_PAGE_QUEUE_EVENTS = 4096;
+function isValidSendableCloseCode(code) {
+  return typeof code === "number" && (code === 1000 || code >= 3000 && code <= 4999);
+}
+function truncateUtf8(str, maxBytes) {
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= maxBytes)
+    return buf;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 192) === 128) {
+    end--;
+  }
+  return buf.subarray(0, end);
+}
+function createNativeGlobalUpstream(url, protocols, cb) {
+  const GlobalWS = globalThis.WebSocket;
+  const ws = protocols.length > 0 ? new GlobalWS(url, protocols) : new GlobalWS(url);
+  ws.binaryType = "arraybuffer";
+  let opened = false;
+  let closed = false;
+  let pendingClose = null;
+  const pendingSends = [];
+  const doClose = (code, reason) => {
+    if (closed)
+      return;
+    try {
+      if (isValidSendableCloseCode(code)) {
+        const safeReason = truncateUtf8(reason ?? "", MAX_CLOSE_REASON_BYTES).toString("utf8");
+        ws.close(code, safeReason);
+      } else {
+        ws.close();
+      }
+    } catch {
+      try {
+        ws.close();
+      } catch {}
+    }
+  };
+  ws.addEventListener("open", () => {
+    opened = true;
+    cb.onOpen(ws.protocol || "", ws.extensions || "");
+    while (pendingSends.length > 0 && ws.readyState === GlobalWS.OPEN) {
+      const next = pendingSends.shift();
+      try {
+        ws.send(next);
+      } catch {
+        break;
+      }
+    }
+    if (pendingClose) {
+      const pc = pendingClose;
+      pendingClose = null;
+      doClose(pc.code, pc.reason);
+    }
+  });
+  ws.addEventListener("message", (ev) => {
+    const data = ev.data;
+    if (typeof data === "string") {
+      cb.onMessage(data);
+    } else if (data instanceof ArrayBuffer) {
+      cb.onMessage(Buffer.from(data));
+    } else if (ArrayBuffer.isView(data)) {
+      cb.onMessage(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+      data.arrayBuffer().then((buf) => cb.onMessage(Buffer.from(buf))).catch(() => {});
+    } else {
+      cb.onMessage(String(data));
+    }
+  });
+  ws.addEventListener("error", () => {
+    if (!closed)
+      cb.onError();
+  });
+  ws.addEventListener("close", (ev) => {
+    if (closed)
+      return;
+    closed = true;
+    cb.onClose(ev.code ?? 1005, ev.reason ?? "", !!ev.wasClean);
+  });
+  return {
+    send(message) {
+      if (closed)
+        return;
+      if (!opened) {
+        pendingSends.push(message);
+        return;
+      }
+      if (ws.readyState === GlobalWS.OPEN) {
+        try {
+          ws.send(message);
+        } catch {}
+      }
+    },
+    close(code, reason) {
+      if (closed)
+        return;
+      if (!opened) {
+        pendingClose = { code, reason };
+        doClose(code, reason);
+        return;
+      }
+      doClose(code, reason);
+    },
+    terminate() {
+      if (closed)
+        return;
+      closed = true;
+      try {
+        ws.close();
+      } catch {}
+    }
+  };
+}
+function createFallbackRfc6455Upstream(rawUrl, protocols, cb, ignoreHTTPSErrors = false) {
+  const safeProtocols = protocols.filter((p) => WS_PROTOCOL_TOKEN_RE.test(p));
+  const parsed = new URL(rawUrl);
+  const isSecure = parsed.protocol === "wss:";
+  const port = parsed.port ? Number(parsed.port) : isSecure ? 443 : 80;
+  const host = parsed.hostname;
+  const pathWithQuery = `${parsed.pathname || "/"}${parsed.search || ""}`;
+  const wsKey = crypto.randomBytes(16).toString("base64");
+  const expectedAccept = crypto.createHash("sha1").update(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  const socket = isSecure ? tls.connect({
+    host,
+    port,
+    rejectUnauthorized: !ignoreHTTPSErrors,
+    ...net2.isIP(host) === 0 ? { servername: host } : {}
+  }) : net2.connect({ host, port });
+  let handshakeDone = false;
+  let closed = false;
+  let rxBuf = Buffer.alloc(0);
+  let fragOpcode = null;
+  let fragChunks = [];
+  let fragTotalBytes = 0;
+  const pendingSends = [];
+  let pendingClose = null;
+  const finishClose = (code, reason, wasClean) => {
+    if (closed)
+      return;
+    closed = true;
+    try {
+      socket.destroy();
+    } catch {}
+    cb.onClose(code, reason, wasClean);
+  };
+  const writeFrame = (opcode, payload) => {
+    if (closed || socket.destroyed)
+      return;
+    const len = payload.length;
+    const maskKey = crypto.randomBytes(4);
+    let headerLen = 2 + 4;
+    if (len >= 126 && len < 65536)
+      headerLen += 2;
+    else if (len >= 65536)
+      headerLen += 8;
+    const frame = Buffer.allocUnsafe(headerLen + len);
+    frame[0] = 128 | opcode & 15;
+    let offset = 2;
+    if (len < 126) {
+      frame[1] = 128 | len;
+    } else if (len < 65536) {
+      frame[1] = 128 | 126;
+      frame.writeUInt16BE(len, 2);
+      offset = 4;
+    } else {
+      frame[1] = 128 | 127;
+      frame.writeBigUInt64BE(BigInt(len), 2);
+      offset = 10;
+    }
+    maskKey.copy(frame, offset);
+    offset += 4;
+    for (let i = 0;i < len; i++) {
+      frame[offset + i] = payload[i] ^ maskKey[i & 3];
+    }
+    try {
+      socket.write(frame);
+    } catch {}
+  };
+  const sendMessage = (message) => {
+    if (typeof message === "string") {
+      writeFrame(1, Buffer.from(message, "utf8"));
+    } else {
+      writeFrame(2, Buffer.from(message));
+    }
+  };
+  const sendCloseFrame = (code, reason) => {
+    if (isValidSendableCloseCode(code)) {
+      const reasonBuf = truncateUtf8(reason ?? "", MAX_CLOSE_REASON_BYTES);
+      const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
+      payload.writeUInt16BE(code, 0);
+      reasonBuf.copy(payload, 2);
+      writeFrame(8, payload);
+    } else {
+      writeFrame(8, Buffer.alloc(0));
+    }
+  };
+  const processFrames = () => {
+    while (!closed) {
+      if (rxBuf.length < 2)
+        return;
+      const b0 = rxBuf[0];
+      const b1 = rxBuf[1];
+      const fin = (b0 & 128) !== 0;
+      const opcode = b0 & 15;
+      const masked = (b1 & 128) !== 0;
+      let payloadLen = b1 & 127;
+      let offset = 2;
+      if (payloadLen === 126) {
+        if (rxBuf.length < 4)
+          return;
+        payloadLen = rxBuf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (rxBuf.length < 10)
+          return;
+        const bigLen = rxBuf.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_MESSAGE_BYTES)) {
+          cb.onError();
+          finishClose(1009, "Message too big", false);
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+      if (payloadLen > MAX_MESSAGE_BYTES) {
+        cb.onError();
+        finishClose(1009, "Message too big", false);
+        return;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (rxBuf.length < offset + maskLen + payloadLen)
+        return;
+      const payload = Buffer.from(rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen));
+      if (masked) {
+        const mask = rxBuf.subarray(offset, offset + 4);
+        for (let i = 0;i < payload.length; i++) {
+          payload[i] ^= mask[i & 3];
+        }
+      }
+      rxBuf = rxBuf.subarray(offset + maskLen + payloadLen);
+      if (opcode === 8) {
+        let code = 1005;
+        let reason = "";
+        if (payload.length >= 2) {
+          code = payload.readUInt16BE(0);
+          reason = payload.subarray(2).toString("utf8");
+        }
+        sendCloseFrame(code, reason);
+        finishClose(code, reason, true);
+        return;
+      }
+      if (opcode === 9) {
+        writeFrame(10, payload);
+        continue;
+      }
+      if (opcode === 10) {
+        continue;
+      }
+      if (opcode === 0) {
+        if (fragOpcode === null)
+          continue;
+        fragTotalBytes += payload.length;
+        if (fragTotalBytes > MAX_MESSAGE_BYTES) {
+          fragOpcode = null;
+          fragChunks = [];
+          fragTotalBytes = 0;
+          cb.onError();
+          finishClose(1009, "Message too big", false);
+          return;
+        }
+        fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(fragChunks);
+          const op = fragOpcode;
+          fragOpcode = null;
+          fragChunks = [];
+          fragTotalBytes = 0;
+          cb.onMessage(op === 1 ? full.toString("utf8") : full);
+        }
+        continue;
+      }
+      if (opcode === 1 || opcode === 2) {
+        if (fin) {
+          cb.onMessage(opcode === 1 ? payload.toString("utf8") : payload);
+        } else {
+          fragOpcode = opcode;
+          fragChunks = [payload];
+          fragTotalBytes = payload.length;
+        }
+      }
+    }
+  };
+  socket.on("connect", () => {
+    const lines = [
+      `GET ${pathWithQuery} HTTP/1.1`,
+      `Host: ${parsed.host}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Key: ${wsKey}`,
+      "Sec-WebSocket-Version: 13"
+    ];
+    if (safeProtocols.length > 0) {
+      lines.push(`Sec-WebSocket-Protocol: ${safeProtocols.join(", ")}`);
+    }
+    lines.push("", "");
+    socket.write(lines.join(`\r
+`));
+  });
+  socket.on("data", (chunk) => {
+    rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+    if (!handshakeDone) {
+      const idx = rxBuf.indexOf(`\r
+\r
+`);
+      if (idx === -1) {
+        if (rxBuf.length > MAX_HANDSHAKE_BYTES) {
+          cb.onError();
+          finishClose(1006, "WebSocket handshake too large", false);
+        }
+        return;
+      }
+      if (idx > MAX_HANDSHAKE_BYTES) {
+        cb.onError();
+        finishClose(1006, "WebSocket handshake too large", false);
+        return;
+      }
+      const head = rxBuf.subarray(0, idx).toString("utf8");
+      rxBuf = rxBuf.subarray(idx + 4);
+      const headerLines = head.split(`\r
+`);
+      const statusLine = headerLines[0] ?? "";
+      if (!statusLine.includes(" 101 ")) {
+        cb.onError();
+        finishClose(1006, "WebSocket handshake failed", false);
+        return;
+      }
+      const headers = new Map;
+      for (let i = 1;i < headerLines.length; i++) {
+        const sep = headerLines[i].indexOf(":");
+        if (sep > 0) {
+          headers.set(headerLines[i].slice(0, sep).trim().toLowerCase(), headerLines[i].slice(sep + 1).trim());
+        }
+      }
+      const upgradeHdr = (headers.get("upgrade") ?? "").toLowerCase();
+      const connTokens = (headers.get("connection") ?? "").toLowerCase().split(",").map((t) => t.trim());
+      if (upgradeHdr !== "websocket" || !connTokens.includes("upgrade")) {
+        cb.onError();
+        finishClose(1006, "Invalid WebSocket upgrade headers", false);
+        return;
+      }
+      if (headers.get("sec-websocket-accept") !== expectedAccept) {
+        cb.onError();
+        finishClose(1006, "Invalid Sec-WebSocket-Accept", false);
+        return;
+      }
+      const returnedProto = headers.get("sec-websocket-protocol");
+      if (returnedProto !== undefined && !safeProtocols.includes(returnedProto)) {
+        cb.onError();
+        finishClose(1006, "Unexpected Sec-WebSocket-Protocol", false);
+        return;
+      }
+      handshakeDone = true;
+      cb.onOpen(returnedProto ?? "", headers.get("sec-websocket-extensions") ?? "");
+      while (pendingSends.length > 0 && !closed) {
+        sendMessage(pendingSends.shift());
+      }
+      if (pendingClose) {
+        const pc = pendingClose;
+        pendingClose = null;
+        sendCloseFrame(pc.code, pc.reason);
+        socket.end();
+      }
+    }
+    processFrames();
+  });
+  socket.on("error", () => {
+    if (!closed)
+      cb.onError();
+  });
+  socket.on("close", () => {
+    finishClose(1006, "", false);
+  });
+  return {
+    send(message) {
+      if (closed)
+        return;
+      if (!handshakeDone) {
+        pendingSends.push(message);
+        return;
+      }
+      sendMessage(message);
+    },
+    close(code, reason) {
+      if (closed)
+        return;
+      if (!handshakeDone) {
+        pendingClose = { code, reason };
+        return;
+      }
+      sendCloseFrame(code, reason);
+      socket.end();
+    },
+    terminate() {
+      if (closed)
+        return;
+      closed = true;
+      try {
+        socket.destroy();
+      } catch {}
+    }
+  };
+}
+function createUpstreamWebSocket(url, protocols, cb, ignoreHTTPSErrors = false) {
+  const isBun = typeof globalThis.Bun !== "undefined";
+  const needsTlsBypass = ignoreHTTPSErrors && url.toLowerCase().startsWith("wss:");
+  if (!isBun && !needsTlsBypass && typeof globalThis.WebSocket === "function") {
+    return createNativeGlobalUpstream(url, protocols, cb);
+  }
+  return createFallbackRfc6455Upstream(url, protocols, cb, ignoreHTTPSErrors);
+}
+
+class WsConnection {
+  id;
+  url;
+  protocols;
+  pageRoute;
+  ignoreHTTPSErrors;
+  pageQueue = [];
+  preOpenPageQueue = [];
+  pullWaiter = null;
+  pageOpened = false;
+  pageClosed = false;
+  pageSentClose = false;
+  pageMessageHandler = null;
+  pageCloseHandler = null;
+  serverConnected = false;
+  serverClosed = false;
+  upstream = null;
+  serverMessageHandler = null;
+  serverCloseHandler = null;
+  disposed = false;
+  constructor(id, url, protocols, ignoreHTTPSErrors = false) {
+    this.id = id;
+    this.url = url;
+    this.protocols = protocols;
+    this.ignoreHTTPSErrors = ignoreHTTPSErrors;
+    this.pageRoute = {
+      url: () => this.url,
+      send: (message) => {
+        this.sendToPage(message);
+      },
+      close: async (options) => {
+        this.closePage(options);
+      },
+      onMessage: (handler) => {
+        this.pageMessageHandler = handler;
+      },
+      onClose: (handler) => {
+        this.pageCloseHandler = handler;
+      },
+      connectToServer: () => this.connectToServer()
+    };
+  }
+  onHandlerSettled() {
+    if (this.disposed || this.serverConnected || this.pageOpened || this.pageClosed)
+      return;
+    this.emitPageOpen("", "");
+  }
+  pullEvents() {
+    if (this.pageQueue.length > 0) {
+      const batch = this.pageQueue;
+      this.pageQueue = [];
+      return Promise.resolve(batch);
+    }
+    if (this.disposed || this.pageClosed) {
+      return Promise.resolve([]);
+    }
+    if (this.pullWaiter) {
+      clearTimeout(this.pullWaiter.timer);
+      this.pullWaiter.resolve([]);
+      this.pullWaiter = null;
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pullWaiter?.resolve === resolve) {
+          this.pullWaiter = null;
+          resolve([]);
+        }
+      }, 15000);
+      timer.unref?.();
+      this.pullWaiter = { resolve, timer };
+    });
+  }
+  handlePageMessage(kind, data) {
+    if (this.disposed)
+      return;
+    const msg = kind === "binary" ? Buffer.from(data, "base64") : data;
+    if (this.pageMessageHandler) {
+      Promise.resolve(this.pageMessageHandler(msg)).catch(() => {});
+    } else if (this.upstream && !this.serverClosed) {
+      this.upstream.send(msg);
+    }
+  }
+  handlePageClose(code, reason) {
+    if (this.disposed || this.pageSentClose)
+      return;
+    this.pageSentClose = true;
+    if (this.pageCloseHandler) {
+      Promise.resolve(this.pageCloseHandler(code, reason)).catch(() => {}).finally(() => {
+        if (!this.pageClosed) {
+          this.closePage({ code: code ?? 1000, reason: reason ?? "" });
+        }
+      });
+      return;
+    }
+    if (this.upstream && !this.serverClosed) {
+      this.closeServer({ code, reason });
+    } else if (!this.pageClosed) {
+      this.closePage({ code: code ?? 1000, reason: reason ?? "" });
+    }
+  }
+  dispose() {
+    if (this.disposed)
+      return;
+    this.disposed = true;
+    if (this.upstream) {
+      this.upstream.terminate();
+      this.upstream = null;
+    }
+    this.serverClosed = true;
+    if (this.pullWaiter) {
+      clearTimeout(this.pullWaiter.timer);
+      this.pullWaiter.resolve([]);
+      this.pullWaiter = null;
+    }
+    this.pageQueue = [];
+    this.preOpenPageQueue = [];
+  }
+  pushToPage(event) {
+    if (this.disposed)
+      return;
+    if (this.pullWaiter) {
+      const { resolve, timer } = this.pullWaiter;
+      clearTimeout(timer);
+      this.pullWaiter = null;
+      if (this.pageQueue.length > 0) {
+        const batch = [...this.pageQueue, event];
+        this.pageQueue = [];
+        resolve(batch);
+      } else {
+        resolve([event]);
+      }
+      return;
+    }
+    if (this.pageQueue.length >= MAX_PAGE_QUEUE_EVENTS) {
+      if (event.type === "close") {
+        const openEv = this.pageQueue[0]?.type === "open" ? this.pageQueue[0] : null;
+        this.pageQueue = openEv ? [openEv, event] : [event];
+      } else if (event.type === "message") {
+        const dropIdx = this.pageQueue[0]?.type === "open" ? 1 : 0;
+        if (dropIdx < this.pageQueue.length) {
+          this.pageQueue.splice(dropIdx, 1);
+        }
+        this.pageQueue.push(event);
+      }
+      return;
+    }
+    this.pageQueue.push(event);
+  }
+  emitPageOpen(protocol, extensions) {
+    if (this.pageOpened || this.pageClosed || this.disposed)
+      return;
+    this.pageOpened = true;
+    this.pushToPage({ type: "open", protocol, extensions });
+    if (this.preOpenPageQueue.length > 0) {
+      const queued = this.preOpenPageQueue;
+      this.preOpenPageQueue = [];
+      for (const ev of queued) {
+        this.pushToPage(ev);
+      }
+    }
+  }
+  sendToPage(message) {
+    if (this.pageClosed || this.disposed)
+      return;
+    const ev = typeof message === "string" ? { type: "message", kind: "text", data: message } : { type: "message", kind: "binary", data: Buffer.from(message).toString("base64") };
+    if (!this.pageOpened) {
+      if (this.serverConnected) {
+        if (this.preOpenPageQueue.length >= MAX_PAGE_QUEUE_EVENTS) {
+          this.preOpenPageQueue.shift();
+        }
+        this.preOpenPageQueue.push(ev);
+        return;
+      }
+      this.emitPageOpen("", "");
+    }
+    this.pushToPage(ev);
+  }
+  closePage(options) {
+    if (this.pageClosed || this.disposed)
+      return;
+    this.pageClosed = true;
+    const code = options?.code ?? 1000;
+    const reason = options?.reason ?? "";
+    const wasClean = code === 1000 || code >= 3000 && code <= 4999;
+    this.pushToPage({ type: "close", code, reason, wasClean });
+  }
+  closeServer(options) {
+    if (this.serverClosed || !this.upstream)
+      return;
+    this.serverClosed = true;
+    this.upstream.close(options?.code, options?.reason);
+  }
+  connectToServer() {
+    if (this.serverConnected) {
+      throw new Error("WebSocketRoute.connectToServer: already connected to server");
+    }
+    this.serverConnected = true;
+    this.upstream = createUpstreamWebSocket(this.url, this.protocols, {
+      onOpen: (protocol, extensions) => {
+        if (this.disposed)
+          return;
+        this.emitPageOpen(protocol, extensions);
+      },
+      onMessage: (message) => {
+        if (this.disposed)
+          return;
+        if (this.serverMessageHandler) {
+          Promise.resolve(this.serverMessageHandler(message)).catch(() => {});
+        } else {
+          this.sendToPage(message);
+        }
+      },
+      onError: () => {
+        if (this.disposed || this.pageClosed)
+          return;
+        this.pushToPage({ type: "error" });
+      },
+      onClose: (code, reason, wasClean) => {
+        this.serverClosed = true;
+        if (this.disposed)
+          return;
+        if (this.serverCloseHandler) {
+          Promise.resolve(this.serverCloseHandler(code, reason)).catch(() => {});
+        } else if (!this.pageClosed) {
+          this.pageClosed = true;
+          this.pushToPage({ type: "close", code, reason, wasClean });
+        }
+      }
+    }, this.ignoreHTTPSErrors);
+    const serverRoute = {
+      url: () => this.url,
+      send: (message) => {
+        if (this.disposed || this.serverClosed || !this.upstream)
+          return;
+        this.upstream.send(typeof message === "string" ? message : Buffer.from(message));
+      },
+      close: async (options) => {
+        this.closeServer(options);
+      },
+      onMessage: (handler) => {
+        this.serverMessageHandler = handler;
+      },
+      onClose: (handler) => {
+        this.serverCloseHandler = handler;
+      },
+      connectToServer: () => {
+        throw new Error("WebSocketRoute.connectToServer: cannot be called on a server-side WebSocketRoute");
+      }
+    };
+    return serverRoute;
+  }
+}
+
+class WsRouteManager {
+  pageRoutes = [];
+  getContextRoutes;
+  matchesUrl;
+  ignoreHTTPSErrors;
+  connections = new Map;
+  disposed = false;
+  constructor(getContextRoutes, matchesUrl, ignoreHTTPSErrors = false) {
+    this.getContextRoutes = getContextRoutes;
+    this.matchesUrl = matchesUrl;
+    this.ignoreHTTPSErrors = ignoreHTTPSErrors;
+  }
+  addPageRoute(entry) {
+    this.pageRoutes.push(entry);
+  }
+  findMatch(url) {
+    for (let i = this.pageRoutes.length - 1;i >= 0; i--) {
+      if (this.matchesUrl(url, this.pageRoutes[i].matcher)) {
+        return this.pageRoutes[i];
+      }
+    }
+    const ctxRoutes = this.getContextRoutes();
+    for (let i = ctxRoutes.length - 1;i >= 0; i--) {
+      if (this.matchesUrl(url, ctxRoutes[i].matcher)) {
+        return ctxRoutes[i];
+      }
+    }
+    return null;
+  }
+  async handleBridgeCall(action, payload) {
+    if (this.disposed) {
+      if (action === "open")
+        return { matched: false };
+      if (action === "pull")
+        return [];
+      return null;
+    }
+    const id = typeof payload?.id === "string" ? payload.id : "";
+    if (action === "open") {
+      if (!id) {
+        return { matched: false };
+      }
+      const url = typeof payload?.url === "string" ? payload.url : "";
+      const rawProtocols = Array.isArray(payload?.protocols) ? payload.protocols.map((p) => String(p)) : [];
+      for (const p of rawProtocols) {
+        if (!WS_PROTOCOL_TOKEN_RE.test(p)) {
+          return { matched: false };
+        }
+      }
+      const matched = this.findMatch(url);
+      if (!matched) {
+        return { matched: false };
+      }
+      const existing = this.connections.get(id);
+      if (existing) {
+        existing.dispose();
+        this.connections.delete(id);
+      }
+      const conn2 = new WsConnection(id, url, rawProtocols, this.ignoreHTTPSErrors);
+      this.connections.set(id, conn2);
+      let handlerPromise;
+      try {
+        handlerPromise = Promise.resolve(matched.handler(conn2.pageRoute));
+      } catch (err) {
+        handlerPromise = Promise.reject(err);
+      }
+      handlerPromise.then(() => {
+        conn2.onHandlerSettled();
+      }).catch(() => {
+        conn2.onHandlerSettled();
+      });
+      return { matched: true };
+    }
+    const conn = this.connections.get(id);
+    if (!conn) {
+      return action === "pull" ? [] : null;
+    }
+    if (action === "pull") {
+      const events = await conn.pullEvents();
+      if (events.some((e) => e.type === "close")) {
+        this.connections.delete(id);
+      }
+      return events;
+    }
+    if (action === "send") {
+      const kind = payload?.kind === "binary" ? "binary" : "text";
+      const data = typeof payload?.data === "string" ? payload.data : "";
+      conn.handlePageMessage(kind, data);
+      return null;
+    }
+    if (action === "close") {
+      const code = typeof payload?.code === "number" ? payload.code : undefined;
+      const reason = typeof payload?.reason === "string" ? payload.reason : undefined;
+      conn.handlePageClose(code, reason);
+      if (payload?.unload === true) {
+        conn.dispose();
+        this.connections.delete(id);
+      }
+      return null;
+    }
+    return null;
+  }
+  dispose() {
+    if (this.disposed)
+      return;
+    this.disposed = true;
+    for (const conn of this.connections.values()) {
+      conn.dispose();
+    }
+    this.connections.clear();
+  }
+}
+var WS_ROUTE_INIT_SCRIPT = `(() => {
+  if (globalThis.__prWsRouteInstalled) return;
+  globalThis.__prWsRouteInstalled = true;
+
+  const NativeWebSocket = globalThis.WebSocket;
+  if (typeof NativeWebSocket !== 'function') return;
+
+  const BINDING = ${JSON.stringify(WS_ROUTE_BINDING_NAME)};
+  const PROTOCOL_TOKEN_RE = /^[!#$%&'*+\\-.^_\`|~0-9A-Za-z]+$/;
+  const priv = new WeakMap();
+  const activeRoutedIds = new Set();
+  let nextId = 1;
+
+  function bytesToBase64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) {
+      const slice = bytes.subarray(i, i + 8192);
+      bin += String.fromCharCode.apply(null, slice);
+    }
+    return btoa(bin);
+  }
+
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function resolveWsUrl(rawUrl) {
+    const base = typeof globalThis.location !== 'undefined' && globalThis.location && globalThis.location.href
+      ? globalThis.location.href
+      : undefined;
+    const parsed = base ? new URL(String(rawUrl), base) : new URL(String(rawUrl));
+    if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+    else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      throw new DOMException("The URL's scheme must be either 'ws' or 'wss'.", 'SyntaxError');
+    }
+    return { href: parsed.href, origin: parsed.origin };
+  }
+
+  function normalizeProtocols(protocols) {
+    if (protocols === undefined) return [];
+    const list = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
+    const seen = new Set();
+    for (const p of list) {
+      if (!PROTOCOL_TOKEN_RE.test(p)) {
+        throw new DOMException("The subprotocol '" + p + "' is invalid.", 'SyntaxError');
+      }
+      if (seen.has(p)) {
+        throw new DOMException("The subprotocol '" + p + "' is duplicated.", 'SyntaxError');
+      }
+      seen.add(p);
+    }
+    return list;
+  }
+
+  function bridgeCall(action, payload) {
+    const fn = globalThis[BINDING];
+    if (typeof fn !== 'function') {
+      return Promise.resolve(action === 'open' ? { matched: false } : action === 'pull' ? [] : null);
+    }
+    return Promise.resolve(fn(action, payload));
+  }
+
+  function cleanupActiveOnUnload() {
+    if (activeRoutedIds.size === 0) return;
+    const ids = Array.from(activeRoutedIds);
+    activeRoutedIds.clear();
+    for (const id of ids) {
+      void bridgeCall('close', { id, code: 1001, reason: 'Page navigating', unload: true }).catch(() => {});
+    }
+  }
+
+  if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('pagehide', cleanupActiveOnUnload);
+    globalThis.addEventListener('beforeunload', cleanupActiveOnUnload);
+  }
+
+  class RoutedWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url, protocols) {
+      super();
+      const resolved = resolveWsUrl(url);
+      const protocolList = normalizeProtocols(protocols);
+
+      const st = {
+        id: 'ws_' + (nextId++) + '_' + Math.random().toString(36).slice(2, 8),
+        rawUrl: url,
+        rawProtocols: protocols,
+        url: resolved.href,
+        origin: resolved.origin,
+        readyState: RoutedWebSocket.CONNECTING,
+        protocol: '',
+        extensions: '',
+        binaryType: 'blob',
+        bufferedAmount: 0,
+        native: null,
+        mode: 'pending', // 'pending' | 'intercepted' | 'passthrough'
+        pendingClose: null,
+        sendChain: Promise.resolve(),
+        handlers: { open: null, message: null, error: null, close: null },
+        wrappers: { open: null, message: null, error: null, close: null },
+      };
+      priv.set(this, st);
+
+      void bridgeCall('open', {
+        id: st.id,
+        url: st.url,
+        protocols: protocolList,
+      }).then((res) => {
+        if (res && res.matched) {
+          st.mode = 'intercepted';
+          activeRoutedIds.add(st.id);
+          if (st.pendingClose) {
+            const pc = st.pendingClose;
+            st.pendingClose = null;
+            sendCloseToNode(st, pc.code, pc.reason);
+          }
+          void runPullLoop(this, st);
+        } else {
+          switchToPassthrough(this, st);
+        }
+      }, () => {
+        switchToPassthrough(this, st);
+      });
+    }
+
+    get url() { const st = priv.get(this); return st.native ? st.native.url : st.url; }
+    get readyState() { const st = priv.get(this); return st.native ? st.native.readyState : st.readyState; }
+    get protocol() { const st = priv.get(this); return st.native ? st.native.protocol : st.protocol; }
+    get extensions() { const st = priv.get(this); return st.native ? st.native.extensions : st.extensions; }
+    get bufferedAmount() { const st = priv.get(this); return st.native ? st.native.bufferedAmount : st.bufferedAmount; }
+
+    get binaryType() { const st = priv.get(this); return st.native ? st.native.binaryType : st.binaryType; }
+    set binaryType(val) {
+      if (val !== 'blob' && val !== 'arraybuffer') return;
+      const st = priv.get(this);
+      st.binaryType = val;
+      if (st.native) st.native.binaryType = val;
+    }
+
+    get onopen() { return priv.get(this).handlers.open; }
+    set onopen(fn) { setEventHandler(this, priv.get(this), 'open', fn); }
+    get onmessage() { return priv.get(this).handlers.message; }
+    set onmessage(fn) { setEventHandler(this, priv.get(this), 'message', fn); }
+    get onerror() { return priv.get(this).handlers.error; }
+    set onerror(fn) { setEventHandler(this, priv.get(this), 'error', fn); }
+    get onclose() { return priv.get(this).handlers.close; }
+    set onclose(fn) { setEventHandler(this, priv.get(this), 'close', fn); }
+
+    send(data) {
+      const st = priv.get(this);
+      if (st.native) {
+        return st.native.send(data);
+      }
+      if (st.readyState === RoutedWebSocket.CONNECTING) {
+        throw new DOMException(
+          "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
+          'InvalidStateError'
+        );
+      }
+      if (st.readyState === RoutedWebSocket.CLOSING || st.readyState === RoutedWebSocket.CLOSED) {
+        return;
+      }
+
+      if (typeof data === 'string') {
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'text', data })
+        ).catch(() => {});
+      } else if (data instanceof ArrayBuffer) {
+        const b64 = bytesToBase64(new Uint8Array(data));
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'binary', data: b64 })
+        ).catch(() => {});
+      } else if (ArrayBuffer.isView(data)) {
+        const b64 = bytesToBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'binary', data: b64 })
+        ).catch(() => {});
+      } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+        st.sendChain = st.sendChain.then(async () => {
+          const buf = await data.arrayBuffer();
+          const b64 = bytesToBase64(new Uint8Array(buf));
+          await bridgeCall('send', { id: st.id, kind: 'binary', data: b64 });
+        }).catch(() => {});
+      } else {
+        const str = String(data);
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'text', data: str })
+        ).catch(() => {});
+      }
+    }
+
+    close(code, reason) {
+      const st = priv.get(this);
+      if (st.native) {
+        if (code !== undefined) return st.native.close(code, reason);
+        return st.native.close();
+      }
+      if (code !== undefined) {
+        if (typeof code !== 'number' || (code !== 1000 && (code < 3000 || code > 4999))) {
+          throw new DOMException(
+            "Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999.",
+            'InvalidAccessError'
+          );
+        }
+      }
+      if (st.readyState === RoutedWebSocket.CLOSING || st.readyState === RoutedWebSocket.CLOSED) {
+        return;
+      }
+      st.readyState = RoutedWebSocket.CLOSING;
+      if (st.mode === 'pending') {
+        st.pendingClose = { code, reason };
+      } else {
+        sendCloseToNode(st, code, reason);
+      }
+    }
+  }
+
+  function setEventHandler(self, st, type, fn) {
+    if (st.wrappers[type]) {
+      self.removeEventListener(type, st.wrappers[type]);
+      st.wrappers[type] = null;
+    }
+    if (typeof fn === 'function') {
+      st.handlers[type] = fn;
+      const wrapper = (ev) => fn.call(self, ev);
+      st.wrappers[type] = wrapper;
+      self.addEventListener(type, wrapper);
+    } else {
+      st.handlers[type] = null;
+    }
+  }
+
+  function sendCloseToNode(st, code, reason) {
+    st.sendChain = st.sendChain.then(() =>
+      bridgeCall('close', {
+        id: st.id,
+        code: code !== undefined ? code : 1000,
+        reason: reason !== undefined ? String(reason) : '',
+      })
+    ).catch(() => {});
+  }
+
+  function switchToPassthrough(self, st) {
+    if (st.mode !== 'pending') return;
+    st.mode = 'passthrough';
+    let native;
+    try {
+      native = st.rawProtocols !== undefined
+        ? new NativeWebSocket(st.rawUrl, st.rawProtocols)
+        : new NativeWebSocket(st.rawUrl);
+    } catch {
+      st.readyState = RoutedWebSocket.CLOSED;
+      self.dispatchEvent(new Event('error'));
+      self.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }));
+      return;
+    }
+    st.native = native;
+    native.binaryType = st.binaryType;
+
+    native.addEventListener('open', () => {
+      st.readyState = native.readyState;
+      st.protocol = native.protocol;
+      st.extensions = native.extensions;
+      self.dispatchEvent(new Event('open'));
+    });
+    native.addEventListener('message', (e) => {
+      self.dispatchEvent(new MessageEvent('message', {
+        data: e.data,
+        origin: e.origin,
+        lastEventId: e.lastEventId,
+      }));
+    });
+    native.addEventListener('error', () => {
+      st.readyState = native.readyState;
+      self.dispatchEvent(new Event('error'));
+    });
+    native.addEventListener('close', (e) => {
+      st.readyState = native.readyState;
+      self.dispatchEvent(new CloseEvent('close', {
+        code: e.code,
+        reason: e.reason,
+        wasClean: e.wasClean,
+      }));
+    });
+
+    if (st.pendingClose) {
+      const pc = st.pendingClose;
+      st.pendingClose = null;
+      if (pc.code !== undefined) native.close(pc.code, pc.reason);
+      else native.close();
+    }
+  }
+
+  async function runPullLoop(self, st) {
+    try {
+      while (st.readyState !== RoutedWebSocket.CLOSED) {
+        let events;
+        try {
+          events = await bridgeCall('pull', { id: st.id });
+        } catch {
+          break;
+        }
+        if (!Array.isArray(events)) break;
+        for (const ev of events) {
+          if (!ev || typeof ev !== 'object') continue;
+          if (ev.type === 'open') {
+            if (st.readyState === RoutedWebSocket.CONNECTING) {
+              st.readyState = RoutedWebSocket.OPEN;
+              st.protocol = ev.protocol || '';
+              st.extensions = ev.extensions || '';
+              self.dispatchEvent(new Event('open'));
+            }
+          } else if (ev.type === 'message') {
+            if (st.readyState === RoutedWebSocket.CLOSED) continue;
+            let data;
+            if (ev.kind === 'binary') {
+              const bytes = base64ToBytes(ev.data || '');
+              data = st.binaryType === 'arraybuffer'
+                ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+                : new Blob([bytes]);
+            } else {
+              data = ev.data ?? '';
+            }
+            self.dispatchEvent(new MessageEvent('message', { data, origin: st.origin }));
+          } else if (ev.type === 'error') {
+            self.dispatchEvent(new Event('error'));
+          } else if (ev.type === 'close') {
+            if (st.readyState !== RoutedWebSocket.CLOSED) {
+              st.readyState = RoutedWebSocket.CLOSED;
+              self.dispatchEvent(new CloseEvent('close', {
+                code: typeof ev.code === 'number' ? ev.code : 1005,
+                reason: typeof ev.reason === 'string' ? ev.reason : '',
+                wasClean: ev.wasClean !== false,
+              }));
+            }
+            return;
+          }
+        }
+      }
+    } finally {
+      activeRoutedIds.delete(st.id);
+    }
+  }
+
+  Object.defineProperty(RoutedWebSocket.prototype, 'CONNECTING', { value: 0 });
+  Object.defineProperty(RoutedWebSocket.prototype, 'OPEN', { value: 1 });
+  Object.defineProperty(RoutedWebSocket.prototype, 'CLOSING', { value: 2 });
+  Object.defineProperty(RoutedWebSocket.prototype, 'CLOSED', { value: 3 });
+
+  globalThis.WebSocket = RoutedWebSocket;
+})();`;
+
 // src/page.ts
 function headerHelpers(headers) {
   const array = () => Object.entries(headers()).map(([name, value]) => ({ name, value }));
@@ -4222,7 +6284,7 @@ function abortReason(errorCode) {
     throw new Error(`Invalid error code: ${errorCode}`);
   return reason;
 }
-function globToRegex(glob) {
+function globToRegex2(glob) {
   let out = "";
   for (let i = 0;i < glob.length; i++) {
     const ch = glob[i];
@@ -4256,7 +6318,7 @@ function matchesUrlPattern(url, pattern) {
   if (!pattern.includes("*") && !pattern.includes("?")) {
     return url.includes(pattern);
   }
-  const rx = globToRegex(pattern);
+  const rx = globToRegex2(pattern);
   if (rx.test(url))
     return true;
   if (pattern.startsWith("/")) {
@@ -4316,7 +6378,7 @@ async function resolveInitScriptSource(script, arg) {
       return script.content;
     }
     if (typeof script.path === "string") {
-      return await fs3.readFile(path3.resolve(script.path), "utf8");
+      return await fs4.readFile(path4.resolve(script.path), "utf8");
     }
   }
   throw new Error("addInitScript requires a function, string, or { path | content }");
@@ -4470,7 +6532,7 @@ class DialogImpl {
   }
 }
 function guessFileMimeType(name) {
-  const ext = path3.extname(name).toLowerCase();
+  const ext = path4.extname(name).toLowerCase();
   switch (ext) {
     case ".txt":
       return "text/plain";
@@ -4559,7 +6621,7 @@ class FileChooserImpl {
       if (typeof f !== "string" || !f.trim()) {
         throw new Error("setFiles requires non-empty file path string(s)");
       }
-      return path3.resolve(f);
+      return path4.resolve(f);
     });
     await this.controlClient.send(this.sessionId, "resolve_file_chooser", {
       chooser_id: this.chooserId,
@@ -4706,6 +6768,59 @@ class WorkerImpl {
     }
   }
 }
+
+class VideoImpl {
+  finalizedPath = null;
+  deleted = false;
+  resolveFinalized;
+  rejectFinalized;
+  finalizedPromise;
+  targetPath;
+  constructor(targetPath) {
+    this.targetPath = path4.resolve(targetPath);
+    this.finalizedPromise = new Promise((resolve, reject) => {
+      this.resolveFinalized = resolve;
+      this.rejectFinalized = reject;
+    });
+    this.finalizedPromise.catch(() => {});
+  }
+  markFinalized(actualPath) {
+    if (this.finalizedPath !== null)
+      return;
+    this.finalizedPath = path4.resolve(actualPath);
+    this.resolveFinalized(this.finalizedPath);
+  }
+  markFailed(err) {
+    if (this.finalizedPath !== null)
+      return;
+    this.rejectFinalized(err);
+  }
+  isFinalized() {
+    return this.finalizedPath !== null;
+  }
+  async path() {
+    return this.finalizedPath ?? this.targetPath;
+  }
+  async saveAs(targetPath) {
+    const src = await this.finalizedPromise;
+    const dest = path4.resolve(targetPath);
+    await fs4.mkdir(path4.dirname(dest), { recursive: true });
+    await fs4.copyFile(src, dest);
+  }
+  async delete() {
+    const src = await this.finalizedPromise;
+    if (this.deleted)
+      return;
+    this.deleted = true;
+    try {
+      await fs4.unlink(src);
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+}
 function viewportOf(raw) {
   const vp = raw;
   return typeof vp?.width === "number" && typeof vp.height === "number" ? { width: vp.width, height: vp.height } : null;
@@ -4743,6 +6858,7 @@ class PageImpl {
   closed = false;
   browserContext;
   routes = [];
+  harRecorders = [];
   routeClient = null;
   routeControlClient = null;
   routeLoopActive = false;
@@ -4759,6 +6875,8 @@ class PageImpl {
   exposedBindings = new Map;
   bindingPollClient = null;
   bindingControlClient = null;
+  wsRouteManager = null;
+  wsRouteInstalled = false;
   bindingLoopActive = false;
   workerClient = null;
   knownWorkers = new Map;
@@ -4777,6 +6895,8 @@ class PageImpl {
   claimedResponseSeqs = new Set;
   claimedRequestSeqs = new Set;
   viewport = null;
+  videoImpl;
+  videoStopPromise = null;
   keyboard;
   mouse;
   constructor(client, socketPath, sessionId, options) {
@@ -4797,6 +6917,7 @@ class PageImpl {
     this.isPrimary = options.isPrimary !== false;
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
+    this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
     onPageUrl(sessionId, {
       listener: (url, seq) => {
         if (seq > this.pageUrlSeq) {
@@ -5219,7 +7340,7 @@ class PageImpl {
           break;
         const payload = resp.data?.payload;
         if (payload?.session_id) {
-          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this);
+          const child = await this.browserContext.attachChildSession(payload.session_id, viewportOf(payload.viewport), this, payload.video_path ?? null);
           const waiters = [...this.popupWaiters];
           this.popupWaiters = [];
           for (const waiter of waiters) {
@@ -6155,8 +8276,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path3.resolve(options.path);
-      const raw = await fs3.readFile(absPath, "utf8");
+      const absPath = path4.resolve(options.path);
+      const raw = await fs4.readFile(absPath, "utf8");
       content = `${raw}
 //# sourceURL=${options.path.replace(/\n/g, "")}`;
     }
@@ -6195,8 +8316,8 @@ ${rawExpr}
     }
     let content = options.content ?? "";
     if (typeof options.path === "string") {
-      const absPath = path3.resolve(options.path);
-      const raw = await fs3.readFile(absPath, "utf8");
+      const absPath = path4.resolve(options.path);
+      const raw = await fs4.readFile(absPath, "utf8");
       content = `${raw}
 /*# sourceURL=${options.path.replace(/\n/g, "")} */`;
     }
@@ -6234,7 +8355,7 @@ ${rawExpr}
       match_kind: "regex",
       source: url.source,
       flags: url.flags.replace(/g/g, "")
-    } : { match_kind: "regex", source: globToRegex(this.resolveUrl(url)).source, flags: "" };
+    } : { match_kind: "regex", source: globToRegex2(this.resolveUrl(url)).source, flags: "" };
     await this.client.send(this.sessionId, "assert_page", {
       assertion: { assert: "to_have_url", expected },
       negate: false,
@@ -6477,6 +8598,19 @@ ${rawExpr}
     }
     throw new Error(`waitForRequest timed out after ${timeout}ms`);
   }
+  async flushNetworkNow() {
+    if (this.networkClient && !this.closed) {
+      await this.flushNetwork();
+    }
+  }
+  async flushHarRecorders() {
+    if (this.harRecorders.length === 0)
+      return;
+    const recorders = this.harRecorders.splice(0);
+    for (const recorder of recorders) {
+      await recorder.flush();
+    }
+  }
   async route(url, handler) {
     this.routes.push({
       matcher: url,
@@ -6484,6 +8618,50 @@ ${rawExpr}
       handler
     });
     await this.syncFetchPatterns();
+  }
+  async routeFromHAR(har, options) {
+    const pattern = options?.url ?? "**/*";
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.browserContext?.engineName);
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
+  }
+  getOrCreateWsRouteManager() {
+    if (!this.wsRouteManager) {
+      this.wsRouteManager = new WsRouteManager(() => this.browserContext?.wsRouteEntries() ?? [], matchesUrlPattern);
+    }
+    return this.wsRouteManager;
+  }
+  async ensureWsRouteInstalled(skipInitScript = false) {
+    if (this.wsRouteInstalled)
+      return;
+    this.wsRouteInstalled = true;
+    const manager = this.getOrCreateWsRouteManager();
+    try {
+      if (!this.hasExposedBinding(WS_ROUTE_BINDING_NAME)) {
+        await this.registerExposedBinding(WS_ROUTE_BINDING_NAME, (_source, action, payload) => manager.handleBridgeCall(action, payload ?? {}), false, false);
+      }
+      if (!skipInitScript) {
+        await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+      }
+      await this.evaluate(WS_ROUTE_INIT_SCRIPT).catch(() => {
+        return;
+      });
+    } catch (err) {
+      this.wsRouteInstalled = false;
+      throw err;
+    }
+  }
+  async routeWebSocket(url, handler) {
+    if (typeof handler !== "function") {
+      throw new Error("page.routeWebSocket: handler must be a function");
+    }
+    this.getOrCreateWsRouteManager().addPageRoute({ matcher: url, handler });
+    await this.ensureWsRouteInstalled(false);
   }
   async unroute(url, handler) {
     this.routes = this.routes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
@@ -6552,7 +8730,24 @@ ${rawExpr}
             const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === "cookie");
             const fetcher = new APIRequestContextImpl({
               cookies: {
-                headerFor: async (url) => sentCookies || this.browserContext.engineName !== "webkit" ? undefined : contextStore.headerFor(url),
+                headerFor: async (url) => {
+                  if (sentCookies || this.browserContext.engineName !== "webkit") {
+                    return;
+                  }
+                  const sock = new DaemonSocketClient(this.socketPath);
+                  try {
+                    const resp2 = await sock.send(this.sessionId, "context_get_cookies", {
+                      urls: [url]
+                    });
+                    const list = resp2.data?.payload ?? [];
+                    const header = list.map((c) => `${c.name}=${c.value}`).join("; ");
+                    return header || undefined;
+                  } catch {
+                    return;
+                  } finally {
+                    sock.close();
+                  }
+                },
                 store: async (url, setCookies) => {
                   contextStore.store(url, setCookies).catch(() => {});
                 },
@@ -6723,6 +8918,8 @@ ${rawExpr}
     const fcp = this.fileChooserPollClient;
     this.fileChooserPollClient = null;
     fcp?.close();
+    this.wsRouteManager?.dispose();
+    this.wsRouteManager = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -6736,9 +8933,55 @@ ${rawExpr}
     const pc = this.popupClient;
     this.popupClient = null;
     pc?.close();
+    await this.finalizeVideo();
     if (this.ownsClient) {
       this.client.close();
     }
+  }
+  video() {
+    return this.videoImpl;
+  }
+  videoHandle() {
+    return this.videoImpl;
+  }
+  async finalizeVideo() {
+    if (!this.videoImpl)
+      return;
+    if (this.videoStopPromise) {
+      await this.videoStopPromise;
+      return;
+    }
+    const video = this.videoImpl;
+    this.videoStopPromise = (async () => {
+      if (video.isFinalized())
+        return;
+      const stopClient = new DaemonSocketClient(this.socketPath);
+      try {
+        const resp = await Promise.race([
+          stopClient.send(this.sessionId, "stop_video", undefined, { privileged: true }),
+          new Promise((resolve) => setTimeout(() => resolve(null), 15000))
+        ]);
+        const payload = resp?.data?.payload;
+        if (payload && typeof payload.path === "string" && payload.path.length > 0) {
+          video.markFinalized(payload.path);
+          return;
+        }
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFailed(new Error(`Video recording timed out before finalizing ${video.targetPath}`));
+        }
+      } catch (err) {
+        if (fsSync.existsSync(video.targetPath)) {
+          video.markFinalized(video.targetPath);
+        } else {
+          video.markFailed(err instanceof Error ? err : new Error(String(err)));
+        }
+      } finally {
+        stopClient.close();
+      }
+    })();
+    await this.videoStopPromise;
   }
   markClosed() {
     if (this.closed)
@@ -6746,6 +8989,8 @@ ${rawExpr}
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.stopFileChooserLoop();
+    this.wsRouteManager?.dispose();
+    this.wsRouteManager = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -6762,6 +9007,10 @@ ${rawExpr}
   async close() {
     if (this.closed)
       return;
+    await this.flushNetworkNow().catch(() => {
+      return;
+    });
+    await this.flushHarRecorders();
     this.closed = true;
     onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
@@ -6791,8 +9040,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const bytes = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, bytes);
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, bytes);
     }
     return bytes;
   }
@@ -6841,8 +9090,8 @@ ${rawExpr}
     const res = resp.data?.payload;
     const buf = Buffer.from(res.base64, "base64");
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, buf);
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, buf);
     }
     return buf;
   }
@@ -7237,11 +9486,15 @@ class BrowserContextImpl {
   request;
   primaryPage;
   openPages;
+  recordedVideos = [];
   listeners = new Map;
   onceListeners = new Map;
   pageForwarders = new Map;
   primaryDeferred = false;
   contextRoutes = [];
+  harRecorders = [];
+  contextWsRoutes = [];
+  contextWsInitScriptAdded = false;
   contextBindings = new Map;
   clockImpl = null;
   defaultTimeoutOverride;
@@ -7278,9 +9531,43 @@ class BrowserContextImpl {
   routeEntries() {
     return this.contextRoutes;
   }
+  wsRouteEntries() {
+    return this.contextWsRoutes;
+  }
   async route(url, handler) {
     this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
     await this.syncPageRoutes();
+  }
+  async routeFromHAR(har, options) {
+    const pattern = options?.url ?? "**/*";
+    if (options?.update) {
+      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.engineName);
+      this.harRecorders.push(recorder);
+      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
+      return;
+    }
+    const router = await HarRouter.create(har, options);
+    await this.route(pattern, (route, request) => router.handleRoute(route, request));
+  }
+  startHarRecording(options, baseDir) {
+    const recorder = HarRecorder.fromRecordHarOptions(options, baseDir, this.engineName);
+    this.harRecorders.push(recorder);
+    this.on("response", (res) => recorder.recordResponseEvent(res));
+  }
+  async routeWebSocket(url, handler) {
+    if (typeof handler !== "function") {
+      throw new Error("browserContext.routeWebSocket: handler must be a function");
+    }
+    this.contextWsRoutes.push({ matcher: url, handler });
+    if (!this.contextWsInitScriptAdded) {
+      this.contextWsInitScriptAdded = true;
+      await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        await p.ensureWsRouteInstalled(true);
+      }
+    }
   }
   async unroute(url, handler) {
     this.contextRoutes = this.contextRoutes.filter((r) => !sameUrlMatcher(r.matcher, url) || handler !== undefined && r.handler !== handler);
@@ -7308,6 +9595,10 @@ class BrowserContextImpl {
   constructor(page) {
     this.primaryPage = page;
     this.openPages = [page];
+    const primaryVideo = page.videoHandle();
+    if (primaryVideo) {
+      this.recordedVideos.push(primaryVideo);
+    }
     if (page.initOptions.actionTimeout !== undefined) {
       this.defaultTimeoutOverride = page.initOptions.actionTimeout;
     }
@@ -7316,7 +9607,10 @@ class BrowserContextImpl {
     }
     page.setBrowserContext(this);
   }
-  async attachChildSession(sessionId, viewport, opener = null) {
+  videos() {
+    return [...this.recordedVideos];
+  }
+  async attachChildSession(sessionId, viewport, opener = null, videoPath = null) {
     const existing = this.openPages.find((p) => p.sessionId === sessionId);
     if (existing) {
       return existing;
@@ -7327,8 +9621,13 @@ class BrowserContextImpl {
       ownsClient: true,
       isPrimary: false,
       viewport,
-      opener
+      opener,
+      videoPath
     });
+    const childVideo = child.videoHandle();
+    if (childVideo) {
+      this.recordedVideos.push(childVideo);
+    }
     child.setBrowserContext(this);
     this.openPages.push(child);
     try {
@@ -7341,6 +9640,8 @@ class BrowserContextImpl {
     } catch {}
     if (this.contextRoutes.length > 0)
       await child.syncFetchPatterns();
+    if (this.contextWsRoutes.length > 0)
+      await child.ensureWsRouteInstalled(true);
     for (const [name, entry] of this.contextBindings) {
       await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
     }
@@ -7451,7 +9752,7 @@ class BrowserContextImpl {
     if (!payload?.session_id) {
       throw new Error("context_new_page did not return a child session_id");
     }
-    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport));
+    return await this.attachChildSession(payload.session_id, viewportOf(payload.viewport), null, payload.video_path ?? null);
   }
   pages() {
     return this.activePages();
@@ -7769,10 +10070,10 @@ class BrowserContextImpl {
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs3.chmod(options.path, 384);
+        await fs4.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -7793,6 +10094,35 @@ class BrowserContextImpl {
   async close() {
     if (this.closed)
       return;
+    let harFlushError = null;
+    if (this.harRecorders.length > 0) {
+      for (const p of this.openPages) {
+        if (!p.isClosed()) {
+          await p.flushNetworkNow().catch(() => {
+            return;
+          });
+        }
+      }
+      const recorders = this.harRecorders.splice(0);
+      for (const recorder of recorders) {
+        try {
+          await recorder.flush();
+        } catch (err) {
+          if (harFlushError === null)
+            harFlushError = err;
+        }
+      }
+    }
+    for (const p of this.openPages) {
+      if (!p.isClosed()) {
+        try {
+          await p.flushHarRecorders();
+        } catch (err) {
+          if (harFlushError === null)
+            harFlushError = err;
+        }
+      }
+    }
     this.closed = true;
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
@@ -7802,6 +10132,7 @@ class BrowserContextImpl {
     for (const forwarded of FORWARDED_PAGE_EVENTS) {
       this.detachForwarderFromAllPages(forwarded);
     }
+    this.contextWsRoutes = [];
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
@@ -7816,9 +10147,12 @@ class BrowserContextImpl {
     this.emit("close", this);
     this.listeners.clear();
     this.onceListeners.clear();
+    if (harFlushError !== null) {
+      throw harFlushError;
+    }
   }
 }
-var REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+var REDIRECT_STATUSES2 = [301, 302, 303, 307, 308];
 function safeUrlPredicate(url, predicate) {
   try {
     return predicate(new URL(url));
@@ -7898,10 +10232,10 @@ class APIRequestContextImpl {
   async storageState(options) {
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
-      await fs3.mkdir(path3.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs4.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs4.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
       try {
-        await fs3.chmod(options.path, 384);
+        await fs4.chmod(options.path, 384);
       } catch {}
     }
     return state2;
@@ -8012,7 +10346,7 @@ class APIRequestContextImpl {
       }
       await this.cookieStore.store(target, setCookieValues(res.headers));
       const location = res.headers.get("location");
-      if (limit === 0 || !REDIRECT_STATUSES.includes(res.status) || !location)
+      if (limit === 0 || !REDIRECT_STATUSES2.includes(res.status) || !location)
         break;
       if (hops >= limit) {
         await res.body?.cancel();
@@ -8134,15 +10468,15 @@ async function insecureHttpsFetch(url, method, headers, body, signal) {
           try {
             for (const enc of encodings) {
               if (enc === "gzip" || enc === "x-gzip") {
-                raw = zlib.gunzipSync(raw);
+                raw = zlib2.gunzipSync(raw);
               } else if (enc === "deflate") {
                 try {
-                  raw = zlib.inflateSync(raw);
+                  raw = zlib2.inflateSync(raw);
                 } catch {
-                  raw = zlib.inflateRawSync(raw);
+                  raw = zlib2.inflateRawSync(raw);
                 }
               } else if (enc === "br") {
-                raw = zlib.brotliDecompressSync(raw);
+                raw = zlib2.brotliDecompressSync(raw);
               } else if (enc === "identity") {}
             }
           } catch (err) {
@@ -8185,16 +10519,28 @@ instrumentApi(PageImpl.prototype, "page", undefined, [
   "syncTelemetryWatermark",
   "runRouteLoop",
   "syncFetchPatterns",
+  "ensureWsRouteInstalled",
   "waitDialogReady",
-  "cleanup"
+  "flushNetworkNow",
+  "flushHarRecorders",
+  "cleanup",
+  "finalizeVideo",
+  "videoHandle"
 ]);
 instrumentApi(BrowserContextImpl.prototype, "browserContext", undefined, [
   "attachChildSession",
   "syncPageRoutes",
   "syncServiceWorkers",
-  "flushServiceWorkers"
+  "flushServiceWorkers",
+  "videos",
+  "startHarRecording"
 ]);
 instrumentApi(APIRequestContextImpl.prototype, "apiRequestContext");
+instrumentApi(VideoImpl.prototype, "video", undefined, [
+  "markFinalized",
+  "markFailed",
+  "isFinalized"
+]);
 
 // src/expect.ts
 function setActiveExpectContext(ctx) {
@@ -8657,7 +11003,7 @@ function resolveAriaSnapshotPath(name, ctx) {
       throw new Error("toMatchAriaSnapshot() snapshot name must be a non-empty string");
     }
     const last = rawSegments[rawSegments.length - 1];
-    if (!path4.extname(last)) {
+    if (!path5.extname(last)) {
       rawSegments[rawSegments.length - 1] = `${last}.aria.yml`;
     }
     segments = rawSegments;
@@ -8670,11 +11016,11 @@ function resolveAriaSnapshotPath(name, ctx) {
   if (typeof ctx?.testInfo.snapshotPath === "function") {
     return ctx.testInfo.snapshotPath(...segments);
   }
-  const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
-  const specDir = path4.dirname(specFile);
-  const specBase = path4.basename(specFile);
+  const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
+  const specDir = path5.dirname(specFile);
+  const specBase = path5.basename(specFile);
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-  return path4.join(specDir, snapshotDir, specBase, ...segments);
+  return path5.join(specDir, snapshotDir, specBase, ...segments);
 }
 function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
@@ -8905,10 +11251,10 @@ Error: ${detail}`);
         const normalized = actual.endsWith(`
 `) ? actual : `${actual}
 `;
-        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
-        fs4.writeFileSync(snapshotPath, normalized, "utf8");
+        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
+        fs5.writeFileSync(snapshotPath, normalized, "utf8");
       };
-      if (!fs4.existsSync(snapshotPath)) {
+      if (!fs5.existsSync(snapshotPath)) {
         try {
           await writeActualSnapshot();
         } catch (err) {
@@ -8927,7 +11273,7 @@ Error: ${detail}`);
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const fileContent = fs4.readFileSync(snapshotPath, "utf8");
+      const fileContent = fs5.readFileSync(snapshotPath, "utf8");
       let assertion;
       try {
         const trimmed = fileContent.trimEnd();
@@ -9119,8 +11465,8 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     rawName = `${baseTitle}-${seq}`;
   }
   const specFile = ctx?.testInfo.file ?? "default.spec.ts";
-  const specDir = path4.dirname(specFile);
-  const specBase = path4.basename(specFile);
+  const specDir = path5.dirname(specFile);
+  const specBase = path5.basename(specFile);
   const engine = ctx?.engine ?? "chromium";
   const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
   const safeName = rawName.replace(/\.(png|webp)$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "-");
@@ -9130,15 +11476,15 @@ async function runMatchScreenshot(client, sessionId, locator, nameOrOpts, maybeO
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
-    baselinePath = path4.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
+    baselinePath = path5.join(specDir, snapshotDir, specBase, `${engine}-${safeName}.webp`);
     if (typeof nameOrOpts === "string" && /\.png$/i.test(rawName)) {
       const sanitize = (v) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
-      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path4.sep);
+      const arg = rawName.replace(/\.png$/i, "").split("/").map(sanitize).join(path5.sep);
       const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : "";
-      playwrightBaselinePath = path4.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
+      playwrightBaselinePath = path5.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
-  const artifactDir = ctx?.testInfo.outputDir ?? path4.join(process.cwd(), "test-results", safeName);
+  const artifactDir = ctx?.testInfo.outputDir ?? path5.join(process.cwd(), "test-results", safeName);
   const maskChains = (opts?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
   try {
     await client.send(sessionId, "match_screenshot", {
@@ -9534,28 +11880,28 @@ Matcher error: received value must be a string or Buffer
       if (typeof ctx?.testInfo.snapshotPath === "function") {
         snapshotPath = ctx.testInfo.snapshotPath(...segments);
       } else {
-        const specFile = ctx?.testInfo.file ?? path4.join(process.cwd(), "default.spec.ts");
-        const specDir = path4.dirname(specFile);
-        const specBase = path4.basename(specFile);
+        const specFile = ctx?.testInfo.file ?? path5.join(process.cwd(), "default.spec.ts");
+        const specDir = path5.dirname(specFile);
+        const specBase = path5.basename(specFile);
         const snapshotDir = ctx?.snapshotDir ?? "__screenshots__";
-        snapshotPath = path4.join(specDir, snapshotDir, specBase, ...segments);
+        snapshotPath = path5.join(specDir, snapshotDir, specBase, ...segments);
       }
       const actualBuf = isStr ? Buffer.from(actual, "utf8") : Buffer.isBuffer(actual) ? actual : Buffer.from(actual.buffer, actual.byteOffset, actual.byteLength);
-      if (!fs4.existsSync(snapshotPath)) {
-        fs4.mkdirSync(path4.dirname(snapshotPath), { recursive: true });
-        fs4.writeFileSync(snapshotPath, actualBuf);
+      if (!fs5.existsSync(snapshotPath)) {
+        fs5.mkdirSync(path5.dirname(snapshotPath), { recursive: true });
+        fs5.writeFileSync(snapshotPath, actualBuf);
         if (ctx?.updateSnapshots) {
           return;
         }
         handleSoftOrThrow(new Error(`A snapshot doesn't exist at ${snapshotPath}, writing actual.`), soft);
         return;
       }
-      const expectedBuf = fs4.readFileSync(snapshotPath);
+      const expectedBuf = fs5.readFileSync(snapshotPath);
       if (expectedBuf.equals(actualBuf)) {
         return;
       }
       if (ctx?.updateSnapshots) {
-        fs4.writeFileSync(snapshotPath, actualBuf);
+        fs5.writeFileSync(snapshotPath, actualBuf);
         return;
       }
       if (isStr) {
@@ -10385,9 +12731,9 @@ function sanitizeForFilePath(s) {
   return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, "-");
 }
 function expandSnapshotPathTemplate(opts) {
-  const relFile = path5.relative(opts.testDir, opts.absFile);
-  const testFileDir = path5.dirname(relFile);
-  const testFileName = path5.basename(opts.absFile);
+  const relFile = path6.relative(opts.testDir, opts.absFile);
+  const testFileDir = path6.dirname(relFile);
+  const testFileName = path6.basename(opts.absFile);
   const sanitizedProject = opts.projectName ? sanitizeForFilePath(opts.projectName) : "";
   const sanitizedTestName = sanitizeForFilePath(opts.titlePath.join("-"));
   const flat = opts.segments.flatMap((s) => s.split(/[/\\]+/)).filter(Boolean);
@@ -10395,9 +12741,9 @@ function expandSnapshotPathTemplate(opts) {
   let ext = "";
   if (flat.length > 0) {
     const last = flat[flat.length - 1];
-    ext = path5.extname(last);
+    ext = path6.extname(last);
     const lastNoExt = ext ? last.slice(0, -ext.length) : last;
-    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path5.sep);
+    arg = [...flat.slice(0, -1), lastNoExt].map(sanitizeForFilePath).join(path6.sep);
   }
   const values = {
     snapshotDir: opts.snapshotDir,
@@ -10418,17 +12764,49 @@ function expandSnapshotPathTemplate(opts) {
       return val ? `-${val}` : "";
     return val;
   });
-  return path5.resolve(opts.testDir, expanded);
+  return path6.resolve(opts.testDir, expanded);
 }
 async function loadStorageState(state2, configDir) {
   if (state2 === undefined || state2 === null)
     return;
   if (typeof state2 === "string") {
-    return JSON.parse(await fs5.readFile(path5.resolve(configDir, state2), "utf8"));
+    return JSON.parse(await fs6.readFile(path6.resolve(configDir, state2), "utf8"));
   }
   return state2;
 }
-async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir) {
+function resolveVideoConfig(raw) {
+  if (!raw)
+    return { mode: "off" };
+  if (typeof raw === "string") {
+    const mode = raw;
+    if (mode === "off" || mode === "on" || mode === "retain-on-failure" || mode === "on-first-retry" || mode === "on-all-retries") {
+      return { mode };
+    }
+    return { mode: "off" };
+  }
+  if (typeof raw === "object" && "mode" in raw && typeof raw.mode === "string") {
+    return {
+      mode: raw.mode,
+      size: raw.size
+    };
+  }
+  return { mode: "off" };
+}
+function shouldRecordVideo(mode, retry) {
+  switch (mode) {
+    case "on":
+    case "retain-on-failure":
+      return true;
+    case "on-first-retry":
+      return retry === 1;
+    case "on-all-retries":
+      return retry >= 1;
+    case "off":
+    default:
+      return false;
+  }
+}
+async function leaseBrowserContext(client, socketPath, engine, useOpts, configDir, recordVideo) {
   const rawLease = client.send("default", "lease_test_context", {
     engine,
     viewport: useOpts.viewport ? {
@@ -10448,7 +12826,11 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     is_mobile: !!useOpts.isMobile,
     has_touch: !!useOpts.hasTouch,
     http_credentials: useOpts.httpCredentials ?? undefined,
-    javascript_enabled: useOpts.javaScriptEnabled ?? true
+    javascript_enabled: useOpts.javaScriptEnabled ?? true,
+    record_video: recordVideo ? {
+      dir: path6.resolve(recordVideo.dir),
+      ...recordVideo.size ? { size: recordVideo.size } : {}
+    } : undefined
   }, { privileged: true });
   let leaseAborted = false;
   let leaseResp;
@@ -10475,7 +12857,8 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     viewport: viewportOf(leased.viewport),
     actionTimeout: useOpts.actionTimeout,
     navigationTimeout: useOpts.navigationTimeout,
-    settleMode: useOpts.settleMode
+    settleMode: useOpts.settleMode,
+    videoPath: leased.video_path ?? null
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
@@ -10485,6 +12868,9 @@ async function leaseBrowserContext(client, socketPath, engine, useOpts, configDi
     ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
     cookies: contextCookieStore(context)
   });
+  if (useOpts.recordHar) {
+    context.startHarRecording(useOpts.recordHar, configDir);
+  }
   try {
     const rawState = await loadStorageState(useOpts.storageState, configDir);
     if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
@@ -10519,10 +12905,15 @@ function makeBrowser(args) {
   const browser = {
     newContext: async (o = {}) => {
       const ctxOpts = { ...args.baseUse() };
-      for (const [k, v] of Object.entries(o)) {
-        ctxOpts[k] = v;
+      if (!("recordHar" in o)) {
+        delete ctxOpts.recordHar;
       }
-      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir);
+      for (const [k, v] of Object.entries(o)) {
+        if (k !== "recordVideo") {
+          ctxOpts[k] = v;
+        }
+      }
+      const extra = await leaseBrowserContext(args.client, args.socketPath, args.engine, ctxOpts, args.configDir, o.recordVideo);
       extra.context.deferPrimaryPage();
       extra.context.onClose(async () => {
         try {
@@ -10555,24 +12946,24 @@ function slugify(parts) {
 }
 async function writeAttachment(job, target, body) {
   if (!job.retentionDir) {
-    await fs5.writeFile(target, body);
+    await fs6.writeFile(target, body);
     return target;
   }
-  const file = await fs5.open(target, "wx", 384).catch((error) => {
+  const file = await fs6.open(target, "wx", 384).catch((error) => {
     if (error.code !== "EEXIST")
       throw error;
-    target += `-${randomUUID()}`;
-    return fs5.open(target, "wx", 384);
+    target += `-${randomUUID2()}`;
+    return fs6.open(target, "wx", 384);
   });
   try {
     await file.writeFile(body);
     const stat = await file.stat({ bigint: true });
-    const absolute = await fs5.realpath(target);
-    const key = createHash("sha256").update(absolute).digest("hex");
+    const absolute = await fs6.realpath(target);
+    const key = createHash2("sha256").update(absolute).digest("hex");
     const record = `{"path":${JSON.stringify(absolute)},"kind":"results","pid":${process.pid},` + `"dev":${stat.dev},"ino":${stat.ino},"ctime":${stat.ctimeNs / 1000000000n},"ctime_ns":${stat.ctimeNs % 1000000000n}}`;
-    const tmp = path5.join(job.retentionDir, `${key}.${randomUUID()}.new`);
-    await fs5.writeFile(tmp, record, { flag: "wx", mode: 384 });
-    await fs5.rename(tmp, path5.join(job.retentionDir, `${key}.json`));
+    const tmp = path6.join(job.retentionDir, `${key}.${randomUUID2()}.new`);
+    await fs6.writeFile(tmp, record, { flag: "wx", mode: 384 });
+    await fs6.rename(tmp, path6.join(job.retentionDir, `${key}.json`));
     return target;
   } finally {
     await file.close();
@@ -10616,7 +13007,9 @@ var CONTEXT_OPTION_KEYS = [
   "isMobile",
   "hasTouch",
   "httpCredentials",
-  "javaScriptEnabled"
+  "javaScriptEnabled",
+  "recordHar",
+  "video"
 ];
 function selectFixtures(t) {
   const defs = t.customFixtures;
@@ -10870,7 +13263,7 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
 }
 async function runGlobalHooks(hooks, config) {
   const loadDefault = async (file) => {
-    const mod = await import(pathToFileURL(path5.resolve(file)).href);
+    const mod = await import(pathToFileURL(path6.resolve(file)).href);
     const fn = mod.default ?? mod;
     if (typeof fn !== "function") {
       throw new Error(`${file} must export a default function`);
@@ -10926,7 +13319,7 @@ function selectTests(job, config, reg, absFile, rawFile) {
     if (excluded.some((e) => e.line === t.line && e.titlePath.length === t.titlePath.length && e.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
-    if (included && !included.some((inc) => path5.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
+    if (included && !included.some((inc) => path6.resolve(inc.file) === absFile && inc.titlePath.length === t.titlePath.length && inc.titlePath.every((part, i) => part === t.titlePath[i]))) {
       return false;
     }
     const fullTitle = t.titlePath.join(" ");
@@ -10948,7 +13341,7 @@ async function collectTests(job, config) {
   const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   for (const file of job.specFiles) {
-    const absFile = path5.resolve(file);
+    const absFile = path6.resolve(file);
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
@@ -11080,7 +13473,7 @@ async function main() {
   try {
     const loadedSuites = [];
     for (const file of job.specFiles) {
-      const absFile = path5.resolve(file);
+      const absFile = path6.resolve(file);
       const reg = resetRegistry(absFile);
       try {
         await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
@@ -11090,7 +13483,7 @@ async function main() {
           type: "test_result",
           file: absFile,
           line: 0,
-          title: `${path5.relative(process.cwd(), absFile)}: failed to load`,
+          title: `${path6.relative(process.cwd(), absFile)}: failed to load`,
           titlePath: [],
           projectName: job.projectName ?? engine,
           engine,
@@ -11115,7 +13508,7 @@ async function main() {
         continue;
       }
       const fileUse = { ...config.use ?? {}, ...job.projectUse ?? {} };
-      const fileConfigDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
+      const fileConfigDir = job.configPath ? path6.dirname(job.configPath) : process.cwd();
       const hookRequestContexts = [];
       const newHookRequestContext = async (o = {}) => {
         const jar = new CookieJar;
@@ -11159,7 +13552,8 @@ async function main() {
         userAgent: fileUse.userAgent,
         isMobile: fileUse.isMobile,
         hasTouch: fileUse.hasTouch,
-        httpCredentials: fileUse.httpCredentials
+        httpCredentials: fileUse.httpCredentials,
+        recordHar: fileUse.recordHar
       };
       const workerInfo = {
         project: { name: job.projectName ?? "", use: { ...fileUse } },
@@ -11365,16 +13759,16 @@ async function main() {
           let finalEvent = null;
           for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
             const started = Date.now();
-            const slugParts = [path5.basename(absFile, ".ts"), ...t.titlePath, projectName];
+            const slugParts = [path6.basename(absFile, ".ts"), ...t.titlePath, projectName];
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
-            const outputDir = path5.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
+            const outputDir = path6.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
             const projectCfg = job.projectName ? config.projects?.find((p) => p.name === job.projectName) : undefined;
             const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
-            const resolvedTestDir = config.testDir ? path5.resolve(fileConfigDir, config.testDir) : fileConfigDir;
+            const resolvedTestDir = config.testDir ? path6.resolve(fileConfigDir, config.testDir) : fileConfigDir;
             const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
-            const resolvedSnapshotDir = rawSnapshotDir ? path5.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
+            const resolvedSnapshotDir = rawSnapshotDir ? path6.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
             const testInfo = {
               title: t.title,
               titlePath: t.titlePath,
@@ -11395,26 +13789,26 @@ async function main() {
                 projectName,
                 titlePath: t.titlePath,
                 segments
-              }) : path5.join(path5.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path5.basename(absFile), ...segments),
+              }) : path6.join(path6.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path6.basename(absFile), ...segments),
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
               tags: [...t.tags],
               attachments: [],
               outputPath: (...segments) => {
-                const target = path5.join(outputDir, ...segments);
-                fsSync.mkdirSync(path5.dirname(target), { recursive: true });
+                const target = path6.join(outputDir, ...segments);
+                fsSync2.mkdirSync(path6.dirname(target), { recursive: true });
                 return target;
               },
               attach: async (name, options) => {
                 const contentType = options.contentType ?? (options.path ? "application/octet-stream" : "text/plain");
                 if (options.path) {
-                  testInfo.attachments.push({ name, contentType, path: path5.resolve(options.path) });
+                  testInfo.attachments.push({ name, contentType, path: path6.resolve(options.path) });
                   return;
                 }
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
-                await fs5.mkdir(outputDir, { recursive: true });
-                const target = path5.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
+                await fs6.mkdir(outputDir, { recursive: true });
+                const target = path6.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
                 const file2 = await writeAttachment(job, target, body);
                 testInfo.attachments.push({ name, contentType, path: file2, body });
               }
@@ -11449,12 +13843,13 @@ async function main() {
             setActiveExpectContext(expectCtx);
             let sessionId = null;
             let context = null;
+            let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
             let failedErr = null;
             let skippedDynamic = false;
             let failureSomPath;
             let telemetryEvents = [];
             try {
-              const configDir = job.configPath ? path5.dirname(job.configPath) : process.cwd();
+              const configDir = job.configPath ? path6.dirname(job.configPath) : process.cwd();
               let effectiveUse = { ...useOpts };
               let mainContext = null;
               const extraContexts = [];
@@ -11503,7 +13898,13 @@ async function main() {
                     ctxUse[k] = resolvedOpts[k];
                 }
                 effectiveUse = ctxUse;
-                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir);
+                effectiveVideoCfg = resolveVideoConfig(ctxUse.video);
+                const recordMainVideo = shouldRecordVideo(effectiveVideoCfg.mode, attempt);
+                const mainRecordVideo = recordMainVideo ? {
+                  dir: outputDir,
+                  ...effectiveVideoCfg.size ? { size: effectiveVideoCfg.size } : {}
+                } : undefined;
+                const leased = await leaseBrowserContext(client, job.socketPath, engine, ctxUse, configDir, mainRecordVideo);
                 sessionId = leased.sessionId;
                 context = leased.context;
                 mainContext = leased.context;
@@ -11530,7 +13931,9 @@ async function main() {
                 isMobile: useOpts.isMobile,
                 hasTouch: useOpts.hasTouch,
                 httpCredentials: useOpts.httpCredentials,
-                javaScriptEnabled: useOpts.javaScriptEnabled
+                javaScriptEnabled: useOpts.javaScriptEnabled,
+                recordHar: useOpts.recordHar,
+                video: useOpts.video
               }, testInfo, effectiveTimeout, (err) => {
                 const ids = new Set;
                 if (sessionId)
@@ -11573,21 +13976,21 @@ ${softSummary}`);
             if (sessionId) {
               try {
                 if (failedErr && useOpts.screenshot !== "off") {
-                  await fs5.mkdir(outputDir, { recursive: true });
-                  failureSomPath = path5.join(outputDir, "failure-som.webp");
+                  await fs6.mkdir(outputDir, { recursive: true });
+                  failureSomPath = path6.join(outputDir, "failure-som.webp");
                   const occupied = (p) => {
                     try {
-                      fsSync.lstatSync(p);
+                      fsSync2.lstatSync(p);
                       return true;
                     } catch {
                       return false;
                     }
                   };
                   if (job.retentionDir && occupied(failureSomPath)) {
-                    let candidate = path5.join(outputDir, `${Date.now()}-failure-som.webp`);
+                    let candidate = path6.join(outputDir, `${Date.now()}-failure-som.webp`);
                     let seq = 1;
                     while (occupied(candidate)) {
-                      candidate = path5.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
+                      candidate = path6.join(outputDir, `${Date.now()}${seq++}-failure-som.webp`);
                     }
                     failureSomPath = candidate;
                   }
@@ -11596,16 +13999,36 @@ ${softSummary}`);
                 telemetryEvents = relResp.data?.payload ?? [];
               } catch {}
             }
-            if (failureSomPath && !fsSync.existsSync(failureSomPath))
+            if (failureSomPath && !fsSync2.existsSync(failureSomPath))
               failureSomPath = undefined;
             const preserveOutput = config.preserveOutput ?? "always";
             const attemptFailed = !skippedDynamic && !!failedErr;
+            const madeCtxForVideo = context;
+            if (madeCtxForVideo && shouldRecordVideo(effectiveVideoCfg.mode, attempt)) {
+              for (const video of madeCtxForVideo.videos()) {
+                if (effectiveVideoCfg.mode === "retain-on-failure" && !attemptFailed) {
+                  await video.delete().catch(() => {});
+                } else if (!skippedDynamic) {
+                  try {
+                    const vp = await video.path();
+                    if (vp && fsSync2.existsSync(vp)) {
+                      testInfo.attachments.push({
+                        name: "video",
+                        contentType: "video/webm",
+                        path: vp
+                      });
+                    }
+                  } catch {}
+                }
+              }
+            }
             if (preserveOutput === "never" || preserveOutput === "failures-only" && !attemptFailed) {
-              await fs5.rm(outputDir, { recursive: true, force: true }).catch(() => {});
+              await fs6.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === "never") {
                 failureSomPath = undefined;
               }
             }
+            const reportedAttachments = testInfo.attachments.filter((a) => typeof a.path === "string" && fsSync2.existsSync(a.path)).map((a) => ({ name: a.name, contentType: a.contentType, path: a.path }));
             const durationMs = Date.now() - started;
             if (skippedDynamic) {
               finalEvent = {
@@ -11618,7 +14041,8 @@ ${softSummary}`);
                 engine,
                 status: "skipped",
                 durationMs,
-                telemetryEvents: []
+                telemetryEvents: [],
+                ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
               };
               break;
             }
@@ -11634,7 +14058,8 @@ ${softSummary}`);
                 status: "passed",
                 retry: attempt,
                 durationMs,
-                telemetryEvents: []
+                telemetryEvents: [],
+                ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
               };
               break;
             }
@@ -11659,7 +14084,8 @@ ${softSummary}`);
               nearMatches: expectCtx.lastNearMatches ?? rpcErr?.nearMatches,
               failureSomPath,
               diffPaths: expectCtx.lastDiffPaths,
-              telemetryEvents
+              telemetryEvents,
+              ...reportedAttachments.length > 0 ? { attachments: reportedAttachments } : {}
             };
             if (/A snapshot doesn't exist at /.test(errMsg))
               break;

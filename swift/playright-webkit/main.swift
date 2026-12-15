@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
+import Network
 import WebKit
 
 private let kShmSlotCount = 4
@@ -253,6 +254,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     let isPopup: Bool
     let ignoreHttpsErrors: Bool
     let javascriptEnabled: Bool
+    /// True when `WKWebsiteDataStore.proxyConfigurations` is configured (macOS 14+), so the
+    /// Rust loopback proxy handles headers, routing, and network telemetry natively.
+    let nativeProxyActive: Bool
     static func newToken() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
@@ -335,7 +339,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         sharedDataStore: WKWebsiteDataStore? = nil,
         injectedConfiguration: WKWebViewConfiguration? = nil,
         ignoreHttpsErrors: Bool = false,
-        javascriptEnabled: Bool = true
+        javascriptEnabled: Bool = true,
+        proxyPort: Int? = nil,
+        proxyUsername: String? = nil,
+        proxyPassword: String? = nil,
+        inheritedNativeProxyActive: Bool = false
     ) {
         self.contextId = contextId
         self.rootContextId = contextId
@@ -359,8 +367,26 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             if #available(macOS 12.3, *) {
                 self.config.preferences.isElementFullscreenEnabled = false
             }
+            self.nativeProxyActive = inheritedNativeProxyActive
         } else {
             self.dataStore = sharedDataStore ?? WKWebsiteDataStore.nonPersistent()
+            if #available(macOS 14.0, *),
+               sharedDataStore == nil,
+               let port = proxyPort,
+               port > 0, port <= 65535,
+               let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) {
+                let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+                var proxyConfig = ProxyConfiguration(httpCONNECTProxy: endpoint)
+                proxyConfig.allowFailover = false
+                proxyConfig.excludedDomains = []
+                if let user = proxyUsername, let pass = proxyPassword {
+                    proxyConfig.applyCredential(username: user, password: pass)
+                }
+                self.dataStore.proxyConfigurations = [proxyConfig]
+                self.nativeProxyActive = true
+            } else {
+                self.nativeProxyActive = inheritedNativeProxyActive
+            }
             self.controller = WKUserContentController()
             self.config = WKWebViewConfiguration()
             self.config.websiteDataStore = self.dataStore
@@ -478,6 +504,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     /// Extra headers as the bridge sees them (popups omit user `extraHeaders`, keeping only emulated `Accept-Language`).
+    /// When `nativeProxyActive` is true, plain `http://` requests bypass the JS wrapper so only `https://` uses this.
     var bridgeHeaders: [String: String] {
         if isPopup {
             if let loc = emulatedLocale, !loc.isEmpty {
@@ -677,10 +704,58 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return a.string == b.string
     }
 
+    /// Apple's `nw_proxy_config` always bypasses bare loopback hosts (`127.0.0.0/8`, `localhost`,
+    /// `::1`). Those (and `https://`) stay on the JS/WKNavigationDelegate fallback while all other
+    /// `http://` hosts (including `*.localhost`) flow through the native per-context proxy.
+    static func isLoopbackHost(_ rawHost: String) -> Bool {
+        var h = rawHost.lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") {
+            h = String(h.dropFirst().dropLast())
+        }
+        while h.hasSuffix(".") {
+            h.removeLast()
+        }
+        if h == "localhost" || h == "::1" {
+            return true
+        }
+        let ipv4Candidate: String
+        if h.hasPrefix("::ffff:") {
+            let tail = String(h.dropFirst("::ffff:".count))
+            if tail.hasPrefix("7f") && tail.contains(":") {
+                return true
+            }
+            ipv4Candidate = tail
+        } else {
+            ipv4Candidate = h
+        }
+        let parts = ipv4Candidate.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4,
+           let a = UInt8(parts[0]), a == 127,
+           UInt8(parts[1]) != nil,
+           UInt8(parts[2]) != nil,
+           UInt8(parts[3]) != nil {
+            return true
+        }
+        return false
+    }
+
+    func isNativeProxiedHttp(_ url: URL) -> Bool {
+        guard nativeProxyActive, url.scheme?.lowercased() == "http",
+              let host = url.host, !host.isEmpty else { return false }
+        return !Self.isLoopbackHost(host)
+    }
+
+    func isNativeProxiedHttpString(_ raw: String) -> Bool {
+        guard nativeProxyActive, let url = URL(string: raw) else { return false }
+        return isNativeProxiedHttp(url)
+    }
+
     func requestWithExtraHeaders(_ request: URLRequest) -> URLRequest? {
         let headers = effectiveExtraHeaders
         guard !headers.isEmpty,
-              let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let url = request.url,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              !isNativeProxiedHttp(url),
               (request.httpMethod ?? "GET") == "GET" else { return nil }
         let userSetAcceptLang = extraHeaders.keys.contains { $0.lowercased() == "accept-language" }
         var out = request
@@ -1298,6 +1373,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           const fromCC = String.fromCharCode, btoaF = btoa, atobF = atob;
           const URLC = URL, RegExpC = RegExp;
           const urlHref = getter(URL.prototype, 'href');
+          const urlHostname = getter(URL.prototype, 'hostname');
           const reExec = uncurry(RegExp.prototype.exec);
           const sCharCodeAt = uncurry(String.prototype.charCodeAt);
           const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
@@ -1822,6 +1898,37 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             postTel({ type: 'uncaught_error', message: msg });
           });
 
+          const NATIVE_HTTP_PROXY = \(nativeProxyActive ? "true" : "false");
+          const isLoopbackHostname = (raw) => {
+            let h = sLower(Str(raw || ''));
+            if (sSlice(h, 0, 1) === '[' && sSlice(h, -1) === ']') h = sSlice(h, 1, -1);
+            while (sSlice(h, -1) === '.') h = sSlice(h, 0, -1);
+            if (h === 'localhost' || h === '::1') return true;
+            let ip4 = h;
+            if (sSlice(h, 0, 7) === '::ffff:') {
+              const tail = sSlice(h, 7);
+              if (sSlice(tail, 0, 2) === '7f' && sIndexOf(tail, ':') >= 0) return true;
+              ip4 = tail;
+            }
+            const parts = sSplit(ip4, '.');
+            if (parts.length === 4 && parts[0] === '127') {
+              for (let i = 1; i < 4; i++) {
+                if (!sTest(/^(?:0|[1-9]\\d{0,2})$/, parts[i]) || Num(parts[i]) > 255) return false;
+              }
+              return true;
+            }
+            return false;
+          };
+          const isPlainHttp = (u) => {
+            if (typeof u !== 'string' || sSlice(sLower(u), 0, 7) !== 'http://') return false;
+            try {
+              const h = urlHostname(new URLC(u));
+              return !isLoopbackHostname(h);
+            } catch {
+              return false;
+            }
+          };
+
           const b64ToBytes = (b64) => {
             const bin = atobF(b64);
             const arr = new U8(bin.length);
@@ -1881,10 +1988,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             });
           };
           const runFetch = (input, init, resolve, reject) => {
-            const id = 'f-' + docNonce + '-' + (reqSeq++);
             const rawUrl = typeof input === 'string' ? input : (input instanceof URLC ? urlHref(input) : (input?.url || ''));
             let resolvedUrl = rawUrl;
             try { resolvedUrl = urlHref(new URLC(rawUrl, window.location.href)); } catch (_) {}
+            if (NATIVE_HTTP_PROXY && isPlainHttp(resolvedUrl)) {
+              let p;
+              try { p = origFetch(input, init); } catch (e) { reject(e); return; }
+              promiseThen(p, resolve, reject);
+              return;
+            }
+            const id = 'f-' + docNonce + '-' + (reqSeq++);
             const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
 
             const hdrs = newMap();
@@ -2036,11 +2149,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return apply(xhrOpenFn, this, arguments);
           };
           XMLHttpRequest.prototype.send = function send(body) {
-            const id = 'x-' + docNonce + '-' + (reqSeq++);
             const xhr = this;
             const st = stateOf(xhr);
-            const method = st.method || 'GET';
             const url = st.url || '';
+            if (NATIVE_HTTP_PROXY && isPlainHttp(url)) {
+              return xhrSendFn(xhr, body);
+            }
+            const id = 'x-' + docNonce + '-' + (reqSeq++);
+            const method = st.method || 'GET';
             const reqHeaders = copyInto(copyInto(newMap(), extraHeadersState), st.headers);
             const postData = postDataOf(body);
 
@@ -2150,8 +2266,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return
         }
         var req = URLRequest(url: url, timeoutInterval: max(5.0, Double(timeoutMs) / 1000.0))
-        for (k, v) in effectiveExtraHeaders {
-            req.setValue(v, forHTTPHeaderField: k)
+        if !isNativeProxiedHttp(url) {
+            for (k, v) in effectiveExtraHeaders {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
         resetInFlight()
@@ -2355,8 +2473,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
         }
         if !isFragment,
+           let url = navigationAction.request.url,
            let urlStr = navigationAction.request.url?.absoluteString,
-           urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://") {
+           (urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://")),
+           !isNativeProxiedHttp(url) {
             var kind: [String: Any] = [
                 "type": "request_started",
                 "method": Self.clip(navigationAction.request.httpMethod ?? "GET", 16),
@@ -2378,15 +2498,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
             let url = http.url?.absoluteString ?? ""
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                "kind": [
-                    "type": "http_failure",
-                    "method": "GET",
-                    "url": url,
-                    "status": http.statusCode,
-                    "body_preview": NSNull()
-                ]
-            ])
+            if !isNativeProxiedHttpString(url) {
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                    "kind": [
+                        "type": "http_failure",
+                        "method": "GET",
+                        "url": url,
+                        "status": http.statusCode,
+                        "body_preview": NSNull()
+                    ]
+                ])
+            }
         }
         // 204 / 205: no document to show. A browser stays on the page; without this the response,
         // having no displayable type, would become an empty download.
@@ -2834,6 +2956,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             lowTrustFrames.append(LowTrustFrame(frame: message.frameInfo, origin: o))
         case "fetch_start":
             if let id = dict["id"] as? String, let method = dict["method"] as? String, let url = dict["url"] as? String {
+                if isNativeProxiedHttpString(url) { break }
                 let key = ns + Self.clip(id, 128)
                 let now = Date()
                 if cross, let o = origin {
@@ -2937,6 +3060,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 pendingBodies[no]?(json)
             }
         case "http_failure", "http_request", "request_failed", "request_started":
+            if let u = dict["url"] as? String, isNativeProxiedHttpString(u) { break }
             var kind: [String: Any] = [
                 "type": kindType,
                 "method": Self.clip(dict["method"] as? String ?? "GET", 16),
@@ -3025,6 +3149,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         guard message.name == "prRoute", let dict = message.body as? [String: Any],
               let sender = Self.authenticate(self, message, dict) else {
+            replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
+            return
+        }
+        if let rawUrl = dict["url"] as? String, isNativeProxiedHttpString(rawUrl) {
             replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             return
         }
@@ -4142,7 +4270,8 @@ final class WebKitServer {
             sharedDataStore: parent.dataStore,
             injectedConfiguration: configuration,
             ignoreHttpsErrors: parent.ignoreHttpsErrors,
-            javascriptEnabled: parent.javascriptEnabled
+            javascriptEnabled: parent.javascriptEnabled,
+            inheritedNativeProxyActive: parent.nativeProxyActive
         )
         host.emulatedLocale = parent.emulatedLocale
         host.emulationScript = parent.emulationScript
@@ -4225,6 +4354,9 @@ final class WebKitServer {
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
             let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false
             let jsEnabled = (params["javascript_enabled"] as? Bool) ?? true
+            let proxyPort = (params["proxy_port"] as? NSNumber)?.intValue
+            let proxyUsername = params["proxy_username"] as? String
+            let proxyPassword = params["proxy_password"] as? String
             let host = WebKitPageHost(
                 contextId: ctxId,
                 pageId: pageId,
@@ -4234,11 +4366,18 @@ final class WebKitServer {
                 extraHeaders: hdrs,
                 server: self,
                 ignoreHttpsErrors: ignoreHttps,
-                javascriptEnabled: jsEnabled
+                javascriptEnabled: jsEnabled,
+                proxyPort: proxyPort,
+                proxyUsername: proxyUsername,
+                proxyPassword: proxyPassword
             )
             contexts[ctxId] = host
             pages[pageId] = host
-            sendOk(id: reqId, result: ["context_id": ctxId, "page_id": pageId], to: clientFd)
+            sendOk(id: reqId, result: [
+                "context_id": ctxId,
+                "page_id": pageId,
+                "native_proxy_active": host.nativeProxyActive,
+            ], to: clientFd)
 
         case "dispose_context":
             guard let ctxId = params["context_id"] as? String else {
@@ -4383,7 +4522,8 @@ final class WebKitServer {
                 server: self,
                 sharedDataStore: parent.dataStore,
                 ignoreHttpsErrors: parent.ignoreHttpsErrors,
-                javascriptEnabled: parent.javascriptEnabled
+                javascriptEnabled: parent.javascriptEnabled,
+                inheritedNativeProxyActive: parent.nativeProxyActive
             )
             childHost.emulatedLocale = parent.emulatedLocale
             childHost.emulationScript = parent.emulationScript

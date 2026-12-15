@@ -159,6 +159,8 @@ export interface PlayRightUseOptions {
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
+  /** Record a HAR archive of network traffic for the context. */
+  recordHar?: RecordHarOptions;
   /**
    * What navigations and actions wait for.
    * - Unset or `'navigation'`: as Playwright. `goto` / `reload` / `goBack` / `goForward` wait for
@@ -174,8 +176,47 @@ export interface PlayRightUseOptions {
   snapshotDir?: string;
   /** Accepted for Playwright config compatibility; traces are not recorded. */
   trace?: string | Record<string, unknown>;
-  /** Accepted for Playwright config compatibility; videos are not recorded. */
-  video?: string | Record<string, unknown>;
+  /** Whether to record video for each test. */
+  video?: VideoOptions;
+}
+
+export type VideoMode =
+  | 'off'
+  | 'on'
+  | 'retain-on-failure'
+  | 'on-first-retry'
+  | 'on-all-retries';
+
+export type VideoOptions =
+  | VideoMode
+  | {
+      mode: VideoMode;
+      size?: { width: number; height: number };
+    };
+
+export interface RecordVideoOptions {
+  /** Path to the directory to put videos into. */
+  dir: string;
+  /** Optional dimensions of the recorded videos. */
+  size?: { width: number; height: number };
+}
+
+/** A video recording of a page (`page.video()`). */
+export interface Video {
+  /**
+   * Returns the file system path this video is recorded to.
+   * Waits for the video to be finalized after the page or context closes.
+   */
+  path(): Promise<string>;
+  /**
+   * Saves the video to a user-specified path, creating parent directories as needed.
+   * Waits for the video to be finalized first.
+   */
+  saveAs(path: string): Promise<void>;
+  /**
+   * Deletes the video file. Waits for the video to be finalized first.
+   */
+  delete(): Promise<void>;
 }
 
 export interface Geolocation {
@@ -833,6 +874,32 @@ export interface RouteOverrides {
   postData?: string | Uint8Array;
 }
 
+export interface RouteFromHAROptions {
+  /** Only requests matching this glob or RegExp are routed from or recorded to the HAR. */
+  url?: string | RegExp;
+  /** What to do when a request is not found in the HAR (`'abort'` by default). */
+  notFound?: 'abort' | 'fallback';
+  /** If true, records live network traffic into the HAR file instead of replaying it. */
+  update?: boolean;
+  /** Amount of detail recorded when `update: true` (`'minimal'` by default). */
+  updateMode?: 'full' | 'minimal';
+  /** How response bodies are stored when `update: true` (`'attach'` for `.zip`, `'embed'` for `.har`). */
+  updateContent?: 'embed' | 'attach';
+}
+
+export interface RecordHarOptions {
+  /** Filesystem path to write the HAR archive (`.har` or `.zip`). */
+  path: string;
+  /** Amount of detail recorded (`'full'` by default). */
+  mode?: 'full' | 'minimal';
+  /** How response bodies are stored (`'embed'`, `'attach'`, or `'omit'`). */
+  content?: 'embed' | 'attach' | 'omit';
+  /** Deprecated alias for `content: 'omit'`. */
+  omitContent?: boolean;
+  /** Optional glob or RegExp to filter which requests are recorded. */
+  urlFilter?: string | RegExp;
+}
+
 export interface Route {
   request(): Request;
   fulfill(options?: RouteFulfillOptions): Promise<void>;
@@ -842,6 +909,22 @@ export interface Route {
   fallback(options?: RouteOverrides): Promise<void>;
   /** Performs the request from the test side (cookies of the context) and returns its response. */
   fetch(options?: RouteOverrides & { maxRedirects?: number; timeout?: number }): Promise<APIResponse>;
+}
+
+/** A handle to an intercepted WebSocket connection (`page.routeWebSocket` / `context.routeWebSocket`). */
+export interface WebSocketRoute {
+  /** URL of the WebSocket created in the page. */
+  url(): string;
+  /** Sends a message to the WebSocket (to the page, or to the server on the handle returned by `connectToServer()`). */
+  send(message: string | BinaryBuffer): void;
+  /** Closes one side of the WebSocket connection. */
+  close(options?: { code?: number; reason?: string }): Promise<void>;
+  /** Registers a handler for messages sent by the page (or by the server on the handle returned by `connectToServer()`). */
+  onMessage(handler: (message: string | BinaryBuffer) => void | Promise<void>): void;
+  /** Registers a handler for when the page (or server) closes the WebSocket. */
+  onClose(handler: (code?: number, reason?: string) => void | Promise<void>): void;
+  /** Connects to the actual WebSocket server and returns a server-side `WebSocketRoute` handle. */
+  connectToServer(): WebSocketRoute;
 }
 
 export interface Request {
@@ -1045,6 +1128,13 @@ export interface Page {
     url: string | RegExp | ((url: URL) => boolean),
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
+  /** Serves matching requests from a HAR file, or records live traffic when `options.update` is true. */
+  routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
+  /** Intercepts WebSocket connections matching `url` in this page. */
+  routeWebSocket(
+    url: string | RegExp | ((url: URL) => boolean),
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void>;
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
@@ -1145,6 +1235,8 @@ export interface Page {
   removeLocatorHandler(locator: Locator): Promise<void>;
   close(): Promise<void>;
   isClosed(): boolean;
+  /** Video object associated with this page, or `null` if video recording is disabled. */
+  video(): Video | null;
   context(): BrowserContext;
   /** The context's API request context (shares its cookies). */
   readonly request: APIRequestContext;
@@ -1189,6 +1281,13 @@ export interface BrowserContext {
   readonly clock: Clock;
   /** Routes the requests of every page of the context, pages opened later included. */
   route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  /** Serves matching requests from a HAR file for every page of the context, or records when `options.update` is true. */
+  routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
+  /** Intercepts WebSocket connections matching `url` across every page in this context, pages opened later included. */
+  routeWebSocket(
+    url: string | RegExp | ((url: URL) => boolean),
+    handler: (ws: WebSocketRoute) => Promise<void> | void
+  ): Promise<void>;
   unroute(url: string | RegExp | ((url: URL) => boolean), handler?: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
   unrouteAll(): Promise<void>;
   newPage(): Promise<Page>;
@@ -1449,6 +1548,10 @@ export interface NewContextOptions {
   hasTouch?: boolean;
   httpCredentials?: HttpCredentials;
   javaScriptEnabled?: boolean;
+  /** Enables video recording for all pages in this context into the specified directory. */
+  recordVideo?: RecordVideoOptions;
+  /** Record a HAR archive of network traffic for this context. */
+  recordHar?: RecordHarOptions;
 }
 
 export interface Browser {
@@ -1493,6 +1596,7 @@ export interface BuiltinFixtures {
   hasTouch: boolean | undefined;
   httpCredentials: HttpCredentials | undefined;
   javaScriptEnabled: boolean | undefined;
+  recordHar: RecordHarOptions | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */

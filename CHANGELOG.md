@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-14
+
+### Added
+- **WebKit native proxy network layer**: added a per-context authenticated loopback HTTP/1.1+CONNECT+WebSocket proxy via `WKWebsiteDataStore.proxyConfigurations` on macOS 14+, intercepting images, stylesheets, scripts, `<form>` POSTs, `sendBeacon`, `EventSource`, workers, subframes, and navigations below JavaScript without leaking `extraHTTPHeaders` or `httpCredentials`, with support for `context.setOffline()` and seamless fallback to the JS wrapper for bare loopback hosts, `https://` `fetch`/`XHR`, and macOS < 14 (#77).
+- **HAR routing & recording**: added `page.routeFromHAR()`, `context.routeFromHAR()`, `browser.newContext({ recordHar })`, and `use.recordHar` with zero-dependency `.har` and `.zip` replay/recording (CRC32 + zip-slip + decompression caps), `update: true`, `notFound: 'abort' | 'fallback'`, `url`/`urlFilter`, `mode`, `content`, query/POST-body/header matching, sequential replay, and redirect cycle protection (#53).
+- **WebSocket interception**: added `page.routeWebSocket()` and `context.routeWebSocket()` across Chromium and WebKit with `send()`, `close()`, `onMessage()`, `onClose()`, `connectToServer()` bidirectional modification/auto-forwarding, LIFO priority, binary `Buffer`/`ArrayBuffer` frames, and a pure-Node RFC 6455 `net`/`tls` upstream client (#54).
+- **Video recording**: added `use.video` (`'off'` | `'on'` | `'retain-on-failure'` | `'on-first-retry'` | `'on-all-retries'` | `{ mode, size }`), `browser.newContext({ recordVideo })`, and `page.video()` (`path()`, `saveAs()`, `delete()`) across Chromium (CDP screencast) and WebKit (periodic snapshot capture), with `ffmpeg` VP8 `.webm` encoding, zero-dependency pure-Rust EBML/WebM fallback, and inline `<video>` attachments in the HTML reporter (#66).
+
 ## [0.3.14] - 2026-12-14
 
 ### Added

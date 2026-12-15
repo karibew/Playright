@@ -202,6 +202,8 @@ pub struct SessionEntry {
     pub user_agent: Option<String>,
     pub http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
     pub javascript_enabled: bool,
+    pub record_video: Option<playright_protocol::RecordVideoSpec>,
+    pub video_recorder: Option<crate::video::VideoRecorder>,
     pub engine_kind: EngineKind,
     pub state: TabLifecycleState,
     pub pinned: bool,
@@ -331,6 +333,8 @@ impl SessionEntry {
             user_agent: None,
             http_credentials: None,
             javascript_enabled: true,
+            record_video: None,
+            video_recorder: None,
             engine_kind: EngineKind::Chromium,
             state: TabLifecycleState::Cold,
             pinned: false,
@@ -1232,6 +1236,7 @@ impl DaemonState {
             user_agent,
             http_credentials,
             javascript_enabled,
+            record_video,
         ) = {
             let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
             match root {
@@ -1248,9 +1253,10 @@ impl DaemonState {
                         root.user_agent.clone(),
                         root.http_credentials.clone(),
                         root.javascript_enabled,
+                        root.record_video.clone(),
                     )
                 }
-                None => (None, None, None, false, false, false, None, None, true),
+                None => (None, None, None, false, false, false, None, None, true, None),
             }
         };
 
@@ -1298,6 +1304,7 @@ impl DaemonState {
         entry.user_agent = user_agent;
         entry.http_credentials = http_credentials;
         entry.javascript_enabled = javascript_enabled;
+        entry.record_video = record_video.clone();
 
         let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
@@ -1335,6 +1342,22 @@ impl DaemonState {
             .insert(child_sid.clone(), ctx_arc);
         if let Ok(u) = live.page.current_url().await {
             entry.url = u;
+        }
+        if let Some(ref rv) = record_video {
+            match crate::video::VideoRecorder::start(
+                Arc::clone(&live.page),
+                rv,
+                &entry.viewport,
+            )
+            .await
+            {
+                Ok(rec) => {
+                    entry.video_recorder = Some(rec);
+                }
+                Err(e) => {
+                    warn!("failed to start video recording for child session {child_sid}: {e}");
+                }
+            }
         }
         entry.state = TabLifecycleState::Hot;
         entry.live = Some(live);
@@ -2585,6 +2608,9 @@ impl DaemonState {
             if let Some(arc) = removed {
                 let mut entry = arc.lock().await;
                 let parent_opt = entry.parent_session_id.take();
+                if let Some(mut rec) = entry.video_recorder.take() {
+                    let _ = rec.finalize().await;
+                }
                 if let Some(live) = entry.live.take() {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
