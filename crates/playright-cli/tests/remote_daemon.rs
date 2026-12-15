@@ -154,7 +154,7 @@ fn remote_tcp_daemon_auth_cli_sdk_test_and_shutdown() {
         raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         // Send JSON format byte 'J' + an invalid auth frame (actually a Ping RPC without token).
         let fake_rpc = br#"{"protocol_version":1,"request_id":1,"session_id":"default","command":{"type":"ping"}}"#;
-        raw.write_all(&[b'J']).unwrap();
+        raw.write_all(b"J").unwrap();
         raw.write_all(&(fake_rpc.len() as u32).to_le_bytes())
             .unwrap();
         raw.write_all(fake_rpc).unwrap();
