@@ -445,13 +445,12 @@ fn encode_with_ffmpeg(frames: &[RecordedFrame], output_path: &Path) -> bool {
     }
 
     match std::fs::read(&tmp_path) {
-        Ok(data) if data.len() >= 16 && data[..4] == EBML_MAGIC => {
-            if std::fs::rename(&tmp_path, output_path).is_ok() {
-                true
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
-                false
-            }
+        Ok(data)
+            if data.len() >= 16
+                && data[..4] == EBML_MAGIC
+                && std::fs::rename(&tmp_path, output_path).is_ok() =>
+        {
+            true
         }
         _ => {
             let _ = std::fs::remove_file(&tmp_path);
