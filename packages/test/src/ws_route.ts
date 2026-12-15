@@ -6,6 +6,12 @@ import type { BinaryBuffer, WebSocketRoute } from './types.ts';
 
 export const WS_ROUTE_BINDING_NAME = '__pr_ws_route_bridge';
 
+const WS_PROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const MAX_HANDSHAKE_BYTES = 64 * 1024;
+const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+const MAX_CLOSE_REASON_BYTES = 123;
+const MAX_PAGE_QUEUE_EVENTS = 4096;
+
 export interface WsRouteEntry {
   matcher: UrlMatcher;
   handler: (ws: WebSocketRoute) => Promise<void> | void;
@@ -34,6 +40,17 @@ function isValidSendableCloseCode(code: number | undefined): code is number {
   return typeof code === 'number' && (code === 1000 || (code >= 3000 && code <= 4999));
 }
 
+function truncateUtf8(str: string, maxBytes: number): Buffer {
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  // Avoid splitting a multi-byte UTF-8 sequence (continuation bytes are 0b10xxxxxx).
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end);
+}
+
 function createNativeGlobalUpstream(
   url: string,
   protocols: string[],
@@ -52,7 +69,8 @@ function createNativeGlobalUpstream(
     if (closed) return;
     try {
       if (isValidSendableCloseCode(code)) {
-        ws.close(code, reason ?? '');
+        const safeReason = truncateUtf8(reason ?? '', MAX_CLOSE_REASON_BYTES).toString('utf8');
+        ws.close(code, safeReason);
       } else {
         ws.close();
       }
@@ -148,14 +166,16 @@ function createNativeGlobalUpstream(
 }
 
 /**
- * Minimal RFC 6455 client over `node:net` / `node:tls` used as a fallback if
- * `globalThis.WebSocket` is unavailable.
+ * Minimal RFC 6455 client over `node:net` / `node:tls` used on Bun, when
+ * `ignoreHTTPSErrors` is enabled for `wss://`, or when `globalThis.WebSocket` is absent.
  */
 function createFallbackRfc6455Upstream(
   rawUrl: string,
   protocols: string[],
-  cb: UpstreamCallbacks
+  cb: UpstreamCallbacks,
+  ignoreHTTPSErrors = false
 ): UpstreamClient {
+  const safeProtocols = protocols.filter((p) => WS_PROTOCOL_TOKEN_RE.test(p));
   const parsed = new URL(rawUrl);
   const isSecure = parsed.protocol === 'wss:';
   const port = parsed.port ? Number(parsed.port) : isSecure ? 443 : 80;
@@ -168,7 +188,12 @@ function createFallbackRfc6455Upstream(
     .digest('base64');
 
   const socket: net.Socket = isSecure
-    ? tls.connect({ host, port, servername: host })
+    ? tls.connect({
+        host,
+        port,
+        rejectUnauthorized: !ignoreHTTPSErrors,
+        ...(net.isIP(host) === 0 ? { servername: host } : {}),
+      })
     : net.connect({ host, port });
 
   let handshakeDone = false;
@@ -176,6 +201,7 @@ function createFallbackRfc6455Upstream(
   let rxBuf = Buffer.alloc(0);
   let fragOpcode: number | null = null;
   let fragChunks: Buffer[] = [];
+  let fragTotalBytes = 0;
   const pendingSends: Array<string | BinaryBuffer> = [];
   let pendingClose: { code?: number; reason?: string } | null = null;
 
@@ -234,7 +260,7 @@ function createFallbackRfc6455Upstream(
 
   const sendCloseFrame = (code?: number, reason?: string) => {
     if (isValidSendableCloseCode(code)) {
-      const reasonBuf = Buffer.from(reason ?? '', 'utf8');
+      const reasonBuf = truncateUtf8(reason ?? '', MAX_CLOSE_REASON_BYTES);
       const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
       payload.writeUInt16BE(code, 0);
       reasonBuf.copy(payload, 2);
@@ -261,14 +287,26 @@ function createFallbackRfc6455Upstream(
         offset = 4;
       } else if (payloadLen === 127) {
         if (rxBuf.length < 10) return;
-        payloadLen = Number(rxBuf.readBigUInt64BE(2));
+        const bigLen = rxBuf.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_MESSAGE_BYTES)) {
+          cb.onError();
+          finishClose(1009, 'Message too big', false);
+          return;
+        }
+        payloadLen = Number(bigLen);
         offset = 10;
+      }
+
+      if (payloadLen > MAX_MESSAGE_BYTES) {
+        cb.onError();
+        finishClose(1009, 'Message too big', false);
+        return;
       }
 
       const maskLen = masked ? 4 : 0;
       if (rxBuf.length < offset + maskLen + payloadLen) return;
 
-      let payload = Buffer.from(rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen));
+      const payload = Buffer.from(rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen));
       if (masked) {
         const mask = rxBuf.subarray(offset, offset + 4);
         for (let i = 0; i < payload.length; i++) {
@@ -297,12 +335,22 @@ function createFallbackRfc6455Upstream(
       }
       if (opcode === 0x0) {
         if (fragOpcode === null) continue;
+        fragTotalBytes += payload.length;
+        if (fragTotalBytes > MAX_MESSAGE_BYTES) {
+          fragOpcode = null;
+          fragChunks = [];
+          fragTotalBytes = 0;
+          cb.onError();
+          finishClose(1009, 'Message too big', false);
+          return;
+        }
         fragChunks.push(payload);
         if (fin) {
           const full = Buffer.concat(fragChunks);
           const op = fragOpcode;
           fragOpcode = null;
           fragChunks = [];
+          fragTotalBytes = 0;
           cb.onMessage(op === 0x1 ? full.toString('utf8') : full);
         }
         continue;
@@ -313,6 +361,7 @@ function createFallbackRfc6455Upstream(
         } else {
           fragOpcode = opcode;
           fragChunks = [payload];
+          fragTotalBytes = payload.length;
         }
       }
     }
@@ -327,8 +376,8 @@ function createFallbackRfc6455Upstream(
       `Sec-WebSocket-Key: ${wsKey}`,
       'Sec-WebSocket-Version: 13',
     ];
-    if (protocols.length > 0) {
-      lines.push(`Sec-WebSocket-Protocol: ${protocols.join(', ')}`);
+    if (safeProtocols.length > 0) {
+      lines.push(`Sec-WebSocket-Protocol: ${safeProtocols.join(', ')}`);
     }
     lines.push('', '');
     socket.write(lines.join('\r\n'));
@@ -338,7 +387,18 @@ function createFallbackRfc6455Upstream(
     rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
     if (!handshakeDone) {
       const idx = rxBuf.indexOf('\r\n\r\n');
-      if (idx === -1) return;
+      if (idx === -1) {
+        if (rxBuf.length > MAX_HANDSHAKE_BYTES) {
+          cb.onError();
+          finishClose(1006, 'WebSocket handshake too large', false);
+        }
+        return;
+      }
+      if (idx > MAX_HANDSHAKE_BYTES) {
+        cb.onError();
+        finishClose(1006, 'WebSocket handshake too large', false);
+        return;
+      }
       const head = rxBuf.subarray(0, idx).toString('utf8');
       rxBuf = rxBuf.subarray(idx + 4);
       const headerLines = head.split('\r\n');
@@ -358,14 +418,30 @@ function createFallbackRfc6455Upstream(
           );
         }
       }
+      const upgradeHdr = (headers.get('upgrade') ?? '').toLowerCase();
+      const connTokens = (headers.get('connection') ?? '')
+        .toLowerCase()
+        .split(',')
+        .map((t) => t.trim());
+      if (upgradeHdr !== 'websocket' || !connTokens.includes('upgrade')) {
+        cb.onError();
+        finishClose(1006, 'Invalid WebSocket upgrade headers', false);
+        return;
+      }
       if (headers.get('sec-websocket-accept') !== expectedAccept) {
         cb.onError();
         finishClose(1006, 'Invalid Sec-WebSocket-Accept', false);
         return;
       }
+      const returnedProto = headers.get('sec-websocket-protocol');
+      if (returnedProto !== undefined && !safeProtocols.includes(returnedProto)) {
+        cb.onError();
+        finishClose(1006, 'Unexpected Sec-WebSocket-Protocol', false);
+        return;
+      }
       handshakeDone = true;
       cb.onOpen(
-        headers.get('sec-websocket-protocol') ?? '',
+        returnedProto ?? '',
         headers.get('sec-websocket-extensions') ?? ''
       );
       while (pendingSends.length > 0 && !closed) {
@@ -375,6 +451,7 @@ function createFallbackRfc6455Upstream(
         const pc = pendingClose;
         pendingClose = null;
         sendCloseFrame(pc.code, pc.reason);
+        socket.end();
       }
     }
     processFrames();
@@ -421,15 +498,22 @@ function createFallbackRfc6455Upstream(
 function createUpstreamWebSocket(
   url: string,
   protocols: string[],
-  cb: UpstreamCallbacks
+  cb: UpstreamCallbacks,
+  ignoreHTTPSErrors = false
 ): UpstreamClient {
   // Bun's global WebSocket.protocol can return corrupted string slices after open;
-  // prefer the pure RFC 6455 net/tls client on Bun and whenever global WebSocket is absent.
+  // also prefer the RFC 6455 net/tls client when ignoreHTTPSErrors is set for wss://
+  // or whenever global WebSocket is absent.
   const isBun = typeof (globalThis as unknown as { Bun?: unknown }).Bun !== 'undefined';
-  if (!isBun && typeof (globalThis as unknown as { WebSocket?: unknown }).WebSocket === 'function') {
+  const needsTlsBypass = ignoreHTTPSErrors && url.toLowerCase().startsWith('wss:');
+  if (
+    !isBun &&
+    !needsTlsBypass &&
+    typeof (globalThis as unknown as { WebSocket?: unknown }).WebSocket === 'function'
+  ) {
     return createNativeGlobalUpstream(url, protocols, cb);
   }
-  return createFallbackRfc6455Upstream(url, protocols, cb);
+  return createFallbackRfc6455Upstream(url, protocols, cb, ignoreHTTPSErrors);
 }
 
 class WsConnection {
@@ -437,6 +521,7 @@ class WsConnection {
   readonly url: string;
   readonly protocols: string[];
   readonly pageRoute: WebSocketRoute;
+  private readonly ignoreHTTPSErrors: boolean;
 
   private pageQueue: PagePushEvent[] = [];
   private preOpenPageQueue: PagePushEvent[] = [];
@@ -463,10 +548,11 @@ class WsConnection {
 
   private disposed = false;
 
-  constructor(id: string, url: string, protocols: string[]) {
+  constructor(id: string, url: string, protocols: string[], ignoreHTTPSErrors = false) {
     this.id = id;
     this.url = url;
     this.protocols = protocols;
+    this.ignoreHTTPSErrors = ignoreHTTPSErrors;
 
     this.pageRoute = {
       url: () => this.url,
@@ -580,6 +666,20 @@ class WsConnection {
       }
       return;
     }
+    if (this.pageQueue.length >= MAX_PAGE_QUEUE_EVENTS) {
+      // Preserve 'open' and 'close' lifecycle events; drop oldest buffered message on overflow.
+      if (event.type === 'close') {
+        const openEv = this.pageQueue[0]?.type === 'open' ? this.pageQueue[0] : null;
+        this.pageQueue = openEv ? [openEv, event] : [event];
+      } else if (event.type === 'message') {
+        const dropIdx = this.pageQueue[0]?.type === 'open' ? 1 : 0;
+        if (dropIdx < this.pageQueue.length) {
+          this.pageQueue.splice(dropIdx, 1);
+        }
+        this.pageQueue.push(event);
+      }
+      return;
+    }
     this.pageQueue.push(event);
   }
 
@@ -605,6 +705,9 @@ class WsConnection {
 
     if (!this.pageOpened) {
       if (this.serverConnected) {
+        if (this.preOpenPageQueue.length >= MAX_PAGE_QUEUE_EVENTS) {
+          this.preOpenPageQueue.shift();
+        }
         this.preOpenPageQueue.push(ev);
         return;
       }
@@ -634,34 +737,39 @@ class WsConnection {
     }
     this.serverConnected = true;
 
-    this.upstream = createUpstreamWebSocket(this.url, this.protocols, {
-      onOpen: (protocol, extensions) => {
-        if (this.disposed) return;
-        this.emitPageOpen(protocol, extensions);
+    this.upstream = createUpstreamWebSocket(
+      this.url,
+      this.protocols,
+      {
+        onOpen: (protocol, extensions) => {
+          if (this.disposed) return;
+          this.emitPageOpen(protocol, extensions);
+        },
+        onMessage: (message) => {
+          if (this.disposed) return;
+          if (this.serverMessageHandler) {
+            void Promise.resolve(this.serverMessageHandler(message)).catch(() => {});
+          } else {
+            this.sendToPage(message);
+          }
+        },
+        onError: () => {
+          if (this.disposed || this.pageClosed) return;
+          this.pushToPage({ type: 'error' });
+        },
+        onClose: (code, reason, wasClean) => {
+          this.serverClosed = true;
+          if (this.disposed) return;
+          if (this.serverCloseHandler) {
+            void Promise.resolve(this.serverCloseHandler(code, reason)).catch(() => {});
+          } else if (!this.pageClosed) {
+            this.pageClosed = true;
+            this.pushToPage({ type: 'close', code, reason, wasClean });
+          }
+        },
       },
-      onMessage: (message) => {
-        if (this.disposed) return;
-        if (this.serverMessageHandler) {
-          void Promise.resolve(this.serverMessageHandler(message)).catch(() => {});
-        } else {
-          this.sendToPage(message);
-        }
-      },
-      onError: () => {
-        if (this.disposed || this.pageClosed) return;
-        this.pushToPage({ type: 'error' });
-      },
-      onClose: (code, reason, wasClean) => {
-        this.serverClosed = true;
-        if (this.disposed) return;
-        if (this.serverCloseHandler) {
-          void Promise.resolve(this.serverCloseHandler(code, reason)).catch(() => {});
-        } else if (!this.pageClosed) {
-          this.pageClosed = true;
-          this.pushToPage({ type: 'close', code, reason, wasClean });
-        }
-      },
-    });
+      this.ignoreHTTPSErrors
+    );
 
     const serverRoute: WebSocketRoute = {
       url: () => this.url,
@@ -692,15 +800,18 @@ export class WsRouteManager {
   private readonly pageRoutes: WsRouteEntry[] = [];
   private readonly getContextRoutes: () => WsRouteEntry[];
   private readonly matchesUrl: (url: string, pattern: UrlMatcher) => boolean;
+  private readonly ignoreHTTPSErrors: boolean;
   private readonly connections = new Map<string, WsConnection>();
   private disposed = false;
 
   constructor(
     getContextRoutes: () => WsRouteEntry[],
-    matchesUrl: (url: string, pattern: UrlMatcher) => boolean
+    matchesUrl: (url: string, pattern: UrlMatcher) => boolean,
+    ignoreHTTPSErrors = false
   ) {
     this.getContextRoutes = getContextRoutes;
     this.matchesUrl = matchesUrl;
+    this.ignoreHTTPSErrors = ignoreHTTPSErrors;
   }
 
   addPageRoute(entry: WsRouteEntry): void {
@@ -733,15 +844,28 @@ export class WsRouteManager {
     const id = typeof payload?.id === 'string' ? payload.id : '';
 
     if (action === 'open') {
+      if (!id) {
+        return { matched: false };
+      }
       const url = typeof payload?.url === 'string' ? payload.url : '';
-      const protocols = Array.isArray(payload?.protocols)
+      const rawProtocols = Array.isArray(payload?.protocols)
         ? payload.protocols.map((p) => String(p))
         : [];
+      for (const p of rawProtocols) {
+        if (!WS_PROTOCOL_TOKEN_RE.test(p)) {
+          return { matched: false };
+        }
+      }
       const matched = this.findMatch(url);
       if (!matched) {
         return { matched: false };
       }
-      const conn = new WsConnection(id, url, protocols);
+      const existing = this.connections.get(id);
+      if (existing) {
+        existing.dispose();
+        this.connections.delete(id);
+      }
+      const conn = new WsConnection(id, url, rawProtocols, this.ignoreHTTPSErrors);
       this.connections.set(id, conn);
 
       let handlerPromise: Promise<void>;
@@ -784,6 +908,10 @@ export class WsRouteManager {
       const code = typeof payload?.code === 'number' ? payload.code : undefined;
       const reason = typeof payload?.reason === 'string' ? payload.reason : undefined;
       conn.handlePageClose(code, reason);
+      if (payload?.unload === true) {
+        conn.dispose();
+        this.connections.delete(id);
+      }
       return null;
     }
 
@@ -812,6 +940,9 @@ export const WS_ROUTE_INIT_SCRIPT = `(() => {
   if (typeof NativeWebSocket !== 'function') return;
 
   const BINDING = ${JSON.stringify(WS_ROUTE_BINDING_NAME)};
+  const PROTOCOL_TOKEN_RE = /^[!#$%&'*+\\-.^_\`|~0-9A-Za-z]+$/;
+  const priv = new WeakMap();
+  const activeRoutedIds = new Set();
   let nextId = 1;
 
   function bytesToBase64(bytes) {
@@ -848,6 +979,9 @@ export const WS_ROUTE_INIT_SCRIPT = `(() => {
     const list = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
     const seen = new Set();
     for (const p of list) {
+      if (!PROTOCOL_TOKEN_RE.test(p)) {
+        throw new DOMException("The subprotocol '" + p + "' is invalid.", 'SyntaxError');
+      }
       if (seen.has(p)) {
         throw new DOMException("The subprotocol '" + p + "' is duplicated.", 'SyntaxError');
       }
@@ -864,6 +998,20 @@ export const WS_ROUTE_INIT_SCRIPT = `(() => {
     return Promise.resolve(fn(action, payload));
   }
 
+  function cleanupActiveOnUnload() {
+    if (activeRoutedIds.size === 0) return;
+    const ids = Array.from(activeRoutedIds);
+    activeRoutedIds.clear();
+    for (const id of ids) {
+      void bridgeCall('close', { id, code: 1001, reason: 'Page navigating', unload: true }).catch(() => {});
+    }
+  }
+
+  if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('pagehide', cleanupActiveOnUnload);
+    globalThis.addEventListener('beforeunload', cleanupActiveOnUnload);
+  }
+
   class RoutedWebSocket extends EventTarget {
     static CONNECTING = 0;
     static OPEN = 1;
@@ -875,238 +1023,119 @@ export const WS_ROUTE_INIT_SCRIPT = `(() => {
       const resolved = resolveWsUrl(url);
       const protocolList = normalizeProtocols(protocols);
 
-      this._id = 'ws_' + (nextId++) + '_' + Math.random().toString(36).slice(2, 8);
-      this._rawUrl = url;
-      this._rawProtocols = protocols;
-      this._url = resolved.href;
-      this._origin = resolved.origin;
-      this._readyState = RoutedWebSocket.CONNECTING;
-      this._protocol = '';
-      this._extensions = '';
-      this._binaryType = 'blob';
-      this._bufferedAmount = 0;
-
-      this._native = null;
-      this._mode = 'pending'; // 'pending' | 'intercepted' | 'passthrough'
-      this._pendingClose = null;
-      this._sendChain = Promise.resolve();
-
-      this._handlers = { open: null, message: null, error: null, close: null };
-      this._wrappers = { open: null, message: null, error: null, close: null };
+      const st = {
+        id: 'ws_' + (nextId++) + '_' + Math.random().toString(36).slice(2, 8),
+        rawUrl: url,
+        rawProtocols: protocols,
+        url: resolved.href,
+        origin: resolved.origin,
+        readyState: RoutedWebSocket.CONNECTING,
+        protocol: '',
+        extensions: '',
+        binaryType: 'blob',
+        bufferedAmount: 0,
+        native: null,
+        mode: 'pending', // 'pending' | 'intercepted' | 'passthrough'
+        pendingClose: null,
+        sendChain: Promise.resolve(),
+        handlers: { open: null, message: null, error: null, close: null },
+        wrappers: { open: null, message: null, error: null, close: null },
+      };
+      priv.set(this, st);
 
       void bridgeCall('open', {
-        id: this._id,
-        url: this._url,
+        id: st.id,
+        url: st.url,
         protocols: protocolList,
       }).then((res) => {
         if (res && res.matched) {
-          this._mode = 'intercepted';
-          if (this._pendingClose) {
-            const pc = this._pendingClose;
-            this._pendingClose = null;
-            this._sendCloseToNode(pc.code, pc.reason);
+          st.mode = 'intercepted';
+          activeRoutedIds.add(st.id);
+          if (st.pendingClose) {
+            const pc = st.pendingClose;
+            st.pendingClose = null;
+            sendCloseToNode(st, pc.code, pc.reason);
           }
-          void this._runPullLoop();
+          void runPullLoop(this, st);
         } else {
-          this._switchToPassthrough();
+          switchToPassthrough(this, st);
         }
       }, () => {
-        this._switchToPassthrough();
+        switchToPassthrough(this, st);
       });
     }
 
-    get url() { return this._native ? this._native.url : this._url; }
-    get readyState() { return this._native ? this._native.readyState : this._readyState; }
-    get protocol() { return this._native ? this._native.protocol : this._protocol; }
-    get extensions() { return this._native ? this._native.extensions : this._extensions; }
-    get bufferedAmount() { return this._native ? this._native.bufferedAmount : this._bufferedAmount; }
+    get url() { const st = priv.get(this); return st.native ? st.native.url : st.url; }
+    get readyState() { const st = priv.get(this); return st.native ? st.native.readyState : st.readyState; }
+    get protocol() { const st = priv.get(this); return st.native ? st.native.protocol : st.protocol; }
+    get extensions() { const st = priv.get(this); return st.native ? st.native.extensions : st.extensions; }
+    get bufferedAmount() { const st = priv.get(this); return st.native ? st.native.bufferedAmount : st.bufferedAmount; }
 
-    get binaryType() { return this._native ? this._native.binaryType : this._binaryType; }
+    get binaryType() { const st = priv.get(this); return st.native ? st.native.binaryType : st.binaryType; }
     set binaryType(val) {
       if (val !== 'blob' && val !== 'arraybuffer') return;
-      this._binaryType = val;
-      if (this._native) this._native.binaryType = val;
+      const st = priv.get(this);
+      st.binaryType = val;
+      if (st.native) st.native.binaryType = val;
     }
 
-    _getHandler(type) { return this._handlers[type]; }
-    _setHandler(type, fn) {
-      if (this._wrappers[type]) {
-        this.removeEventListener(type, this._wrappers[type]);
-        this._wrappers[type] = null;
-      }
-      if (typeof fn === 'function') {
-        this._handlers[type] = fn;
-        const wrapper = (ev) => fn.call(this, ev);
-        this._wrappers[type] = wrapper;
-        this.addEventListener(type, wrapper);
-      } else {
-        this._handlers[type] = null;
-      }
-    }
-
-    get onopen() { return this._getHandler('open'); }
-    set onopen(fn) { this._setHandler('open', fn); }
-    get onmessage() { return this._getHandler('message'); }
-    set onmessage(fn) { this._setHandler('message', fn); }
-    get onerror() { return this._getHandler('error'); }
-    set onerror(fn) { this._setHandler('error', fn); }
-    get onclose() { return this._getHandler('close'); }
-    set onclose(fn) { this._setHandler('close', fn); }
-
-    _switchToPassthrough() {
-      if (this._mode !== 'pending') return;
-      this._mode = 'passthrough';
-      let native;
-      try {
-        native = this._rawProtocols !== undefined
-          ? new NativeWebSocket(this._rawUrl, this._rawProtocols)
-          : new NativeWebSocket(this._rawUrl);
-      } catch (err) {
-        this._readyState = RoutedWebSocket.CLOSED;
-        this.dispatchEvent(new Event('error'));
-        this.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }));
-        return;
-      }
-      this._native = native;
-      native.binaryType = this._binaryType;
-
-      native.addEventListener('open', () => {
-        this._readyState = native.readyState;
-        this._protocol = native.protocol;
-        this._extensions = native.extensions;
-        this.dispatchEvent(new Event('open'));
-      });
-      native.addEventListener('message', (e) => {
-        this.dispatchEvent(new MessageEvent('message', {
-          data: e.data,
-          origin: e.origin,
-          lastEventId: e.lastEventId,
-        }));
-      });
-      native.addEventListener('error', () => {
-        this._readyState = native.readyState;
-        this.dispatchEvent(new Event('error'));
-      });
-      native.addEventListener('close', (e) => {
-        this._readyState = native.readyState;
-        this.dispatchEvent(new CloseEvent('close', {
-          code: e.code,
-          reason: e.reason,
-          wasClean: e.wasClean,
-        }));
-      });
-
-      if (this._pendingClose) {
-        const pc = this._pendingClose;
-        this._pendingClose = null;
-        if (pc.code !== undefined) native.close(pc.code, pc.reason);
-        else native.close();
-      }
-    }
-
-    async _runPullLoop() {
-      while (this._readyState !== RoutedWebSocket.CLOSED) {
-        let events;
-        try {
-          events = await bridgeCall('pull', { id: this._id });
-        } catch {
-          break;
-        }
-        if (!Array.isArray(events)) break;
-        for (const ev of events) {
-          if (!ev || typeof ev !== 'object') continue;
-          if (ev.type === 'open') {
-            if (this._readyState === RoutedWebSocket.CONNECTING) {
-              this._readyState = RoutedWebSocket.OPEN;
-              this._protocol = ev.protocol || '';
-              this._extensions = ev.extensions || '';
-              this.dispatchEvent(new Event('open'));
-            }
-          } else if (ev.type === 'message') {
-            if (this._readyState === RoutedWebSocket.CLOSED) continue;
-            let data;
-            if (ev.kind === 'binary') {
-              const bytes = base64ToBytes(ev.data || '');
-              data = this._binaryType === 'arraybuffer'
-                ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-                : new Blob([bytes]);
-            } else {
-              data = ev.data ?? '';
-            }
-            this.dispatchEvent(new MessageEvent('message', { data, origin: this._origin }));
-          } else if (ev.type === 'error') {
-            this.dispatchEvent(new Event('error'));
-          } else if (ev.type === 'close') {
-            if (this._readyState !== RoutedWebSocket.CLOSED) {
-              this._readyState = RoutedWebSocket.CLOSED;
-              this.dispatchEvent(new CloseEvent('close', {
-                code: typeof ev.code === 'number' ? ev.code : 1005,
-                reason: typeof ev.reason === 'string' ? ev.reason : '',
-                wasClean: ev.wasClean !== false,
-              }));
-            }
-            return;
-          }
-        }
-      }
-    }
-
-    _sendCloseToNode(code, reason) {
-      this._sendChain = this._sendChain.then(() =>
-        bridgeCall('close', {
-          id: this._id,
-          code: code !== undefined ? code : 1000,
-          reason: reason !== undefined ? String(reason) : '',
-        })
-      ).catch(() => {});
-    }
+    get onopen() { return priv.get(this).handlers.open; }
+    set onopen(fn) { setEventHandler(this, priv.get(this), 'open', fn); }
+    get onmessage() { return priv.get(this).handlers.message; }
+    set onmessage(fn) { setEventHandler(this, priv.get(this), 'message', fn); }
+    get onerror() { return priv.get(this).handlers.error; }
+    set onerror(fn) { setEventHandler(this, priv.get(this), 'error', fn); }
+    get onclose() { return priv.get(this).handlers.close; }
+    set onclose(fn) { setEventHandler(this, priv.get(this), 'close', fn); }
 
     send(data) {
-      if (this._native) {
-        return this._native.send(data);
+      const st = priv.get(this);
+      if (st.native) {
+        return st.native.send(data);
       }
-      if (this._readyState === RoutedWebSocket.CONNECTING) {
+      if (st.readyState === RoutedWebSocket.CONNECTING) {
         throw new DOMException(
           "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
           'InvalidStateError'
         );
       }
-      if (this._readyState === RoutedWebSocket.CLOSING || this._readyState === RoutedWebSocket.CLOSED) {
+      if (st.readyState === RoutedWebSocket.CLOSING || st.readyState === RoutedWebSocket.CLOSED) {
         return;
       }
 
       if (typeof data === 'string') {
-        this._sendChain = this._sendChain.then(() =>
-          bridgeCall('send', { id: this._id, kind: 'text', data })
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'text', data })
         ).catch(() => {});
       } else if (data instanceof ArrayBuffer) {
         const b64 = bytesToBase64(new Uint8Array(data));
-        this._sendChain = this._sendChain.then(() =>
-          bridgeCall('send', { id: this._id, kind: 'binary', data: b64 })
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'binary', data: b64 })
         ).catch(() => {});
       } else if (ArrayBuffer.isView(data)) {
         const b64 = bytesToBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-        this._sendChain = this._sendChain.then(() =>
-          bridgeCall('send', { id: this._id, kind: 'binary', data: b64 })
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'binary', data: b64 })
         ).catch(() => {});
       } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
-        this._sendChain = this._sendChain.then(async () => {
+        st.sendChain = st.sendChain.then(async () => {
           const buf = await data.arrayBuffer();
           const b64 = bytesToBase64(new Uint8Array(buf));
-          await bridgeCall('send', { id: this._id, kind: 'binary', data: b64 });
+          await bridgeCall('send', { id: st.id, kind: 'binary', data: b64 });
         }).catch(() => {});
       } else {
         const str = String(data);
-        this._sendChain = this._sendChain.then(() =>
-          bridgeCall('send', { id: this._id, kind: 'text', data: str })
+        st.sendChain = st.sendChain.then(() =>
+          bridgeCall('send', { id: st.id, kind: 'text', data: str })
         ).catch(() => {});
       }
     }
 
     close(code, reason) {
-      if (this._native) {
-        if (code !== undefined) return this._native.close(code, reason);
-        return this._native.close();
+      const st = priv.get(this);
+      if (st.native) {
+        if (code !== undefined) return st.native.close(code, reason);
+        return st.native.close();
       }
       if (code !== undefined) {
         if (typeof code !== 'number' || (code !== 1000 && (code < 3000 || code > 4999))) {
@@ -1116,15 +1145,142 @@ export const WS_ROUTE_INIT_SCRIPT = `(() => {
           );
         }
       }
-      if (this._readyState === RoutedWebSocket.CLOSING || this._readyState === RoutedWebSocket.CLOSED) {
+      if (st.readyState === RoutedWebSocket.CLOSING || st.readyState === RoutedWebSocket.CLOSED) {
         return;
       }
-      this._readyState = RoutedWebSocket.CLOSING;
-      if (this._mode === 'pending') {
-        this._pendingClose = { code, reason };
+      st.readyState = RoutedWebSocket.CLOSING;
+      if (st.mode === 'pending') {
+        st.pendingClose = { code, reason };
       } else {
-        this._sendCloseToNode(code, reason);
+        sendCloseToNode(st, code, reason);
       }
+    }
+  }
+
+  function setEventHandler(self, st, type, fn) {
+    if (st.wrappers[type]) {
+      self.removeEventListener(type, st.wrappers[type]);
+      st.wrappers[type] = null;
+    }
+    if (typeof fn === 'function') {
+      st.handlers[type] = fn;
+      const wrapper = (ev) => fn.call(self, ev);
+      st.wrappers[type] = wrapper;
+      self.addEventListener(type, wrapper);
+    } else {
+      st.handlers[type] = null;
+    }
+  }
+
+  function sendCloseToNode(st, code, reason) {
+    st.sendChain = st.sendChain.then(() =>
+      bridgeCall('close', {
+        id: st.id,
+        code: code !== undefined ? code : 1000,
+        reason: reason !== undefined ? String(reason) : '',
+      })
+    ).catch(() => {});
+  }
+
+  function switchToPassthrough(self, st) {
+    if (st.mode !== 'pending') return;
+    st.mode = 'passthrough';
+    let native;
+    try {
+      native = st.rawProtocols !== undefined
+        ? new NativeWebSocket(st.rawUrl, st.rawProtocols)
+        : new NativeWebSocket(st.rawUrl);
+    } catch {
+      st.readyState = RoutedWebSocket.CLOSED;
+      self.dispatchEvent(new Event('error'));
+      self.dispatchEvent(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }));
+      return;
+    }
+    st.native = native;
+    native.binaryType = st.binaryType;
+
+    native.addEventListener('open', () => {
+      st.readyState = native.readyState;
+      st.protocol = native.protocol;
+      st.extensions = native.extensions;
+      self.dispatchEvent(new Event('open'));
+    });
+    native.addEventListener('message', (e) => {
+      self.dispatchEvent(new MessageEvent('message', {
+        data: e.data,
+        origin: e.origin,
+        lastEventId: e.lastEventId,
+      }));
+    });
+    native.addEventListener('error', () => {
+      st.readyState = native.readyState;
+      self.dispatchEvent(new Event('error'));
+    });
+    native.addEventListener('close', (e) => {
+      st.readyState = native.readyState;
+      self.dispatchEvent(new CloseEvent('close', {
+        code: e.code,
+        reason: e.reason,
+        wasClean: e.wasClean,
+      }));
+    });
+
+    if (st.pendingClose) {
+      const pc = st.pendingClose;
+      st.pendingClose = null;
+      if (pc.code !== undefined) native.close(pc.code, pc.reason);
+      else native.close();
+    }
+  }
+
+  async function runPullLoop(self, st) {
+    try {
+      while (st.readyState !== RoutedWebSocket.CLOSED) {
+        let events;
+        try {
+          events = await bridgeCall('pull', { id: st.id });
+        } catch {
+          break;
+        }
+        if (!Array.isArray(events)) break;
+        for (const ev of events) {
+          if (!ev || typeof ev !== 'object') continue;
+          if (ev.type === 'open') {
+            if (st.readyState === RoutedWebSocket.CONNECTING) {
+              st.readyState = RoutedWebSocket.OPEN;
+              st.protocol = ev.protocol || '';
+              st.extensions = ev.extensions || '';
+              self.dispatchEvent(new Event('open'));
+            }
+          } else if (ev.type === 'message') {
+            if (st.readyState === RoutedWebSocket.CLOSED) continue;
+            let data;
+            if (ev.kind === 'binary') {
+              const bytes = base64ToBytes(ev.data || '');
+              data = st.binaryType === 'arraybuffer'
+                ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+                : new Blob([bytes]);
+            } else {
+              data = ev.data ?? '';
+            }
+            self.dispatchEvent(new MessageEvent('message', { data, origin: st.origin }));
+          } else if (ev.type === 'error') {
+            self.dispatchEvent(new Event('error'));
+          } else if (ev.type === 'close') {
+            if (st.readyState !== RoutedWebSocket.CLOSED) {
+              st.readyState = RoutedWebSocket.CLOSED;
+              self.dispatchEvent(new CloseEvent('close', {
+                code: typeof ev.code === 'number' ? ev.code : 1005,
+                reason: typeof ev.reason === 'string' ? ev.reason : '',
+                wasClean: ev.wasClean !== false,
+              }));
+            }
+            return;
+          }
+        }
+      }
+    } finally {
+      activeRoutedIds.delete(st.id);
     }
   }
 

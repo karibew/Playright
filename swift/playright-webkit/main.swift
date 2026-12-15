@@ -708,8 +708,35 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// `::1`). Those (and `https://`) stay on the JS/WKNavigationDelegate fallback while all other
     /// `http://` hosts (including `*.localhost`) flow through the native per-context proxy.
     static func isLoopbackHost(_ rawHost: String) -> Bool {
-        let h = rawHost.lowercased()
-        return h == "localhost" || h == "::1" || h == "[::1]" || h.hasPrefix("127.")
+        var h = rawHost.lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") {
+            h = String(h.dropFirst().dropLast())
+        }
+        while h.hasSuffix(".") {
+            h.removeLast()
+        }
+        if h == "localhost" || h == "::1" {
+            return true
+        }
+        let ipv4Candidate: String
+        if h.hasPrefix("::ffff:") {
+            let tail = String(h.dropFirst("::ffff:".count))
+            if tail.hasPrefix("7f") && tail.contains(":") {
+                return true
+            }
+            ipv4Candidate = tail
+        } else {
+            ipv4Candidate = h
+        }
+        let parts = ipv4Candidate.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4,
+           let a = UInt8(parts[0]), a == 127,
+           UInt8(parts[1]) != nil,
+           UInt8(parts[2]) != nil,
+           UInt8(parts[3]) != nil {
+            return true
+        }
+        return false
     }
 
     func isNativeProxiedHttp(_ url: URL) -> Bool {
@@ -1346,6 +1373,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           const fromCC = String.fromCharCode, btoaF = btoa, atobF = atob;
           const URLC = URL, RegExpC = RegExp;
           const urlHref = getter(URL.prototype, 'href');
+          const urlHostname = getter(URL.prototype, 'hostname');
           const reExec = uncurry(RegExp.prototype.exec);
           const sCharCodeAt = uncurry(String.prototype.charCodeAt);
           const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
@@ -1871,12 +1899,31 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           });
 
           const NATIVE_HTTP_PROXY = \(nativeProxyActive ? "true" : "false");
+          const isLoopbackHostname = (raw) => {
+            let h = sLower(Str(raw || ''));
+            if (sSlice(h, 0, 1) === '[' && sSlice(h, -1) === ']') h = sSlice(h, 1, -1);
+            while (sSlice(h, -1) === '.') h = sSlice(h, 0, -1);
+            if (h === 'localhost' || h === '::1') return true;
+            let ip4 = h;
+            if (sSlice(h, 0, 7) === '::ffff:') {
+              const tail = sSlice(h, 7);
+              if (sSlice(tail, 0, 2) === '7f' && sIndexOf(tail, ':') >= 0) return true;
+              ip4 = tail;
+            }
+            const parts = sSplit(ip4, '.');
+            if (parts.length === 4 && parts[0] === '127') {
+              for (let i = 1; i < 4; i++) {
+                if (!sTest(/^(?:0|[1-9]\\d{0,2})$/, parts[i]) || Num(parts[i]) > 255) return false;
+              }
+              return true;
+            }
+            return false;
+          };
           const isPlainHttp = (u) => {
             if (typeof u !== 'string' || sSlice(sLower(u), 0, 7) !== 'http://') return false;
             try {
-              const h = sLower(new URL(u).hostname);
-              if (h === 'localhost' || h === '::1' || h === '[::1]' || sSlice(h, 0, 4) === '127.') return false;
-              return true;
+              const h = urlHostname(new URLC(u));
+              return !isLoopbackHostname(h);
             } catch {
               return false;
             }

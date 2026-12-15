@@ -30,6 +30,7 @@ const MAX_IN_FLIGHT_ENTRIES: usize = 256;
 const MAX_PENDING_ROUTES: usize = 1024;
 const ROUTE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_PEEK_TIMEOUT: Duration = Duration::from_secs(10);
 const CROSS_SITE_SETTLE_CAP: Duration = Duration::from_secs(2);
 
 struct PageRegistration {
@@ -450,6 +451,7 @@ struct HttpResponseHead {
 }
 
 struct ParsedUrl {
+    scheme: &'static str,
     host: String,
     port: u16,
     path_and_query: String,
@@ -458,7 +460,43 @@ struct ParsedUrl {
     full_url: String,
 }
 
+fn is_valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn sanitize_header_value(val: &str) -> String {
+    if !val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return val.to_string();
+    }
+    val.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
 fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
+    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
     let (scheme, rest) = if let Some(r) = raw.strip_prefix("http://") {
         ("http", r)
     } else if let Some(r) = raw.strip_prefix("https://") {
@@ -466,12 +504,16 @@ fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     } else {
         return None;
     };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let slash_idx = rest.find('/');
+    let query_idx = rest.find('?');
+    let (authority, path_and_query) = match (slash_idx, query_idx) {
+        (Some(s), Some(q)) if q < s => (&rest[..q], format!("/{}", &rest[q..])),
+        (Some(s), _) => (&rest[..s], rest[s..].to_string()),
+        (None, Some(q)) => (&rest[..q], format!("/{}", &rest[q..])),
+        (None, None) => (rest, "/".to_string()),
     };
-    let (host, port) = split_host_port(authority, if scheme == "https" { 443 } else { 80 })?;
     let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = split_host_port(authority, default_port)?;
     let host_header = if port == default_port {
         host.clone()
     } else {
@@ -480,9 +522,10 @@ fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     let origin = format!("{scheme}://{host_header}");
     let full_url = format!("{origin}{path_and_query}");
     Some(ParsedUrl {
+        scheme,
         host,
         port,
-        path_and_query: path_and_query.to_string(),
+        path_and_query,
         host_header,
         origin,
         full_url,
@@ -756,24 +799,41 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
+async fn read_line_limited<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_line(buf).await?;
+    if n > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP line exceeds limit",
+        ));
+    }
+    Ok(n)
+}
+
 async fn read_request_head<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> std::io::Result<Option<HttpRequestHead>> {
     let mut line = String::new();
     let mut total = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        total += n;
-        if total > MAX_HEADER_BLOCK_BYTES {
+        let remaining = MAX_HEADER_BLOCK_BYTES.saturating_sub(total);
+        if remaining == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "request line too large",
             ));
         }
+        let n = read_line_limited(reader, &mut line, remaining).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        total += n;
         if line != "\r\n" && line != "\n" {
             break;
         }
@@ -783,7 +843,7 @@ async fn read_request_head<R: AsyncRead + Unpin>(
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-    if method.is_empty() || target.is_empty() {
+    if !is_valid_token(&method) || target.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "malformed request line",
@@ -792,8 +852,14 @@ async fn read_request_head<R: AsyncRead + Unpin>(
 
     let mut headers = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let remaining = MAX_HEADER_BLOCK_BYTES.saturating_sub(total);
+        if remaining == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
+        }
+        let n = read_line_limited(reader, &mut line, remaining).await?;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -801,12 +867,6 @@ async fn read_request_head<R: AsyncRead + Unpin>(
             ));
         }
         total += n;
-        if total > MAX_HEADER_BLOCK_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "request headers too large",
-            ));
-        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -829,7 +889,7 @@ async fn read_response_head<R: AsyncRead + Unpin>(
 ) -> std::io::Result<HttpResponseHead> {
     let mut line = String::new();
     let mut total = 0usize;
-    let n = reader.read_line(&mut line).await?;
+    let n = read_line_limited(reader, &mut line, MAX_HEADER_BLOCK_BYTES).await?;
     if n == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -848,23 +908,23 @@ async fn read_response_head<R: AsyncRead + Unpin>(
         })?;
     let reason = parts
         .next()
-        .map(ToString::to_string)
+        .map(sanitize_header_value)
         .unwrap_or_else(|| status_reason(status).to_string());
 
     let mut headers = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        if total > MAX_HEADER_BLOCK_BYTES {
+        let remaining = MAX_HEADER_BLOCK_BYTES.saturating_sub(total);
+        if remaining == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "response headers too large",
             ));
         }
+        let n = read_line_limited(reader, &mut line, remaining).await?;
+        if n == 0 {
+            break;
+        }
+        total += n;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -888,8 +948,7 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
     let mut out = Vec::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = read_line_limited(reader, &mut line, 4096).await?;
         if n == 0 {
             break;
         }
@@ -903,9 +962,17 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
         })?;
         if size == 0 {
+            let mut trailer_total = 0usize;
             loop {
-                line.clear();
-                let tn = reader.read_line(&mut line).await?;
+                let remaining = MAX_HEADER_BLOCK_BYTES.saturating_sub(trailer_total);
+                if remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "chunked trailers too large",
+                    ));
+                }
+                let tn = read_line_limited(reader, &mut line, remaining).await?;
+                trailer_total += tn;
                 if tn == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
@@ -983,12 +1050,14 @@ fn looks_like_http_method(prefix: &[u8]) -> bool {
 }
 
 async fn emit_telemetry(state: &Arc<Mutex<ProxyState>>, kind: TelemetryEventKind) {
-    let senders: Vec<broadcast::Sender<EngineRawEvent>> = {
+    // Emit to a single registered page per context (primary/first) so multi-page contexts do not
+    // duplicate `context.on('request'/'response')` N times for the same proxied request.
+    let sender: Option<broadcast::Sender<EngineRawEvent>> = {
         let st = state.lock().await;
-        st.pages.iter().map(|p| p.events_tx.clone()).collect()
+        st.pages.first().map(|p| p.events_tx.clone())
     };
-    for tx in senders {
-        let _ = tx.send(EngineRawEvent::Telemetry(kind.clone()));
+    if let Some(tx) = sender {
+        let _ = tx.send(EngineRawEvent::Telemetry(kind));
     }
 }
 
@@ -1087,9 +1156,9 @@ async fn handle_client_connection(
                     }
                     Vec::new()
                 }
-                res = reader.fill_buf() => {
+                res = tokio::time::timeout(CONNECT_PEEK_TIMEOUT, reader.fill_buf()) => {
                     match res {
-                        Ok(b) if !b.is_empty() => b[..b.len().min(16)].to_vec(),
+                        Ok(Ok(b)) if !b.is_empty() => b[..b.len().min(16)].to_vec(),
                         _ => return,
                     }
                 }
@@ -1126,9 +1195,15 @@ async fn handle_client_connection(
             return;
         }
 
-        let req_body = match read_body(&mut reader, &head.headers, MAX_REQUEST_BODY_BYTES, false).await {
-            Ok(b) => b,
-            Err(_) => return,
+        let req_body = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => return,
+            res = read_body(&mut reader, &head.headers, MAX_REQUEST_BODY_BYTES, false) => {
+                match res {
+                    Ok(b) => b,
+                    Err(_) => return,
+                }
+            }
         };
 
         let ctx = HttpExchangeCtx {
@@ -1241,7 +1316,8 @@ async fn handle_http_request(
 
     // Inject context extraHTTPHeaders (never leaked to JS!).
     for (k, v) in &extra_headers {
-        if k.eq_ignore_ascii_case("host")
+        if !is_valid_token(k)
+            || k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("transfer-encoding")
             || k.eq_ignore_ascii_case("proxy-authorization")
@@ -1249,7 +1325,7 @@ async fn handle_http_request(
         {
             continue;
         }
-        set_header(&mut headers, k, v.clone());
+        set_header(&mut headers, k, sanitize_header_value(v));
     }
 
     // Preemptive httpCredentials when `send == "always"`.
@@ -1347,14 +1423,26 @@ async fn handle_http_request(
                         .as_deref()
                         .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
                         .unwrap_or_default();
-                    let mut resp_headers: Vec<(String, String)> = fulfill_headers
-                        .into_iter()
-                        .filter(|(k, _)| {
-                            !k.eq_ignore_ascii_case("content-length")
-                                && !k.eq_ignore_ascii_case("transfer-encoding")
-                                && !k.eq_ignore_ascii_case("connection")
-                        })
-                        .collect();
+                    let mut resp_headers: Vec<(String, String)> = Vec::new();
+                    for (k, v) in fulfill_headers {
+                        if !is_valid_token(&k)
+                            || k.eq_ignore_ascii_case("content-length")
+                            || k.eq_ignore_ascii_case("transfer-encoding")
+                            || k.eq_ignore_ascii_case("connection")
+                        {
+                            continue;
+                        }
+                        if k.eq_ignore_ascii_case("set-cookie") {
+                            for line in v.split('\n') {
+                                let clean = sanitize_header_value(line).trim().to_string();
+                                if !clean.is_empty() {
+                                    resp_headers.push(("Set-Cookie".to_string(), clean));
+                                }
+                            }
+                        } else {
+                            resp_headers.push((k, sanitize_header_value(&v)));
+                        }
+                    }
                     let content_type = get_header(&resp_headers, "content-type").map(ToString::to_string);
                     let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
                     if !no_body_status {
@@ -1494,15 +1582,27 @@ async fn handle_http_request(
                     headers: next_headers,
                     post_data_base64,
                 } => {
-                    if let Some(re_parsed) = next_url.as_deref().and_then(parse_http_url) {
+                    if let Some(re_parsed) = next_url
+                        .as_deref()
+                        .and_then(parse_http_url)
+                        .filter(|p| p.scheme == "http")
+                    {
                         parsed = re_parsed;
                         set_header(&mut headers, "Host", parsed.host_header.clone());
                     }
-                    if let Some(m) = next_method {
+                    if let Some(m) = next_method.filter(|m| is_valid_token(m)) {
                         method = m;
                     }
                     if let Some(h) = next_headers {
-                        let mut next_vec: Vec<(String, String)> = h.into_iter().collect();
+                        let mut next_vec: Vec<(String, String)> = h
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                is_valid_token(k)
+                                    && !k.eq_ignore_ascii_case("proxy-authorization")
+                                    && !k.eq_ignore_ascii_case("proxy-connection")
+                            })
+                            .map(|(k, v)| (k, sanitize_header_value(&v)))
+                            .collect();
                         if !has_header(&next_vec, "host") {
                             next_vec.push(("Host".to_string(), parsed.host_header.clone()));
                         }
@@ -1599,7 +1699,20 @@ async fn handle_http_request(
     let mut attempt = 0u8;
     let upstream_result = loop {
         attempt += 1;
-        match forward_to_upstream(&parsed, &method, &headers, &body, is_websocket).await {
+        let fwd = tokio::select! {
+            biased;
+            changed = ctx.shutdown_rx.changed() => {
+                if changed.is_err() || *ctx.shutdown_rx.borrow() {
+                    if track_in_flight {
+                        ctx.state.lock().await.in_flight.remove(&req_seq);
+                    }
+                    return ExchangeOutcome::Close;
+                }
+                Err("net::ERR_ABORTED".to_string())
+            }
+            res = forward_to_upstream(&parsed, &method, &headers, &body, is_websocket) => res,
+        };
+        match fwd {
             Ok(UpstreamReply::WebSocketUpgrade {
                 head: resp_head,
                 upstream,
@@ -1868,8 +1981,11 @@ async fn forward_to_upstream(
 
     let mut wrote_host = false;
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("transfer-encoding")
+        if !is_valid_token(k)
+            || k.eq_ignore_ascii_case("transfer-encoding")
             || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("proxy-authorization")
+            || k.eq_ignore_ascii_case("proxy-connection")
             || (!is_websocket && k.eq_ignore_ascii_case("connection"))
         {
             continue;
@@ -1877,9 +1993,10 @@ async fn forward_to_upstream(
         if k.eq_ignore_ascii_case("host") {
             wrote_host = true;
         }
+        let clean_v = sanitize_header_value(v);
         req_buf.extend_from_slice(k.as_bytes());
         req_buf.extend_from_slice(b": ");
-        req_buf.extend_from_slice(v.as_bytes());
+        req_buf.extend_from_slice(clean_v.as_bytes());
         req_buf.extend_from_slice(b"\r\n");
     }
     if !wrote_host {
@@ -1907,9 +2024,16 @@ async fn forward_to_upstream(
     let _ = upstream.flush().await;
 
     let mut upstream_reader = BufReader::new(upstream);
-    let resp_head = read_response_head(&mut upstream_reader)
+    let mut resp_head = read_response_head(&mut upstream_reader)
         .await
         .map_err(|e| format!("net::ERR_EMPTY_RESPONSE: {e}"))?;
+    let mut interim_count = 0u8;
+    while (100..200).contains(&resp_head.status) && resp_head.status != 101 && interim_count < 8 {
+        interim_count += 1;
+        resp_head = read_response_head(&mut upstream_reader)
+            .await
+            .map_err(|e| format!("net::ERR_EMPTY_RESPONSE: {e}"))?;
+    }
 
     if resp_head.status == 101 {
         let buffered = upstream_reader.buffer().to_vec();
@@ -1962,11 +2086,16 @@ async fn write_http_response_head(
     headers: &[(String, String)],
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    let clean_reason = sanitize_header_value(reason);
+    buf.extend_from_slice(format!("HTTP/1.1 {status} {clean_reason}\r\n").as_bytes());
     for (k, v) in headers {
+        if !is_valid_token(k) {
+            continue;
+        }
+        let clean_v = sanitize_header_value(v);
         buf.extend_from_slice(k.as_bytes());
         buf.extend_from_slice(b": ");
-        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(clean_v.as_bytes());
         buf.extend_from_slice(b"\r\n");
     }
     buf.extend_from_slice(b"\r\n");
@@ -1982,11 +2111,16 @@ async fn write_http_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(256 + body.len());
-    buf.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    let clean_reason = sanitize_header_value(reason);
+    buf.extend_from_slice(format!("HTTP/1.1 {status} {clean_reason}\r\n").as_bytes());
     for (k, v) in headers {
+        if !is_valid_token(k) {
+            continue;
+        }
+        let clean_v = sanitize_header_value(v);
         buf.extend_from_slice(k.as_bytes());
         buf.extend_from_slice(b": ");
-        buf.extend_from_slice(v.as_bytes());
+        buf.extend_from_slice(clean_v.as_bytes());
         buf.extend_from_slice(b"\r\n");
     }
     buf.extend_from_slice(b"\r\n");

@@ -24,6 +24,7 @@ const VIDEO_JPEG_QUALITY: u8 = 75;
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const CAPTURE_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const FINALIZE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+const FFMPEG_ENCODE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STORED_FRAMES: usize = 3000;
 const MAX_STORED_BYTES: usize = 64 * 1024 * 1024;
 const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
@@ -352,7 +353,21 @@ fn encode_with_ffmpeg(frames: &[RecordedFrame], output_path: &Path) -> bool {
 
     let fps = estimate_fps(frames);
     let fps_str = format!("{fps:.2}");
-    let out_str = output_path.to_string_lossy().to_string();
+    let tmp_path = output_path.with_extension("webm.tmp");
+    let raw_out = if tmp_path.is_absolute() {
+        tmp_path.to_string_lossy().to_string()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&tmp_path))
+            .unwrap_or_else(|_| tmp_path.clone())
+            .to_string_lossy()
+            .to_string()
+    };
+    let out_str = if raw_out.starts_with('-') {
+        format!("./{raw_out}")
+    } else {
+        raw_out
+    };
 
     let mut child = match StdCommand::new("ffmpeg")
         .args([
@@ -405,16 +420,41 @@ fn encode_with_ffmpeg(frames: &[RecordedFrame], output_path: &Path) -> bool {
         let _ = stdin.flush();
     }
 
-    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let deadline = Instant::now() + FFMPEG_ENCODE_TIMEOUT;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
     if !ok {
-        let _ = std::fs::remove_file(output_path);
+        let _ = std::fs::remove_file(&tmp_path);
         return false;
     }
 
-    match std::fs::read(output_path) {
-        Ok(data) if data.len() >= 16 && data[..4] == EBML_MAGIC => true,
+    match std::fs::read(&tmp_path) {
+        Ok(data) if data.len() >= 16 && data[..4] == EBML_MAGIC => {
+            if std::fs::rename(&tmp_path, output_path).is_ok() {
+                true
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                false
+            }
+        }
         _ => {
-            let _ = std::fs::remove_file(output_path);
+            let _ = std::fs::remove_file(&tmp_path);
             false
         }
     }

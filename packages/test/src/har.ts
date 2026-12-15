@@ -228,6 +228,9 @@ export function createZipArchive(files: Array<{ name: string; data: Buffer }>): 
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
+const MAX_ZIP_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
+
 export function readZipArchive(buf: Buffer): Map<string, Buffer> {
   if (buf.length < 22) {
     throw new Error('Invalid ZIP archive: file too short');
@@ -251,34 +254,52 @@ export function readZipArchive(buf: Buffer): Map<string, Buffer> {
   const totalEntries = buf.readUInt16LE(eocdOffset + 10);
   const cdSize = buf.readUInt32LE(eocdOffset + 12);
   const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  if (cdOffset + cdSize > buf.length) {
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('Unsupported ZIP64 archive');
+  }
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > buf.length) {
     throw new Error('Invalid ZIP archive: Central Directory out of bounds');
   }
 
   const result = new Map<string, Buffer>();
+  let totalDecompressed = 0;
   let pos = cdOffset;
   for (let i = 0; i < totalEntries; i++) {
-    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) {
+    if (pos + 46 > cdEnd || buf.readUInt32LE(pos) !== 0x02014b50) {
       throw new Error(`Invalid ZIP archive: bad Central Directory header at offset ${pos}`);
     }
     const method = buf.readUInt16LE(pos + 10);
     const expectedCrc = buf.readUInt32LE(pos + 16);
     const compSize = buf.readUInt32LE(pos + 20);
+    const uncompSize = buf.readUInt32LE(pos + 24);
     const nameLen = buf.readUInt16LE(pos + 28);
     const extraLen = buf.readUInt16LE(pos + 30);
     const commentLen = buf.readUInt16LE(pos + 32);
     const localOffset = buf.readUInt32LE(pos + 42);
 
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
+      throw new Error('Unsupported ZIP64 entry');
+    }
+
     const nameEnd = pos + 46 + nameLen;
-    if (nameEnd > buf.length) {
-      throw new Error('Invalid ZIP archive: entry name out of bounds');
+    const nextPos = nameEnd + extraLen + commentLen;
+    if (nameEnd > cdEnd || nextPos > cdEnd) {
+      throw new Error('Invalid ZIP archive: Central Directory entry out of bounds');
     }
     const rawName = buf.subarray(pos + 46, nameEnd).toString('utf8');
-    pos = nameEnd + extraLen + commentLen;
+    pos = nextPos;
 
     // Skip directory entries
     if (rawName.endsWith('/')) continue;
     const safeName = validateZipEntryName(rawName);
+
+    if (uncompSize > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error(`ZIP entry "${safeName}" exceeds max size (${MAX_ZIP_ENTRY_BYTES} bytes)`);
+    }
+    if (totalDecompressed + uncompSize > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP archive exceeds max total decompressed size (${MAX_ZIP_TOTAL_BYTES} bytes)`);
+    }
 
     if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
       throw new Error(`Invalid ZIP archive: bad Local File Header for "${safeName}"`);
@@ -295,9 +316,19 @@ export function readZipArchive(buf: Buffer): Map<string, Buffer> {
     if (method === 0) {
       raw = Buffer.from(compSlice);
     } else if (method === 8) {
-      raw = zlib.inflateRawSync(compSlice);
+      raw = zlib.inflateRawSync(compSlice, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for "${safeName}"`);
+    }
+
+    if (raw.length !== uncompSize) {
+      throw new Error(
+        `Invalid ZIP archive: entry "${safeName}" size mismatch (expected ${uncompSize}, got ${raw.length})`
+      );
+    }
+    totalDecompressed += raw.length;
+    if (totalDecompressed > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP archive exceeds max total decompressed size (${MAX_ZIP_TOTAL_BYTES} bytes)`);
     }
 
     if ((expectedCrc !== 0 || raw.length > 0) && crc32(raw) !== expectedCrc) {
@@ -712,8 +743,14 @@ export class HarRouter {
     let curMethod = method.toUpperCase();
     let curPostData = postData;
     let lastEntry: HarEntry | null = null;
+    const visitedUrls = new Set<string>();
 
     for (let hop = 0; hop < 20; hop++) {
+      const visitKey = `${curMethod} ${parseUrlForMatch(curUrl).withoutHash}`;
+      if (visitedUrls.has(visitKey)) {
+        return lastEntry;
+      }
+      visitedUrls.add(visitKey);
       const idx = this.findMatchingEntryIndex(curUrl, curMethod, headers, curPostData);
       if (idx < 0) {
         return lastEntry;
@@ -1102,8 +1139,9 @@ export class HarRecorder {
         content.size = body.length;
         delete content._file;
         const looksText = isTextMimeType(item.mimeType) && !body.includes(0);
-        if (looksText) {
-          content.text = body.toString('utf8');
+        const decoded = looksText ? body.toString('utf8') : null;
+        if (decoded !== null && Buffer.from(decoded, 'utf8').equals(body)) {
+          content.text = decoded;
           delete content.encoding;
         } else {
           content.text = body.toString('base64');
@@ -1118,7 +1156,7 @@ export class HarRecorder {
       version: '1.2',
       creator: {
         name: 'PlayRight',
-        version: '0.3.14',
+        version: '0.3.15',
       },
       ...(this.mode === 'full'
         ? { browser: { name: this.browserName, version: '' } }

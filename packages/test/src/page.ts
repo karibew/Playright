@@ -846,7 +846,7 @@ export class VideoImpl implements Video {
   }
 
   async path(): Promise<string> {
-    return await this.finalizedPromise;
+    return this.finalizedPath ?? this.targetPath;
   }
 
   async saveAs(targetPath: string): Promise<void> {
@@ -3615,7 +3615,7 @@ ${rawExpr}
         if (fsSync.existsSync(video.targetPath)) {
           video.markFinalized(video.targetPath);
         } else {
-          video.markFinalized(video.targetPath);
+          video.markFailed(new Error(`Video recording timed out before finalizing ${video.targetPath}`));
         }
       } catch (err) {
         if (fsSync.existsSync(video.targetPath)) {
@@ -3653,6 +3653,7 @@ ${rawExpr}
 
   async close(): Promise<void> {
     if (this.closed) return;
+    await this.flushNetworkNow().catch(() => undefined);
     await this.flushHarRecorders();
     this.closed = true;
     onPageUrl(this.sessionId, null);

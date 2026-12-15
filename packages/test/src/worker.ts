@@ -538,6 +538,7 @@ const CONTEXT_OPTION_KEYS = [
   'httpCredentials',
   'javaScriptEnabled',
   'recordHar',
+  'video',
 ] as const;
 
 function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
@@ -1560,6 +1561,7 @@ async function main(): Promise<void> {
 
             let sessionId: string | null = null;
             let context: BrowserContextImpl | null = null;
+            let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
             let failedErr: unknown = null;
             let skippedDynamic = false;
             let failureSomPath: string | undefined;
@@ -1610,16 +1612,19 @@ async function main(): Promise<void> {
               const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
               // A `test.slow()` inside the body must not triple it a second time.
               if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
-              const videoCfg = resolveVideoConfig(useOpts.video);
-              const recordMainVideo = shouldRecordVideo(videoCfg.mode, attempt);
               const createBrowserFixtures = async (resolvedOpts: Record<string, unknown>) => {
                 const ctxUse: PlayRightUseOptions = { ...useOpts };
                 for (const k of CONTEXT_OPTION_KEYS) {
                   if (k in resolvedOpts) (ctxUse as Record<string, unknown>)[k] = resolvedOpts[k];
                 }
                 effectiveUse = ctxUse;
+                effectiveVideoCfg = resolveVideoConfig(ctxUse.video);
+                const recordMainVideo = shouldRecordVideo(effectiveVideoCfg.mode, attempt);
                 const mainRecordVideo: RecordVideoOptions | undefined = recordMainVideo
-                  ? { dir: outputDir, ...(videoCfg.size ? { size: videoCfg.size } : {}) }
+                  ? {
+                      dir: outputDir,
+                      ...(effectiveVideoCfg.size ? { size: effectiveVideoCfg.size } : {}),
+                    }
                   : undefined;
                 const leased = await leaseBrowserContext(
                   client,
@@ -1660,6 +1665,7 @@ async function main(): Promise<void> {
                   httpCredentials: useOpts.httpCredentials,
                   javaScriptEnabled: useOpts.javaScriptEnabled,
                   recordHar: useOpts.recordHar,
+                  video: useOpts.video,
                 },
                 testInfo,
                 effectiveTimeout,
@@ -1748,11 +1754,10 @@ async function main(): Promise<void> {
             if (failureSomPath && !fsSync.existsSync(failureSomPath)) failureSomPath = undefined;
             const preserveOutput = config.preserveOutput ?? 'always';
             const attemptFailed = !skippedDynamic && !!failedErr;
-            const videoCfg = resolveVideoConfig(useOpts.video);
             const madeCtxForVideo = context as BrowserContextImpl | null;
-            if (madeCtxForVideo && shouldRecordVideo(videoCfg.mode, attempt)) {
+            if (madeCtxForVideo && shouldRecordVideo(effectiveVideoCfg.mode, attempt)) {
               for (const video of madeCtxForVideo.videos()) {
-                if (videoCfg.mode === 'retain-on-failure' && !attemptFailed) {
+                if (effectiveVideoCfg.mode === 'retain-on-failure' && !attemptFailed) {
                   await video.delete().catch(() => {});
                 } else if (!skippedDynamic) {
                   try {
