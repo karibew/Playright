@@ -704,11 +704,31 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return a.string == b.string
     }
 
+    /// Apple's `nw_proxy_config` always bypasses bare loopback hosts (`127.0.0.0/8`, `localhost`,
+    /// `::1`). Those (and `https://`) stay on the JS/WKNavigationDelegate fallback while all other
+    /// `http://` hosts (including `*.localhost`) flow through the native per-context proxy.
+    static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let h = rawHost.lowercased()
+        return h == "localhost" || h == "::1" || h == "[::1]" || h.hasPrefix("127.")
+    }
+
+    func isNativeProxiedHttp(_ url: URL) -> Bool {
+        guard nativeProxyActive, url.scheme?.lowercased() == "http",
+              let host = url.host, !host.isEmpty else { return false }
+        return !Self.isLoopbackHost(host)
+    }
+
+    func isNativeProxiedHttpString(_ raw: String) -> Bool {
+        guard nativeProxyActive, let url = URL(string: raw) else { return false }
+        return isNativeProxiedHttp(url)
+    }
+
     func requestWithExtraHeaders(_ request: URLRequest) -> URLRequest? {
         let headers = effectiveExtraHeaders
         guard !headers.isEmpty,
-              let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              !(nativeProxyActive && scheme == "http"),
+              let url = request.url,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              !isNativeProxiedHttp(url),
               (request.httpMethod ?? "GET") == "GET" else { return nil }
         let userSetAcceptLang = extraHeaders.keys.contains { $0.lowercased() == "accept-language" }
         var out = request
@@ -1851,7 +1871,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           });
 
           const NATIVE_HTTP_PROXY = \(nativeProxyActive ? "true" : "false");
-          const isPlainHttp = (u) => typeof u === 'string' && sSlice(sLower(u), 0, 7) === 'http://';
+          const isPlainHttp = (u) => {
+            if (typeof u !== 'string' || sSlice(sLower(u), 0, 7) !== 'http://') return false;
+            try {
+              const h = sLower(new URL(u).hostname);
+              if (h === 'localhost' || h === '::1' || h === '[::1]' || sSlice(h, 0, 4) === '127.') return false;
+              return true;
+            } catch {
+              return false;
+            }
+          };
 
           const b64ToBytes = (b64) => {
             const bin = atobF(b64);
@@ -2190,7 +2219,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return
         }
         var req = URLRequest(url: url, timeoutInterval: max(5.0, Double(timeoutMs) / 1000.0))
-        if !(nativeProxyActive && url.scheme?.lowercased() == "http") {
+        if !isNativeProxiedHttp(url) {
             for (k, v) in effectiveExtraHeaders {
                 req.setValue(v, forHTTPHeaderField: k)
             }
@@ -2397,8 +2426,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
         }
         if !isFragment,
+           let url = navigationAction.request.url,
            let urlStr = navigationAction.request.url?.absoluteString,
-           ((!nativeProxyActive && urlStr.hasPrefix("http://")) || urlStr.hasPrefix("https://")) {
+           (urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://")),
+           !isNativeProxiedHttp(url) {
             var kind: [String: Any] = [
                 "type": "request_started",
                 "method": Self.clip(navigationAction.request.httpMethod ?? "GET", 16),
@@ -2420,7 +2451,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
             let url = http.url?.absoluteString ?? ""
-            if !nativeProxyActive || url.hasPrefix("https://") {
+            if !isNativeProxiedHttpString(url) {
                 server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
                     "kind": [
                         "type": "http_failure",
@@ -2878,7 +2909,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             lowTrustFrames.append(LowTrustFrame(frame: message.frameInfo, origin: o))
         case "fetch_start":
             if let id = dict["id"] as? String, let method = dict["method"] as? String, let url = dict["url"] as? String {
-                if nativeProxyActive && url.lowercased().hasPrefix("http://") { break }
+                if isNativeProxiedHttpString(url) { break }
                 let key = ns + Self.clip(id, 128)
                 let now = Date()
                 if cross, let o = origin {
@@ -2982,7 +3013,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 pendingBodies[no]?(json)
             }
         case "http_failure", "http_request", "request_failed", "request_started":
-            if nativeProxyActive, let u = dict["url"] as? String, u.lowercased().hasPrefix("http://") { break }
+            if let u = dict["url"] as? String, isNativeProxiedHttpString(u) { break }
             var kind: [String: Any] = [
                 "type": kindType,
                 "method": Self.clip(dict["method"] as? String ?? "GET", 16),
@@ -3074,7 +3105,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             return
         }
-        if nativeProxyActive, let rawUrl = dict["url"] as? String, rawUrl.lowercased().hasPrefix("http://") {
+        if let rawUrl = dict["url"] as? String, isNativeProxiedHttpString(rawUrl) {
             replyHandler(Self.jsonReply(["resolution": "continue"]), nil)
             return
         }

@@ -3353,10 +3353,26 @@ ${rawExpr}
             const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === 'cookie');
             const fetcher = new APIRequestContextImpl({
               cookies: {
-                headerFor: async (url) =>
-                  sentCookies || this.browserContext.engineName !== 'webkit'
-                    ? undefined
-                    : contextStore.headerFor(url),
+                headerFor: async (url) => {
+                  if (sentCookies || this.browserContext.engineName !== 'webkit') {
+                    return undefined;
+                  }
+                  // Use a dedicated socket so cookie lookup never blocks behind an in-flight
+                  // `page.evaluate()` / navigation on `primaryPage.client`.
+                  const sock = new DaemonSocketClient(this.socketPath);
+                  try {
+                    const resp = await sock.send(this.sessionId, 'context_get_cookies', {
+                      urls: [url],
+                    });
+                    const list = (resp.data?.payload as Cookie[] | undefined) ?? [];
+                    const header = list.map((c) => `${c.name}=${c.value}`).join('; ');
+                    return header || undefined;
+                  } catch {
+                    return undefined;
+                  } finally {
+                    sock.close();
+                  }
+                },
                 store: async (url, setCookies) => {
                   void contextStore.store(url, setCookies).catch(() => {});
                 },

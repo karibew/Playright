@@ -8563,7 +8563,24 @@ ${rawExpr}
             const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === "cookie");
             const fetcher = new APIRequestContextImpl({
               cookies: {
-                headerFor: async (url) => sentCookies || this.browserContext.engineName !== "webkit" ? undefined : contextStore.headerFor(url),
+                headerFor: async (url) => {
+                  if (sentCookies || this.browserContext.engineName !== "webkit") {
+                    return;
+                  }
+                  const sock = new DaemonSocketClient(this.socketPath);
+                  try {
+                    const resp2 = await sock.send(this.sessionId, "context_get_cookies", {
+                      urls: [url]
+                    });
+                    const list = resp2.data?.payload ?? [];
+                    const header = list.map((c) => `${c.name}=${c.value}`).join("; ");
+                    return header || undefined;
+                  } catch {
+                    return;
+                  } finally {
+                    sock.close();
+                  }
+                },
                 store: async (url, setCookies) => {
                   contextStore.store(url, setCookies).catch(() => {});
                 },

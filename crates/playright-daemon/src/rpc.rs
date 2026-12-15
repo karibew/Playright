@@ -3963,24 +3963,39 @@ async fn dispatch_command(
             (res, None)
         }
         Command::ContextGetCookies { urls } => {
-            let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
-            let res = async {
-                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
-                let live = entry.live.as_ref().unwrap();
-                let raw = live
-                    .context
-                    .get_cookies()
+            let fast_ctx = { state.route_contexts.read().await.get(&session_id).cloned() };
+            let res = if let Some(ctx) = fast_ctx {
+                ctx.get_cookies()
                     .await
-                    .map_err(CodedAppError::from_engine)?;
-                let out: Vec<serde_json::Value> = raw
-                    .into_iter()
-                    .filter(|c| cookie_matches_urls(c, &urls))
-                    .map(cookie_to_pw_json)
-                    .collect();
-                Ok(ResponsePayload::QueryResult(serde_json::Value::Array(out)))
-            }
-            .await;
+                    .map_err(CodedAppError::from_engine)
+                    .map(|raw| {
+                        let out: Vec<serde_json::Value> = raw
+                            .into_iter()
+                            .filter(|c| cookie_matches_urls(c, &urls))
+                            .map(cookie_to_pw_json)
+                            .collect();
+                        ResponsePayload::QueryResult(serde_json::Value::Array(out))
+                    })
+            } else {
+                let arc = state.get_or_create_session(&session_id).await;
+                let mut entry = arc.lock().await;
+                async {
+                    let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                    let live = entry.live.as_ref().unwrap();
+                    let raw = live
+                        .context
+                        .get_cookies()
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let out: Vec<serde_json::Value> = raw
+                        .into_iter()
+                        .filter(|c| cookie_matches_urls(c, &urls))
+                        .map(cookie_to_pw_json)
+                        .collect();
+                    Ok(ResponsePayload::QueryResult(serde_json::Value::Array(out)))
+                }
+                .await
+            };
             (res, None)
         }
         Command::ContextAddCookies { cookies } => {

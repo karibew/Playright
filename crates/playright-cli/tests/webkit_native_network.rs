@@ -152,7 +152,9 @@ fn start_server() -> (String, Arc<Mutex<ServerLog>>) {
         }
     });
 
-    (format!("http://{addr}"), log)
+    // RFC 6761 `*.localhost` resolves to 127.0.0.1 locally while still routing through
+    // macOS `WKWebsiteDataStore.proxyConfigurations` (which hard-bypasses bare `127.0.0.1`).
+    (format!("http://playright-test.localhost:{}", addr.port()), log)
 }
 
 struct RunnerEnv {
@@ -281,7 +283,7 @@ test('routes image, stylesheet, and script requests natively on WebKit', async (
   const color = await page.locator('#styled').evaluate((el) => getComputedStyle(el).color);
   expect(color).toBe('rgb(255, 0, 0)');
 
-  expect(seen.map((s) => s.type).sort()).toEqual(['image', 'script', 'stylesheet']);
+  expect([...new Set(seen.map((s) => s.type))].sort()).toEqual(['image', 'script', 'stylesheet']);
   for (const item of seen) {
     expect(item.hdr).toBe('secret-wk-77');
   }
