@@ -32,6 +32,7 @@ bun.lockb
 .playright/
 playright-report/
 test-results/
+docs/site/dist/
 *.sock
 *.pid
 *.lock

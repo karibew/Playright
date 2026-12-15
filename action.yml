@@ -1,0 +1,91 @@
+name: Setup PlayRight
+description: Install PlayRight CLI and @crewkit/playright SDK with SHA256 verification, browser caching, and optional test execution.
+author: Karibew
+
+branding:
+  icon: play-circle
+  color: blue
+
+inputs:
+  version:
+    description: PlayRight version to install ("latest", "v0.3.17", or "0.3.17").
+    required: false
+    default: latest
+  cache-browsers:
+    description: Cache ~/.playright/browsers across workflow runs using actions/cache@v4 ("true" or "false").
+    required: false
+    default: "true"
+  install-browsers:
+    description: Pre-warm the managed Chromium headless shell via `playright install chromium` ("true" or "false"). PlayRight auto-downloads chrome-headless-shell on first run when false.
+    required: false
+    default: "false"
+  run:
+    description: Optional arguments passed directly to `playright test` (e.g. "--reporter=github" or "--shard=1/4"). Leave empty to only set up PlayRight.
+    required: false
+    default: ""
+  working-directory:
+    description: Working directory for running `playright test` when `run` is set.
+    required: false
+    default: "."
+  github-token:
+    description: GitHub token used to avoid API rate limits when resolving "latest" or downloading release assets.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: Resolved PlayRight release version tag (e.g. v0.3.17).
+    value: ${{ steps.install.outputs.version }}
+  binary-path:
+    description: Absolute path to the installed `playright` binary.
+    value: ${{ steps.install.outputs.binary-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install PlayRight
+      id: install
+      shell: bash
+      env:
+        PLAYRIGHT_ACTION_PATH: ${{ github.action_path }}
+        PLAYRIGHT_ACTION_VERSION: ${{ inputs.version }}
+        PLAYRIGHT_ACTION_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        bash "$PLAYRIGHT_ACTION_PATH/scripts/install-action.sh"
+
+    - name: Cache PlayRight browsers
+      id: cache-browsers
+      if: ${{ inputs.cache-browsers == 'true' }}
+      uses: actions/cache@v4
+      with:
+        path: ~/.playright/browsers
+        key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}
+        restore-keys: |
+          playright-browsers-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Pre-warm PlayRight Chromium browser
+      if: ${{ inputs.install-browsers == 'true' }}
+      shell: bash
+      env:
+        PLAYRIGHT_BIN: ${{ steps.install.outputs.binary-path }}
+      run: |
+        set -euo pipefail
+        "$PLAYRIGHT_BIN" install chromium
+
+    - name: Run PlayRight tests
+      if: ${{ inputs.run != '' }}
+      shell: bash
+      env:
+        PLAYRIGHT_BIN: ${{ steps.install.outputs.binary-path }}
+        PLAYRIGHT_RUN_ARGS: ${{ inputs.run }}
+        PLAYRIGHT_WORKDIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd -- "$PLAYRIGHT_WORKDIR"
+        if command -v python3 >/dev/null 2>&1; then
+          python3 -c 'import os, shlex; bin_path = os.environ["PLAYRIGHT_BIN"]; os.execvp(bin_path, [bin_path, "test", *shlex.split(os.environ["PLAYRIGHT_RUN_ARGS"])])'
+        else
+          read -r -a args <<< "$PLAYRIGHT_RUN_ARGS"
+          exec "$PLAYRIGHT_BIN" test "${args[@]}"
+        fi
