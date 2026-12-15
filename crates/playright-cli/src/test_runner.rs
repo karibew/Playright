@@ -50,6 +50,10 @@ pub struct TestCmdOpts {
     pub debug: bool,
     /// `--audit`: comma-separated quality gates (`a11y`, `perf`, `security`, or `all`).
     pub audit: Option<String>,
+    /// `--quarantine`: downgrade failures of tests listed in `.playright/quarantine.json` to warnings.
+    pub quarantine: bool,
+    /// Suppress interactive HTML report auto-open (used by `playright test --watch`).
+    pub suppress_html_open: bool,
 }
 
 /// Validate the comma-separated `--audit` CLI flag early so typos fail fast before spawning workers.
@@ -2060,8 +2064,16 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
 
     let max_failures = opts.max_failures.or(cfg_meta.max_failures).filter(|&n| n > 0);
     let global_timeout_ms = opts.global_timeout.or(cfg_meta.global_timeout).filter(|&ms| ms > 0);
+    let quarantined_set = if opts.quarantine {
+        crate::flakes_cmd::load_quarantine_set(&cwd)
+    } else {
+        HashSet::new()
+    };
     // One deadline for the whole run: the wait for web-server slots counts against it.
-    let stop = Arc::new(RunStopState::new(max_failures, global_timeout_ms, lease_deadline));
+    let stop = Arc::new(
+        RunStopState::new(max_failures, global_timeout_ms, lease_deadline)
+            .with_quarantine(cwd.clone(), quarantined_set),
+    );
 
     let mut failed_projects: HashSet<String> = HashSet::new();
     for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
@@ -2259,7 +2271,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         )
         .await;
         drop(lease);
-        let mut project_failed = project_results.iter().any(|r| r.status == "failed");
+        let mut project_failed = project_results
+            .iter()
+            .any(|r| r.status == "failed" && !stop.is_quarantined(r));
         all_results.extend(project_results);
         for msg in crash_msgs {
             worker_crashed = true;
@@ -2302,6 +2316,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     crate::fix_cmd::save_heal_report(&results_dir, &all_results);
     let visual_diff_count =
         crate::visual_review::save_visual_manifest(&results_dir, &cwd, &all_results);
+    crate::flakes_cmd::record_run_history(&cwd, &all_results);
 
     for reporter_kind in &reporters {
         render_report(
@@ -2334,7 +2349,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
 
     let flaky_count = all_results
         .iter()
-        .filter(|r| r.status == "passed" && r.retry > 0)
+        .filter(|r| r.status == "passed" && r.retry > 0 && !stop.is_quarantined(r))
         .count();
     if opts.fail_on_flaky_tests && flaky_count > 0 {
         eprintln!(
@@ -2343,12 +2358,29 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         );
     }
 
+    let quarantined_failed_count = if opts.quarantine {
+        all_results
+            .iter()
+            .filter(|r| r.status == "failed" && stop.is_quarantined(r))
+            .count()
+    } else {
+        0
+    };
+    if quarantined_failed_count > 0 && !opts.json && !machine_stdout {
+        eprintln!(
+            "Quarantined {quarantined_failed_count} failing {} (--quarantine); run `playright flakes` to review.",
+            if quarantined_failed_count == 1 { "test" } else { "tests" }
+        );
+    }
+
     let any_failed = worker_crashed
         || global_teardown_failed
         || failed_or_skipped_projects > 0
         || stop_reason.is_some()
         || (opts.fail_on_flaky_tests && flaky_count > 0)
-        || all_results.iter().any(|r| r.status == "failed");
+        || all_results
+            .iter()
+            .any(|r| r.status == "failed" && !stop.is_quarantined(r));
 
     if any_failed && visual_diff_count > 0 && !opts.json && !machine_stdout {
         eprintln!(
@@ -2359,7 +2391,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let html_has_failures = all_results
         .iter()
         .any(|r| r.status == "failed" || r.status == "interrupted");
-    if !machine_stdout && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+    if !opts.suppress_html_open && !machine_stdout && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         if let Some(html_opts) = reporters
             .iter()
             .find(|r| r.name == "html")
@@ -3091,6 +3123,8 @@ struct RunStopState {
     global_deadline: Option<tokio::time::Instant>,
     reason: Mutex<Option<StopReason>>,
     notify: tokio::sync::Notify,
+    quarantine_cwd: PathBuf,
+    quarantined: HashSet<String>,
 }
 
 impl RunStopState {
@@ -3109,7 +3143,22 @@ impl RunStopState {
             global_deadline,
             reason: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
+            quarantine_cwd: PathBuf::new(),
+            quarantined: HashSet::new(),
         }
+    }
+
+    fn with_quarantine(mut self, cwd: PathBuf, quarantined: HashSet<String>) -> Self {
+        self.quarantine_cwd = cwd;
+        self.quarantined = quarantined;
+        self
+    }
+
+    fn is_quarantined(&self, r: &TestResultEvent) -> bool {
+        !self.quarantined.is_empty()
+            && self
+                .quarantined
+                .contains(&crate::flakes_cmd::test_id_for(&self.quarantine_cwd, r))
     }
 
     fn set_reason(&self, new_reason: StopReason) {
@@ -3730,7 +3779,7 @@ async fn run_single_worker(
                         if let Some(ll) = live_list {
                             ll.on_result(&ev);
                         }
-                        let failed = ev.status == "failed";
+                        let failed = ev.status == "failed" && !stop.is_quarantined(&ev);
                         run.results.push(ev);
                         if failed {
                             stop.record_failure();
@@ -6104,6 +6153,8 @@ mod tests {
             shard: None,
             debug: true,
             audit: Some("a11y,security".to_string()),
+            quarantine: false,
+            suppress_html_open: false,
         };
         let mut env = HashMap::new();
         apply_debug_mode_overrides(&mut opts, &mut env);

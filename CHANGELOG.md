@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-15
+
+### Added
+- **Flake History, Scoring & Quarantine (`playright flakes` & `playright test --quarantine`)**: automatically records every test run into a `flock`-protected, `0600` atomic `.playright/history.jsonl` (rotated to 200 runs, scoped per `[project/engine]` test ID with `--repeat-each` aggregation). Computes weighted flake scores (0–100), identifies the first-flaky git commit (`first_flaky_sha`), flags recovered quarantined tests (`READY TO UNQUARANTINE` after 5 clean passes), and manages `.playright/quarantine.json` via `playright flakes [report|quarantine|unquarantine|list-quarantine|reset] [--limit N] [--all] [--json]`. Under `playright test --quarantine`, quarantined tests still run and record history while their failures/flakes do not fail the project, trigger `--max-failures`/`--fail-fast`, or return a non-zero exit code.
+- **Instant Watch-on-Save (`playright test --watch`)**: zero-dependency file watcher keeping `playrightd` warm and re-running changed `.spec.*`/`.test.*` files on save (or the full suite when source files change or are deleted), with `spawn_blocking` mtime polling, 150ms debounce, responsive `Ctrl+C` during runs, automatic `outputDir`/artifact exclusion to prevent re-run loops, and HTML report auto-open suppression.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added
