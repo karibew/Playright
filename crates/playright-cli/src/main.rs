@@ -1421,6 +1421,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Test { .. }
         | Subcommands::MergeReports { .. }
         | Subcommands::ShowReport { .. }
+        | Subcommands::ShowTrace { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Init { .. }
