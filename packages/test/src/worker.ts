@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { API_CALL_SITE, pendingApiCall, runInApiCallScope } from './apiCall.ts';
+import { resolveAuditConfig, runConfiguredAudits } from './audits/index.ts';
 import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
 import {
   abortRunningTest,
@@ -1736,6 +1737,8 @@ async function main(): Promise<void> {
 
             let sessionId: string | null = null;
             let context: BrowserContextImpl | null = null;
+            let page: PageImpl | null = null;
+            let effectiveUse: PlayRightUseOptions = { ...useOpts };
             let effectiveVideoCfg = resolveVideoConfig(useOpts.video);
             let effectiveTraceCfg = resolveTraceConfig(useOpts.trace);
             let autoTracingStarted = false;
@@ -1748,7 +1751,7 @@ async function main(): Promise<void> {
               const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
               // The options the context was made with (after option fixtures resolved): later
               // contexts and request contexts inherit them, as in Playwright.
-              let effectiveUse: PlayRightUseOptions = { ...useOpts };
+              effectiveUse = { ...useOpts };
               let mainContext: BrowserContextImpl | null = null;
               const extraContexts: BrowserContextImpl[] = [];
               const requestContexts: APIRequestContextImpl[] = [];
@@ -1861,6 +1864,7 @@ async function main(): Promise<void> {
                 );
                 sessionId = leased.sessionId;
                 context = leased.context;
+                page = leased.page;
                 mainContext = leased.context;
                 effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
                 if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
@@ -1922,6 +1926,78 @@ async function main(): Promise<void> {
                 failedErr = err;
               }
             } finally {
+              // Run automatic quality gates (`use.audit` or `--audit`) on passing tests while page is still open.
+              if (
+                !skippedDynamic &&
+                failedErr === null &&
+                expectCtx.softErrors.length === 0
+              ) {
+                let auditCfg: ReturnType<typeof resolveAuditConfig>;
+                try {
+                  auditCfg = resolveAuditConfig(
+                    effectiveUse.audit,
+                    process.env.PLAYRIGHT_AUDIT
+                  );
+                } catch (cfgErr) {
+                  failedErr = cfgErr;
+                  auditCfg = undefined;
+                }
+                if (auditCfg) {
+                  const candidatePage =
+                    page && !page.isClosed()
+                      ? page
+                      : context
+                        ? ((context.pages().find((p) => !p.isClosed()) as PageImpl | undefined) ?? null)
+                        : null;
+                  const pageUrl = candidatePage ? candidatePage.url() : '';
+                  const isBlankPage = !pageUrl || pageUrl === 'about:blank';
+                  if (candidatePage && !isBlankPage) {
+                    const AUDIT_TIMEOUT_MS = 15_000;
+                    let auditTimer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                      const auditReport = await Promise.race([
+                        runConfiguredAudits(candidatePage, auditCfg),
+                        new Promise<never>((_, reject) => {
+                          auditTimer = setTimeout(
+                            () => reject(new Error(`Quality gate audit timed out after ${AUDIT_TIMEOUT_MS}ms`)),
+                            AUDIT_TIMEOUT_MS
+                          );
+                        }),
+                      ]);
+                      await fs.mkdir(outputDir, { recursive: true });
+                      const auditBody = Buffer.from(JSON.stringify(auditReport, null, 2), 'utf8');
+                      const auditPath = await writeAttachment(
+                        job,
+                        path.join(outputDir, 'playright-audit.json'),
+                        auditBody
+                      );
+                      testInfo.attachments.push({
+                        name: 'playright-audit',
+                        contentType: 'application/json',
+                        path: auditPath,
+                      });
+                      if (!auditReport.passed) {
+                        if (auditReport.mode === 'warn') {
+                          const warningText = auditReport.failures.join('\n\n');
+                          testInfo.annotations.push({
+                            type: 'audit-warning',
+                            description: warningText,
+                          });
+                          process.stderr.write(
+                            `[playright audit warning] ${t.titlePath.join(' › ')}:\n${warningText}\n`
+                          );
+                        } else {
+                          failedErr = new Error(auditReport.failures.join('\n\n'));
+                        }
+                      }
+                    } catch (auditErr) {
+                      failedErr = auditErr;
+                    } finally {
+                      if (auditTimer !== undefined) clearTimeout(auditTimer);
+                    }
+                  }
+                }
+              }
               selectors.setTestIdAttribute(prevTestIdAttr);
               setActiveExpectContext(null);
               if (cleanupExtras) await cleanupExtras();
@@ -2035,9 +2111,10 @@ async function main(): Promise<void> {
                 }
               }
             }
+            const hasAuditWarning = testInfo.annotations.some((a) => a.type === 'audit-warning');
             if (
               preserveOutput === 'never' ||
-              (preserveOutput === 'failures-only' && !attemptFailed)
+              (preserveOutput === 'failures-only' && !attemptFailed && !hasAuditWarning)
             ) {
               await fs.rm(outputDir, { recursive: true, force: true }).catch(() => {});
               if (preserveOutput === 'never') {

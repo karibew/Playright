@@ -142,6 +142,133 @@ export interface PlayRightUseOptions {
   trace?: TraceOptions;
   /** Whether to record video for each test. */
   video?: VideoOptions;
+  /** Built-in quality gates run automatically at the end of passing tests (or via `--audit`). */
+  audit?: AuditConfig;
+}
+
+export type A11yImpact = 'minor' | 'moderate' | 'serious' | 'critical';
+
+export type A11yStandard = 'wcag2a' | 'wcag2aa' | 'wcag21a' | 'wcag21aa' | 'wcag21aaa';
+
+export interface AccessibilityAuditOptions {
+  /** WCAG conformance level (default: `'wcag21aa'`). */
+  standard?: A11yStandard;
+  /** CSS selectors to scope the audit to. */
+  include?: string[];
+  /** CSS selectors to exclude from the audit. */
+  exclude?: string[];
+  /** Rule IDs to skip (e.g. `['color-contrast']`). */
+  disableRules?: string[];
+  /** Minimum violation impact to report (default: `'moderate'`). */
+  minImpact?: A11yImpact;
+  /** Maximum allowed violations before failing (default: `0`). */
+  maxViolations?: number;
+}
+
+export interface A11yViolation {
+  ruleId: string;
+  impact: A11yImpact;
+  wcag: string;
+  message: string;
+  selector: string;
+  html: string;
+  help: string;
+}
+
+export interface AccessibilityAuditResult {
+  passed: boolean;
+  standard: A11yStandard;
+  checkedNodes: number;
+  url: string;
+  violations: A11yViolation[];
+}
+
+export interface PerformanceBudget {
+  /** Largest Contentful Paint budget in milliseconds. */
+  lcpMs?: number;
+  /** Cumulative Layout Shift budget (unitless, e.g. `0.1`). */
+  cls?: number;
+  /** First Contentful Paint budget in milliseconds. */
+  fcpMs?: number;
+  /** Time to First Byte budget in milliseconds. */
+  ttfbMs?: number;
+  /** DOMContentLoaded event time budget in milliseconds. */
+  domContentLoadedMs?: number;
+  /** Window `load` event time budget in milliseconds. */
+  loadMs?: number;
+  /** Total document + resource transfer size budget in bytes. */
+  totalTransferBytes?: number;
+  /** Total script resource transfer size budget in bytes. */
+  scriptBytes?: number;
+  /** Maximum total network request count. */
+  requestCount?: number;
+  /** Maximum number of Long Tasks (> 50 ms). */
+  longTaskCount?: number;
+  /** Maximum JS heap usage in bytes (`performance.memory.usedJSHeapSize`, Chromium). */
+  jsHeapBytes?: number;
+}
+
+export interface PerformanceMetrics {
+  url: string;
+  ttfbMs: number | null;
+  fcpMs: number | null;
+  lcpMs: number | null;
+  cls: number | null;
+  domContentLoadedMs: number | null;
+  loadMs: number | null;
+  totalTransferBytes: number;
+  scriptBytes: number;
+  requestCount: number;
+  longTaskCount: number | null;
+  jsHeapBytes: number | null;
+}
+
+export interface PerformanceBudgetBreach {
+  metric: keyof PerformanceBudget;
+  actual: number;
+  budget: number;
+  unit: string;
+}
+
+export interface PerformanceBudgetResult {
+  passed: boolean;
+  metrics: PerformanceMetrics;
+  breaches: PerformanceBudgetBreach[];
+}
+
+export type SecuritySeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export interface SecurityAuditOptions {
+  /** Minimum severity that causes the audit to fail (default: `'high'`). */
+  failOnSeverity?: SecuritySeverity;
+  /** Allow HTTP without HTTPS warnings on `localhost` / `127.0.0.1` (default: `true`). */
+  allowHttpLocalhost?: boolean;
+  /** Optional allowlist of external hostnames; if set, other third-party hosts are flagged. */
+  allowedThirdPartyHosts?: string[];
+  /** Check IDs to skip (e.g. `['inline-event-handlers']`). */
+  disableChecks?: string[];
+}
+
+export interface SecurityFinding {
+  ruleId: string;
+  severity: SecuritySeverity;
+  message: string;
+  location: string;
+  help: string;
+}
+
+export interface SecurityAuditResult {
+  passed: boolean;
+  url: string;
+  findings: SecurityFinding[];
+}
+
+export interface AuditConfig {
+  a11y?: boolean | AccessibilityAuditOptions;
+  perf?: PerformanceBudget;
+  security?: boolean | SecurityAuditOptions;
+  /** `'fail'` (default) fails the test on breaches; `'warn'` records annotations without failing. */
+  mode?: 'fail' | 'warn';
 }
 
 export type TraceMode =
@@ -1868,6 +1995,8 @@ export interface LocatorAssertions {
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
   ): Promise<void>;
+  /** Runs PlayRight's built-in zero-dependency WCAG 2.1 accessibility audit on this locator subtree. */
+  toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
 }
 
 export interface PageAssertions {
@@ -1888,6 +2017,12 @@ export interface PageAssertions {
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
   ): Promise<void>;
+  /** Runs PlayRight's built-in zero-dependency WCAG 2.1 accessibility audit on the page. */
+  toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
+  /** Collects browser Navigation/Paint/LCP/CLS/Resource metrics and checks them against `budget`. */
+  toMeetPerformanceBudget(budget: PerformanceBudget): Promise<void>;
+  /** Runs passive security & privacy checks (storage secrets, URL secrets, cookies, mixed content, target=_blank). */
+  toPassSecurityAudit(options?: SecurityAuditOptions): Promise<void>;
 }
 
 export interface ValueAssertions {

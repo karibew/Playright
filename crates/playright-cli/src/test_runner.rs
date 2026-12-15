@@ -48,9 +48,29 @@ pub struct TestCmdOpts {
     pub shard: Option<String>,
     /// `--debug`: forces 1 worker, disables timeouts, sets headed mode + `PWDEBUG=1`.
     pub debug: bool,
+    /// `--audit`: comma-separated quality gates (`a11y`, `perf`, `security`, or `all`).
+    pub audit: Option<String>,
+}
+
+/// Validate the comma-separated `--audit` CLI flag early so typos fail fast before spawning workers.
+pub fn validate_audit_flag(raw: &str) -> anyhow::Result<()> {
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok.to_ascii_lowercase().as_str() {
+            "all" | "a11y" | "accessibility" | "perf" | "performance" | "security" | "sec" => {}
+            other => {
+                anyhow::bail!(
+                    "Unknown --audit gate `{other}`. Valid gates: a11y, perf, security, all"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_debug_mode_overrides(opts: &mut TestCmdOpts, extra_env: &mut HashMap<String, String>) {
+    if let Some(ref audit) = opts.audit {
+        extra_env.insert("PLAYRIGHT_AUDIT".to_string(), audit.trim().to_string());
+    }
     if !opts.debug {
         return;
     }
@@ -6083,6 +6103,7 @@ mod tests {
             only_changed: None,
             shard: None,
             debug: true,
+            audit: Some("a11y,security".to_string()),
         };
         let mut env = HashMap::new();
         apply_debug_mode_overrides(&mut opts, &mut env);
@@ -6091,5 +6112,12 @@ mod tests {
         assert_eq!(opts.global_timeout, Some(0));
         assert_eq!(env.get("PWDEBUG").map(String::as_str), Some("1"));
         assert_eq!(env.get("PLAYRIGHT_HEADED").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("PLAYRIGHT_AUDIT").map(String::as_str),
+            Some("a11y,security")
+        );
+        assert!(validate_audit_flag("a11y,perf,security").is_ok());
+        assert!(validate_audit_flag("all").is_ok());
+        assert!(validate_audit_flag("a1ly").is_err());
     }
 }

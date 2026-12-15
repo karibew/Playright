@@ -7,11 +7,22 @@ import { trackApiCall } from './apiCall.ts';
 import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import { isPageLike, PageImpl } from './page.ts';
+import {
+  formatAccessibilityFailure,
+  formatPerformanceFailure,
+  formatSecurityFailure,
+  runAccessibilityAudit,
+  runPerformanceBudget,
+  runSecurityAudit,
+} from './audits/index.ts';
 import type {
+  AccessibilityAuditOptions,
   AriaRole,
   AriaSnapshotOptions,
   Locator,
   Page,
+  PerformanceBudget,
+  SecurityAuditOptions,
   StringMatcherPayload,
   TestInfo,
   TimeoutOption,
@@ -681,6 +692,8 @@ export interface LocatorAssertions {
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
   ): Promise<void>;
+  /** Runs PlayRight's built-in zero-dependency WCAG 2.1 accessibility audit on this locator subtree. */
+  toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
 }
 
 export interface PageAssertions {
@@ -701,6 +714,12 @@ export interface PageAssertions {
     nameOrOptions?: string | VisualDiffOptions,
     options?: VisualDiffOptions
   ): Promise<void>;
+  /** Runs PlayRight's built-in zero-dependency WCAG 2.1 accessibility audit on the page. */
+  toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
+  /** Collects browser Navigation/Paint/LCP/CLS/Resource metrics and checks them against `budget`. */
+  toMeetPerformanceBudget(budget: PerformanceBudget): Promise<void>;
+  /** Runs passive security & privacy checks (storage secrets, URL secrets, cookies, mixed content, target=_blank). */
+  toPassSecurityAudit(options?: SecurityAuditOptions): Promise<void>;
 }
 
 export interface ValueAssertions {
@@ -1230,6 +1249,23 @@ function makeLocatorAssertions(
         negate,
         soft
       ),
+    toPassAccessibilityAudit: async (opts) => {
+      if (!soft) clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runAccessibilityAudit(loc as unknown as Locator, opts);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const maxV = opts?.maxViolations ?? 0;
+          const msg = negate
+            ? `expect(locator).not.toPassAccessibilityAudit() failed: expected more than ${maxV} violation(s), but found ${result.violations.length} on ${result.url}`
+            : formatAccessibilityFailure(result, maxV);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft) throw err;
+        handleSoftOrThrow(err, true);
+      }
+    },
     },
     loc,
     negate,
@@ -1379,6 +1415,56 @@ function makePageAssertions(
         negate,
         soft
       ),
+    toPassAccessibilityAudit: async (opts) => {
+      if (!soft) clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runAccessibilityAudit(page as unknown as Page, opts);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const maxV = opts?.maxViolations ?? 0;
+          const msg = negate
+            ? `expect(page).not.toPassAccessibilityAudit() failed: expected more than ${maxV} violation(s), but found ${result.violations.length} on ${result.url}`
+            : formatAccessibilityFailure(result, maxV);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft) throw err;
+        handleSoftOrThrow(err, true);
+      }
+    },
+    toMeetPerformanceBudget: async (budget) => {
+      if (!soft) clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runPerformanceBudget(page as unknown as Page, budget);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const msg = negate
+            ? `expect(page).not.toMeetPerformanceBudget() failed: all metrics stayed within budget on ${result.metrics.url}`
+            : formatPerformanceFailure(result);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft) throw err;
+        handleSoftOrThrow(err, true);
+      }
+    },
+    toPassSecurityAudit: async (opts) => {
+      if (!soft) clearTransientErrorMeta(getActiveExpectContext());
+      try {
+        const result = await runSecurityAudit(page as unknown as Page, opts);
+        const passed = negate ? !result.passed : result.passed;
+        if (!passed) {
+          const sev = opts?.failOnSeverity ?? 'high';
+          const msg = negate
+            ? `expect(page).not.toPassSecurityAudit() failed: expected security findings at severity >= ${sev}, but found 0 on ${result.url}`
+            : formatSecurityFailure(result, sev);
+          handleSoftOrThrow(new Error(msg), soft);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err) || !soft) throw err;
+        handleSoftOrThrow(err, true);
+      }
+    },
     },
     page,
     negate,
