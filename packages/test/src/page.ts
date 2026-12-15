@@ -885,6 +885,8 @@ export interface PageInitOptions {
   opener?: PageImpl | null;
   /** Target `.webm` video file path when video recording is active for this page. */
   videoPath?: string | null;
+  /** Per-action slowMo delay in milliseconds (`launchOptions.slowMo`). */
+  slowMo?: number;
 }
 
 /** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
@@ -1014,7 +1016,11 @@ export class PageImpl implements Page {
       actionTimeout: options.actionTimeout,
       navigationTimeout: options.navigationTimeout,
       settleMode: options.settleMode,
+      slowMo: options.slowMo,
     };
+    if (options.slowMo && options.slowMo > 0) {
+      this.client.setSessionSlowMo(sessionId, options.slowMo);
+    }
     this.baseURL = options.baseURL;
     this.initialActionTimeout = options.actionTimeout;
     this.initialNavigationTimeout = options.navigationTimeout;
@@ -3669,6 +3675,7 @@ ${rawExpr}
 
   async cleanup(): Promise<void> {
     onPageUrl(this.sessionId, null);
+    this.client.setSessionSlowMo(this.sessionId, undefined);
     this.routeLoopActive = false;
     this.dialogLoopActive = false;
     this.popupLoopActive = false;

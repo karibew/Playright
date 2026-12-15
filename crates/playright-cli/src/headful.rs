@@ -5,7 +5,7 @@ use std::time::Duration;
 use globset::Glob;
 use playright_cdp::{
     build_hibernation_init_script, discover_chrome_binary_for_mode, ChromiumEngine,
-    ChromiumLaunchConfig,
+    ChromiumLaunchConfig, IgnoreDefaultArgs,
 };
 use playright_daemon::auth::{load_profile, save_profile};
 use playright_daemon::config::RuntimePaths;
@@ -41,6 +41,13 @@ pub async fn run_auth_login(
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 128,
             gpu: !headless_test,
+            extra_args: Vec::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            devtools: false,
+            env: BTreeMap::new(),
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: None,
         },
         1,
     )
@@ -261,6 +268,13 @@ pub async fn run_record(paths: &RuntimePaths, opts: RecordOpts<'_>) -> anyhow::R
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 128,
             gpu: !headless_test,
+            extra_args: Vec::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            devtools: false,
+            env: BTreeMap::new(),
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: None,
         },
         1,
     )

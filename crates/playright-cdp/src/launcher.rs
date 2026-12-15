@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,6 +7,7 @@ pub use playright_engine::process_mem::{
     process_tree_rss_bytes, process_tree_rss_bytes_async, single_process_rss_bytes,
 };
 use playright_protocol::ErrorCode;
+use serde::{Deserialize, Serialize};
 
 /// Chrome for Testing `chrome-headless-shell` build that this PlayRight release
 /// installs and is tested against. `playright install chromium` downloads exactly
@@ -64,6 +66,29 @@ fn active_managed_browser(browsers_dir: &Path) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+/// Controls whether default Chromium launch flags are suppressed (`launchOptions.ignoreDefaultArgs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IgnoreDefaultArgs {
+    #[default]
+    None,
+    All,
+    Filter(Vec<String>),
+}
+
+/// Supported `use.channel` / `launchOptions.channel` values.
+pub const SUPPORTED_BROWSER_CHANNELS: &[&str] = &[
+    "chrome",
+    "chrome-beta",
+    "chrome-dev",
+    "chrome-canary",
+    "msedge",
+    "msedge-beta",
+    "msedge-dev",
+    "msedge-canary",
+    "chromium",
+    "chromium-headless-shell",
+];
+
 #[derive(Debug, Clone)]
 pub struct ChromiumLaunchConfig {
     pub binary_path: PathBuf,
@@ -75,6 +100,20 @@ pub struct ChromiumLaunchConfig {
     /// Render with the GPU. Off, Chrome rasterizes in software (WebGL through SwiftShader, as
     /// Playwright allows): its GPU process alone held ~250 MB of a 15-session daemon on macOS.
     pub gpu: bool,
+    /// Extra CLI arguments appended from `use.launchOptions.args`.
+    pub extra_args: Vec<String>,
+    /// Default argument suppression from `use.launchOptions.ignoreDefaultArgs`.
+    pub ignore_default_args: IgnoreDefaultArgs,
+    /// Auto-open DevTools for each tab (`use.launchOptions.devtools`).
+    pub devtools: bool,
+    /// Extra environment variables for the browser process (`use.launchOptions.env`).
+    pub env: BTreeMap<String, String>,
+    /// Proxy server URL (`use.launchOptions.proxy.server`).
+    pub proxy_server: Option<String>,
+    /// Proxy bypass list (`use.launchOptions.proxy.bypass`).
+    pub proxy_bypass: Option<String>,
+    /// Optional launch handshake timeout in milliseconds (`use.launchOptions.timeout`).
+    pub launch_timeout_ms: Option<u64>,
 }
 
 pub fn discover_chrome_binary(
@@ -262,10 +301,199 @@ fn discover_chrome_binary_with_shared(
     ))
 }
 
+/// Resolves a named browser distribution channel (`use.channel` / `launchOptions.channel`) to an
+/// installed executable path on macOS or Linux.
+pub fn resolve_channel_binary(
+    runtime_dir: &Path,
+    channel: &str,
+    headless: bool,
+) -> Result<PathBuf, EngineError> {
+    resolve_channel_binary_with_shared(
+        runtime_dir,
+        shared_browsers_dir().as_deref(),
+        channel,
+        headless,
+    )
+}
+
+fn resolve_channel_binary_with_shared(
+    runtime_dir: &Path,
+    shared_browsers_dir: Option<&Path>,
+    channel: &str,
+    headless: bool,
+) -> Result<PathBuf, EngineError> {
+    let find_managed = || -> Option<PathBuf> {
+        let own = runtime_dir.join("browsers");
+        if let Some(found) = find_managed_browser(&own) {
+            return Some(found);
+        }
+        if let Some(shared) = shared_browsers_dir
+            .filter(|d| *d != own.as_path())
+            .filter(|d| owned_and_private(d))
+        {
+            if let Some(found) = find_managed_browser(shared) {
+                return Some(found);
+            }
+        }
+        which(MANAGED_BROWSER_BIN)
+    };
+
+    if channel == "chromium-headless-shell" {
+        if let Some(found) = find_managed() {
+            return Ok(found);
+        }
+        return Err(EngineError::coded(
+            ErrorCode::EngineUnavailable,
+            "browser channel 'chromium-headless-shell' is not installed; run `playright install chromium`",
+            false,
+        ));
+    }
+
+    if channel == "chromium" {
+        let candidates: &[&str] = if cfg!(target_os = "macos") {
+            &["/Applications/Chromium.app/Contents/MacOS/Chromium"]
+        } else {
+            &["/usr/bin/chromium", "/usr/bin/chromium-browser"]
+        };
+        for c in candidates {
+            let p = PathBuf::from(c);
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+        for bin in ["chromium", "chromium-browser"] {
+            if let Some(found) = which(bin) {
+                return Ok(found);
+            }
+        }
+        if headless {
+            if let Some(found) = find_managed() {
+                return Ok(found);
+            }
+        }
+        return Err(EngineError::coded(
+            ErrorCode::EngineUnavailable,
+            format!(
+                "browser channel 'chromium' is not installed (checked: {}, PATH: chromium, chromium-browser)",
+                candidates.join(", ")
+            ),
+            false,
+        ));
+    }
+
+    let (mac_paths, linux_paths, path_bins): (&[&str], &[&str], &[&str]) = match channel {
+        "chrome" => (
+            &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+            &[
+                "/opt/google/chrome/chrome",
+                "/usr/bin/google-chrome",
+                "/usr/bin/google-chrome-stable",
+            ],
+            &["google-chrome", "google-chrome-stable"],
+        ),
+        "chrome-beta" => (
+            &["/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"],
+            &["/opt/google/chrome-beta/chrome", "/usr/bin/google-chrome-beta"],
+            &["google-chrome-beta"],
+        ),
+        "chrome-dev" => (
+            &["/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev"],
+            &[
+                "/opt/google/chrome-unstable/chrome",
+                "/usr/bin/google-chrome-unstable",
+                "/usr/bin/google-chrome-dev",
+            ],
+            &["google-chrome-unstable", "google-chrome-dev"],
+        ),
+        "chrome-canary" => (
+            &["/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"],
+            &[
+                "/opt/google/chrome-canary/chrome",
+                "/usr/bin/google-chrome-canary",
+            ],
+            &["google-chrome-canary"],
+        ),
+        "msedge" => (
+            &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+            &[
+                "/opt/microsoft/msedge/msedge",
+                "/usr/bin/microsoft-edge",
+                "/usr/bin/microsoft-edge-stable",
+            ],
+            &["microsoft-edge", "microsoft-edge-stable"],
+        ),
+        "msedge-beta" => (
+            &["/Applications/Microsoft Edge Beta.app/Contents/MacOS/Microsoft Edge Beta"],
+            &[
+                "/opt/microsoft/msedge-beta/msedge",
+                "/usr/bin/microsoft-edge-beta",
+            ],
+            &["microsoft-edge-beta"],
+        ),
+        "msedge-dev" => (
+            &["/Applications/Microsoft Edge Dev.app/Contents/MacOS/Microsoft Edge Dev"],
+            &[
+                "/opt/microsoft/msedge-dev/msedge",
+                "/usr/bin/microsoft-edge-dev",
+            ],
+            &["microsoft-edge-dev"],
+        ),
+        "msedge-canary" => (
+            &["/Applications/Microsoft Edge Canary.app/Contents/MacOS/Microsoft Edge Canary"],
+            &[
+                "/opt/microsoft/msedge-canary/msedge",
+                "/usr/bin/microsoft-edge-canary",
+            ],
+            &["microsoft-edge-canary"],
+        ),
+        _ => {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "unsupported browser channel '{channel}'; supported channels: {}",
+                    SUPPORTED_BROWSER_CHANNELS.join(", ")
+                ),
+                false,
+            ));
+        }
+    };
+
+    let platform_paths = if cfg!(target_os = "macos") {
+        mac_paths
+    } else {
+        linux_paths
+    };
+    for candidate in platform_paths {
+        let p = PathBuf::from(candidate);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    for bin in path_bins {
+        if let Some(found) = which(bin) {
+            return Ok(found);
+        }
+    }
+
+    Err(EngineError::coded(
+        ErrorCode::EngineUnavailable,
+        format!(
+            "browser channel '{channel}' is not installed (checked: {}, PATH: {})",
+            platform_paths.join(", "),
+            path_bins.join(", ")
+        ),
+        false,
+    ))
+}
+
 pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
+    // Always required for PlayRight's CDP pipe transport and isolated profile.
     let mut args = vec![
         "--remote-debugging-pipe".to_string(),
         format!("--user-data-dir={}", cfg.user_data_dir.display()),
+    ];
+
+    let mut default_args = vec![
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-sync".to_string(),
@@ -291,17 +519,17 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,WebUIOmniboxPopup,TopChromeWebUI,PreloadTopChromeWebUI,SpareRendererForSitePerProcess".to_string(),
     ];
     if cfg.headless && !is_headless_shell_binary(&cfg.binary_path) {
-        args.push("--headless=new".to_string());
+        default_args.push("--headless=new".to_string());
     }
     if !cfg.gpu {
-        args.push("--disable-gpu".to_string());
-        args.push("--enable-unsafe-swiftshader".to_string());
+        default_args.push("--disable-gpu".to_string());
+        default_args.push("--enable-unsafe-swiftshader".to_string());
     }
     #[cfg(target_os = "macos")]
-    args.push("--use-mock-keychain".to_string());
+    default_args.push("--use-mock-keychain".to_string());
     #[cfg(target_os = "linux")]
     {
-        args.push("--disable-dev-shm-usage".to_string());
+        default_args.push("--disable-dev-shm-usage".to_string());
         let env_bool = |key: &str| -> Option<bool> {
             let raw = std::env::var(key).ok()?;
             let trimmed = raw.trim().to_ascii_lowercase();
@@ -351,9 +579,42 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
                 || ((in_container || !has_cap_sys_admin) && seccomp_enforced)
         };
         if needs_no_sandbox {
-            args.push("--no-sandbox".to_string());
+            default_args.push("--no-sandbox".to_string());
         }
     }
+
+    match &cfg.ignore_default_args {
+        IgnoreDefaultArgs::None => args.extend(default_args),
+        IgnoreDefaultArgs::All => {}
+        IgnoreDefaultArgs::Filter(ignored) => {
+            for flag in default_args {
+                let suppressed = ignored.iter().any(|pattern| {
+                    flag == *pattern
+                        || flag
+                            .strip_prefix(pattern.as_str())
+                            .is_some_and(|rest| rest.starts_with('='))
+                });
+                if !suppressed {
+                    args.push(flag);
+                }
+            }
+        }
+    }
+
+    if cfg.devtools {
+        args.push("--auto-open-devtools-for-tabs".to_string());
+    }
+    if let Some(ref server) = cfg.proxy_server {
+        if !server.is_empty() {
+            args.push(format!("--proxy-server={server}"));
+        }
+    }
+    if let Some(ref bypass) = cfg.proxy_bypass {
+        if !bypass.is_empty() {
+            args.push(format!("--proxy-bypass-list={bypass}"));
+        }
+    }
+    args.extend(cfg.extra_args.iter().cloned());
     args
 }
 
@@ -361,9 +622,8 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn gpu_flags_follow_the_config() {
-        let mut cfg = ChromiumLaunchConfig {
+    fn sample_launch_cfg() -> ChromiumLaunchConfig {
+        ChromiumLaunchConfig {
             binary_path: PathBuf::from("/x/Google Chrome"),
             user_data_dir: PathBuf::from("/tmp/p"),
             headless: true,
@@ -371,7 +631,19 @@ mod tests {
             js_max_old_space_mb: 256,
             gpu_mem_available_mb: 256,
             gpu: false,
-        };
+            extra_args: Vec::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            devtools: false,
+            env: BTreeMap::new(),
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn gpu_flags_follow_the_config() {
+        let mut cfg = sample_launch_cfg();
         let args = build_chromium_args(&cfg);
         assert!(args.iter().any(|a| a == "--disable-gpu"), "{args:?}");
         assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"), "{args:?}");
@@ -382,15 +654,7 @@ mod tests {
 
     #[test]
     fn chromium_never_touches_the_os_keychain() {
-        let cfg = ChromiumLaunchConfig {
-            binary_path: PathBuf::from("/x/Google Chrome"),
-            user_data_dir: PathBuf::from("/tmp/p"),
-            headless: true,
-            renderer_process_limit: 6,
-            js_max_old_space_mb: 256,
-            gpu_mem_available_mb: 256,
-            gpu: false,
-        };
+        let cfg = sample_launch_cfg();
         let args = build_chromium_args(&cfg);
         assert!(args.iter().any(|a| a == "--password-store=basic"), "{args:?}");
         assert_eq!(
@@ -398,6 +662,50 @@ mod tests {
             cfg!(target_os = "macos"),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn launch_options_args_devtools_proxy_and_ignore_defaults() {
+        let mut cfg = sample_launch_cfg();
+        cfg.devtools = true;
+        cfg.proxy_server = Some("http://127.0.0.1:8080".to_string());
+        cfg.proxy_bypass = Some("localhost,127.0.0.1".to_string());
+        cfg.extra_args = vec!["--window-size=1024,768".to_string()];
+        cfg.ignore_default_args = IgnoreDefaultArgs::Filter(vec!["--mute-audio".to_string()]);
+        let args = build_chromium_args(&cfg);
+        assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
+        assert!(!args.iter().any(|a| a == "--mute-audio"));
+        assert!(args.iter().any(|a| a == "--auto-open-devtools-for-tabs"));
+        assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:8080"));
+        assert!(args.iter().any(|a| a == "--proxy-bypass-list=localhost,127.0.0.1"));
+        assert!(args.iter().any(|a| a == "--window-size=1024,768"));
+
+        cfg.ignore_default_args = IgnoreDefaultArgs::All;
+        let args_all = build_chromium_args(&cfg);
+        assert!(args_all.iter().any(|a| a == "--remote-debugging-pipe"));
+        assert!(args_all.iter().any(|a| a.starts_with("--user-data-dir=")));
+        assert!(!args_all.iter().any(|a| a == "--no-first-run"));
+        assert!(args_all.iter().any(|a| a == "--window-size=1024,768"));
+    }
+
+    #[test]
+    fn channel_resolution_rejects_unknown_and_resolves_managed_shell() {
+        let base = std::env::temp_dir().join(format!("pr-chan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let err = resolve_channel_binary_with_shared(&base, None, "nonexistent-browser", true)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
+        assert!(err.to_string().contains("unsupported browser channel"));
+
+        let bin = fake_managed_build(&base.join("browsers"), PINNED_CHROME_HEADLESS_SHELL_VERSION);
+        let resolved =
+            resolve_channel_binary_with_shared(&base, None, "chromium-headless-shell", true)
+                .unwrap();
+        assert_eq!(resolved, bin);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

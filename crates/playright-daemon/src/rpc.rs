@@ -10,9 +10,10 @@ use playright_protocol::framing::{
     decode_frame_slice, read_handshake, read_raw_frame_bytes, write_frame, WireFormat,
 };
 use playright_protocol::{
-    Command, ContextCapsule, CookieInputSpec, ElementRefSummary, ErrorCode, LocatorActionKind,
-    MouseButton, PageUrlStamp, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, ScrollDirection,
-    TabLifecycleState, TelemetryDelta, TelemetryEventKind, PROTOCOL_VERSION,
+    Command, ContextCapsule, CookieInputSpec, ElementRefSummary, EngineKind, ErrorCode,
+    LocatorActionKind, MouseButton, PageUrlStamp, ResponsePayload, ResponseStatus, RpcRequest,
+    RpcResponse, ScrollDirection, TabLifecycleState, TelemetryDelta, TelemetryEventKind,
+    PROTOCOL_VERSION,
 };
 use playright_vision::{
     diff_webp_images, parse_css_color, prepare_screenshot_frame, prepare_screenshot_webp_frame,
@@ -556,6 +557,12 @@ async fn dispatch_command(
             | Command::AuthList
             | Command::AuthRemove { .. }
             | Command::LeaseTestContext(_)
+            | Command::BrowserCdpSessionAttach { .. }
+            | Command::BrowserCdpSessionSend { .. }
+            | Command::BrowserCdpSessionPoll { .. }
+            | Command::BrowserCdpSessionDetach { .. }
+            | Command::BrowserStartTracing { .. }
+            | Command::BrowserStopTracing { .. }
     );
     if requires_valid_sid {
         if let Err(msg) = playright_protocol::validate_session_id(&session_id) {
@@ -3490,6 +3497,145 @@ async fn dispatch_command(
                     message: "CDP session detached".to_string(),
                 }),
             };
+            (res, None)
+        }
+        Command::BrowserCdpSessionAttach { engine } => {
+            let res = async {
+                if engine != EngineKind::Chromium {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::UnsupportedByEngine,
+                        "CDP sessions are only available on Chromium",
+                        false,
+                    ));
+                }
+                let eng = state.ensure_engine_for(engine).await?;
+                let id = eng
+                    .browser_cdp_session_attach()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "cdp_session_id": id,
+                })))
+            }
+            .await;
+            (res, None)
+        }
+        Command::BrowserCdpSessionSend {
+            engine,
+            cdp_session_id,
+            method,
+            params,
+        } => {
+            let res = async {
+                if engine != EngineKind::Chromium {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::UnsupportedByEngine,
+                        "CDP sessions are only available on Chromium",
+                        false,
+                    ));
+                }
+                let eng = state.ensure_engine_for(engine).await?;
+                eng.browser_cdp_session_send(&cdp_session_id, &method, params)
+                    .await
+                    .map(ResponsePayload::QueryResult)
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
+            (res, None)
+        }
+        Command::BrowserCdpSessionPoll {
+            engine,
+            cdp_session_id,
+            after_seq,
+            timeout_ms,
+        } => {
+            let res = async {
+                if engine != EngineKind::Chromium {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::UnsupportedByEngine,
+                        "CDP sessions are only available on Chromium",
+                        false,
+                    ));
+                }
+                let eng = state.ensure_engine_for(engine).await?;
+                let (events, detached) = eng
+                    .browser_cdp_session_poll(&cdp_session_id, after_seq, timeout_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "events": events,
+                    "detached": detached,
+                })))
+            }
+            .await;
+            (res, None)
+        }
+        Command::BrowserCdpSessionDetach {
+            engine,
+            cdp_session_id,
+        } => {
+            let res = async {
+                if engine != EngineKind::Chromium {
+                    return Ok(ResponsePayload::Ack {
+                        message: "Browser CDP session detached".to_string(),
+                    });
+                }
+                let eng = state.ensure_engine_for(engine).await?;
+                eng.browser_cdp_session_detach(&cdp_session_id)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "Browser CDP session detached".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
+            (res, None)
+        }
+        Command::BrowserStartTracing {
+            engine,
+            screenshots,
+            categories,
+        } => {
+            let res = async {
+                if engine != EngineKind::Chromium {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::UnsupportedByEngine,
+                        "browser tracing (startTracing/stopTracing) is only available on Chromium",
+                        false,
+                    ));
+                }
+                let eng = state.ensure_engine_for(engine).await?;
+                eng.browser_start_tracing(screenshots, categories)
+                    .await
+                    .map(|()| ResponsePayload::Ack {
+                        message: "Browser tracing started".to_string(),
+                    })
+                    .map_err(CodedAppError::from_engine)
+            }
+            .await;
+            (res, None)
+        }
+        Command::BrowserStopTracing { engine } => {
+            let res = async {
+                if engine != EngineKind::Chromium {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::UnsupportedByEngine,
+                        "browser tracing (startTracing/stopTracing) is only available on Chromium",
+                        false,
+                    ));
+                }
+                let eng = state.ensure_engine_for(engine).await?;
+                let bytes = eng
+                    .browser_stop_tracing()
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "base64": b64,
+                })))
+            }
+            .await;
             (res, None)
         }
         Command::ResolveDialog {

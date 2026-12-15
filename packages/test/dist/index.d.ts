@@ -89,6 +89,12 @@ export type AriaRole =
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
+  /** Browser distribution channel (e.g. `'chrome'`, `'chrome-beta'`, `'msedge'`). */
+  channel?: BrowserChannel | (string & {});
+  /** Whether to run browser in headless mode. */
+  headless?: boolean;
+  /** Browser launch options (`slowMo`, `args`, `executablePath`, `channel`, `headless`, `devtools`, `env`, `timeout`, `ignoreDefaultArgs`, `proxy`). */
+  launchOptions?: LaunchOptions;
   as?: string;
   viewport?: { width: number; height: number };
   deviceScaleFactor?: number;
@@ -1595,6 +1601,19 @@ export interface Browser {
   browserType(): { name(): 'chromium' | 'webkit' };
   version(): string;
   isConnected(): boolean;
+  /**
+   * Creates a browser-level Chrome DevTools Protocol session (`sessionId: undefined`).
+   * Chromium only; rejects with `UnsupportedByEngine` on WebKit.
+   */
+  newBrowserCDPSession(): Promise<CDPSession>;
+  /**
+   * Starts Chromium tracing (`Tracing.start`). Chromium only; rejects with `UnsupportedByEngine` on WebKit.
+   */
+  startTracing(page?: Page, options?: BrowserTracingOptions): Promise<void>;
+  /**
+   * Stops Chromium tracing (`Tracing.end`), writes to `options.path` if provided, and returns the JSON trace buffer.
+   */
+  stopTracing(): Promise<Buffer>;
 }
 
 export interface Selectors {

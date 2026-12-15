@@ -175,3 +175,157 @@ export class CDPSessionImpl implements CDPSession {
     this.drainClient.close();
   }
 }
+
+/** Host for a browser-level CDP session (`browser.newBrowserCDPSession()`). */
+export interface BrowserCdpSessionHost {
+  client: DaemonSocketClient;
+  socketPath: string;
+  engine: 'chromium' | 'webkit';
+}
+
+/**
+ * `browser.newBrowserCDPSession()`: sends browser-level CDP commands (`sessionId: None`)
+ * and receives browser-level CDP events on Chromium. Rejects with `UnsupportedByEngine` on WebKit.
+ */
+export class BrowserCDPSessionImpl implements CDPSession {
+  private readonly host: BrowserCdpSessionHost;
+  private readonly id: string;
+  private readonly loopClient: DaemonSocketClient;
+  private readonly drainClient: DaemonSocketClient;
+  private listeners = new Map<string, Array<{ fn: Listener; once: boolean }>>();
+  private delivered = 0;
+  private detached = false;
+
+  static async attach(host: BrowserCdpSessionHost): Promise<BrowserCDPSessionImpl> {
+    const resp = await host.client.send('default', 'browser_cdp_session_attach', {
+      engine: host.engine,
+    });
+    const id = (resp.data?.payload as { cdp_session_id?: string } | undefined)?.cdp_session_id;
+    if (!id) throw new Error('newBrowserCDPSession: playrightd returned no CDP session id');
+    return new BrowserCDPSessionImpl(host, id);
+  }
+
+  private constructor(host: BrowserCdpSessionHost, id: string) {
+    this.host = host;
+    this.id = id;
+    this.loopClient = new DaemonSocketClient(host.socketPath);
+    this.drainClient = new DaemonSocketClient(host.socketPath);
+    void this.runLoop();
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async send(method: string, params?: Record<string, unknown>): Promise<any> {
+    if (this.detached) {
+      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
+    }
+    const resp = await this.host.client.send('default', 'browser_cdp_session_send', {
+      engine: this.host.engine,
+      cdp_session_id: this.id,
+      method,
+      params: params ?? {},
+    });
+    await this.read(this.drainClient, 0).catch(() => undefined);
+    return resp.data?.payload ?? {};
+  }
+
+  on(event: string, listener: Listener): this {
+    return this.add(event, listener, false);
+  }
+
+  addListener(event: string, listener: Listener): this {
+    return this.add(event, listener, false);
+  }
+
+  once(event: string, listener: Listener): this {
+    return this.add(event, listener, true);
+  }
+
+  off(event: string, listener: Listener): this {
+    const list = this.listeners.get(event);
+    if (!list) return this;
+    const i = list.findIndex((l) => l.fn === listener);
+    if (i >= 0) list.splice(i, 1);
+    if (list.length === 0) this.listeners.delete(event);
+    return this;
+  }
+
+  removeListener(event: string, listener: Listener): this {
+    return this.off(event, listener);
+  }
+
+  removeAllListeners(event?: string): this {
+    if (event === undefined) this.listeners.clear();
+    else this.listeners.delete(event);
+    return this;
+  }
+
+  async detach(): Promise<void> {
+    if (this.detached) return;
+    this.stop();
+    await this.host.client.send(
+      'default',
+      'browser_cdp_session_detach',
+      {
+        engine: this.host.engine,
+        cdp_session_id: this.id,
+      },
+      { privileged: true }
+    );
+  }
+
+  private add(event: string, fn: Listener, once: boolean): this {
+    let list = this.listeners.get(event);
+    if (!list) this.listeners.set(event, (list = []));
+    list.push({ fn, once });
+    return this;
+  }
+
+  private async runLoop(): Promise<void> {
+    while (!this.detached) {
+      try {
+        await this.read(this.loopClient, POLL_WAIT_MS);
+      } catch {
+        break;
+      }
+    }
+    this.stop();
+  }
+
+  private async read(client: DaemonSocketClient, timeoutMs: number): Promise<void> {
+    if (this.detached) return;
+    const resp = await client.send('default', 'browser_cdp_session_poll', {
+      engine: this.host.engine,
+      cdp_session_id: this.id,
+      after_seq: this.delivered,
+      timeout_ms: timeoutMs,
+    });
+    const payload = resp.data?.payload as { events?: CdpEventWire[]; detached?: boolean } | undefined;
+    for (const ev of payload?.events ?? []) {
+      if (this.detached) return;
+      if (ev.seq <= this.delivered) continue;
+      this.delivered = ev.seq;
+      this.emit(ev.method, ev.params);
+    }
+    if (payload?.detached) this.stop();
+  }
+
+  private emit(event: string, params: unknown): void {
+    const list = this.listeners.get(event);
+    if (!list) return;
+    for (const l of [...list]) {
+      if (l.once) this.off(event, l.fn);
+      try {
+        l.fn(params);
+      } catch {
+        // A throwing listener must not stop the others or the event feed.
+      }
+    }
+  }
+
+  private stop(): void {
+    if (this.detached) return;
+    this.detached = true;
+    this.loopClient.close();
+    this.drainClient.close();
+  }
+}

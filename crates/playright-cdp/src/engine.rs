@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use playright_protocol::{
     WorkerTargetInfo,
 };
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
 use tracing::warn;
 
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
@@ -668,6 +668,25 @@ struct PrewarmedSlot {
     events_tx: broadcast::Sender<EngineRawEvent>,
 }
 
+const DEFAULT_TRACING_CATEGORIES: &[&str] = &[
+    "-*",
+    "devtools.timeline",
+    "v8.execute",
+    "disabled-by-default-devtools.timeline",
+    "disabled-by-default-devtools.timeline.frame",
+    "toplevel",
+    "blink.console",
+    "blink.user_timing",
+    "latencyInfo",
+    "disabled-by-default-devtools.timeline.stack",
+    "disabled-by-default-v8.cpu_profiler",
+];
+
+struct ActiveBrowserTrace {
+    collector: tokio::task::JoinHandle<Result<Vec<Value>, EngineError>>,
+    cancel_tx: oneshot::Sender<()>,
+}
+
 pub struct ChromiumEngine {
     launch_cfg: ChromiumLaunchConfig,
     conn: Arc<CdpConnection>,
@@ -676,6 +695,11 @@ pub struct ChromiumEngine {
     inflight_replenishing: Arc<AtomicUsize>,
     page_dispatchers: TelemetryMap,
     shutting_down: Arc<AtomicBool>,
+    /// Browser-level raw CDP sessions (`browser.newBrowserCDPSession()`), by local id.
+    browser_raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+    next_browser_cdp_id: AtomicU64,
+    /// Active browser-level CDP trace (`browser.startTracing()` / `browser.stopTracing()`).
+    active_trace: Mutex<Option<ActiveBrowserTrace>>,
 }
 
 impl ChromiumEngine {
@@ -727,8 +751,12 @@ impl ChromiumEngine {
         prewarmed_target: usize,
     ) -> Result<Arc<Self>, EngineError> {
         let conn = CdpConnection::spawn(&launch_cfg)?;
+        let handshake_timeout = launch_cfg
+            .launch_timeout_ms
+            .map(|ms| Duration::from_millis(ms.max(1000)))
+            .unwrap_or(Duration::from_secs(10));
         if let Err(err) = conn
-            .call_with_timeout(None, "Browser.getVersion", None, Duration::from_secs(10))
+            .call_with_timeout(None, "Browser.getVersion", None, handshake_timeout)
             .await
         {
             conn.shutdown().await;
@@ -745,6 +773,9 @@ impl ChromiumEngine {
             inflight_replenishing: Arc::new(AtomicUsize::new(0)),
             page_dispatchers: page_dispatchers.clone(),
             shutting_down: shutting_down.clone(),
+            browser_raw_sessions: Mutex::new(HashMap::new()),
+            next_browser_cdp_id: AtomicU64::new(1),
+            active_trace: Mutex::new(None),
         });
 
         tokio::spawn(cdp_event_router(conn.clone(), page_dispatchers, shutting_down));
@@ -980,6 +1011,11 @@ impl BrowserEngine for ChromiumEngine {
 
     async fn shutdown(&self) -> Result<(), EngineError> {
         self.shutting_down.store(true, Ordering::Relaxed);
+        if let Some(trace) = self.active_trace.lock().await.take() {
+            let _ = trace.cancel_tx.send(());
+            trace.collector.abort();
+        }
+        self.browser_raw_sessions.lock().await.clear();
         let _ = self
             .conn
             .call_with_timeout(None, "Browser.close", None, Duration::from_secs(2))
@@ -987,6 +1023,223 @@ impl BrowserEngine for ChromiumEngine {
         self.conn.shutdown().await;
         let _ = std::fs::remove_dir_all(download_root());
         Ok(())
+    }
+
+    async fn browser_cdp_session_attach(&self) -> Result<String, EngineError> {
+        let rx = self.conn.subscribe_events();
+        let id = format!(
+            "browser-cdp-{}",
+            self.next_browser_cdp_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let session = RawCdpSession {
+            rx,
+            queue: VecDeque::new(),
+            next_seq: 1,
+            detached: false,
+        };
+        self.browser_raw_sessions
+            .lock()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(session)));
+        Ok(id)
+    }
+
+    async fn browser_cdp_session_send(
+        &self,
+        cdp_session_id: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, EngineError> {
+        let session = self
+            .browser_raw_sessions
+            .lock()
+            .await
+            .get(cdp_session_id)
+            .cloned()
+            .ok_or_else(|| raw_cdp_session_detached(Some(method)))?;
+        {
+            let mut guard = session.lock().await;
+            guard.pull_browser();
+            if guard.detached {
+                return Err(raw_cdp_session_detached(Some(method)));
+            }
+        }
+        self.conn
+            .call(None, method, params)
+            .await
+            .map_err(|err| match err {
+                EngineError::Coded {
+                    code,
+                    message,
+                    retryable,
+                } => EngineError::Coded {
+                    code,
+                    message: format!("Protocol error ({method}): {message}"),
+                    retryable,
+                },
+                EngineError::Internal(message) => {
+                    EngineError::Internal(format!("Protocol error ({method}): {message}"))
+                }
+                other => other,
+            })
+    }
+
+    async fn browser_cdp_session_poll(
+        &self,
+        cdp_session_id: &str,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<(Vec<Value>, bool), EngineError> {
+        let session = self
+            .browser_raw_sessions
+            .lock()
+            .await
+            .get(cdp_session_id)
+            .cloned()
+            .ok_or_else(|| raw_cdp_session_detached(None))?;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
+        loop {
+            {
+                let mut guard = session.lock().await;
+                guard.pull_browser();
+                while guard.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
+                    guard.queue.pop_front();
+                }
+                if !guard.queue.is_empty()
+                    || guard.detached
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    let events = guard.queue.iter().map(|(_, ev)| ev.clone()).collect();
+                    return Ok((events, guard.detached));
+                }
+            }
+            tokio::time::sleep(RAW_CDP_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn browser_cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
+        self.browser_raw_sessions.lock().await.remove(cdp_session_id);
+        Ok(())
+    }
+
+    async fn browser_start_tracing(
+        &self,
+        screenshots: bool,
+        categories: Option<Vec<String>>,
+    ) -> Result<(), EngineError> {
+        let mut guard = self.active_trace.lock().await;
+        if guard.is_some() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "Cannot start recording trace twice".to_string(),
+                false,
+            ));
+        }
+        let mut cats: Vec<String> = categories.unwrap_or_else(|| {
+            DEFAULT_TRACING_CATEGORIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        });
+        if screenshots
+            && !cats
+                .iter()
+                .any(|c| c == "disabled-by-default-devtools.screenshot")
+        {
+            cats.push("disabled-by-default-devtools.screenshot".to_string());
+        }
+
+        let mut rx = self.conn.subscribe_events();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let collector = tokio::spawn(async move {
+            let mut events: Vec<Value> = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        return Err(EngineError::Internal("browser tracing cancelled".to_string()));
+                    }
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) if ev.session_id.is_none() => {
+                                if ev.method == "Tracing.dataCollected" {
+                                    if let Some(arr) = ev.params["value"].as_array() {
+                                        events.extend(arr.iter().cloned());
+                                    }
+                                } else if ev.method == "Tracing.tracingComplete" {
+                                    return Ok(events);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                warn!("browser tracing event stream lagged by {n} events");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                return Err(EngineError::Disconnected(
+                                    "CDP connection closed during tracing".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let params = json!({
+            "categories": cats.join(","),
+            "transferMode": "ReportEvents",
+        });
+        if let Err(err) = self.conn.call(None, "Tracing.start", Some(params)).await {
+            let _ = cancel_tx.send(());
+            collector.abort();
+            return Err(err);
+        }
+
+        *guard = Some(ActiveBrowserTrace {
+            collector,
+            cancel_tx,
+        });
+        Ok(())
+    }
+
+    async fn browser_stop_tracing(&self) -> Result<Vec<u8>, EngineError> {
+        let trace = self.active_trace.lock().await.take().ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "Must start tracing before stopping".to_string(),
+                false,
+            )
+        })?;
+        let ActiveBrowserTrace {
+            collector,
+            cancel_tx,
+        } = trace;
+
+        if let Err(err) = self.conn.call(None, "Tracing.end", None).await {
+            let _ = cancel_tx.send(());
+            collector.abort();
+            return Err(err);
+        }
+
+        let events = match tokio::time::timeout(Duration::from_secs(30), collector).await {
+            Ok(Ok(Ok(events))) => events,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(join_err)) => {
+                return Err(EngineError::Internal(format!(
+                    "browser tracing collector task failed: {join_err}"
+                )));
+            }
+            Err(_) => {
+                let _ = cancel_tx.send(());
+                return Err(EngineError::Internal(
+                    "timed out waiting for Tracing.tracingComplete".to_string(),
+                ));
+            }
+        };
+        drop(cancel_tx);
+
+        serde_json::to_vec(&json!({ "traceEvents": events }))
+            .map_err(|e| EngineError::Internal(format!("failed to serialize trace JSON: {e}")))
     }
 }
 
@@ -2153,6 +2406,35 @@ impl RawCdpSession {
                 }
                 Err(broadcast::error::TryRecvError::Lagged(n)) => {
                     warn!("raw CDP session {id} lagged by {n} events");
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    self.detached = true;
+                    break;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+    }
+
+    /// Moves browser-level events (`session_id: None`) received so far into the queue.
+    fn pull_browser(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    if ev.session_id.is_none() {
+                        let seq = self.next_seq;
+                        self.next_seq += 1;
+                        if self.queue.len() >= RAW_CDP_QUEUE_CAP {
+                            self.queue.pop_front();
+                        }
+                        self.queue.push_back((
+                            seq,
+                            json!({ "seq": seq, "method": ev.method, "params": ev.params }),
+                        ));
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    warn!("browser raw CDP session lagged by {n} events");
                 }
                 Err(broadcast::error::TryRecvError::Closed) => {
                     self.detached = true;
