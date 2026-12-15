@@ -1044,17 +1044,20 @@ async fn dispatch_command(
             (res, None)
         }
         Command::StopVideo => {
-            let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
-            let res = if let Some(arc) = arc_opt {
-                let mut entry = arc.lock().await;
-                if let Some(mut rec) = entry.video_recorder.take() {
-                    let path = rec.finalize().await;
-                    Ok(ResponsePayload::QueryResult(serde_json::json!({
-                        "path": path.to_string_lossy().to_string(),
-                    })))
+            let rec_opt = {
+                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                if let Some(arc) = arc_opt {
+                    let mut entry = arc.lock().await;
+                    entry.video_recorder.take()
                 } else {
-                    Ok(ResponsePayload::QueryResult(serde_json::Value::Null))
+                    None
                 }
+            };
+            let res = if let Some(mut rec) = rec_opt {
+                let path = rec.finalize().await;
+                Ok(ResponsePayload::QueryResult(serde_json::json!({
+                    "path": path.to_string_lossy().to_string(),
+                })))
             } else {
                 Ok(ResponsePayload::QueryResult(serde_json::Value::Null))
             };

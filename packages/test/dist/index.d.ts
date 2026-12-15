@@ -117,6 +117,8 @@ export interface PlayRightUseOptions {
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
+  /** Record a HAR archive of network traffic for the context. */
+  recordHar?: RecordHarOptions;
   /**
    * What navigations and actions wait for.
    * - Unset or `'navigation'`: as Playwright. `goto` / `reload` / `goBack` / `goForward` wait for
@@ -830,6 +832,32 @@ export interface RouteOverrides {
   postData?: string | Uint8Array;
 }
 
+export interface RouteFromHAROptions {
+  /** Only requests matching this glob or RegExp are routed from or recorded to the HAR. */
+  url?: string | RegExp;
+  /** What to do when a request is not found in the HAR (`'abort'` by default). */
+  notFound?: 'abort' | 'fallback';
+  /** If true, records live network traffic into the HAR file instead of replaying it. */
+  update?: boolean;
+  /** Amount of detail recorded when `update: true` (`'minimal'` by default). */
+  updateMode?: 'full' | 'minimal';
+  /** How response bodies are stored when `update: true` (`'attach'` for `.zip`, `'embed'` for `.har`). */
+  updateContent?: 'embed' | 'attach';
+}
+
+export interface RecordHarOptions {
+  /** Filesystem path to write the HAR archive (`.har` or `.zip`). */
+  path: string;
+  /** Amount of detail recorded (`'full'` by default). */
+  mode?: 'full' | 'minimal';
+  /** How response bodies are stored (`'embed'`, `'attach'`, or `'omit'`). */
+  content?: 'embed' | 'attach' | 'omit';
+  /** Deprecated alias for `content: 'omit'`. */
+  omitContent?: boolean;
+  /** Optional glob or RegExp to filter which requests are recorded. */
+  urlFilter?: string | RegExp;
+}
+
 export interface Route {
   request(): Request;
   fulfill(options?: RouteFulfillOptions): Promise<void>;
@@ -1058,6 +1086,8 @@ export interface Page {
     url: string | RegExp | ((url: URL) => boolean),
     handler: (route: Route, request: Request) => Promise<void> | void
   ): Promise<void>;
+  /** Serves matching requests from a HAR file, or records live traffic when `options.update` is true. */
+  routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
   /** Intercepts WebSocket connections matching `url` in this page. */
   routeWebSocket(
     url: string | RegExp | ((url: URL) => boolean),
@@ -1209,6 +1239,8 @@ export interface BrowserContext {
   readonly clock: Clock;
   /** Routes the requests of every page of the context, pages opened later included. */
   route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  /** Serves matching requests from a HAR file for every page of the context, or records when `options.update` is true. */
+  routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
   /** Intercepts WebSocket connections matching `url` across every page in this context, pages opened later included. */
   routeWebSocket(
     url: string | RegExp | ((url: URL) => boolean),
@@ -1476,6 +1508,8 @@ export interface NewContextOptions {
   javaScriptEnabled?: boolean;
   /** Enables video recording for all pages in this context into the specified directory. */
   recordVideo?: RecordVideoOptions;
+  /** Record a HAR archive of network traffic for this context. */
+  recordHar?: RecordHarOptions;
 }
 
 export interface Browser {
@@ -1520,6 +1554,7 @@ export interface BuiltinFixtures {
   hasTouch: boolean | undefined;
   httpCredentials: HttpCredentials | undefined;
   javaScriptEnabled: boolean | undefined;
+  recordHar: RecordHarOptions | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */
