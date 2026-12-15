@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod engine;
 #[cfg(target_os = "macos")]
+mod proxy;
+#[cfg(target_os = "macos")]
 mod shm;
 #[cfg(target_os = "macos")]
 mod transport;

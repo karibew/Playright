@@ -31,6 +31,7 @@ use playright_protocol::{
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
 
+use crate::proxy::ContextProxy;
 use crate::resolve_webkit_helper_binary;
 use crate::shm::ShmRingReader;
 use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
@@ -103,9 +104,6 @@ impl BrowserEngine for WebKitEngine {
         if opts.has_touch {
             unsupported.push("hasTouch");
         }
-        if opts.http_credentials.is_some() {
-            unsupported.push("httpCredentials");
-        }
         if !unsupported.is_empty() {
             return Err(EngineError::coded(
                 ErrorCode::UnsupportedByEngine,
@@ -116,7 +114,14 @@ impl BrowserEngine for WebKitEngine {
                 false,
             ));
         }
-        let res = self
+
+        let proxy = ContextProxy::start(
+            opts.extra_headers.clone(),
+            opts.http_credentials.clone(),
+        )
+        .await?;
+
+        let res = match self
             .transport
             .call(
                 "create_context",
@@ -127,21 +132,60 @@ impl BrowserEngine for WebKitEngine {
                     "extra_headers": opts.extra_headers,
                     "ignore_https_errors": opts.ignore_https_errors,
                     "javascript_enabled": opts.javascript_enabled,
+                    "proxy_port": proxy.port(),
+                    "proxy_username": proxy.username(),
+                    "proxy_password": proxy.password(),
                 }),
             )
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                proxy.shutdown().await;
+                return Err(e);
+            }
+        };
 
-        let ctx_id = res["context_id"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing WebKit context_id".into()))?
-            .to_string();
-        let page_id = res["page_id"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing WebKit page_id".into()))?
-            .to_string();
+        let ctx_id = match res["context_id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                proxy.shutdown().await;
+                return Err(EngineError::Internal("missing WebKit context_id".into()));
+            }
+        };
+        let page_id = match res["page_id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                proxy.shutdown().await;
+                return Err(EngineError::Internal("missing WebKit page_id".into()));
+            }
+        };
+        let native_proxy_active = res["native_proxy_active"].as_bool().unwrap_or(false);
+
+        if !native_proxy_active {
+            proxy.shutdown().await;
+            if opts.http_credentials.is_some() {
+                let _ = self
+                    .transport
+                    .call("dispose_context", json!({ "context_id": ctx_id }))
+                    .await;
+                return Err(EngineError::coded(
+                    ErrorCode::UnsupportedByEngine,
+                    "use.{httpCredentials} requires macOS 14+ on the WebKit engine; run this test on Chromium"
+                        .to_string(),
+                    false,
+                ));
+            }
+        }
 
         let (events_tx, _) = broadcast::channel(256);
         let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        if native_proxy_active {
+            proxy.set_active(true);
+            proxy
+                .register_page(&page_id, events_tx.clone(), Arc::clone(&route_sink))
+                .await;
+        }
         self.transport
             .register_page(
                 &page_id,
@@ -162,6 +206,8 @@ impl BrowserEngine for WebKitEngine {
             events_tx,
             route_sink,
             javascript_enabled: opts.javascript_enabled,
+            proxy,
+            is_root: true,
         }))
     }
 
@@ -217,6 +263,8 @@ pub struct WebKitContext {
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
     javascript_enabled: bool,
+    proxy: Arc<ContextProxy>,
+    is_root: bool,
 }
 
 #[async_trait]
@@ -235,6 +283,7 @@ impl EngineContext for WebKitContext {
             events_tx: self.events_tx.clone(),
             route_sink: Arc::clone(&self.route_sink),
             javascript_enabled: self.javascript_enabled,
+            proxy: Arc::clone(&self.proxy),
         }))
     }
 
@@ -311,6 +360,9 @@ impl EngineContext for WebKitContext {
     }
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        if self.proxy.is_active() {
+            self.proxy.set_extra_headers(headers.clone()).await;
+        }
         self.transport
             .call(
                 "set_extra_headers",
@@ -356,10 +408,14 @@ impl EngineContext for WebKitContext {
         Ok(())
     }
 
-    async fn set_offline(&self, _offline: bool) -> Result<(), EngineError> {
+    async fn set_offline(&self, offline: bool) -> Result<(), EngineError> {
+        if self.proxy.is_active() {
+            self.proxy.set_offline(offline).await;
+            return Ok(());
+        }
         Err(EngineError::coded(
             ErrorCode::UnsupportedByEngine,
-            "context.setOffline() is not supported by the WebKit engine; run this test on Chromium"
+            "context.setOffline() requires macOS 14+ on the WebKit engine; run this test on Chromium"
                 .to_string(),
             false,
         ))
@@ -410,6 +466,11 @@ impl EngineContext for WebKitContext {
 
         let (events_tx, _) = broadcast::channel(256);
         let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        if self.proxy.is_active() {
+            self.proxy
+                .register_page(&page_id, events_tx.clone(), Arc::clone(&route_sink))
+                .await;
+        }
         self.transport
             .register_page(
                 &page_id,
@@ -431,6 +492,8 @@ impl EngineContext for WebKitContext {
             events_tx,
             route_sink,
             javascript_enabled: self.javascript_enabled,
+            proxy: Arc::clone(&self.proxy),
+            is_root: false,
         }))
     }
 
@@ -459,6 +522,11 @@ impl EngineContext for WebKitContext {
 
                 let (events_tx, _) = broadcast::channel(256);
                 let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+                if self.proxy.is_active() {
+                    self.proxy
+                        .register_page(&page_id, events_tx.clone(), Arc::clone(&route_sink))
+                        .await;
+                }
                 self.transport
                     .register_page(
                         &page_id,
@@ -480,6 +548,8 @@ impl EngineContext for WebKitContext {
                     events_tx,
                     route_sink,
                     javascript_enabled: self.javascript_enabled,
+                    proxy: Arc::clone(&self.proxy),
+                    is_root: false,
                 };
                 let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
                 loop {
@@ -509,6 +579,11 @@ impl EngineContext for WebKitContext {
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
+        if self.is_root {
+            self.proxy.shutdown().await;
+        } else {
+            self.proxy.unregister_page(&self.page_id).await;
+        }
         self.transport.unregister_page(&self.page_id).await;
         let _ = self
             .transport
@@ -621,6 +696,7 @@ pub struct WebKitPage {
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
     javascript_enabled: bool,
+    proxy: Arc<ContextProxy>,
 }
 
 /// Fills `__PR_LOCALE__` / `__PR_TZ__` in one pass over the template, so a value that happens to
@@ -1223,7 +1299,12 @@ impl EnginePage for WebKitPage {
     }
 
     async fn response_body(&self, request_id: &str) -> Result<(String, bool), EngineError> {
-        // Bodies are kept by the page bridge (fetch/XHR) under the id the telemetry carried.
+        if self.proxy.is_active() {
+            if let Some(res) = self.proxy.get_response_body(request_id).await {
+                return res;
+            }
+        }
+        // Fallback: bodies kept by the page bridge (macOS < 14 or HTTPS fetch/XHR).
         let res = self
             .transport
             .call(
@@ -2002,7 +2083,12 @@ impl EnginePage for WebKitPage {
             )
         })
         .await?;
-        let (pending_descriptions, last_dom_mutation_ms, now_ms) = probe_state(&outcome, &globset);
+        let (mut pending_descriptions, last_dom_mutation_ms, now_ms) =
+            probe_state(&outcome, &globset);
+        if self.proxy.is_active() && matches!(outcome, ProbeOutcome::Answer(_)) {
+            let proxy_pending = self.proxy.in_flight_descriptions(&globset).await;
+            pending_descriptions.extend(proxy_pending);
+        }
 
         // The host's `settle_probe` RPC predates animation tracking; ask the page directly,
         // unless the page is already gone or unresponsive.
@@ -2064,6 +2150,9 @@ impl EnginePage for WebKitPage {
         // WKWebView has no locale or timezone override: both are emulated by a page-world
         // user script (`emulation_shim.js`, which also propagates into dedicated Web Workers),
         // and `locale` is also forwarded to the Swift host to set `Accept-Language`.
+        if self.proxy.is_active() && locale.is_some() {
+            self.proxy.set_emulated_locale(locale).await;
+        }
         let emulation_script = (locale.is_some() || timezone_id.is_some()).then(|| {
             fill_emulation_shim(EMULATION_SHIM_JS, locale, timezone_id)
         });
@@ -2656,6 +2745,9 @@ impl EnginePage for WebKitPage {
                     .await;
             }
         }
+        if self.proxy.is_active() {
+            self.proxy.set_page_patterns(&self.page_id, patterns.clone()).await;
+        }
         self.transport
             .call(
                 "set_fetch_patterns",
@@ -2687,6 +2779,9 @@ impl EnginePage for WebKitPage {
         intercept_id: &str,
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
+        if self.proxy.resolve_route(intercept_id, resolution.clone()).await {
+            return Ok(());
+        }
         let res_payload = match resolution {
             RouteResolution::Fulfill {
                 status,
