@@ -16,6 +16,7 @@ mod test_runner;
 mod top;
 mod trace_viewer;
 mod ui_mode;
+mod visual_review;
 mod watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -433,6 +434,20 @@ enum Subcommands {
         #[arg(long, default_value_t = trace_viewer::DEFAULT_SHOW_TRACE_PORT)]
         port: u16,
         /// Do not automatically open the trace viewer in the default browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Open interactive Visual Review UI to inspect, accept, reject, and undo screenshot diffs
+    Review {
+        /// Path to a visual diff manifest (.playright-visual.json) or results.json (default: test-results/.playright-visual.json)
+        path: Option<std::path::PathBuf>,
+        /// Host to bind the local HTTP server to
+        #[arg(long, env = "PLAYWRIGHT_HTML_HOST", default_value = visual_review::DEFAULT_REVIEW_HOST)]
+        host: String,
+        /// Port to bind the local HTTP server to (falls back to an ephemeral port if in use)
+        #[arg(long, env = "PLAYWRIGHT_HTML_PORT", default_value_t = visual_review::DEFAULT_REVIEW_PORT)]
+        port: u16,
+        /// Do not automatically open the Visual Review UI in the default browser
         #[arg(long)]
         no_open: bool,
     },
@@ -953,6 +968,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::MergeReports { .. }
             | Subcommands::ShowReport { .. }
             | Subcommands::ShowTrace { .. }
+            | Subcommands::Review { .. }
             | Subcommands::Mcp {
                 action: Some(_),
                 ..
@@ -1354,6 +1370,23 @@ async fn real_main() -> anyhow::Result<()> {
         .await;
     }
 
+    if let Subcommands::Review {
+        path,
+        host,
+        port,
+        no_open,
+    } = cli.command
+    {
+        return visual_review::run_review_command(visual_review::ReviewCmdOpts {
+            path,
+            host,
+            port,
+            no_open,
+            json: cli.json,
+        })
+        .await;
+    }
+
     let session_id = resolve_session_id(cli.session.as_deref())?;
     let timeout = cli.timeout;
     let strict_settle = cli.strict_settle;
@@ -1687,6 +1720,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::MergeReports { .. }
         | Subcommands::ShowReport { .. }
         | Subcommands::ShowTrace { .. }
+        | Subcommands::Review { .. }
         | Subcommands::Watch { .. }
         | Subcommands::Record { .. }
         | Subcommands::Codegen { .. }
@@ -2328,6 +2362,57 @@ mod tests {
                 assert_eq!(local_port, 19444);
             }
             _ => panic!("expected DaemonSubcommand::Connect"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_review_flags() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "review",
+            "test-results/.playright-visual.json",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "9400",
+            "--no-open",
+            "--json",
+        ])
+        .expect("parse review flags");
+        assert!(parsed.json);
+        match parsed.command {
+            Subcommands::Review {
+                path,
+                host,
+                port,
+                no_open,
+            } => {
+                assert_eq!(
+                    path.as_deref(),
+                    Some(std::path::Path::new("test-results/.playright-visual.json"))
+                );
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 9400);
+                assert!(no_open);
+            }
+            _ => panic!("expected Subcommands::Review"),
+        }
+
+        let defaults = Cli::try_parse_from(["playright", "review"]).expect("parse review defaults");
+        assert!(!defaults.json);
+        match defaults.command {
+            Subcommands::Review {
+                path,
+                host,
+                port,
+                no_open,
+            } => {
+                assert!(path.is_none());
+                assert_eq!(host, visual_review::DEFAULT_REVIEW_HOST);
+                assert_eq!(port, visual_review::DEFAULT_REVIEW_PORT);
+                assert!(!no_open);
+            }
+            _ => panic!("expected Subcommands::Review"),
         }
     }
 }
