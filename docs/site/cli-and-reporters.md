@@ -19,7 +19,8 @@ Available on all commands:
 | `--quiet` | Suppress standard output on success. |
 | `--timeout <ms>` | Override command or settle timeout in milliseconds. |
 | `--strict-settle` | Fail on settle timeout instead of returning a partial Context Capsule. |
-| `--engine <chromium\|webkit\|both>` | Select browser engine (`both` is supported on `open`). |
+| `--engine <chromium\|webkit\|ios-safari\|both>` | Select browser engine (`both` is supported on `open`; `ios-safari` on macOS). |
+| `--remote <tcp://host:port>` | Connect to an authenticated remote `playrightd` daemon (with `--remote-token-file` or `PLAYRIGHT_REMOTE_TOKEN`). |
 | `--headed` | Run browser windows visibly (sets `PLAYRIGHT_HEADED=1` when starting the daemon). |
 | `--show-secrets` | Do not redact sensitive URL query parameters in human output. |
 
@@ -48,6 +49,12 @@ playright test [targets...] [options]
 | `--forbid-only` | Fail the run if any `test.only` or `describe.only` is present. |
 | `--last-failed` | Re-run only tests that failed in the previous run. |
 | `--only-changed [ref]` | Run only test files changed since git `ref` (defaults to `HEAD`). |
+| `--impacted` | Smart 4-layer test selection (git diff, transitive imports, visited routes in `.playright/impact-map.json`, config/lockfile safety net). Use with `--base <ref>` and `--impact-map <path>`. |
+| `--matrix[=<spec>]` | Run specs across a viewport × theme × engine matrix (default: `desktop,mobile x light,dark x chromium,webkit`; graceful WebKit skip on non-macOS; 64-cell cap). |
+| `--audit <gates>` | Run built-in post-test quality gates (`a11y`, `perf`, `security`, or `all`) and attach `playright-audit.json`. |
+| `--mock <mode>` | Deterministic API mock vault mode: `record`, `replay`, `auto`, or `off`. |
+| `--quarantine` | Run quarantined tests (from `.playright/quarantine.json`) and record history without failing the exit code or `--max-failures`. |
+| `--watch` | Watch spec and source files on save while keeping `playrightd` warm (150 ms debounce, artifact-loop safe). |
 | `--fail-on-flaky-tests` | Exit with code `1` if any test passes only on retry. |
 | `--pass-with-no-tests` | Exit with code `0` when no tests match the filter. |
 | `--debug` | Interactive debug mode: `workers=1`, headed browser, `timeout=0`, `PWDEBUG=1`. |
@@ -70,6 +77,16 @@ playright test tests/checkout.spec.ts --debug
 
 # Launch local UI Mode dashboard
 playright test --ui --ui-port 9325
+
+# Run a cross-viewport, theme, and dual-engine matrix
+playright test --matrix="desktop,mobile x light,dark x chromium,webkit"
+
+# Run only tests impacted by changes since origin/main with built-in quality gates
+playright test --impacted --base origin/main --audit=all
+
+# Record or replay deterministic API mocks, or watch specs on save
+playright test --mock=auto
+playright test --watch --quarantine
 ```
 
 ## Reports, Traces & Recording Commands
@@ -86,10 +103,24 @@ Respects `PLAYWRIGHT_HTML_REPORT`, `PLAYWRIGHT_HTML_HOST`, and `PLAYWRIGHT_HTML_
 
 ### `playright show-trace`
 
-Opens any Playwright or PlayRight `trace.zip` (Trace Viewer v7 format) in a built-in local Trace Viewer (`127.0.0.1:9324` by default) with pure-Rust DEFLATE decompression, zip-slip protection, and sandboxed `/resources/*` CSP.
+Opens any Playwright or PlayRight `trace.zip` (Trace Viewer v7 format) in a built-in local **Time-Travel Debugger** (`127.0.0.1:9324` by default) with pure-Rust DEFLATE decompression, zip-slip protection, sandboxed `/resources/*` CSP, and zero-`innerHTML` rendering:
+
+- **Frame-by-Frame Scrubber**: Scrub across trace frames with synchronized screenshot, locator highlight bounding-box overlay, DOM/ARIA snapshot, console, and network panels.
+- **1-Click "Copy Prompt for AI"**: Generates a deterministic, secret-redacted Markdown debugging bundle (`redact_ai_prompt_secrets`) ready to paste into an AI coding assistant.
 
 ```bash
 playright show-trace test-results/checkout/trace.zip [--host 127.0.0.1] [--port 9324] [--no-open]
+```
+
+### `playright review`
+
+Launches a zero-dependency, CSP-hardened local Visual Review Studio (without starting `playrightd`) to inspect, accept, reject, and undo `toHaveScreenshot` / `toMatchScreenshot` diffs from `test-results/.playright-visual.json` or `results.json`:
+
+- **5 View Modes**: Side-by-Side `[1]`, Swipe `[2]`, Onion Skin `[3]`, Diff `[4]`, and unified **Matrix Grid `[5]`** grouping viewport × theme × engine variants side-by-side.
+- **Keyboard Flow & Safe Undo**: `a` (accept), `r` (reject), `u` (undo via atomic backups in `test-results/.playright-visual-backups/`), `j`/`k` (navigate), `c` (checkerboard), plus `--json` for agent consumption.
+
+```bash
+playright review [path] [--host 127.0.0.1] [--port 0] [--no-open] [--json]
 ```
 
 ### `playright merge-reports`
@@ -135,15 +166,22 @@ playright export-test tests/checkout.spec.ts --name "completes checkout" [--no-a
 | `top` | `playright top [--once] [--watch] [--json]` | Live CPU/RSS resource monitor for daemon, browsers, web servers, sessions, and test workers. |
 | `status` | `playright status [--json]` | Daemon PID, uptime, Chromium/WebKit PIDs, RSS, and tab pool state. |
 | `sessions` | `playright sessions list\|pin\|unpin\|close [<id>\|--all]` | Inspect `HOT`/`FROZEN`/`COLD` tabs, pin sessions against eviction, or close contexts. |
-| `daemon` | `playright daemon start\|stop\|restart\|logs` | Explicit daemon lifecycle control and log tailing. |
+| `daemon` | `playright daemon start\|stop\|restart\|logs\|connect` | Explicit daemon lifecycle, `--listen <host:port>` authenticated remote TCP mode, and `connect ssh://user@host`. |
+| `review` | `playright review [path] [--host] [--port] [--no-open] [--json]` | Interactive visual diff & Matrix Grid studio with atomic undo backups. |
+| `flakes` | `playright flakes [report\|quarantine\|unquarantine\|list-quarantine\|reset] [--limit N] [--all] [--json]` | Inspect `.playright/history.jsonl` flake scores (0–100), `first_flaky_sha`, and `.playright/quarantine.json`. |
+| `fix` | `playright fix [path] [--apply] [--dry-run] [--min-confidence 0.7] [--json]` | Preview or apply confidence-scored self-healing locator patches from `.playright-heal.json`. |
+| `mock` | `playright mock <list\|inspect\|verify\|clean> [--mock-dir <path>] [--json]` | Inspect `.playright/mocks/` vaults and run automated secret-leak verification (`verify`). |
+| `explore` | `playright explore <url> [--max-pages N] [--max-depth N] [--as <p>] [--audit <gates>] [--engines <list>] [--capture-bugs] [--emit-tests <path>]` | Same-origin BFS exploratory bug hunter with quality gates, dual-engine YIQ visual drift, redacted WebP bug captures, and smoke spec emission. |
+| `generate` | `playright generate "<prompt>" [--url <url>] [--as <p>] [--llm] [--llm-model <m>] [--plan-only] [--verify] [-o <path>]` | Generate deterministic `@crewkit/playright` specs from natural language (EN/FR parser default; opt-in `--llm` via `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `PLAYRIGHT_LLM_BASE_URL`). |
+| `ios` | `playright ios <list\|boot\|shutdown\|open\|screenshot> ...` | Manage macOS iOS Simulator devices for `--engine ios-safari`. |
 | `diff-engines` | `playright diff-engines [--url <url>] [--as <p>] [--viewport WxH] [--threshold 0.15] [--out-dir <d>]` | Run Chromium vs native macOS `WKWebView` YIQ visual + bounding-box parity diff. |
 | `init` | `playright init [--yes] [--dir <path>]` | Scaffold `playright.config.ts`, example spec, and SDK link. |
-| `migrate` / `codemod` | `playright migrate [--dir <path>] [--dry-run] [--keep-playwright]` | Automated migration from `@playwright/test` to `@crewkit/playright`. |
+| `migrate` / `codemod` | `playright migrate [--dir <path>] [--report] [--dry-run] [--keep-playwright]` | Static compatibility report (`--report`) or automated migration from `@playwright/test` to `@crewkit/playright`. |
 | `install` | `playright install [chromium\|chrome-headless-shell\|webkit\|all] [--force] [--dry-run] [--latest]` | Download & SHA-256 verify managed `chrome-headless-shell` (or check macOS WebKit). |
 | `upgrade` | `playright upgrade [--version <tag\|latest>] [--check] [--force]` | SHA-256 verified self-update for binary, WebKit helper, SDK, and skill. |
 | `gc` | `playright gc [--dry-run] [--json]` | Reclaim expired, over-budget, and orphaned PlayRight runtime data. |
 | `doctor` | `playright doctor [--json]` | Run 8 environment health checks and display managed disk usage. |
-| `mcp` | `playright mcp --stdio` / `playright mcp install [--target all\|claude\|cursor\|windsurf] [--config-path <p>] [--print]` | Run embedded 12-tool stdio MCP server or wire PlayRight into IDE/agent configs. |
+| `mcp` | `playright mcp --stdio` / `playright mcp install [--target all\|claude\|cursor\|windsurf] [--config-path <p>] [--print]` | Run embedded 17-tool multi-session/multi-tab stdio MCP server or wire PlayRight into IDE/agent configs. |
 
 ## Built-In Reporters
 

@@ -425,3 +425,49 @@ Each limit in `config.toml` is optional. The collector removes expired items fir
 - Only newly created outputs receive private ownership records. For regular files, the collector verifies the canonical location, device, inode and change time. The daemon log can grow in place, so it uses file identity and creation time and keeps its open descriptor when truncated. A legacy log stays in place and new output goes to `playrightd-current.log`.
 - Each browser profile, download root and staging area is an exclusively created private directory. It is tracked as one unit, including files the browser creates inside it. The collector checks the directory identity, private permissions, owner marker and process liveness. Do not store personal files in these disposable directories. Active owners take priority over limits. Scratch files, temporary profiles and downloads left by dead owners are immediately eligible regardless of age.
 - User exports, attachments supplied by path, saved auth profiles, screenshot baselines, explicit reporter destinations and arbitrary files inside `test-results/` are outside automatic retention. A collision with an unowned artifact gets a new name, except the runner's own fixed-name reports (`test-results/results.json`, `junit.xml`), which are replaced atomically in place. `playright gc` and the idle daemon sweep also reclaim stale `.playright-<pid>-*.tmp` files left by a killed writer and, when no daemon or run is active, the unrecorded top-level contents of `chrome-profile/` that an older daemon used directly. Legacy session checkpoints can be restored once, after which a session-specific subdirectory shadows the old data.
+
+---
+
+## 7. Post-Phase 3 Subsystems (v0.4.0–v0.9.0)
+
+Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK with nine modular subsystems while preserving the single-daemon architecture, `0600` private storage, and zero-`innerHTML` local UI contracts:
+
+### 7.1 Multi-Session Stdio MCP Server (`crates/playright-cli/src/mcp_server.rs`)
+- Zero-dependency JSON-RPC 2.0 stdio server (`playright mcp --stdio`, protocol `2025-03-26` / `2024-11-05`) backed by the shared `playrightd` daemon.
+- Exposes **17 tools** across session management (`browser_session_{create,list,close}`), tab management (`browser_tab_{new,list,select,close}`), and browser actions/telemetry (`browser_{navigate,snapshot,click,fill,type,press,evaluate,screenshot,console,network}`).
+- Enforces bounded 4 MiB stdin framing, a 32-session cap, a 16-tabs-per-session cap, URL secret redaction in human output (overridable via `PLAYRIGHT_MCP_SHOW_SECRETS=1`), and automatic EOF teardown of MCP-owned sessions.
+
+### 7.2 Authenticated Remote TCP Daemon (`crates/playright-daemon/src/remote.rs`)
+- `playright daemon start|run --listen <host:port>` (or `PLAYRIGHT_DAEMON_LISTEN`) serves the length-prefixed MessagePack/JSON wire protocol over TCP alongside the local Unix socket.
+- Enforces mandatory 256-bit hex bearer authentication (`0600` `O_NOFOLLOW` `runtime_dir/remote.token` or `PLAYRIGHT_DAEMON_TOKEN`) with constant-time SHA-256 verification, a 5 s auth handshake timeout, a 128-connection cap, and a loopback-only bind guard (`--allow-remote-bind` required for non-loopback addresses).
+- CLI commands and `@crewkit/playright` workers connect via `--remote tcp://<host>:<port>` / `PLAYRIGHT_REMOTE` + `--remote-token-file` / `PLAYRIGHT_REMOTE_TOKEN` without auto-spawning a local daemon; `playright daemon connect ssh://user@host[:port]` opens an argv-only local SSH port-forward.
+
+### 7.3 iOS Simulator Safari Engine (`crates/playright-webkit/src/ios_driver.rs`)
+- Adds `EngineKind::IosSafari` (`--engine ios-safari` / `ios`) on macOS, managed via `playright ios <list|boot|shutdown|open|screenshot>` (argv-only `xcrun simctl` with strict target/URL/path validation and bounded timeouts).
+- `IosSafariDriver` pairs `simctl` lifecycle and Mobile Safari `openurl` sync with an isolated per-instance `WKWebView` helper (dedicated socket and POSIX SHM paths) configured for iOS viewport, DPR, user agent, touch, and safe-area emulation. Non-macOS targets compile cleanly and return `UnsupportedByEngine`.
+
+### 7.4 Visual Review Studio & Cross-Viewport/Theme Matrix (`crates/playright-cli/src/visual_review.rs`, `test_runner.rs`)
+- `playright test --matrix[=<spec>]` expands runnable projects across a Cartesian matrix of viewports (`desktop`, `tablet`, `mobile`, or custom `<W>x<H>`), color schemes (`light`, `dark`, `no-preference`), and engines (`chromium`, `webkit`, `ios-safari`) with a 64-cell safety cap, dependency-only setup preservation, and graceful non-macOS WebKit/iOS skipping.
+- Workers receive `MatrixCellMeta` (`PLAYRIGHT_MATRIX_{CELL,VIEWPORT,THEME,ENGINE}`) and generate collision-free, traversal-safe baseline filenames (`<project>-<name>.png`).
+- Visual diff runs atomically emit `test-results/.playright-visual.json` with backward-compatible optional `matrix` and `snapshot_name` metadata. `playright review` serves a loopback-only, CSP-hardened, zero-`innerHTML` web studio (Side-by-Side `[1]`, Swipe `[2]`, Onion Skin `[3]`, Diff `[4]`, and unified Matrix Grid `[5]`, plus `--json` agent output), backed by CSRF `Origin`/`Sec-Fetch-Site` checks, `Host` DNS-rebinding guards, workspace/backup symlink containment, and atomic baseline backups (`test-results/.playright-visual-backups/`) for full undo.
+
+### 7.5 Built-In Quality Gates (`packages/test/src/audits/*`)
+- Zero-dependency, dual-engine (Chromium + macOS WebKit) production quality matchers: `expect(page | locator).toPassAccessibilityAudit()` (16 deterministic WCAG 2.1 rules with open Shadow DOM traversal and strict-CSP safe execution), `expect(page).toMeetPerformanceBudget()` (Navigation/Paint Timing, buffered LCP, CWV session-window CLS, transfer/script bytes, request count), and `expect(page).toPassSecurityAudit()` (8 passive security/privacy checks with full URL secret redaction via `redact.ts`).
+- `playright test --audit=<a11y,perf,security|all>` (and `use.audit`) runs bounded 15 s post-test audits on navigated pages and attaches `0600` retention-tracked `playright-audit.json` artifacts.
+
+### 7.6 Flake History, Quarantine & Watch Mode (`crates/playright-cli/src/flakes_cmd.rs`, `watch_test.rs`)
+- Every test run appends `flock`-protected, `0600` atomic records to `.playright/history.jsonl` (rotated to 200 runs, scoped per `[project/engine]` test ID). `playright flakes` computes 0–100 weighted flake scores, identifies `first_flaky_sha`, tracks recovered tests (`READY TO UNQUARANTINE` after 5 clean passes), and manages `.playright/quarantine.json`.
+- Under `playright test --quarantine`, quarantined tests still execute and log history without failing the exit code or triggering `--max-failures`.
+- `playright test --watch` (`watch_test.rs`) keeps `playrightd` warm with `spawn_blocking` mtime polling (150 ms debounce), excludes `outputDir`/artifacts to prevent loops, suppresses HTML report auto-open, and handles `Ctrl+C` cleanly.
+
+### 7.7 Autonomous QA: Exploratory Bug Hunter & Test Generator (`crates/playright-cli/src/explore_cmd.rs`, `generate_cmd.rs`)
+- `playright explore <url>` runs a bounded same-origin BFS crawl (`--max-pages`, `--max-depth`, `--include`/`--exclude`, `--as`, percent-decode-aware destructive-URL guard), detects console/network/image/overflow/a11y defects, supports `--audit <gates>`, `--engines <list>` (dual-engine YIQ visual drift via `playright-vision` with graceful non-macOS WebKit skip), and `--capture-bugs` (`0600` redacted WebP screenshots under `<out-dir>/bugs/`), and emits `report.json`, XSS-safe `index.html`, and optional `--emit-tests` specs.
+- `playright generate "<prompt>"` compiles natural-language user journeys via a deterministic EN/FR parser by default, or an opt-in `--llm` / `--llm-model` planner (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `PLAYRIGHT_LLM_BASE_URL` for Ollama/OpenAI-compatible endpoints). Security guardrails enforce `http://`/`https://` URL validation, bounded HTTP timeouts and response size caps, full API key redaction, and strict action-step allowlisting so LLM output feeds into safe codegen and live `LocatorAction` verification rather than arbitrary JS emission.
+
+### 7.8 Smart Test Selection & Deterministic Mock Vault (`crates/playright-cli/src/impact.rs`, `mock_cmd.rs`, `packages/test/src/mock-vault.ts`)
+- `playright test --impacted [--base <ref>] [--impact-map <path>]` selects affected specs via a 4-layer engine: direct spec diffs (`git -z`, option-injection safe), transitive static ES/CJS import graph (cycle-guarded), passive `visitedRoutes` route-to-source mappings persisted in `flock`/`O_NOFOLLOW`/`0600` `.playright/impact-map.json`, and a config/lockfile full-suite safety net.
+- `playright test --mock=record|replay|auto|off` (`use.mock`) captures and replays API traffic per test in atomic `0600` `.playright/mocks/<slug>-<hash8>.mock.json` vaults with UUID/timestamp/port canonicalization, FIFO replay, and URL/header/body secret redaction. `playright mock <list|inspect|verify|clean>` inspects vaults and runs an automated secret-leak scanner (`verify`).
+
+### 7.9 Time-Travel Debugger & Redacted AI Prompt Exporter (`crates/playright-cli/src/trace_viewer.rs`, `packages/test/src/tracing.ts`)
+- `packages/test/src/tracing.ts` enriches Playwright Trace Viewer v7 `.zip` archives with synchronized frame timestamps, locator bounding-box/highlight metadata, DOM/ARIA snapshots, console, and network events while redacting sensitive headers/tokens.
+- `playright show-trace` renders a CSP-hardened, zero-`innerHTML` frame-by-frame time-travel scrubber with synchronized screenshot, locator highlight overlay, console, network, and DOM panels, plus a 1-click **"Copy Prompt for AI"** exporter (`build_ai_prompt_markdown` + `redact_ai_prompt_secrets`) that generates a deterministic, secret-scrubbed Markdown debugging bundle.

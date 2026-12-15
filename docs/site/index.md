@@ -6,7 +6,7 @@ navOrder: 1
 
 # PlayRight
 
-**PlayRight** (`v0.3.17`) is an ultra-lightweight, agent-native browser runtime and zero-cold-start E2E test engine. It replaces *N* redundant Node.js drivers and gigabytes of idle browser trees with **one `~11 MB` single-binary Rust control plane (`playrightd`)**, vision-first Set-of-Mark Context Capsules (`~300–800` tokens), a drop-in **`@crewkit/playright`** TypeScript test runner that leases warm browser contexts, and a **`336 KB`** zero-download native macOS `WKWebView` backend.
+**PlayRight** is an ultra-lightweight, agent-native browser runtime and zero-cold-start E2E test engine. It replaces *N* redundant Node.js drivers and gigabytes of idle browser trees with **one `~11 MB` single-binary Rust control plane (`playrightd`)**, vision-first Set-of-Mark Context Capsules (`~300–800` tokens), a drop-in **`@crewkit/playright`** TypeScript test runner that leases warm browser contexts, and a **`336 KB`** zero-download native macOS `WKWebView` backend.
 
 ## Why PlayRight
 
@@ -42,6 +42,17 @@ CLI (MsgPack) / MCP stdio (MsgPack) / @crewkit/playright workers (JSON)
 - **Shared Chromium (`--remote-debugging-pipe`)**: Headless runs use a release-pinned `chrome-headless-shell` with software rendering by default (dropping the ~250 MB GPU process). Isolated `BrowserContext`s are pre-warmed in the background so `open` and test leases start in milliseconds.
 - **Native macOS WebKit (`WKWebView`)**: Lazy-launched on demand (`0 MB` overhead if you only use Chromium). Uses `WKWebsiteDataStore.nonPersistent()` per context, a native loopback HTTP/CONNECT/WebSocket proxy on macOS 14+, and a 4-slot POSIX shared-memory ring for `12 ms` Retina captures.
 - **4-State Memory Lifecycle**: Tabs transition automatically through `PREWARMED → HOT → FROZEN → COLD`. Idle tabs freeze after 30 s and dehydrate to `~/.playright/hibernated/<id>.msgpack` (~50 KB RAM footprint) after 600 s or LRU overflow, rehydrating transparently on the next command.
+
+## Full-Stack Testing & QA Capabilities
+
+Beyond fast Playwright-compatible execution, PlayRight ships built-in workflows out of the box:
+
+- **Cross-Viewport & Theme Matrix (`--matrix`) + Visual Review (`playright review`)**: Run `desktop,mobile x light,dark x chromium,webkit` on the warm daemon and inspect side-by-side diffs in a local CSP-hardened studio (`[1]`–`[5]` Matrix Grid, keyboard `a`/`r`/`u` approval, `--json` for agents).
+- **Time-Travel Debugger (`playright show-trace`)**: Frame-by-frame scrubber with synchronized screenshot, locator highlight overlay, DOM/ARIA, console, and network inspection plus 1-click redacted **"Copy Prompt for AI"**.
+- **Built-In Quality Gates (`--audit`)**: Zero-dependency WCAG 2.1 accessibility (`toPassAccessibilityAudit`), Core Web Vitals performance budgets (`toMeetPerformanceBudget`), and passive security audits (`toPassSecurityAudit`).
+- **Smart Test Selection (`--impacted`) & Mock Vault (`--mock`, `playright mock`)**: Run only specs impacted by a git diff (4-layer import/route/config graph) and record/replay deterministic, secret-redacted API fixtures.
+- **Flake Quarantine (`playright flakes`, `--quarantine`) & Watch Mode (`--watch`)**: Track flake scores across runs, quarantine noisy tests without blocking CI, and re-run changed specs on save.
+- **Autonomous QA (`playright explore`, `playright generate`)**: Same-origin exploratory bug hunter (`--audit`, `--engines` YIQ visual drift, `--capture-bugs`) and natural-language test generator (deterministic EN/FR default + opt-in `--llm`).
 
 ## Quick Install
 

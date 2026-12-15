@@ -17,6 +17,8 @@ Instead of downloading a ~400 MB third-party WebKit fork, PlayRight ships a **`3
 - **12 ms Retina Captures via POSIX Shared Memory**: `WKWebView.takeSnapshot` writes raw RGBA frames into a locked 4-slot 32 MB POSIX `shm_open` (`O_CREAT | O_EXCL` + eager Darwin `shm_unlink`) ring. Rust reads, overlays `@refs`, and encodes WebP with zero Base64/PNG round-trips.
 - **Genuine `isTrusted === true` Input**: Synthesizes AppKit `NSEvent` pointer and keyboard events and hooks `WKUIDelegate` file panels so React 19 controlled inputs, Radix UI menus, `Escape` handlers, and `<input type="file">` uploads behave identically to real Safari.
 - **Dual-Engine Visual Parity (`playright diff-engines`)**: Run Chromium and macOS `WKWebView` side by side on the same URL and auth profile (`--engine both`), then run `playright diff-engines --threshold 0.15` to get Rust YIQ pixel diffs and exact element bounding-box shifts (`dx`/`dy`).
+- **iOS Simulator Safari (`--engine ios-safari`)**: On macOS, `playright ios <list|boot|shutdown|open|screenshot>` manages Simulator devices via argv-only `xcrun simctl`, and `--engine ios-safari` pairs Mobile Safari lifecycle with isolated `WKWebView` iOS emulation (viewport, DPR, UA, touch, safe-area). Non-macOS targets return `UnsupportedByEngine` and `--matrix` / `explore --engines` gracefully skip WebKit/iOS on Linux.
+- **Authenticated Remote TCP Daemon**: Run `playright daemon start --listen 127.0.0.1:9444` (256-bit hex bearer token in `0600` `remote.token`, constant-time SHA-256 verification, `--allow-remote-bind` required for non-loopback) and connect from any CLI/SDK client via `--remote tcp://<host>:<port>` or `playright daemon connect ssh://user@host`.
 
 ### Native Proxy Network Layer (macOS 14+)
 
@@ -68,10 +70,12 @@ PlayRight enforces defense-in-depth defaults for local developer and multi-agent
 - **CLI & MCP Human Output**: Secret-looking URL query parameters (`token`, `code`, `key`, `*_token`, etc.) are automatically redacted (`?token=[REDACTED]`). Pass `--show-secrets` (or `PLAYRIGHT_MCP_SHOW_SECRETS=1` for MCP) to inspect raw values. Machine-readable `--json`, `eval` results, and locator values are never altered.
 - **Failure Capsules & Telemetry**: Network failures report method, URL, and status — never request headers or POST bodies unless explicitly requested (`request.headers()`, `postData()`, `playright network`).
 - **Password & Recorder Masking**: `input[type="password"]` values are masked (`••••`) in Context Capsules, and `playright record` / `export-test` replace password, OTP, credit-card, and URL credentials with `secret("PLAYRIGHT_...")` environment lookups.
-- **Trace Archives**: `trace.zip` recordings automatically redact sensitive headers and auth tokens before writing to disk.
+- **Trace Archives & AI Prompt Export**: `trace.zip` recordings and the 1-click **"Copy Prompt for AI"** exporter in `playright show-trace` automatically scrub sensitive headers, cookies, tokens, and URL credentials.
+- **Mock Vault & LLM Guardrails**: `playright mock verify` scans `.playright/mocks/` and exits non-zero on any unredacted secret. Opt-in `playright generate --llm` validates `PLAYRIGHT_LLM_BASE_URL` strictly to `http://`/`https://`, enforces bounded timeouts and response caps, redacts API keys across all outputs, and allowlists LLM-planned steps through safe codegen.
 
 ### 3. Loopback-Only Local Servers & `CSP: sandbox`
-- All local HTTP servers (`playright show-report`, `playright show-trace`, `playright test --ui`, and `playright watch`) bind to loopback (`127.0.0.1`) by default.
+- All local HTTP servers (`playright show-report`, `playright show-trace`, `playright review`, `playright test --ui`, and `playright watch`) bind to loopback (`127.0.0.1`) by default.
 - `playright show-report` and `playright show-trace` enforce strict path-traversal guards, zip-slip / decompression-bomb caps (`10,000` entries, `64 MiB` per entry, `256 MiB` total), XSS-safe JSON embedding, and serve untrusted attachment/resource routes (`/data/*`, `/resources/*`) with **`Content-Security-Policy: sandbox`**.
+- `playright review` enforces zero-`innerHTML` DOM rendering, CSRF `Origin`/`Sec-Fetch-Site` checks, `Host` DNS-rebinding guards, and strict workspace/backup symlink containment.
 - `playright watch` requires a per-session bearer token, and `playright test --ui` enforces CSRF guards and flag-injection validation on all test-run requests.
 - `playright install` and `playright upgrade` verify SHA-256 checksums and invoke Python in isolated mode (`python3 -I`) when extracting archives to prevent local module shadowing.
