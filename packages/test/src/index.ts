@@ -81,6 +81,7 @@ export type {
   VisualDiffOptions,
   WaitForEventOptions,
   WaitForFunctionOptions,
+  WebSocketRoute,
   Worker,
   WorkerInfo,
 } from './types.ts';
