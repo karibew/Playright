@@ -57,13 +57,13 @@
 
 ---
 
-## LOT-03 Live Time-Travel Debugger & "Copy Prompt for AI" | state proposed
-- [ ] TTD-1 P1 T2 Extend trace and watch payload with synchronized frame, DOM, console, network, and locator highlight metadata
-- [ ] TTD-2 P1 T3 Build frame-by-frame scrubber UI in trace_viewer.rs and watch.rs | after TTD-1
-- [ ] TTD-3 P1 T2 Add 1-click redacted "Copy Prompt for AI" bundle generator | after TTD-1, TTD-2
-- [ ] TTD-4 P1 T3 Add unit and security-redaction tests for trace scrubber and AI prompt export | after TTD-2, TTD-3
+## LOT-03 Live Time-Travel Debugger & "Copy Prompt for AI"
+- [x] TTD-1 P1 T2 Extend trace and watch payload with synchronized frame, DOM, console, network, and locator highlight metadata
+- [x] TTD-2 P1 T3 Build frame-by-frame scrubber UI in trace_viewer.rs and watch.rs | after TTD-1
+- [x] TTD-3 P1 T2 Add 1-click redacted "Copy Prompt for AI" bundle generator | after TTD-1, TTD-2
+- [x] TTD-4 P1 T3 Add unit and security-redaction tests for trace scrubber and AI prompt export | after TTD-2, TTD-3
 
-- **Status & Classification:** **Proposed / Unscheduled (`v0.8.x` candidate).**
+- **Status & Classification:** **Complete.** (`v0.8.x` landed on `main`.)
 - **Objective & Outcome:** Upgrade `playright show-trace` / `playright watch` with synchronized frame-by-frame time-travel scrubbing (DOM, console, network, locator highlight) plus a 1-click redacted **"Copy Prompt for AI"** exporter.
 - **Required Changes:**
   - `TTD-1`: Enrich trace records in `packages/test/src/tracing.ts` (rebuild `packages/test/dist/`) with locator bounding-box / highlight metadata and synchronized timestamps.

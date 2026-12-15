@@ -348,9 +348,28 @@ test('records chunks and groups', async ({ page, context }, testInfo) => {
         let (status, headers, body) = http_get_raw(&addr, "/");
         assert_eq!(status, 200);
         assert!(headers.to_ascii_lowercase().contains("text/html"));
+        assert!(headers.to_ascii_lowercase().contains("content-security-policy:"));
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains("PlayRight Trace Viewer"));
+        assert!(html.contains("timeline-slider"));
+        assert!(html.contains("Copy Prompt for AI"));
         assert!(!html.contains("innerHTML"));
+        assert!(!html.contains("outerHTML"));
+        assert!(!html.contains("insertAdjacentHTML"));
+
+        // 1b. Redacted AI prompt endpoint
+        let (status, _, body) = http_get_raw(&addr, "/api/ai-prompt?action=0&frame=0");
+        assert_eq!(status, 200);
+        let ai_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ai_json["redacted"].as_bool(), Some(true));
+        assert!(ai_json["markdown"]
+            .as_str()
+            .is_some_and(|m| m.contains("# PlayRight Debug Context")));
+
+        let (status, headers, body) = http_get_raw(&addr, "/api/ai-prompt?format=text");
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("text/plain"));
+        assert!(String::from_utf8_lossy(&body).contains("# PlayRight Debug Context"));
 
         // 2. Parsed JSON payload
         let (status, _, body) = http_get_raw(&addr, "/trace.json");
@@ -508,4 +527,195 @@ test('flaky test gets trace on retry', async ({ page }, testInfo) => {
         PROJECTS.len(),
         "expected one trace.zip per project on retry 1, found: {traces:?}"
     );
+}
+
+fn crc32_ieee_test(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn build_store_zip_test(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut local = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let offset = local.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee_test(data);
+        let len = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&20u16.to_le_bytes());
+        local.extend_from_slice(&0x0800u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&len.to_le_bytes());
+        local.extend_from_slice(&len.to_le_bytes());
+        local.extend_from_slice(&name_len.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(name_bytes);
+        local.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = local.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    let mut out = local;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn http_get_with_host(addr: &str, host_hdr: &str, req_path: &str) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).expect("connect to show-trace server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!("GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let headers = String::from_utf8_lossy(&raw[..sep]).to_string();
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = raw[sep + 4..].to_vec();
+    (status, headers, body)
+}
+
+#[test]
+fn show_trace_ai_prompt_redacts_secrets_preserves_v7_and_blocks_dns_rebinding() {
+    let env = RunnerEnv::new("ai-prompt-sec", "http://127.0.0.1:1", "", "");
+
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let bearer = "secret_bearer_token_42";
+    let url_tok = "url_query_secret_99";
+    let cookie = "session_cookie_secret_88";
+    let pw = "Hunter2SecretPass!";
+    let stripe = concat!("sk_", "live_", "51TestSecretStripeKey987654");
+
+    let trace_ndjson = format!(
+        concat!(
+            "{{\"type\":\"context-options\",\"version\":7,\"browserName\":\"chromium\",\"title\":\"Login Trace\",\"wallTime\":1700000000000,\"monotonicTime\":10.0,\"options\":{{\"viewport\":{{\"width\":1280,\"height\":720}}}}}}\n",
+            "{{\"type\":\"before\",\"callId\":\"call@1\",\"startTime\":12.0,\"class\":\"Locator\",\"method\":\"fill\",\"apiName\":\"locator.fill\",\"locator\":\"getByLabel(\\\"Password\\\")\",\"selector\":\"input[type=password]\",\"pageUrl\":\"https://app.example.com/login?token={url_tok}\",\"params\":{{\"selector\":\"input[type=password]\",\"value\":\"{pw}\"}}}}\n",
+            "{{\"type\":\"after\",\"callId\":\"call@1\",\"endTime\":38.0,\"box\":{{\"x\":40,\"y\":80,\"width\":260,\"height\":36}},\"domSnippet\":\"<input type=\\\"password\\\" value=\\\"{pw}\\\" />\",\"ariaSnapshot\":\"- textbox \\\"Password\\\"\",\"error\":{{\"name\":\"Error\",\"message\":\"Auth failed Bearer {bearer} {jwt} {stripe}\",\"stack\":\"Cookie: sid={cookie}\"}}}}\n",
+            "{{\"type\":\"console\",\"time\":22.0,\"messageType\":\"error\",\"text\":\"token={url_tok} Cookie: sid={cookie}\"}}\n",
+            "{{\"type\":\"screencast-frame\",\"pageId\":\"page@1\",\"callId\":\"call@1\",\"sha1\":\"f1.jpeg\",\"width\":1280,\"height\":720,\"timestamp\":38.0,\"box\":{{\"x\":40,\"y\":80,\"width\":260,\"height\":36}}}}\n"
+        ),
+        url_tok = url_tok,
+        pw = pw,
+        bearer = bearer,
+        jwt = jwt,
+        stripe = stripe,
+        cookie = cookie,
+    );
+    let net_ndjson = format!(
+        "{{\"type\":\"resource-snapshot\",\"snapshot\":{{\"request\":{{\"method\":\"POST\",\"url\":\"https://api.example.com/session?token={url_tok}\"}},\"response\":{{\"status\":401,\"statusText\":\"Unauthorized\",\"content\":{{\"size\":32,\"mimeType\":\"application/json\"}}}},\"time\":14,\"_monotonicTime\":30.0}}}}\n"
+    );
+
+    let zip_bytes = build_store_zip_test(&[
+        ("trace.trace", trace_ndjson.as_bytes()),
+        ("trace.network", net_ndjson.as_bytes()),
+        ("resources/f1.jpeg", b"\xFF\xD8\xFF\xE0fakejpeg"),
+    ]);
+    let trace_path = env.project_dir.join("test-results/sec-trace.zip");
+    std::fs::create_dir_all(trace_path.parent().unwrap()).unwrap();
+    std::fs::write(&trace_path, zip_bytes).unwrap();
+
+    let (_guard, addr) = spawn_show_trace(&env, &trace_path);
+
+    // 1. HTML has CSP, scrubber, Copy Prompt for AI, and zero innerHTML.
+    let (status, headers, body) = http_get_raw(&addr, "/");
+    assert_eq!(status, 200);
+    assert!(headers.to_ascii_lowercase().contains("content-security-policy:"));
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("timeline-slider"));
+    assert!(html.contains("Copy Prompt for AI"));
+    assert!(!html.contains("innerHTML"));
+
+    // 2. /trace.json preserves enriched scrubber metadata (box, locator, domSnippet, ariaSnapshot, callId).
+    let (status, _, body) = http_get_raw(&addr, "/trace.json");
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["actions"][0]["box"]["width"].as_f64(), Some(260.0));
+    assert_eq!(parsed["frames"][0]["callId"].as_str(), Some("call@1"));
+    assert!(parsed["actions"][0]["domSnippet"].is_string());
+    assert!(parsed["actions"][0]["ariaSnapshot"].is_string());
+
+    // 3. /api/ai-prompt leaks zero secrets.
+    let (status, _, body) = http_get_raw(&addr, "/api/ai-prompt?action=0&frame=0");
+    assert_eq!(status, 200);
+    let ai: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ai["redacted"].as_bool(), Some(true));
+    let md = ai["markdown"].as_str().expect("markdown string");
+    assert!(md.contains("locator.fill"));
+    assert!(md.contains("Target Box"));
+    for secret in [jwt, bearer, url_tok, cookie, pw, stripe] {
+        assert!(!md.contains(secret), "AI prompt leaked `{secret}`:\n{md}");
+    }
+
+    // 4. DNS rebinding Host header is rejected with 403.
+    let (status, _, _) = http_get_with_host(&addr, "evil.rebind.example:9324", "/api/ai-prompt");
+    assert_eq!(status, 403);
+
+    // 5. Legacy v7 trace (no box/locator/domSnippet/ariaSnapshot/callId) loads cleanly.
+    let legacy_trace = concat!(
+        "{\"type\":\"context-options\",\"version\":7,\"browserName\":\"chromium\",\"title\":\"Legacy v7\",\"wallTime\":1700000000000,\"monotonicTime\":1.0}\n",
+        "{\"type\":\"before\",\"callId\":\"c1\",\"startTime\":2.0,\"class\":\"Page\",\"method\":\"goto\",\"apiName\":\"page.goto\",\"params\":{\"url\":\"https://example.com\"}}\n",
+        "{\"type\":\"after\",\"callId\":\"c1\",\"endTime\":10.0}\n"
+    );
+    let legacy_zip = build_store_zip_test(&[("trace.trace", legacy_trace.as_bytes())]);
+    let legacy_path = env.project_dir.join("test-results/legacy-v7.zip");
+    std::fs::write(&legacy_path, legacy_zip).unwrap();
+    let (_guard2, legacy_addr) = spawn_show_trace(&env, &legacy_path);
+    let (status, _, body) = http_get_raw(&legacy_addr, "/api/ai-prompt");
+    assert_eq!(status, 200);
+    let legacy_ai: Value = serde_json::from_slice(&body).unwrap();
+    assert!(legacy_ai["markdown"]
+        .as_str()
+        .is_some_and(|m| m.contains("Legacy v7") && m.contains("page.goto")));
 }

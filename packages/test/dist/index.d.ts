@@ -344,6 +344,14 @@ export interface TracingGroupOptions {
   };
 }
 
+/** Target element bounding box captured in viewport CSS pixels for trace highlights. */
+export interface TraceBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /** API for collecting and saving Playwright-compatible traces (`context.tracing`). */
 export interface Tracing {
   /** Start tracing. */
