@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use anyhow::Context;
 
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_daemon::retention::{self, Kind};
@@ -4520,23 +4522,67 @@ fn ensure_symlink_alias(link_path: &Path, pkg_dir: &Path) -> anyhow::Result<bool
             return Ok(false);
         }
     }
-    if let Some(parent) = link_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let Some(parent) = link_path.parent() else {
+        anyhow::bail!("symlink path has no parent directory: {}", link_path.display());
+    };
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!("failed to create symlink parent directory {}", parent.display())
+    })?;
     let needs_link = match std::fs::read_link(link_path) {
         Ok(cur) => cur != pkg_dir,
         Err(_) => true,
     };
-    if needs_link {
-        if std::fs::symlink_metadata(link_path).is_ok() {
-            let _ = std::fs::remove_file(link_path);
-            let _ = std::fs::remove_dir_all(link_path);
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(pkg_dir, link_path)?;
-        return Ok(true);
+    if !needs_link {
+        return Ok(false);
     }
-    Ok(false)
+    #[cfg(unix)]
+    {
+        static SYMLINK_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SYMLINK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = link_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("link");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let tmp_link = parent.join(format!(".{base}.{}.{nonce}.{seq}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(pkg_dir, &tmp_link).with_context(|| {
+            format!(
+                "failed to create temporary SDK symlink {} -> {}",
+                tmp_link.display(),
+                pkg_dir.display()
+            )
+        })?;
+        // Atomic rename creates or replaces a symlink without an EEXIST or missing-link window
+        // when concurrent runs share a fresh runtime directory (#185).
+        if let Err(err) = std::fs::rename(&tmp_link, link_path) {
+            let _ = std::fs::remove_file(&tmp_link);
+            if link_path.exists() && std::fs::read_link(link_path).is_err() {
+                return Ok(false);
+            }
+            if let (Ok(cur_canon), Ok(target_canon)) =
+                (link_path.canonicalize(), pkg_dir.canonicalize())
+            {
+                if cur_canon == target_canon {
+                    return Ok(false);
+                }
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to install SDK symlink {} -> {}",
+                    link_path.display(),
+                    pkg_dir.display()
+                )
+            });
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(false)
+    }
 }
 
 pub(crate) fn ensure_project_sdk_symlink(
@@ -4643,11 +4689,23 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
         .map(|existing| existing != preload_src)
         .unwrap_or(true);
     if needs_write {
+        static PRELOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = PRELOAD_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = paths
             .runtime_dir
-            .join(format!(".bun-preload-{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &preload_src)?;
-        std::fs::rename(&tmp, &preload_path)?;
+            .join(format!(".bun-preload-{}-{seq}.tmp", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, &preload_src) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!("failed to write temporary bun preload {}", tmp.display())
+            });
+        }
+        if let Err(err) = std::fs::rename(&tmp, &preload_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!("failed to install bun preload {}", preload_path.display())
+            });
+        }
     }
     Ok(nm_root)
 }
@@ -6944,5 +7002,131 @@ mod tests {
             cell_map["app-mobile-dark-chromium"].base_project.as_deref(),
             Some("app")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_runtime_symlink_handles_concurrent_fresh_runtime_dir() {
+        use std::sync::Barrier;
+
+        let root = std::env::temp_dir().join(format!(
+            "playright-test-185-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg_dir = root.join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("dist")).expect("create fake pkg");
+        std::fs::write(pkg_dir.join("dist").join("index.mjs"), "export {};\n")
+            .expect("write fake index.mjs");
+        let pkg_canon = pkg_dir.canonicalize().expect("canonicalize pkg");
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 20;
+
+        for iter in 0..ITERS {
+            let rt_dir = root.join(format!("rt-{iter}"));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let b = Arc::clone(&barrier);
+                let rt = rt_dir.clone();
+                let pkg = pkg_dir.clone();
+                handles.push(std::thread::spawn(move || {
+                    let paths = RuntimePaths::from_root(rt);
+                    b.wait();
+                    paths.ensure_dirs()?;
+                    ensure_runtime_symlink(&paths, &pkg)
+                }));
+            }
+            for h in handles {
+                let res = h.join().expect("worker thread panicked");
+                assert!(
+                    res.is_ok(),
+                    "concurrent ensure_runtime_symlink failed on iter {iter}: {res:?}"
+                );
+            }
+
+            let nm = rt_dir.join("node_modules");
+            for rel in ["@crewkit/playright", "@playright/test", "@playwright/test"] {
+                let link = nm.join(rel);
+                assert_eq!(
+                    link.canonicalize().expect("canonicalize symlink"),
+                    pkg_canon,
+                    "symlink {rel} did not resolve to pkg_dir"
+                );
+            }
+            assert!(rt_dir.join("bun-preload.mjs").is_file());
+
+            // Ensure no leftover .tmp files in runtime_dir or scope dirs.
+            for dir in [
+                rt_dir.clone(),
+                nm.join("@crewkit"),
+                nm.join("@playright"),
+                nm.join("@playwright"),
+            ] {
+                for entry in std::fs::read_dir(&dir).expect("read_dir") {
+                    let name = entry.expect("dir entry").file_name();
+                    assert!(
+                        !name.to_string_lossy().ends_with(".tmp"),
+                        "leftover temp file in {}: {:?}",
+                        dir.display(),
+                        name
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_symlink_alias_replaces_stale_and_preserves_real_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "playright-test-185-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg_old = root.join("pkg-old");
+        let pkg_new = root.join("pkg-new");
+        std::fs::create_dir_all(&pkg_old).expect("create pkg_old");
+        std::fs::create_dir_all(&pkg_new).expect("create pkg_new");
+
+        // 1. Dangling symlink is atomically replaced.
+        let dangling_link = root.join("nm/@crewkit/playright");
+        std::fs::create_dir_all(dangling_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.join("does-not-exist"), &dangling_link).unwrap();
+        assert!(ensure_symlink_alias(&dangling_link, &pkg_new).expect("replace dangling"));
+        assert_eq!(
+            dangling_link.canonicalize().unwrap(),
+            pkg_new.canonicalize().unwrap()
+        );
+
+        // 2. Stale symlink pointing to old target is atomically replaced.
+        let stale_link = root.join("nm/@playright/test");
+        std::fs::create_dir_all(stale_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&pkg_old, &stale_link).unwrap();
+        assert!(ensure_symlink_alias(&stale_link, &pkg_new).expect("replace stale"));
+        assert_eq!(
+            stale_link.canonicalize().unwrap(),
+            pkg_new.canonicalize().unwrap()
+        );
+
+        // 3. Already-correct symlink returns Ok(false).
+        assert!(!ensure_symlink_alias(&stale_link, &pkg_new).expect("idempotent"));
+
+        // 4. Real installed directory is preserved untouched.
+        let real_dir = root.join("nm/@playwright/test");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        assert!(!ensure_symlink_alias(&real_dir, &pkg_new).expect("preserve real dir"));
+        assert!(std::fs::read_link(&real_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
