@@ -81,18 +81,10 @@ jobs:
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
       - name: Clippy (including Swift playright-webkit)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Ensure Chromium is available
-        shell: bash
-        run: |
-          if ! command -v google-chrome >/dev/null 2>&1 && [ ! -e "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
-            cargo run -p playright-cli -- install chromium
-            mkdir -p "$HOME/.local/bin"
-            SHELL_BIN="$(find "$HOME/.playright/browsers" -maxdepth 2 -name chrome-headless-shell -type f | head -n 1)"
-            if [ -n "$SHELL_BIN" ]; then
-              ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
-              echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-            fi
-          fi
+      # Use the pinned, isolated shell for headless tests on both platforms.
+      # The runner's installed Chrome is still available for headed tests.
+      - name: Install the pinned chrome-headless-shell
+        run: cargo run -p playright-cli -- install chromium
       # The WebKit proxy resolves upstream hosts through the system resolver.
       # Bare loopback addresses bypass the proxy and cannot exercise interception.
       - name: Resolve the WebKit network fixture on loopback
