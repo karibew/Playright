@@ -946,6 +946,8 @@ impl BrowserEngine for ChromiumEngine {
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
+        // Advertise touch support without converting mouse input to touch.
+        // tap() dispatches touch events explicitly and click() needs mouse events.
         if ctx.has_touch {
             ctx.conn
                 .call(
@@ -954,17 +956,6 @@ impl BrowserEngine for ChromiumEngine {
                     Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
                 )
                 .await?;
-            let _ = ctx
-                .conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Emulation.setEmitTouchEventsForMouse",
-                    Some(json!({
-                        "enabled": true,
-                        "configuration": if ctx.is_mobile { "mobile" } else { "desktop" },
-                    })),
-                )
-                .await;
         }
         if let Some(ref ua) = ctx.user_agent {
             ctx.conn
@@ -1584,17 +1575,6 @@ impl ChromiumContext {
                     Some(&cdp_session_id),
                     "Emulation.setTouchEmulationEnabled",
                     Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
-                )
-                .await;
-            let _ = self
-                .conn
-                .call(
-                    Some(&cdp_session_id),
-                    "Emulation.setEmitTouchEventsForMouse",
-                    Some(json!({
-                        "enabled": true,
-                        "configuration": if self.is_mobile { "mobile" } else { "desktop" },
-                    })),
                 )
                 .await;
         }
