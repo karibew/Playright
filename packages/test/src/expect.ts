@@ -617,7 +617,7 @@ function resolveAriaSnapshotPath(name: string | undefined, ctx: ActiveExpectCont
   return path.join(specDir, snapshotDir, specBase, ...segments);
 }
 
-export interface LocatorAssertions {
+export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;
   toBeHidden(options?: TimeoutOption): Promise<void>;
@@ -696,7 +696,7 @@ export interface LocatorAssertions {
   toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
 }
 
-export interface PageAssertions {
+export interface PageAssertions extends Omit<ValueAssertions, 'not'> {
   readonly not: PageAssertions;
   toHaveURL(
     urlOrRegExp: string | RegExp | ((url: URL) => boolean),
@@ -893,8 +893,14 @@ function makeLocatorAssertions(
     );
   };
 
+  const rawValueBase = makeValueAssertions(loc, negate, soft, false, {}) as unknown as Record<string, unknown>;
+  const valueBase: Record<string, unknown> = {};
+  for (const k of Object.keys(rawValueBase)) {
+    if (k !== 'not') valueBase[k] = rawValueBase[k];
+  }
   return attachCustomMatchers(
     {
+      ...(valueBase as unknown as Omit<ValueAssertions, 'not'>),
       get not() {
         return makeLocatorAssertions(loc, !negate, soft, customMatchers);
       },
@@ -1321,8 +1327,14 @@ function makePageAssertions(
     }
   };
 
+  const rawValueBase = makeValueAssertions(page, negate, soft, false, {}) as unknown as Record<string, unknown>;
+  const valueBase: Record<string, unknown> = {};
+  for (const k of Object.keys(rawValueBase)) {
+    if (k !== 'not') valueBase[k] = rawValueBase[k];
+  }
   return attachCustomMatchers(
     {
+      ...(valueBase as unknown as Omit<ValueAssertions, 'not'>),
       get not() {
         return makePageAssertions(page, !negate, soft, customMatchers);
       },

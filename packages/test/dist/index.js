@@ -1,8 +1,9 @@
-// src/expect.ts
-import assert from "node:assert/strict";
-import fs8 from "node:fs";
-import { STATUS_CODES } from "node:http";
-import path7 from "node:path";
+// src/page.ts
+import fsSync from "node:fs";
+import fs7 from "node:fs/promises";
+import https from "node:https";
+import path6 from "node:path";
+import zlib2 from "node:zlib";
 
 // src/ipc.ts
 import fs from "node:fs";
@@ -578,3552 +579,6 @@ ${frames}`;
     this.socket = null;
   }
 }
-
-// src/apiCall.ts
-import { AsyncLocalStorage } from "node:async_hooks";
-var API_CALL_SITE = Symbol.for("playright.apiCallSite");
-function state() {
-  const g = globalThis;
-  if (!g.__playrightApiCalls) {
-    g.__playrightApiCalls = {
-      calls: new AsyncLocalStorage,
-      scopes: new AsyncLocalStorage,
-      current: null,
-      observers: new Set,
-      nextCallSeq: 1
-    };
-  } else {
-    const existing = g.__playrightApiCalls;
-    if (!existing.observers)
-      existing.observers = new Set;
-    if (typeof existing.nextCallSeq !== "number")
-      existing.nextCallSeq = 1;
-  }
-  return g.__playrightApiCalls;
-}
-function addApiCallObserver(observer) {
-  state().observers.add(observer);
-}
-function removeApiCallObserver(observer) {
-  state().observers.delete(observer);
-}
-function isThenable(v) {
-  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
-}
-function trackApiCall(name, describeLocator, fn, target, args) {
-  const st = state();
-  const scope = st.scopes.getStore();
-  const hasObservers = st.observers.size > 0;
-  if (!scope && !hasObservers || st.calls.getStore())
-    return fn();
-  const call = { name, stack: "" };
-  const startTime = performance.now();
-  let callEvent = null;
-  if (hasObservers) {
-    let locatorDesc;
-    try {
-      locatorDesc = describeLocator?.();
-    } catch {}
-    callEvent = {
-      callId: `call@${st.nextCallSeq++}`,
-      name,
-      locator: locatorDesc,
-      args,
-      stack: new Error().stack ?? "",
-      target,
-      startTime
-    };
-  }
-  const out = st.calls.run(call, fn);
-  if (!isThenable(out))
-    return out;
-  call.stack = callEvent ? callEvent.stack : new Error().stack ?? "";
-  if (callEvent) {
-    call.locator = callEvent.locator;
-  } else {
-    try {
-      call.locator = describeLocator?.();
-    } catch {}
-  }
-  if (scope)
-    scope.pending.add(call);
-  if (callEvent && st.observers.size > 0) {
-    for (const obs of st.observers) {
-      try {
-        obs.onBefore?.(callEvent);
-      } catch {}
-    }
-  }
-  const tracked = (async () => {
-    let caughtError = undefined;
-    let hadError = false;
-    try {
-      return await out;
-    } catch (err) {
-      hadError = true;
-      caughtError = err;
-      if (err instanceof Error && !isTestAbortedError(err) && Object.isExtensible(err) && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
-        Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
-      }
-      throw err;
-    } finally {
-      if (scope)
-        scope.pending.delete(call);
-      if (callEvent && st.observers.size > 0) {
-        const endTime = performance.now();
-        for (const obs of st.observers) {
-          try {
-            obs.onAfter?.(callEvent, endTime, hadError ? caughtError : undefined);
-          } catch {}
-        }
-      }
-    }
-  })();
-  return tracked;
-}
-function instrumentApi(proto, prefix, describe, skip = []) {
-  for (const key of Object.getOwnPropertyNames(proto)) {
-    if (key === "constructor" || skip.includes(key))
-      continue;
-    const desc = Object.getOwnPropertyDescriptor(proto, key);
-    if (!desc || typeof desc.value !== "function")
-      continue;
-    const original = desc.value;
-    const name = `${prefix}.${key}`;
-    Object.defineProperty(proto, key, {
-      ...desc,
-      value: function(...args) {
-        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args), this, args);
-      }
-    });
-  }
-}
-
-// src/ariaTemplate.ts
-function unshiftAriaTemplate(snapshot) {
-  const lines = snapshot.split(/\r\n|\n|\r/);
-  let start = 0;
-  while (start < lines.length && !lines[start].trim())
-    start++;
-  let end = lines.length;
-  while (end > start && !lines[end - 1].trim())
-    end--;
-  const trimmed = lines.slice(start, end);
-  if (!trimmed.length)
-    return "";
-  let prefix = Infinity;
-  for (const line of trimmed) {
-    if (!line.trim())
-      continue;
-    const m = line.match(/^(\s*)/);
-    if (m && m[1].length < prefix)
-      prefix = m[1].length;
-  }
-  if (!Number.isFinite(prefix))
-    prefix = 0;
-  return trimmed.map((line) => line.trim() ? line.substring(prefix) : "").join(`
-`);
-}
-function normalizeWhitespace(text) {
-  return text.replace(/[\u200b\u00ad]/g, "").replace(/[\r\n\s\t]+/g, " ").trim();
-}
-function textValue(value) {
-  return { raw: value, normalized: normalizeWhitespace(value) };
-}
-
-class YamlError extends Error {
-}
-function resolvePlain(raw) {
-  if (raw === "" || raw === "~" || /^(null|Null|NULL)$/.test(raw))
-    return null;
-  if (/^(true|True|TRUE)$/.test(raw))
-    return true;
-  if (/^(false|False|FALSE)$/.test(raw))
-    return false;
-  if (/^[-+]?(0|[1-9][0-9]*)$/.test(raw))
-    return Number(raw);
-  if (/^0o[0-7]+$/.test(raw))
-    return parseInt(raw.slice(2), 8);
-  if (/^0x[0-9a-fA-F]+$/.test(raw))
-    return parseInt(raw.slice(2), 16);
-  if (/^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$/.test(raw))
-    return Number(raw);
-  if (/^[-+]?\.(inf|Inf|INF)$/.test(raw))
-    return raw.startsWith("-") ? -Infinity : Infinity;
-  if (/^\.(nan|NaN|NAN)$/.test(raw))
-    return NaN;
-  return raw;
-}
-function applyTagToPlain(raw, tag) {
-  if (tag === "!!str" || tag === "!" || tag === "tag:yaml.org,2002:str" || tag === "!<tag:yaml.org,2002:str>") {
-    return raw;
-  }
-  if (tag === "!!null" || tag === "tag:yaml.org,2002:null" || tag === "!<tag:yaml.org,2002:null>") {
-    return null;
-  }
-  if (tag === "!!bool" || tag === "tag:yaml.org,2002:bool" || tag === "!<tag:yaml.org,2002:bool>") {
-    if (/^(true|True|TRUE)$/.test(raw))
-      return true;
-    if (/^(false|False|FALSE)$/.test(raw))
-      return false;
-  }
-  return resolvePlain(raw);
-}
-var DQ_ESCAPES = {
-  "0": "\x00",
-  a: "\x07",
-  b: "\b",
-  t: "\t",
-  "\t": "\t",
-  n: `
-`,
-  v: "\v",
-  f: "\f",
-  r: "\r",
-  e: "\x1B",
-  " ": " ",
-  '"': '"',
-  "/": "/",
-  "\\": "\\",
-  N: "",
-  _: " ",
-  L: "\u2028",
-  P: "\u2029"
-};
-function skipSpaces(text, pos) {
-  while (pos < text.length && (text[pos] === " " || text[pos] === "\t"))
-    pos++;
-  return pos;
-}
-function atLineEnd(text, pos) {
-  const p = skipSpaces(text, pos);
-  return p >= text.length || text[p] === "#";
-}
-function isSeqLine(text) {
-  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
-}
-function isDocStart(raw) {
-  return raw === "---" || /^---[\s\t]/.test(raw);
-}
-function isDocEnd(raw) {
-  return raw === "..." || /^\.\.\.[\s\t]/.test(raw);
-}
-function leadingSpaces(raw) {
-  let n = 0;
-  while (n < raw.length && raw[n] === " ")
-    n++;
-  return n;
-}
-function readProps(text, pos, lineNo) {
-  let anchor;
-  let tag;
-  let p = skipSpaces(text, pos);
-  while (p < text.length) {
-    const ch = text[p];
-    if (ch === "&") {
-      if (anchor !== undefined)
-        throw new YamlError(`Duplicate anchor at line ${lineNo}`);
-      const start = p + 1;
-      let end = start;
-      while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
-        end++;
-      if (end === start)
-        throw new YamlError(`Empty anchor name at line ${lineNo}`);
-      anchor = text.slice(start, end);
-      p = skipSpaces(text, end);
-      continue;
-    }
-    if (ch === "!") {
-      if (tag !== undefined)
-        throw new YamlError(`Duplicate tag at line ${lineNo}`);
-      let end = p + 1;
-      if (text[end] === "<") {
-        end++;
-        while (end < text.length && text[end] !== ">")
-          end++;
-        if (end >= text.length)
-          throw new YamlError(`Unterminated verbatim tag at line ${lineNo}`);
-        end++;
-      } else {
-        while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
-          end++;
-      }
-      tag = text.slice(p, end);
-      p = skipSpaces(text, end);
-      continue;
-    }
-    break;
-  }
-  return { anchor, tag, pos: p };
-}
-function readAliasName(text, pos, lineNo) {
-  const start = pos + 1;
-  let end = start;
-  while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
-    end++;
-  if (end === start)
-    throw new YamlError(`Empty alias name at line ${lineNo}`);
-  return { name: text.slice(start, end), end };
-}
-function finalizeMapEntries(rawEntries, lineNo) {
-  const hasMerge = rawEntries.some((e) => !e.key.quoted && e.key.value === "<<");
-  if (!hasMerge)
-    return rawEntries;
-  const explicitKeys = new Set;
-  for (const e of rawEntries) {
-    if (!e.key.quoted && e.key.value === "<<")
-      continue;
-    explicitKeys.add(String(e.key.value));
-  }
-  const out = [];
-  const mergedKeys = new Set;
-  const addFromMap = (m) => {
-    for (const entry of m.entries) {
-      const k = String(entry.key.value);
-      if (!explicitKeys.has(k) && !mergedKeys.has(k)) {
-        mergedKeys.add(k);
-        out.push(entry);
-      }
-    }
-  };
-  for (const e of rawEntries) {
-    if (!e.key.quoted && e.key.value === "<<") {
-      if (e.value.kind === "map") {
-        addFromMap(e.value);
-      } else if (e.value.kind === "seq") {
-        for (const item of e.value.items) {
-          if (item.kind !== "map") {
-            throw new YamlError(`Merge key "<<" sequence must contain only mappings (line ${lineNo})`);
-          }
-          addFromMap(item);
-        }
-      } else {
-        throw new YamlError(`Merge key "<<" value must be a mapping or sequence of mappings (line ${lineNo})`);
-      }
-      continue;
-    }
-    out.push(e);
-  }
-  return out;
-}
-function lineHasMappingColon(trimmed) {
-  if (!trimmed || trimmed.startsWith("#") || isSeqLine(trimmed))
-    return false;
-  let i = 0;
-  const ch = trimmed[0];
-  if (ch === '"') {
-    i++;
-    while (i < trimmed.length) {
-      if (trimmed[i] === "\\") {
-        i += 2;
-        continue;
-      }
-      if (trimmed[i] === '"') {
-        i++;
-        break;
-      }
-      i++;
-    }
-    i = skipSpaces(trimmed, i);
-    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
-  }
-  if (ch === "'") {
-    i++;
-    while (i < trimmed.length) {
-      if (trimmed[i] === "'") {
-        if (trimmed[i + 1] === "'") {
-          i += 2;
-          continue;
-        }
-        i++;
-        break;
-      }
-      i++;
-    }
-    i = skipSpaces(trimmed, i);
-    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
-  }
-  while (i < trimmed.length) {
-    if (trimmed[i] === "#" && i > 0 && /\s/.test(trimmed[i - 1]))
-      return false;
-    if (trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1])))
-      return true;
-    i++;
-  }
-  return false;
-}
-
-class YamlReader {
-  rawLines;
-  lineIdx = 0;
-  overlay = null;
-  anchors = new Map;
-  constructor(source) {
-    this.rawLines = source.split(/\r\n|\n|\r/);
-  }
-  advanceLine(toIdx) {
-    this.lineIdx = toIdx ?? this.lineIdx + 1;
-    this.overlay = null;
-  }
-  skipBlankAndComments() {
-    if (this.overlay && this.overlay.lineIdx === this.lineIdx)
-      return;
-    while (this.lineIdx < this.rawLines.length) {
-      const raw = this.rawLines[this.lineIdx];
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed.startsWith("#")) {
-        this.lineIdx++;
-        continue;
-      }
-      break;
-    }
-  }
-  peekLine() {
-    if (this.overlay && this.overlay.lineIdx === this.lineIdx) {
-      return {
-        indent: this.overlay.indent,
-        text: this.overlay.text,
-        no: this.lineIdx + 1,
-        rawCol: this.overlay.rawCol
-      };
-    }
-    this.skipBlankAndComments();
-    if (this.lineIdx >= this.rawLines.length)
-      return null;
-    const raw = this.rawLines[this.lineIdx];
-    const leadMatch = raw.match(/^\s*/);
-    if (/\t/.test(leadMatch[0])) {
-      throw new YamlError(`Tabs are not allowed as indentation (line ${this.lineIdx + 1})`);
-    }
-    const text = raw.trimEnd();
-    const trimmed = text.trimStart();
-    const indent = text.length - trimmed.length;
-    return { indent, text: trimmed, no: this.lineIdx + 1, rawCol: indent };
-  }
-  resolveAlias(name, lineNo) {
-    const target = this.anchors.get(name);
-    if (!target)
-      throw new YamlError(`Undefined alias *${name} at line ${lineNo}`);
-    return target;
-  }
-  registerAnchor(anchor, node) {
-    if (anchor !== undefined)
-      this.anchors.set(anchor, node);
-    return node;
-  }
-  parseDocument() {
-    this.skipBlankAndComments();
-    if (this.lineIdx >= this.rawLines.length)
-      return null;
-    const firstRaw = this.rawLines[this.lineIdx];
-    if (isDocStart(firstRaw)) {
-      const rest = firstRaw.slice(3).trim();
-      if (!rest || rest.startsWith("#")) {
-        this.advanceLine();
-        this.skipBlankAndComments();
-        if (this.lineIdx >= this.rawLines.length)
-          return null;
-      } else {
-        const startCol = firstRaw.indexOf(rest, 3);
-        this.overlay = { lineIdx: this.lineIdx, indent: 0, text: rest, rawCol: startCol };
-      }
-    }
-    const first = this.peekLine();
-    if (!first || first.indent === 0 && isDocEnd(first.text))
-      return null;
-    const node = this.parseBlockNodeAt(first, -1);
-    const trailing = this.peekLine();
-    if (trailing && trailing.indent === 0 && isDocEnd(trailing.text)) {
-      return node;
-    }
-    if (trailing) {
-      throw new YamlError(`Unexpected content at line ${trailing.no}: ${trailing.text}`);
-    }
-    return node;
-  }
-  parseSeq(indent) {
-    const startLine = this.peekLine();
-    const seq = { kind: "seq", items: [], line: startLine.no };
-    for (;; ) {
-      const l = this.peekLine();
-      if (!l)
-        break;
-      if (l.indent === 0 && (isDocStart(l.text) || isDocEnd(l.text)))
-        break;
-      if (l.indent < indent)
-        break;
-      if (l.indent > indent)
-        throw new YamlError(`Bad indentation of a sequence entry (line ${l.no})`);
-      if (!isSeqLine(l.text))
-        break;
-      const rest = l.text.slice(1);
-      const contentOffset = rest.length - rest.trimStart().length + 1;
-      const content = l.text.slice(contentOffset);
-      const itemCol = indent + contentOffset;
-      const itemRawCol = l.rawCol + contentOffset;
-      if (!content || content.startsWith("#")) {
-        this.advanceLine();
-        const next = this.peekLine();
-        if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
-          seq.items.push(this.parseBlockNodeAt(next, indent));
-        } else {
-          seq.items.push({ kind: "scalar", value: null, line: l.no });
-        }
-        continue;
-      }
-      if (isSeqLine(content)) {
-        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
-        seq.items.push(this.parseSeq(itemCol));
-        continue;
-      }
-      if (content[0] === "&" || content[0] === "!") {
-        const props = readProps(content, 0, l.no);
-        if (atLineEnd(content, props.pos)) {
-          this.advanceLine();
-          const next = this.peekLine();
-          let itemNode;
-          if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
-            itemNode = this.parseBlockNodeAt(next, indent, props.tag);
-          } else {
-            itemNode = { kind: "scalar", value: applyTagToPlain("", props.tag), line: l.no };
-          }
-          seq.items.push(this.registerAnchor(props.anchor, itemNode));
-          continue;
-        }
-        const afterProps = content.slice(props.pos);
-        const afterRawCol = itemRawCol + props.pos;
-        if (afterProps[0] === "[" || afterProps[0] === "{") {
-          const flowNode = this.parseFlowFrom(this.lineIdx, afterRawCol);
-          seq.items.push(this.registerAnchor(props.anchor, flowNode));
-          continue;
-        }
-        if (afterProps[0] === "|" || afterProps[0] === ">") {
-          const blockNode = this.parseBlockScalar(afterProps, 0, indent, l.no);
-          seq.items.push(this.registerAnchor(props.anchor, blockNode));
-          continue;
-        }
-        if (afterProps[0] === "*") {
-          const { name, end } = readAliasName(afterProps, 0, l.no);
-          if (!atLineEnd(afterProps, end))
-            throw new YamlError(`Unexpected content after alias at line ${l.no}`);
-          this.advanceLine();
-          seq.items.push(this.registerAnchor(props.anchor, this.resolveAlias(name, l.no)));
-          continue;
-        }
-        if (isSeqLine(afterProps)) {
-          this.overlay = { lineIdx: this.lineIdx, indent: itemCol + props.pos, text: afterProps, rawCol: afterRawCol };
-          seq.items.push(this.registerAnchor(props.anchor, this.parseSeq(itemCol + props.pos)));
-          continue;
-        }
-        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: afterProps, rawCol: afterRawCol };
-        const node = this.parseMapOrScalar(itemCol, indent, props.tag);
-        seq.items.push(this.registerAnchor(props.anchor, node));
-        continue;
-      }
-      if (content[0] === "*") {
-        const { name, end } = readAliasName(content, 0, l.no);
-        if (!atLineEnd(content, end)) {
-          throw new YamlError(`Unexpected content after alias at line ${l.no}`);
-        }
-        this.advanceLine();
-        seq.items.push(this.resolveAlias(name, l.no));
-        continue;
-      }
-      if (content[0] === "[" || content[0] === "{") {
-        seq.items.push(this.parseFlowFrom(this.lineIdx, itemRawCol));
-        continue;
-      }
-      if (content[0] === "|" || content[0] === ">") {
-        seq.items.push(this.parseBlockScalar(content, 0, indent, l.no));
-        continue;
-      }
-      this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
-      seq.items.push(this.parseMapOrScalar(itemCol, indent));
-    }
-    return seq;
-  }
-  parseBlockNodeAt(next, parentIndent, tag) {
-    if (isSeqLine(next.text))
-      return this.parseSeq(next.indent);
-    if (next.text[0] === "[" || next.text[0] === "{")
-      return this.parseFlowFrom(this.lineIdx, next.rawCol);
-    if (next.text[0] === "|" || next.text[0] === ">")
-      return this.parseBlockScalar(next.text, 0, parentIndent, next.no);
-    if (next.text[0] === "&" || next.text[0] === "!") {
-      const props = readProps(next.text, 0, next.no);
-      const effTag = props.tag ?? tag;
-      if (atLineEnd(next.text, props.pos)) {
-        this.advanceLine();
-        const deeper = this.peekLine();
-        const inner = deeper && deeper.indent > parentIndent ? this.parseBlockNodeAt(deeper, parentIndent, effTag) : { kind: "scalar", value: applyTagToPlain("", effTag), line: next.no };
-        return this.registerAnchor(props.anchor, inner);
-      }
-      const after = next.text.slice(props.pos);
-      const afterRawCol = next.rawCol + props.pos;
-      if (after[0] === "[" || after[0] === "{") {
-        return this.registerAnchor(props.anchor, this.parseFlowFrom(this.lineIdx, afterRawCol));
-      }
-      if (after[0] === "|" || after[0] === ">") {
-        return this.registerAnchor(props.anchor, this.parseBlockScalar(after, 0, parentIndent, next.no));
-      }
-      if (after[0] === "*") {
-        const { name, end } = readAliasName(after, 0, next.no);
-        if (!atLineEnd(after, end))
-          throw new YamlError(`Unexpected content after alias at line ${next.no}`);
-        this.advanceLine();
-        return this.registerAnchor(props.anchor, this.resolveAlias(name, next.no));
-      }
-      this.overlay = { lineIdx: this.lineIdx, indent: next.indent, text: after, rawCol: afterRawCol };
-      return this.registerAnchor(props.anchor, this.parseMapOrScalar(next.indent, parentIndent, effTag));
-    }
-    if (next.text[0] === "*") {
-      const { name, end } = readAliasName(next.text, 0, next.no);
-      if (!atLineEnd(next.text, end))
-        throw new YamlError(`Unexpected content after alias at line ${next.no}`);
-      this.advanceLine();
-      return this.resolveAlias(name, next.no);
-    }
-    return this.parseMapOrScalar(next.indent, parentIndent, tag);
-  }
-  readQuotedScalar(startLineIdx, startCol, quote) {
-    const startLineNo = startLineIdx + 1;
-    let out = "";
-    let li = startLineIdx;
-    let col = startCol + 1;
-    const isDouble = quote === '"';
-    for (;; ) {
-      if (li >= this.rawLines.length) {
-        throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
-      }
-      const line = this.rawLines[li];
-      if (col >= line.length) {
-        out = out.replace(/[ \t]+$/, "");
-        let emptyCount = 0;
-        li++;
-        while (li < this.rawLines.length && this.rawLines[li].trim() === "") {
-          emptyCount++;
-          li++;
-        }
-        if (li >= this.rawLines.length) {
-          throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
-        }
-        out += emptyCount === 0 ? " " : `
-`.repeat(emptyCount);
-        col = skipSpaces(this.rawLines[li], 0);
-        continue;
-      }
-      const ch = line[col];
-      if (isDouble) {
-        if (ch === '"') {
-          return {
-            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
-            endLineIdx: li,
-            endCol: col + 1
-          };
-        }
-        if (ch === "\\") {
-          const n = line[col + 1];
-          if (n === undefined) {
-            li++;
-            if (li >= this.rawLines.length) {
-              throw new YamlError(`Missing closing "quote at line ${startLineNo}`);
-            }
-            col = skipSpaces(this.rawLines[li], 0);
-            continue;
-          }
-          if (n === "x" || n === "u" || n === "U") {
-            const len = n === "x" ? 2 : n === "u" ? 4 : 8;
-            const hex = line.slice(col + 2, col + 2 + len);
-            if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len) {
-              throw new YamlError(`Invalid escape sequence at line ${li + 1}`);
-            }
-            out += String.fromCodePoint(parseInt(hex, 16));
-            col += 2 + len;
-            continue;
-          }
-          if (!(n in DQ_ESCAPES)) {
-            throw new YamlError(`Invalid escape sequence \\${n} at line ${li + 1}`);
-          }
-          out += DQ_ESCAPES[n];
-          col += 2;
-          continue;
-        }
-        out += ch;
-        col++;
-      } else {
-        if (ch === "'") {
-          if (line[col + 1] === "'") {
-            out += "'";
-            col += 2;
-            continue;
-          }
-          return {
-            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
-            endLineIdx: li,
-            endCol: col + 1
-          };
-        }
-        out += ch;
-        col++;
-      }
-    }
-  }
-  readPlainSegment(text, pos, lineNo, asKey) {
-    let i = pos;
-    while (i < text.length) {
-      if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
-        break;
-      if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
-        if (asKey)
-          break;
-        throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
-      }
-      i++;
-    }
-    const raw = text.slice(pos, i).trimEnd();
-    return { raw, end: pos + raw.length };
-  }
-  readPlainContinuations(firstRaw, minIndent, tag) {
-    let acc = firstRaw;
-    for (;; ) {
-      let scan = this.lineIdx;
-      let emptyCount = 0;
-      while (scan < this.rawLines.length && this.rawLines[scan].trim() === "") {
-        emptyCount++;
-        scan++;
-      }
-      if (scan >= this.rawLines.length)
-        break;
-      const raw = this.rawLines[scan];
-      const lead = raw.match(/^\s*/)[0];
-      if (/\t/.test(lead))
-        break;
-      const trimmed = raw.trimEnd().trimStart();
-      if (!trimmed || trimmed.startsWith("#"))
-        break;
-      const ind = raw.trimEnd().length - trimmed.length;
-      if (ind < minIndent)
-        break;
-      if (ind === 0 && (isDocStart(trimmed) || isDocEnd(trimmed)))
-        break;
-      if (isSeqLine(trimmed) || lineHasMappingColon(trimmed))
-        break;
-      let end = trimmed.length;
-      for (let i = 1;i < trimmed.length; i++) {
-        if (trimmed[i] === "#" && /\s/.test(trimmed[i - 1])) {
-          end = i;
-          break;
-        }
-      }
-      const part = trimmed.slice(0, end).trimEnd();
-      acc += (emptyCount === 0 ? " " : `
-`.repeat(emptyCount)) + part;
-      this.advanceLine(scan + 1);
-    }
-    return applyTagToPlain(acc, tag);
-  }
-  parseBlockScalar(headerLine, pos, parentIndent, lineNo) {
-    const style = headerLine[pos];
-    let p = pos + 1;
-    let chomp = "clip";
-    let explicitIndent = 0;
-    while (p < headerLine.length && headerLine[p] !== " " && headerLine[p] !== "\t" && headerLine[p] !== "#") {
-      const ch = headerLine[p];
-      if (ch === "-" && chomp === "clip") {
-        chomp = "strip";
-        p++;
-      } else if (ch === "+" && chomp === "clip") {
-        chomp = "keep";
-        p++;
-      } else if (ch >= "1" && ch <= "9" && explicitIndent === 0) {
-        explicitIndent = Number(ch);
-        p++;
-      } else {
-        throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
-      }
-    }
-    if (!atLineEnd(headerLine, p)) {
-      throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
-    }
-    this.advanceLine();
-    let contentIndent;
-    if (explicitIndent > 0) {
-      contentIndent = (parentIndent < 0 ? 0 : parentIndent) + explicitIndent;
-    } else {
-      let scan = this.lineIdx;
-      let maxEmptySpaces = 0;
-      contentIndent = -1;
-      while (scan < this.rawLines.length) {
-        const raw = this.rawLines[scan];
-        if (raw.trim() === "") {
-          const sp = leadingSpaces(raw);
-          if (sp > maxEmptySpaces)
-            maxEmptySpaces = sp;
-          scan++;
-          continue;
-        }
-        const ind = leadingSpaces(raw);
-        if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
-          break;
-        if (ind > parentIndent) {
-          contentIndent = ind;
-        }
-        break;
-      }
-      if (contentIndent === -1) {
-        contentIndent = Math.max(parentIndent + 1, maxEmptySpaces);
-      }
-    }
-    const collected = [];
-    while (this.lineIdx < this.rawLines.length) {
-      const raw = this.rawLines[this.lineIdx];
-      if (raw.trim() === "") {
-        collected.push({ empty: true, text: raw.length > contentIndent ? raw.slice(contentIndent) : "" });
-        this.lineIdx++;
-        continue;
-      }
-      const ind = leadingSpaces(raw);
-      if (ind < contentIndent)
-        break;
-      if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
-        break;
-      collected.push({ empty: false, text: raw.slice(contentIndent) });
-      this.lineIdx++;
-    }
-    this.overlay = null;
-    const endedAtEofTrailingEmpty = this.lineIdx === this.rawLines.length && this.rawLines.length > 0 && this.rawLines[this.rawLines.length - 1] === "";
-    let trailingEmpty = 0;
-    while (collected.length > 0 && collected[collected.length - 1].empty) {
-      collected.pop();
-      trailingEmpty++;
-    }
-    if (endedAtEofTrailingEmpty && trailingEmpty > 0) {
-      trailingEmpty--;
-    }
-    if (collected.length === 0) {
-      const val = chomp === "keep" ? `
-`.repeat(trailingEmpty) : "";
-      return { kind: "scalar", value: val, line: lineNo, quoted: true };
-    }
-    let body = "";
-    if (style === "|") {
-      body = collected.map((c) => c.empty ? c.text : c.text).join(`
-`);
-    } else {
-      let idx = 0;
-      let prevMoreIndented = false;
-      let hadContent = false;
-      while (idx < collected.length) {
-        if (collected[idx].empty) {
-          let emptyRun = 0;
-          while (idx < collected.length && collected[idx].empty) {
-            emptyRun++;
-            idx++;
-          }
-          if (!hadContent) {
-            body += `
-`.repeat(emptyRun);
-          } else if (idx < collected.length) {
-            const nextMore = collected[idx].text.startsWith(" ") || collected[idx].text.startsWith("\t");
-            body += `
-`.repeat(prevMoreIndented || nextMore ? emptyRun + 1 : emptyRun);
-          }
-          continue;
-        }
-        const curText = collected[idx].text;
-        const curMore = curText.startsWith(" ") || curText.startsWith("\t");
-        if (hadContent && !collected[idx - 1].empty) {
-          body += prevMoreIndented || curMore ? `
-` : " ";
-        }
-        body += curText;
-        hadContent = true;
-        prevMoreIndented = curMore;
-        idx++;
-      }
-    }
-    if (chomp === "clip")
-      body += `
-`;
-    else if (chomp === "keep")
-      body += `
-`.repeat(1 + trailingEmpty);
-    return { kind: "scalar", value: body, line: lineNo, quoted: true };
-  }
-  parseFlowFrom(startLineIdx, startCol) {
-    const cursor = { line: startLineIdx, col: startCol };
-    const peek = () => {
-      if (cursor.line >= this.rawLines.length)
-        return "";
-      const ln = this.rawLines[cursor.line];
-      return cursor.col < ln.length ? ln[cursor.col] : `
-`;
-    };
-    const advance = () => {
-      if (cursor.line >= this.rawLines.length)
-        return;
-      const ln = this.rawLines[cursor.line];
-      if (cursor.col < ln.length) {
-        cursor.col++;
-      } else {
-        cursor.line++;
-        cursor.col = 0;
-      }
-    };
-    const skipWsAndComments = () => {
-      while (cursor.line < this.rawLines.length) {
-        const ln = this.rawLines[cursor.line];
-        if (cursor.col >= ln.length) {
-          cursor.line++;
-          cursor.col = 0;
-          continue;
-        }
-        const ch = ln[cursor.col];
-        if (ch === " " || ch === "\t") {
-          cursor.col++;
-          continue;
-        }
-        if (ch === "#") {
-          cursor.line++;
-          cursor.col = 0;
-          continue;
-        }
-        break;
-      }
-    };
-    const isFlowIndicator = (ch) => ch === "," || ch === "[" || ch === "]" || ch === "{" || ch === "}";
-    const readFlowQuoted = (quote) => {
-      const res = this.readQuotedScalar(cursor.line, cursor.col, quote);
-      cursor.line = res.endLineIdx;
-      cursor.col = res.endCol;
-      return res.value;
-    };
-    const readFlowPlain = (tag) => {
-      const startLineNo = cursor.line + 1;
-      let acc = "";
-      let firstSegment = true;
-      for (;; ) {
-        const ln = this.rawLines[cursor.line];
-        let segStart = cursor.col;
-        let i = segStart;
-        let hitStop = false;
-        while (i < ln.length) {
-          const ch = ln[i];
-          if (isFlowIndicator(ch)) {
-            hitStop = true;
-            break;
-          }
-          if (ch === "#" && i > segStart && /\s/.test(ln[i - 1])) {
-            hitStop = true;
-            break;
-          }
-          if (ch === ":") {
-            const next = ln[i + 1];
-            if (next === undefined || /\s/.test(next) || isFlowIndicator(next)) {
-              hitStop = true;
-              break;
-            }
-          }
-          i++;
-        }
-        const seg = ln.slice(segStart, i).trimEnd();
-        if (firstSegment) {
-          acc = seg;
-          firstSegment = false;
-        } else {
-          acc += seg;
-        }
-        cursor.col = i;
-        if (hitStop || cursor.col < ln.length)
-          break;
-        let scanLine = cursor.line + 1;
-        let emptyCount = 0;
-        while (scanLine < this.rawLines.length && this.rawLines[scanLine].trim() === "") {
-          emptyCount++;
-          scanLine++;
-        }
-        if (scanLine >= this.rawLines.length)
-          break;
-        const nextLn = this.rawLines[scanLine];
-        const nextCol = skipSpaces(nextLn, 0);
-        const nextCh = nextLn[nextCol];
-        if (!nextCh || nextCh === "#" || isFlowIndicator(nextCh))
-          break;
-        if (nextCh === ":" && (nextCol + 1 >= nextLn.length || /\s/.test(nextLn[nextCol + 1]) || isFlowIndicator(nextLn[nextCol + 1])))
-          break;
-        acc += emptyCount === 0 ? " " : `
-`.repeat(emptyCount);
-        cursor.line = scanLine;
-        cursor.col = nextCol;
-      }
-      return { kind: "scalar", value: applyTagToPlain(acc, tag), line: startLineNo };
-    };
-    const readFlowNode = () => {
-      skipWsAndComments();
-      const lineNo = cursor.line + 1;
-      let anchor;
-      let tag;
-      while (cursor.line < this.rawLines.length) {
-        const ch2 = peek();
-        if (ch2 === "&") {
-          const ln = this.rawLines[cursor.line];
-          const p = readProps(ln, cursor.col, lineNo);
-          if (p.anchor !== undefined)
-            anchor = p.anchor;
-          if (p.tag !== undefined)
-            tag = p.tag;
-          cursor.col = p.pos;
-          skipWsAndComments();
-          continue;
-        }
-        if (ch2 === "!") {
-          const ln = this.rawLines[cursor.line];
-          const p = readProps(ln, cursor.col, lineNo);
-          if (p.anchor !== undefined)
-            anchor = p.anchor;
-          if (p.tag !== undefined)
-            tag = p.tag;
-          cursor.col = p.pos;
-          skipWsAndComments();
-          continue;
-        }
-        break;
-      }
-      const ch = peek();
-      if (ch === "*") {
-        const ln = this.rawLines[cursor.line];
-        const { name, end } = readAliasName(ln, cursor.col, cursor.line + 1);
-        cursor.col = end;
-        return this.registerAnchor(anchor, this.resolveAlias(name, cursor.line + 1));
-      }
-      if (ch === "[") {
-        return this.registerAnchor(anchor, readFlowSeq());
-      }
-      if (ch === "{") {
-        return this.registerAnchor(anchor, readFlowMap());
-      }
-      if (ch === '"' || ch === "'") {
-        return this.registerAnchor(anchor, readFlowQuoted(ch));
-      }
-      return this.registerAnchor(anchor, readFlowPlain(tag));
-    };
-    const readFlowSeq = () => {
-      const seqLine = cursor.line + 1;
-      advance();
-      const items = [];
-      for (;; ) {
-        skipWsAndComments();
-        if (cursor.line >= this.rawLines.length) {
-          throw new YamlError(`Unterminated flow sequence starting at line ${seqLine}`);
-        }
-        if (peek() === "]") {
-          advance();
-          break;
-        }
-        const itemLine = cursor.line + 1;
-        const node = readFlowNode();
-        skipWsAndComments();
-        if (peek() === ":") {
-          const ln = this.rawLines[cursor.line];
-          const nextCh = ln[cursor.col + 1];
-          if (nextCh === undefined || /\s/.test(nextCh) || isFlowIndicator(nextCh)) {
-            if (node.kind !== "scalar") {
-              throw new YamlError(`Complex flow mapping keys are not supported (line ${itemLine})`);
-            }
-            advance();
-            skipWsAndComments();
-            let val;
-            if (peek() === "," || peek() === "]") {
-              val = { kind: "scalar", value: null, line: cursor.line + 1 };
-            } else {
-              val = readFlowNode();
-            }
-            items.push({ kind: "map", entries: [{ key: node, value: val }], line: itemLine });
-          } else {
-            items.push(node);
-          }
-        } else {
-          items.push(node);
-        }
-        skipWsAndComments();
-        const sep = peek();
-        if (sep === ",") {
-          advance();
-          continue;
-        }
-        if (sep === "]") {
-          advance();
-          break;
-        }
-        throw new YamlError(`Expected "," or "]" in flow sequence at line ${cursor.line + 1}`);
-      }
-      return { kind: "seq", items, line: seqLine };
-    };
-    const readFlowMap = () => {
-      const mapLine = cursor.line + 1;
-      advance();
-      const rawEntries = [];
-      for (;; ) {
-        skipWsAndComments();
-        if (cursor.line >= this.rawLines.length) {
-          throw new YamlError(`Unterminated flow mapping starting at line ${mapLine}`);
-        }
-        if (peek() === "}") {
-          advance();
-          break;
-        }
-        const entryLine = cursor.line + 1;
-        const keyNode = readFlowNode();
-        if (keyNode.kind !== "scalar") {
-          throw new YamlError(`Complex flow mapping keys are not supported (line ${entryLine})`);
-        }
-        skipWsAndComments();
-        let value;
-        if (peek() === ":") {
-          advance();
-          skipWsAndComments();
-          if (peek() === "," || peek() === "}") {
-            value = { kind: "scalar", value: null, line: cursor.line + 1 };
-          } else {
-            value = readFlowNode();
-          }
-        } else if (peek() === "," || peek() === "}") {
-          value = { kind: "scalar", value: null, line: entryLine };
-        } else {
-          throw new YamlError(`Expected ":" in flow mapping at line ${cursor.line + 1}`);
-        }
-        rawEntries.push({ key: keyNode, value });
-        skipWsAndComments();
-        const sep = peek();
-        if (sep === ",") {
-          advance();
-          continue;
-        }
-        if (sep === "}") {
-          advance();
-          break;
-        }
-        throw new YamlError(`Expected "," or "}" in flow mapping at line ${cursor.line + 1}`);
-      }
-      return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
-    };
-    const result = readFlowNode();
-    if (cursor.line < this.rawLines.length) {
-      if (!atLineEnd(this.rawLines[cursor.line], cursor.col)) {
-        throw new YamlError(`Unexpected content after flow collection at line ${cursor.line + 1}`);
-      }
-      this.advanceLine(cursor.line + 1);
-    } else {
-      this.advanceLine(cursor.line);
-    }
-    return result;
-  }
-  readLineLeadingScalar(l, asKey, tag) {
-    const ch = l.text[0];
-    if (ch === '"' || ch === "'") {
-      const res = this.readQuotedScalar(this.lineIdx, l.rawCol, ch);
-      return { value: res.value, endLineIdx: res.endLineIdx, endCol: res.endCol, isQuoted: true };
-    }
-    const seg = this.readPlainSegment(l.text, 0, l.no, asKey);
-    return {
-      value: { kind: "scalar", value: applyTagToPlain(seg.raw, tag), line: l.no },
-      endLineIdx: this.lineIdx,
-      endCol: l.rawCol + seg.end,
-      isQuoted: false
-    };
-  }
-  parseMapOrScalar(indent, parentIndent, tag) {
-    const l = this.peekLine();
-    const firstRead = this.readLineLeadingScalar(l, true, tag);
-    const endRawLine = this.rawLines[firstRead.endLineIdx];
-    const afterKey = skipSpaces(endRawLine, firstRead.endCol);
-    const hasColon = endRawLine[afterKey] === ":" && (afterKey + 1 === endRawLine.length || /\s/.test(endRawLine[afterKey + 1]));
-    if (!hasColon) {
-      if (!atLineEnd(endRawLine, firstRead.endCol)) {
-        throw new YamlError(`Unexpected content at line ${firstRead.endLineIdx + 1}: ${l.text}`);
-      }
-      this.advanceLine(firstRead.endLineIdx + 1);
-      if (!firstRead.isQuoted) {
-        const rawFirst = this.readPlainSegment(l.text, 0, l.no, true).raw;
-        const minContIndent = parentIndent < 0 ? indent + 1 : Math.min(indent, parentIndent + 1);
-        const combined = this.readPlainContinuations(rawFirst, minContIndent, tag);
-        return { kind: "scalar", value: combined, line: l.no };
-      }
-      return firstRead.value;
-    }
-    const mapLine = l.no;
-    const rawEntries = [];
-    for (;; ) {
-      const cur = this.peekLine();
-      const keyRead = this.readLineLeadingScalar(cur, true);
-      const keyEndRaw = this.rawLines[keyRead.endLineIdx];
-      const colon = skipSpaces(keyEndRaw, keyRead.endCol);
-      if (keyEndRaw[colon] !== ":") {
-        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
-      }
-      const valueStart = skipSpaces(keyEndRaw, colon + 1);
-      const valueLineIdx = keyRead.endLineIdx;
-      const valueLineNo = valueLineIdx + 1;
-      let value;
-      if (valueStart < keyEndRaw.length && keyEndRaw[valueStart] !== "#") {
-        const props = readProps(keyEndRaw, valueStart, valueLineNo);
-        if (atLineEnd(keyEndRaw, props.pos)) {
-          this.advanceLine(valueLineIdx + 1);
-          const next = this.peekLine();
-          let blockVal;
-          if (next && isSeqLine(next.text) && next.indent >= indent) {
-            blockVal = this.parseSeq(next.indent);
-          } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
-            blockVal = this.parseBlockNodeAt(next, indent, props.tag);
-          } else {
-            blockVal = { kind: "scalar", value: applyTagToPlain("", props.tag), line: valueLineNo };
-          }
-          value = this.registerAnchor(props.anchor, blockVal);
-        } else {
-          const valCh = keyEndRaw[props.pos];
-          if (valCh === "[" || valCh === "{") {
-            value = this.registerAnchor(props.anchor, this.parseFlowFrom(valueLineIdx, props.pos));
-          } else if (valCh === "|" || valCh === ">") {
-            this.lineIdx = valueLineIdx;
-            this.overlay = null;
-            value = this.registerAnchor(props.anchor, this.parseBlockScalar(keyEndRaw, props.pos, indent, valueLineNo));
-          } else if (valCh === "*") {
-            const { name, end } = readAliasName(keyEndRaw, props.pos, valueLineNo);
-            if (!atLineEnd(keyEndRaw, end)) {
-              throw new YamlError(`Unexpected content after alias at line ${valueLineNo}`);
-            }
-            this.advanceLine(valueLineIdx + 1);
-            value = this.registerAnchor(props.anchor, this.resolveAlias(name, valueLineNo));
-          } else if (valCh === '"' || valCh === "'") {
-            const q = this.readQuotedScalar(valueLineIdx, props.pos, valCh);
-            if (!atLineEnd(this.rawLines[q.endLineIdx], q.endCol)) {
-              throw new YamlError(`Unexpected content at line ${q.endLineIdx + 1}`);
-            }
-            this.advanceLine(q.endLineIdx + 1);
-            value = this.registerAnchor(props.anchor, q.value);
-          } else {
-            const seg = this.readPlainSegment(keyEndRaw, props.pos, valueLineNo, false);
-            if (!atLineEnd(keyEndRaw, seg.end)) {
-              throw new YamlError(`Unexpected content at line ${valueLineNo}: ${cur.text}`);
-            }
-            this.advanceLine(valueLineIdx + 1);
-            const combined = this.readPlainContinuations(seg.raw, indent + 1, props.tag);
-            value = this.registerAnchor(props.anchor, { kind: "scalar", value: combined, line: valueLineNo });
-          }
-        }
-      } else {
-        this.advanceLine(valueLineIdx + 1);
-        const next = this.peekLine();
-        if (next && isSeqLine(next.text) && next.indent >= indent) {
-          value = this.parseSeq(next.indent);
-        } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
-          value = this.parseBlockNodeAt(next, indent);
-        } else {
-          value = { kind: "scalar", value: null, line: cur.no };
-        }
-      }
-      rawEntries.push({ key: keyRead.value, value });
-      const after = this.peekLine();
-      if (!after || after.indent !== indent || isSeqLine(after.text) || after.indent === 0 && (isDocStart(after.text) || isDocEnd(after.text))) {
-        break;
-      }
-    }
-    return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
-  }
-}
-class ParserError extends Error {
-  pos;
-  constructor(message, pos) {
-    super(message);
-    this.pos = pos;
-  }
-}
-
-class KeyParser {
-  input;
-  pos = 0;
-  length;
-  static parse(text) {
-    try {
-      return new KeyParser(text).parseKey();
-    } catch (e) {
-      if (e instanceof ParserError)
-        throw new Error(e.message + `:
-
-` + text + `
-` + " ".repeat(e.pos) + `^
-`);
-      throw e;
-    }
-  }
-  constructor(input) {
-    this.input = input;
-    this.length = input.length;
-  }
-  peek() {
-    return this.input[this.pos] || "";
-  }
-  next() {
-    return this.pos < this.length ? this.input[this.pos++] : null;
-  }
-  eof() {
-    return this.pos >= this.length;
-  }
-  isWhitespace() {
-    return !this.eof() && /\s/.test(this.peek());
-  }
-  skipWhitespace() {
-    while (this.isWhitespace())
-      this.pos++;
-  }
-  readIdentifier(type) {
-    if (this.eof())
-      this.throwError(`Unexpected end of input when expecting ${type}`);
-    const start = this.pos;
-    while (!this.eof() && /[a-zA-Z]/.test(this.peek()))
-      this.pos++;
-    return this.input.slice(start, this.pos);
-  }
-  readString() {
-    let result = "";
-    let escaped = false;
-    while (!this.eof()) {
-      const ch = this.next();
-      if (escaped) {
-        result += ch;
-        escaped = false;
-      } else if (ch === "\\")
-        escaped = true;
-      else if (ch === '"')
-        return result;
-      else
-        result += ch;
-    }
-    this.throwError("Unterminated string");
-  }
-  throwError(message, offset = 0) {
-    throw new ParserError(message, offset || this.pos);
-  }
-  readRegex() {
-    let result = "";
-    let escaped = false;
-    let insideClass = false;
-    while (!this.eof()) {
-      const ch = this.next();
-      if (escaped) {
-        result += ch;
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-        result += ch;
-      } else if (ch === "/" && !insideClass) {
-        try {
-          new RegExp(result);
-        } catch (e) {
-          this.throwError(`Invalid regular expression /${result}/: ${e.message}`);
-        }
-        return { pattern: result };
-      } else if (ch === "[") {
-        insideClass = true;
-        result += ch;
-      } else if (ch === "]" && insideClass) {
-        result += ch;
-        insideClass = false;
-      } else
-        result += ch;
-    }
-    this.throwError("Unterminated regex");
-  }
-  readStringOrRegex() {
-    const ch = this.peek();
-    if (ch === '"') {
-      this.next();
-      return normalizeWhitespace(this.readString());
-    }
-    if (ch === "/") {
-      this.next();
-      return this.readRegex();
-    }
-    return null;
-  }
-  readAttributes(result) {
-    let errorPos = this.pos;
-    for (;; ) {
-      this.skipWhitespace();
-      if (this.peek() !== "[")
-        break;
-      this.next();
-      this.skipWhitespace();
-      errorPos = this.pos;
-      const flagName = this.readIdentifier("attribute");
-      this.skipWhitespace();
-      let flagValue = "";
-      if (this.peek() === "=") {
-        this.next();
-        this.skipWhitespace();
-        errorPos = this.pos;
-        while (this.peek() !== "]" && !this.isWhitespace() && !this.eof())
-          flagValue += this.next();
-      }
-      this.skipWhitespace();
-      if (this.peek() !== "]")
-        this.throwError("Expected ]");
-      this.next();
-      this.applyAttribute(result, flagName, flagValue || "true", errorPos);
-    }
-  }
-  parseKey() {
-    this.skipWhitespace();
-    const role = this.readIdentifier("role");
-    this.skipWhitespace();
-    const name = this.readStringOrRegex() || "";
-    const result = { kind: "role", role, name };
-    this.readAttributes(result);
-    this.skipWhitespace();
-    if (!this.eof())
-      this.throwError("Unexpected input");
-    return result;
-  }
-  applyAttribute(node, key, value, errorPos) {
-    const check = (ok, message) => {
-      if (!ok)
-        this.throwError(message, errorPos);
-    };
-    switch (key) {
-      case "checked":
-        check(value === "true" || value === "false" || value === "mixed", 'Value of "checked" attribute must be a boolean or "mixed"');
-        node.checked = value === "true" ? true : value === "false" ? false : "mixed";
-        return;
-      case "disabled":
-        check(value === "true" || value === "false", 'Value of "disabled" attribute must be a boolean');
-        node.disabled = value === "true";
-        return;
-      case "expanded":
-        check(value === "true" || value === "false", 'Value of "expanded" attribute must be a boolean');
-        node.expanded = value === "true";
-        return;
-      case "active":
-        check(value === "true" || value === "false", 'Value of "active" attribute must be a boolean');
-        node.active = value === "true";
-        return;
-      case "invalid":
-        check(value === "true" || value === "false" || value === "grammar" || value === "spelling", 'Value of "invalid" attribute must be a boolean, "grammar" or "spelling"');
-        node.invalid = value === "true" ? true : value === "false" ? false : value;
-        return;
-      case "level":
-        check(!isNaN(Number(value)), 'Value of "level" attribute must be a number');
-        node.level = Number(value);
-        return;
-      case "pressed":
-        check(value === "true" || value === "false" || value === "mixed", 'Value of "pressed" attribute must be a boolean or "mixed"');
-        node.pressed = value === "true" ? true : value === "false" ? false : "mixed";
-        return;
-      case "selected":
-        check(value === "true" || value === "false", 'Value of "selected" attribute must be a boolean');
-        node.selected = value === "true";
-        return;
-    }
-    check(false, `Unsupported attribute [${key}]`);
-  }
-}
-function parseAriaTemplate(text) {
-  let doc;
-  try {
-    doc = new YamlReader(text).parseDocument();
-  } catch (e) {
-    if (e instanceof YamlError)
-      throw new Error(e.message);
-    throw e;
-  }
-  if (!doc || doc.kind !== "seq")
-    throw new Error('Aria snapshot must be a YAML sequence, elements starting with " -"');
-  const convertSeq = (container, seq) => {
-    for (const item of seq.items) {
-      if (item.kind === "scalar" && typeof item.value === "string") {
-        container.children = container.children || [];
-        container.children.push(KeyParser.parse(item.value));
-        continue;
-      }
-      if (item.kind === "map") {
-        convertMap(container, item);
-        continue;
-      }
-      throw new Error("Sequence items should be strings or maps");
-    }
-  };
-  const convertMap = (container, map) => {
-    for (const { key, value } of map.entries) {
-      container.children = container.children || [];
-      if (typeof key.value !== "string")
-        throw new Error("Only string keys are supported");
-      if (key.value === "text") {
-        if (value.kind !== "scalar" || typeof value.value !== "string")
-          throw new Error("Text value should be a string");
-        container.children.push({ kind: "text", text: textValue(value.value) });
-        continue;
-      }
-      if (key.value === "/children") {
-        if (value.kind !== "scalar" || value.value !== "contain" && value.value !== "equal" && value.value !== "deep-equal") {
-          throw new Error('Strict value should be "contain", "equal" or "deep-equal"');
-        }
-        container.containerMode = value.value;
-        continue;
-      }
-      if (key.value.startsWith("/")) {
-        if (value.kind !== "scalar" || typeof value.value !== "string")
-          throw new Error("Property value should be a string");
-        container.props = container.props ?? {};
-        container.props[key.value.slice(1)] = textValue(value.value);
-        continue;
-      }
-      const childNode = KeyParser.parse(key.value);
-      if (value.kind === "scalar") {
-        const type = typeof value.value;
-        if (value.value === null || type !== "string" && type !== "number" && type !== "boolean") {
-          throw new Error("Node value should be a string or a sequence");
-        }
-        container.children.push({ ...childNode, children: [{ kind: "text", text: textValue(String(value.value)) }] });
-        continue;
-      }
-      if (value.kind === "seq") {
-        container.children.push(childNode);
-        convertSeq(childNode, value);
-        continue;
-      }
-      throw new Error("Map values should be strings or sequences");
-    }
-  };
-  const fragment = { kind: "role", role: "fragment" };
-  convertSeq(fragment, doc);
-  if (fragment.children?.length === 1 && (!fragment.containerMode || fragment.containerMode === "contain")) {
-    return fragment.children[0];
-  }
-  return fragment;
-}
-
-// src/locator.ts
-import fs3 from "node:fs/promises";
-import path2 from "node:path";
-
-// src/selectors.ts
-var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
-function getTestIdAttribute() {
-  const val = globalThis[TEST_ID_ATTR_KEY];
-  return typeof val === "string" && val.length > 0 ? val : "data-testid";
-}
-var selectors = {
-  setTestIdAttribute(attributeName) {
-    if (!attributeName || typeof attributeName !== "string") {
-      throw new Error("selectors.setTestIdAttribute: attributeName must be a non-empty string");
-    }
-    globalThis[TEST_ID_ATTR_KEY] = attributeName;
-  }
-};
-
-// src/handles.ts
-import fs2 from "node:fs/promises";
-import path from "node:path";
-var HANDLE_BRAND = Symbol.for("playright.JSHandleImpl");
-function normalizeFnSource(src) {
-  const trimmed = src.trim();
-  if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
-    return trimmed;
-  }
-  if (trimmed.startsWith("async ")) {
-    return `async function ${trimmed.slice(6)}`;
-  }
-  return `function ${trimmed}`;
-}
-function isJSHandleLike(val) {
-  return val instanceof RemoteJSHandleImpl || typeof val === "object" && val !== null && val[HANDLE_BRAND] === true;
-}
-function containsJSHandle(val, seen = new Set) {
-  if (isJSHandleLike(val))
-    return true;
-  if (!val || typeof val !== "object")
-    return false;
-  if (seen.has(val))
-    return false;
-  seen.add(val);
-  if (Array.isArray(val)) {
-    return val.some((item) => containsJSHandle(item, seen));
-  }
-  const proto = Object.getPrototypeOf(val);
-  if (proto === Object.prototype || proto === null) {
-    for (const v of Object.values(val)) {
-      if (containsJSHandle(v, seen))
-        return true;
-    }
-  }
-  return false;
-}
-function decodeUnserializable(raw) {
-  switch (raw) {
-    case "NaN":
-      return Number.NaN;
-    case "Infinity":
-      return Number.POSITIVE_INFINITY;
-    case "-Infinity":
-      return Number.NEGATIVE_INFINITY;
-    case "-0":
-      return -0;
-    default:
-      if (raw.endsWith("n")) {
-        try {
-          return BigInt(raw.slice(0, -1));
-        } catch {
-          return raw;
-        }
-      }
-      return raw;
-  }
-}
-function unwrapReturnByValue(payload) {
-  if (payload && typeof payload === "object") {
-    const rec = payload;
-    if (rec.undefined) {
-      return;
-    }
-    if (typeof rec.unserializable_value === "string") {
-      return decodeUnserializable(rec.unserializable_value);
-    }
-    if ("value" in rec) {
-      return rec.value;
-    }
-  }
-  return payload;
-}
-function marshalSingleArg(arg) {
-  if (arg === undefined) {
-    return { wireArgs: [], needsHydration: false };
-  }
-  if (isJSHandleLike(arg)) {
-    arg.assertNotDisposed();
-    if (arg.handleId !== null) {
-      return {
-        wireArgs: [{ kind: "handle", handle_id: arg.handleId }],
-        needsHydration: false
-      };
-    }
-    return {
-      wireArgs: arg.localValue === undefined ? [{ kind: "undefined" }] : [{ kind: "value", value: arg.localValue }],
-      needsHydration: false
-    };
-  }
-  if (!containsJSHandle(arg)) {
-    return {
-      wireArgs: [{ kind: "value", value: arg }],
-      needsHydration: false
-    };
-  }
-  const handleArgs = [];
-  const walk = (v) => {
-    if (isJSHandleLike(v)) {
-      v.assertNotDisposed();
-      if (v.handleId !== null) {
-        const idx = handleArgs.length;
-        handleArgs.push({ kind: "handle", handle_id: v.handleId });
-        return { __pr_href: idx };
-      }
-      return v.localValue;
-    }
-    if (Array.isArray(v)) {
-      return v.map(walk);
-    }
-    if (v && typeof v === "object") {
-      const proto = Object.getPrototypeOf(v);
-      if (proto === Object.prototype || proto === null) {
-        const out = {};
-        for (const [k, item] of Object.entries(v)) {
-          out[k] = walk(item);
-        }
-        return out;
-      }
-    }
-    return v;
-  };
-  const tree = walk(arg);
-  return {
-    wireArgs: [{ kind: "value", value: tree }, ...handleArgs],
-    needsHydration: true,
-    tree
-  };
-}
-var HYDRATE_HELPER_SRC = `const __prHydrate = (v, handles) => {
-  if (!v || typeof v !== 'object') return v;
-  if ('__pr_href' in v && Object.keys(v).length === 1) return handles[v.__pr_href];
-  if (Array.isArray(v)) return v.map((x) => __prHydrate(x, handles));
-  const out = {};
-  for (const [k, val] of Object.entries(v)) out[k] = __prHydrate(val, handles);
-  return out;
-};`;
-function buildFnSource(fn) {
-  return typeof fn === "function" ? normalizeFnSource(fn.toString()) : fn;
-}
-var MIME_BY_EXT = {
-  txt: "text/plain",
-  html: "text/html",
-  htm: "text/html",
-  css: "text/css",
-  csv: "text/csv",
-  js: "text/javascript",
-  mjs: "text/javascript",
-  json: "application/json",
-  xml: "application/xml",
-  pdf: "application/pdf",
-  zip: "application/zip",
-  gz: "application/gzip",
-  md: "text/markdown",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  svg: "image/svg+xml",
-  ico: "image/vnd.microsoft.icon",
-  bmp: "image/bmp",
-  avif: "image/avif"
-};
-function guessMimeType(name) {
-  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-  return MIME_BY_EXT[ext] ?? "application/octet-stream";
-}
-var ELEMENT_VISIBILITY_FN = `function() {
-  if (!this || !this.isConnected) return false;
-  const style = window.getComputedStyle(this);
-  if (!style || style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none') {
-    return false;
-  }
-  const rect = this.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}`;
-var ELEMENT_ENABLED_FN = `function() {
-  if (!this || !this.isConnected) return false;
-  if (this.disabled === true) return false;
-  if (this.getAttribute && this.getAttribute('aria-disabled') === 'true') return false;
-  let parent = this.parentElement;
-  while (parent) {
-    if (parent.tagName === 'FIELDSET' && parent.disabled) {
-      const legend = parent.querySelector(':scope > legend');
-      if (!legend || !legend.contains(this)) return false;
-    }
-    parent = parent.parentElement;
-  }
-  return true;
-}`;
-var ELEMENT_EDITABLE_FN = `function() {
-  if (!this || !this.isConnected) return false;
-  const tag = this.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA') {
-    if (this.disabled || this.readOnly) return false;
-    if (tag === 'INPUT') {
-      const t = (this.type || 'text').toLowerCase();
-      if (['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'hidden'].includes(t)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (this.isContentEditable) return true;
-  return false;
-}`;
-var ELEMENT_CHECKED_FN = `function() {
-  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
-  if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
-    return Boolean(this.checked);
-  }
-  const role = (this.getAttribute && this.getAttribute('role')) || '';
-  if (role === 'checkbox' || role === 'radio' || role === 'switch') {
-    return this.getAttribute('aria-checked') === 'true';
-  }
-  throw new Error('Not a checkbox or radio button');
-}`;
-var ELEMENT_FILL_FN = `function(value) {
-  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
-  const tag = this.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA') {
-    if (this.disabled) throw new Error('Element is disabled');
-    if (this.readOnly) throw new Error('Element is readonly');
-    this.focus();
-    const proto = tag === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) setter.call(this, value);
-    else this.value = value;
-    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    this.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
-  if (this.isContentEditable) {
-    this.focus();
-    this.textContent = value;
-    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    return;
-  }
-  throw new Error('Element is not an <input>, <textarea> or [contenteditable] element');
-}`;
-var ELEMENT_SELECT_OPTION_FN = `function(specs, values) {
-  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
-  if (this.tagName !== 'SELECT') throw new Error('Element is not a <select> element');
-  const options = Array.from(this.options || []);
-  const selected = [];
-  const toMatch = [];
-  for (const v of values) toMatch.push({ value: v });
-  for (const s of specs) toMatch.push(s);
-  const matched = new Set();
-  for (const spec of toMatch) {
-    let found = null;
-    if (spec.index !== undefined && spec.index !== null) {
-      found = options[spec.index] || null;
-    } else if (spec.value !== undefined && spec.value !== null) {
-      found = options.find((o) => o.value === spec.value) || null;
-    } else if (spec.label !== undefined && spec.label !== null) {
-      found = options.find((o) => o.label === spec.label || (o.textContent || '').trim() === spec.label) || null;
-    }
-    if (found) matched.add(found);
-  }
-  let picked = false;
-  for (const opt of options) {
-    if (this.multiple) {
-      opt.selected = matched.has(opt);
-    } else if (matched.has(opt) && !picked) {
-      opt.selected = true;
-      picked = true;
-    } else {
-      opt.selected = false;
-    }
-  }
-  for (const opt of options) {
-    if (opt.selected) selected.push(opt.value);
-  }
-  this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  this.dispatchEvent(new Event('change', { bubbles: true }));
-  return selected;
-}`;
-var ELEMENT_SET_INPUT_FILES_FN = `function(payloads) {
-  let input = this;
-  if (!input || !input.isConnected) return 'Element is not attached to the DOM';
-  if (input.nodeName !== 'INPUT') {
-    const label = input.closest && input.closest('label');
-    if (label && label.control) input = label.control;
-  }
-  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
-  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
-  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
-  const dt = new DataTransfer();
-  for (const p of payloads) {
-    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
-    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
-  }
-  input.files = dt.files;
-  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-  return null;
-}`;
-
-class RemoteJSHandleImpl {
-  [HANDLE_BRAND] = true;
-  host;
-  fallbackPage;
-  handleId;
-  frameId;
-  localValue;
-  localUnserializable;
-  unserializableValue;
-  preview;
-  disposed = false;
-  constructor(opts) {
-    this.host = opts.host ?? null;
-    this.fallbackPage = opts.fallbackPage ?? null;
-    this.handleId = opts.handleId ?? null;
-    this.frameId = opts.frameId ?? null;
-    this.localValue = opts.localValue;
-    this.localUnserializable = !!opts.localUnserializable;
-    this.unserializableValue = opts.unserializableValue ?? null;
-    this.preview = opts.preview ?? (this.localUnserializable ? "JSHandle@object" : `JSHandle@${String(this.localValue)}`);
-  }
-  assertNotDisposed() {
-    if (this.disposed) {
-      throw new Error("JSHandle is disposed!");
-    }
-  }
-  async jsonValue() {
-    this.assertNotDisposed();
-    if (this.unserializableValue !== null) {
-      return decodeUnserializable(this.unserializableValue);
-    }
-    if (this.handleId === null) {
-      if (this.localUnserializable) {
-        throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
-      }
-      return this.localValue;
-    }
-    if (!this.host) {
-      throw new Error("JSHandle.jsonValue: missing handle host");
-    }
-    const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
-      handle_id: this.handleId,
-      function_declaration: "function() { return this; }",
-      args: [],
-      return_by_value: true,
-      await_promise: false
-    });
-    return unwrapReturnByValue(resp.data?.payload);
-  }
-  async dispose() {
-    if (this.disposed)
-      return;
-    this.disposed = true;
-    if (this.handleId !== null && this.host) {
-      await this.host.client.send(this.host.sessionId, "release_handle", { handle_id: this.handleId }).catch(() => {});
-    }
-  }
-  async evaluate(fn, arg) {
-    this.assertNotDisposed();
-    const fnSrc = buildFnSource(fn);
-    if (this.handleId !== null && this.host) {
-      const { wireArgs, needsHydration } = marshalSingleArg(arg);
-      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
-      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
-        handle_id: this.handleId,
-        function_declaration: functionDeclaration,
-        args: wireArgs,
-        return_by_value: true,
-        await_promise: true
-      });
-      await this.host.syncUrlBestEffort();
-      return unwrapReturnByValue(resp.data?.payload);
-    }
-    if (this.localUnserializable) {
-      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
-    }
-    if (this.host) {
-      const { wireArgs, needsHydration } = marshalSingleArg(arg);
-      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
-      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
-      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
-        expression,
-        args: [selfArg, ...wireArgs],
-        return_by_value: true,
-        await_promise: true,
-        frame_id: this.frameId ?? undefined
-      });
-      return unwrapReturnByValue(resp.data?.payload);
-    }
-    if (this.fallbackPage) {
-      const selfLit = this.localValue === undefined ? "undefined" : JSON.stringify(this.localValue);
-      const serializedArgs = arg !== undefined ? `${selfLit}, ${JSON.stringify(arg)}` : selfLit;
-      return this.fallbackPage.evaluate(`((${fnSrc})(${serializedArgs}))`);
-    }
-    throw new Error("JSHandle.evaluate: handle has no page host");
-  }
-  async evaluateHandle(fn, arg) {
-    this.assertNotDisposed();
-    const fnSrc = buildFnSource(fn);
-    if (this.handleId !== null && this.host) {
-      const { wireArgs, needsHydration } = marshalSingleArg(arg);
-      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
-      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
-        handle_id: this.handleId,
-        function_declaration: functionDeclaration,
-        args: wireArgs,
-        return_by_value: false,
-        await_promise: true
-      });
-      return createHandleFromDescriptor(this.host, resp.data?.payload);
-    }
-    if (this.localUnserializable) {
-      throw new Error("JSHandle.evaluateHandle: value is not JSON-serializable");
-    }
-    if (this.host) {
-      const { wireArgs, needsHydration } = marshalSingleArg(arg);
-      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
-      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
-      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
-        expression,
-        args: [selfArg, ...wireArgs],
-        return_by_value: false,
-        await_promise: true,
-        frame_id: this.frameId ?? undefined
-      });
-      return createHandleFromDescriptor(this.host, resp.data?.payload);
-    }
-    const val = await this.evaluate(fn, arg);
-    return new RemoteJSHandleImpl({
-      fallbackPage: this.fallbackPage,
-      localValue: val
-    });
-  }
-  async getProperty(propertyName) {
-    this.assertNotDisposed();
-    if (this.handleId !== null && this.host) {
-      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
-        handle_id: this.handleId,
-        function_declaration: "function(k) { return this == null ? undefined : this[k]; }",
-        args: [{ kind: "value", value: propertyName }],
-        return_by_value: false,
-        await_promise: false
-      });
-      return createHandleFromDescriptor(this.host, resp.data?.payload);
-    }
-    if (this.localUnserializable) {
-      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
-    }
-    const propVal = this.localValue !== null && this.localValue !== undefined ? this.localValue[propertyName] : undefined;
-    return new RemoteJSHandleImpl({
-      host: this.host,
-      fallbackPage: this.fallbackPage,
-      localValue: propVal
-    });
-  }
-  async getProperties() {
-    this.assertNotDisposed();
-    if (this.handleId !== null && this.host) {
-      const resp = await this.host.client.send(this.host.sessionId, "get_handle_properties", {
-        handle_id: this.handleId
-      });
-      const entries = resp.data?.payload ?? [];
-      const map2 = new Map;
-      for (const entry of entries) {
-        map2.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
-      }
-      return map2;
-    }
-    if (this.localUnserializable) {
-      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
-    }
-    const map = new Map;
-    if (this.localValue !== null && typeof this.localValue === "object") {
-      for (const [k, v] of Object.entries(this.localValue)) {
-        map.set(k, new RemoteJSHandleImpl({
-          host: this.host,
-          fallbackPage: this.fallbackPage,
-          localValue: v
-        }));
-      }
-    }
-    return map;
-  }
-  asElement() {
-    return null;
-  }
-  toString() {
-    if (this.disposed)
-      return "JSHandle@disposed";
-    return this.preview;
-  }
-}
-
-class ElementHandleImpl extends RemoteJSHandleImpl {
-  requireHost(method) {
-    this.assertNotDisposed();
-    if (!this.host || !this.handleId) {
-      throw new Error(`elementHandle.${method}: ElementHandle is not bound to a remote element`);
-    }
-    return { host: this.host, handleId: this.handleId };
-  }
-  asElement() {
-    return this;
-  }
-  async callSelf(fnDecl, args = [], awaitPromise = false) {
-    const { host, handleId } = this.requireHost("call");
-    const resp = await host.client.send(host.sessionId, "call_on_handle", {
-      handle_id: handleId,
-      function_declaration: fnDecl,
-      args,
-      return_by_value: true,
-      await_promise: awaitPromise
-    });
-    return unwrapReturnByValue(resp.data?.payload);
-  }
-  async $(selector) {
-    const { host, handleId } = this.requireHost("$");
-    return queryHandleOnHost(host, selector, { parentHandleId: handleId });
-  }
-  async $$(selector) {
-    const { host, handleId } = this.requireHost("$$");
-    return queryHandlesOnHost(host, selector, { parentHandleId: handleId });
-  }
-  async $eval(selector, pageFunction, arg) {
-    const { host, handleId } = this.requireHost("$eval");
-    return dollarEvalOnHost(host, selector, pageFunction, arg, {
-      parentHandleId: handleId,
-      frameId: this.frameId ?? undefined
-    });
-  }
-  async $$eval(selector, pageFunction, arg) {
-    const { host, handleId } = this.requireHost("$$eval");
-    return doubleDollarEvalOnHost(host, selector, pageFunction, arg, {
-      parentHandleId: handleId,
-      frameId: this.frameId ?? undefined
-    });
-  }
-  async waitForSelector(selector, options) {
-    const { host, handleId } = this.requireHost("waitForSelector");
-    return waitForSelectorOnHost(host, selector, options, {
-      parentHandleId: handleId,
-      frameId: this.frameId ?? undefined
-    });
-  }
-  async scrollIntoViewIfNeeded(_options) {
-    this.requireHost("scrollIntoViewIfNeeded");
-    await this.callSelf(`function() {
-        if (!this.isConnected) throw new Error('Element is not attached to the DOM');
-        const r = this.getBoundingClientRect();
-        const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
-        if (!inView) this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      }`);
-  }
-  async ancestorFrameOffset() {
-    if (!this.frameId || this.frameId === "main") {
-      return { x: 0, y: 0 };
-    }
-    const owner = await this.ownerFrame();
-    if (!owner || !owner.parentFrame()) {
-      return { x: 0, y: 0 };
-    }
-    let ox = 0;
-    let oy = 0;
-    let cur = owner;
-    while (cur && cur.parentFrame()) {
-      const parent = cur.parentFrame();
-      const fname = cur.name();
-      const furl = cur.url();
-      let found = null;
-      try {
-        const iframes = await parent.$$("iframe, frame");
-        try {
-          for (const el of iframes) {
-            const matches = await el.evaluate((node, spec) => {
-              const n = node.getAttribute("name") || "";
-              const id = node.id || "";
-              const src = node.getAttribute("src") || "";
-              if (spec.name && (n === spec.name || id === spec.name))
-                return true;
-              if (spec.url && src && (spec.url === src || spec.url.endsWith(src)))
-                return true;
-              try {
-                if (spec.url && node.contentWindow?.location?.href === spec.url)
-                  return true;
-              } catch {}
-              return false;
-            }, { name: fname, url: furl });
-            if (matches) {
-              const r = await el.evaluate((node) => {
-                const rect = node.getBoundingClientRect();
-                const cs = window.getComputedStyle(node);
-                const bl = parseFloat(cs.borderLeftWidth) || 0;
-                const bt = parseFloat(cs.borderTopWidth) || 0;
-                const pl = parseFloat(cs.paddingLeft) || 0;
-                const pt = parseFloat(cs.paddingTop) || 0;
-                return { x: rect.x + bl + pl, y: rect.y + bt + pt };
-              });
-              found = r;
-              break;
-            }
-          }
-        } finally {
-          await Promise.all(iframes.map((el) => el.dispose().catch(() => {})));
-        }
-      } catch {}
-      if (found) {
-        ox += found.x;
-        oy += found.y;
-      }
-      cur = parent;
-    }
-    return { x: ox, y: oy };
-  }
-  async boundingBox() {
-    this.requireHost("boundingBox");
-    const local = await this.callSelf(`function() {
-        if (!this.isConnected) return null;
-        const r = this.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) return null;
-        let ox = 0;
-        let oy = 0;
-        let reachedTop = true;
-        try {
-          let win = this.ownerDocument && this.ownerDocument.defaultView ? this.ownerDocument.defaultView : window;
-          while (win && win !== win.top) {
-            const fe = win.frameElement;
-            if (!fe) { reachedTop = false; break; }
-            const fr = fe.getBoundingClientRect();
-            const cs = win.parent.getComputedStyle(fe);
-            ox += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
-            oy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
-            win = win.parent;
-          }
-        } catch {
-          reachedTop = false;
-        }
-        return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, reachedTop };
-      }`);
-    if (!local)
-      return null;
-    if (!local.reachedTop) {
-      const extra = await this.ancestorFrameOffset();
-      return {
-        x: local.x + extra.x,
-        y: local.y + extra.y,
-        width: local.width,
-        height: local.height
-      };
-    }
-    return { x: local.x, y: local.y, width: local.width, height: local.height };
-  }
-  async clickPoint(method, options) {
-    const { host } = this.requireHost(method);
-    const timeout = options?.timeout ?? host.defaultTimeout();
-    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
-    while (true) {
-      if (!options?.force) {
-        const visible = await this.isVisible();
-        const enabled = await this.isEnabled();
-        if (visible && enabled) {
-          await this.scrollIntoViewIfNeeded();
-          const box = await this.boundingBox();
-          if (box && box.width > 0 && box.height > 0) {
-            return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-          }
-        }
-      } else {
-        await this.scrollIntoViewIfNeeded();
-        const box = await this.boundingBox();
-        if (box) {
-          return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-        }
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-  async withModifiers(modifiers, fn) {
-    const page = this.host.page();
-    const mods = modifiers ?? [];
-    for (const m of mods) {
-      await page.keyboard.down(m);
-    }
-    try {
-      await fn();
-    } finally {
-      for (let i = mods.length - 1;i >= 0; i--) {
-        await page.keyboard.up(mods[i]);
-      }
-    }
-  }
-  async click(options) {
-    const { host } = this.requireHost("click");
-    const pt = await this.clickPoint("click", options);
-    await this.withModifiers(options?.modifiers, async () => {
-      await host.page().mouse.click(pt.x, pt.y, {
-        button: options?.button ?? "left",
-        clickCount: options?.clickCount ?? 1
-      });
-    });
-    await host.syncUrlBestEffort();
-  }
-  async dblclick(options) {
-    const { host } = this.requireHost("dblclick");
-    const pt = await this.clickPoint("dblclick", options);
-    await this.withModifiers(options?.modifiers, async () => {
-      await host.page().mouse.dblclick(pt.x, pt.y, {
-        button: options?.button ?? "left"
-      });
-    });
-    await host.syncUrlBestEffort();
-  }
-  async hover(options) {
-    const { host } = this.requireHost("hover");
-    const pt = await this.clickPoint("hover", options);
-    await this.withModifiers(options?.modifiers, async () => {
-      await host.page().mouse.move(pt.x, pt.y);
-    });
-  }
-  async fill(value, _options) {
-    this.requireHost("fill");
-    await this.callSelf(ELEMENT_FILL_FN, [{ kind: "value", value }]);
-  }
-  async focus() {
-    this.requireHost("focus");
-    await this.callSelf(`function() {
-      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
-      this.focus();
-    }`);
-  }
-  async blur() {
-    this.requireHost("blur");
-    await this.callSelf(`function() {
-      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
-      this.blur();
-    }`);
-  }
-  async type(text, options) {
-    const { host } = this.requireHost("type");
-    await this.focus();
-    await host.page().keyboard.type(text, { delay: options?.delay });
-  }
-  async press(key, options) {
-    const { host } = this.requireHost("press");
-    await this.focus();
-    await host.page().keyboard.press(key);
-    if (!options?.noWaitAfter) {
-      await host.syncUrlBestEffort();
-    }
-  }
-  async check(options) {
-    this.requireHost("check");
-    if (await this.isChecked())
-      return;
-    await this.click({ force: options?.force, timeout: options?.timeout });
-    if (!await this.isChecked()) {
-      await this.callSelf(`function() {
-        if (this.tagName === 'INPUT') {
-          this.checked = true;
-          this.dispatchEvent(new Event('input', { bubbles: true }));
-          this.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }`);
-    }
-  }
-  async uncheck(options) {
-    this.requireHost("uncheck");
-    if (!await this.isChecked())
-      return;
-    await this.click({ force: options?.force, timeout: options?.timeout });
-    if (await this.isChecked()) {
-      await this.callSelf(`function() {
-        if (this.tagName === 'INPUT') {
-          this.checked = false;
-          this.dispatchEvent(new Event('input', { bubbles: true }));
-          this.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }`);
-    }
-  }
-  async selectOption(values, _options) {
-    this.requireHost("selectOption");
-    const rawArr = Array.isArray(values) ? values : [values];
-    const stringValues = [];
-    const specs = [];
-    for (const item of rawArr) {
-      if (typeof item === "string") {
-        stringValues.push(item);
-      } else if (isJSHandleLike(item)) {
-        const val = await item.getAttribute("value");
-        if (val !== null)
-          stringValues.push(val);
-      } else if (item && typeof item === "object") {
-        specs.push({ value: item.value, label: item.label, index: item.index });
-      }
-    }
-    return this.callSelf(ELEMENT_SELECT_OPTION_FN, [
-      { kind: "value", value: specs },
-      { kind: "value", value: stringValues }
-    ]);
-  }
-  async setInputFiles(files, _options) {
-    this.requireHost("setInputFiles");
-    const list = Array.isArray(files) ? files : [files];
-    const payloads = [];
-    for (const item of list) {
-      if (typeof item === "string") {
-        const resolved = path.resolve(item);
-        const bytes = await fs2.readFile(resolved);
-        const name = path.basename(resolved);
-        payloads.push({
-          name,
-          mimeType: guessMimeType(name),
-          buffer: bytes.toString("base64")
-        });
-      } else if (item && typeof item === "object" && typeof item.name === "string") {
-        payloads.push({
-          name: item.name,
-          mimeType: item.mimeType || guessMimeType(item.name),
-          buffer: Buffer.from(item.buffer).toString("base64")
-        });
-      } else {
-        throw new Error("elementHandle.setInputFiles expects file path(s) or FilePayload(s)");
-      }
-    }
-    const errMsg = await this.callSelf(ELEMENT_SET_INPUT_FILES_FN, [
-      { kind: "value", value: payloads }
-    ]);
-    if (errMsg) {
-      throw new Error(`elementHandle.setInputFiles: ${errMsg}`);
-    }
-  }
-  async screenshot(options) {
-    const { host } = this.requireHost("screenshot");
-    await this.scrollIntoViewIfNeeded();
-    const box = await this.boundingBox();
-    if (!box || box.width <= 0 || box.height <= 0) {
-      throw new Error("elementHandle.screenshot: Element is not visible");
-    }
-    return host.page().screenshot({
-      ...options,
-      clip: box
-    });
-  }
-  async textContent() {
-    this.requireHost("textContent");
-    return this.callSelf("function() { return this.textContent; }");
-  }
-  async innerText() {
-    this.requireHost("innerText");
-    return this.callSelf('function() { return this.innerText ?? ""; }');
-  }
-  async innerHTML() {
-    this.requireHost("innerHTML");
-    return this.callSelf('function() { return this.innerHTML ?? ""; }');
-  }
-  async getAttribute(name) {
-    this.requireHost("getAttribute");
-    return this.callSelf("function(n) { return this.getAttribute(n); }", [
-      { kind: "value", value: name }
-    ]);
-  }
-  async inputValue(_options) {
-    this.requireHost("inputValue");
-    return this.callSelf(`function() {
-      const tag = this.tagName;
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
-        throw new Error('Node is not an <input>, <textarea> or <select> element');
-      }
-      return String(this.value ?? '');
-    }`);
-  }
-  async isVisible() {
-    this.requireHost("isVisible");
-    return Boolean(await this.callSelf(ELEMENT_VISIBILITY_FN));
-  }
-  async isHidden() {
-    return !await this.isVisible();
-  }
-  async isEnabled() {
-    this.requireHost("isEnabled");
-    return Boolean(await this.callSelf(ELEMENT_ENABLED_FN));
-  }
-  async isDisabled() {
-    return !await this.isEnabled();
-  }
-  async isChecked() {
-    this.requireHost("isChecked");
-    return Boolean(await this.callSelf(ELEMENT_CHECKED_FN));
-  }
-  async isEditable() {
-    this.requireHost("isEditable");
-    return Boolean(await this.callSelf(ELEMENT_EDITABLE_FN));
-  }
-  async waitForElementState(state2, options) {
-    const { host } = this.requireHost("waitForElementState");
-    const timeout = options?.timeout ?? host.defaultTimeout();
-    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
-    let lastBox = null;
-    while (true) {
-      let satisfied = false;
-      try {
-        switch (state2) {
-          case "visible":
-            satisfied = await this.isVisible();
-            break;
-          case "hidden":
-            satisfied = await this.isHidden();
-            break;
-          case "enabled":
-            satisfied = await this.isEnabled();
-            break;
-          case "disabled":
-            satisfied = await this.isDisabled();
-            break;
-          case "editable":
-            satisfied = await this.isEditable();
-            break;
-          case "stable": {
-            const box = await this.boundingBox();
-            if (box && lastBox && Math.abs(box.x - lastBox.x) < 0.5 && Math.abs(box.y - lastBox.y) < 0.5 && Math.abs(box.width - lastBox.width) < 0.5 && Math.abs(box.height - lastBox.height) < 0.5) {
-              satisfied = true;
-            }
-            lastBox = box;
-            break;
-          }
-          default:
-            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state2)}`);
-        }
-      } catch (err) {
-        if (isTestAbortedError(err))
-          throw err;
-        if (state2 === "hidden")
-          return;
-        throw err;
-      }
-      if (satisfied)
-        return;
-      if (Date.now() >= deadline) {
-        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state2}`);
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-  async contentFrame() {
-    const { host } = this.requireHost("contentFrame");
-    const info = await this.callSelf(`function() {
-        if (!this || !this.isConnected) return null;
-        if (this.tagName !== 'IFRAME' && this.tagName !== 'FRAME') return null;
-        let src = this.getAttribute('src') || '';
-        try {
-          if (this.contentWindow && this.contentWindow.location && this.contentWindow.location.href) {
-            src = this.contentWindow.location.href;
-          }
-        } catch {}
-        return { name: this.getAttribute('name') || '', id: this.id || '', src };
-      }`);
-    if (!info)
-      return null;
-    return host.resolveContentFrame(info);
-  }
-  async ownerFrame() {
-    const { host } = this.requireHost("ownerFrame");
-    return host.resolveFrameById(this.frameId);
-  }
-}
-function createHandleFromDescriptor(host, desc) {
-  if (!desc) {
-    return new RemoteJSHandleImpl({
-      host,
-      handleId: null,
-      localValue: undefined,
-      preview: "JSHandle@undefined"
-    });
-  }
-  if (desc.is_element && desc.handle_id) {
-    return new ElementHandleImpl({
-      host,
-      handleId: desc.handle_id,
-      frameId: desc.frame_id ?? null,
-      preview: desc.preview
-    });
-  }
-  return new RemoteJSHandleImpl({
-    host,
-    handleId: desc.handle_id ?? null,
-    frameId: desc.frame_id ?? null,
-    localValue: desc.value,
-    unserializableValue: desc.unserializable_value ?? null,
-    preview: desc.preview
-  });
-}
-async function evalWithHandlesOnHost(host, fn, arg, frameId) {
-  await host.waitDialogReady();
-  const fnSrc = buildFnSource(fn);
-  const { wireArgs, needsHydration } = marshalSingleArg(arg);
-  let expression;
-  let args;
-  if (typeof fn === "string" && arg === undefined) {
-    expression = fn;
-    args = [];
-  } else if (needsHydration) {
-    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
-    args = wireArgs;
-  } else if (wireArgs.length > 0) {
-    expression = fnSrc;
-    args = wireArgs;
-  } else {
-    expression = `(${fnSrc})()`;
-    args = [];
-  }
-  const resp = await host.client.send(host.sessionId, "eval_handle", {
-    expression,
-    args,
-    return_by_value: true,
-    await_promise: true,
-    frame_id: frameId || undefined,
-    timeout_ms: host.defaultTimeout() || undefined
-  });
-  await host.syncUrlBestEffort();
-  return unwrapReturnByValue(resp.data?.payload);
-}
-async function evalHandleOnHost(host, fn, arg, frameId) {
-  await host.waitDialogReady();
-  const fnSrc = buildFnSource(fn);
-  const { wireArgs, needsHydration } = marshalSingleArg(arg);
-  let expression;
-  let args;
-  if (typeof fn === "string" && arg === undefined) {
-    expression = fn;
-    args = [];
-  } else if (needsHydration) {
-    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
-    args = wireArgs;
-  } else if (wireArgs.length > 0) {
-    expression = fnSrc;
-    args = wireArgs;
-  } else {
-    expression = `(${fnSrc})()`;
-    args = [];
-  }
-  const resp = await host.client.send(host.sessionId, "eval_handle", {
-    expression,
-    args,
-    return_by_value: false,
-    await_promise: true,
-    frame_id: frameId || undefined,
-    timeout_ms: host.defaultTimeout() || undefined
-  });
-  return createHandleFromDescriptor(host, resp.data?.payload);
-}
-async function queryHandleOnHost(host, selector, opts) {
-  const resp = await host.client.send(host.sessionId, "query_handle", {
-    selector,
-    parent_handle_id: opts?.parentHandleId,
-    frame_id: opts?.frameId || undefined,
-    locator: opts?.locator
-  });
-  const desc = resp.data?.payload;
-  if (!desc || !desc.handle_id || !desc.is_element) {
-    return null;
-  }
-  return createHandleFromDescriptor(host, desc).asElement();
-}
-async function queryHandlesOnHost(host, selector, opts) {
-  const resp = await host.client.send(host.sessionId, "query_handles", {
-    selector,
-    parent_handle_id: opts?.parentHandleId,
-    frame_id: opts?.frameId || undefined,
-    locator: opts?.locator
-  });
-  const list = resp.data?.payload ?? [];
-  const out = [];
-  for (const desc of list) {
-    if (desc && desc.handle_id && desc.is_element) {
-      const el = createHandleFromDescriptor(host, desc).asElement();
-      if (el)
-        out.push(el);
-    }
-  }
-  return out;
-}
-async function dollarEvalOnHost(host, selector, pageFunction, arg, opts) {
-  const handle = await queryHandleOnHost(host, selector, opts);
-  if (!handle) {
-    throw new Error(`Failed to find element matching selector "${selector}"`);
-  }
-  try {
-    return await handle.evaluate(pageFunction, arg);
-  } finally {
-    await handle.dispose();
-  }
-}
-async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
-  const handles = await queryHandlesOnHost(host, selector, opts);
-  try {
-    const fnSrc = buildFnSource(pageFunction);
-    const { wireArgs: extraArgs, needsHydration } = marshalSingleArg(arg);
-    const elemArgs = handles.map((h) => ({
-      kind: "handle",
-      handle_id: h.handleId
-    }));
-    const count = elemArgs.length;
-    let expression;
-    let args;
-    if (needsHydration) {
-      expression = `(...__all) => { ${HYDRATE_HELPER_SRC} const __els = __all.slice(0, ${count}); const __tree = __all[${count}]; const __hs = __all.slice(${count + 1}); return (${fnSrc})(__els, __prHydrate(__tree, __hs)); }`;
-      args = [...elemArgs, ...extraArgs];
-    } else if (extraArgs.length > 0) {
-      expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
-      args = [...elemArgs, ...extraArgs];
-    } else if (elemArgs.length === 0) {
-      expression = `(${fnSrc})([])`;
-      args = [];
-    } else {
-      expression = `(...__els) => (${fnSrc})(__els)`;
-      args = elemArgs;
-    }
-    const resp = await host.client.send(host.sessionId, "eval_handle", {
-      expression,
-      args,
-      return_by_value: true,
-      await_promise: true,
-      frame_id: opts?.frameId || undefined,
-      timeout_ms: host.defaultTimeout() || undefined
-    });
-    return unwrapReturnByValue(resp.data?.payload);
-  } finally {
-    await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
-  }
-}
-async function waitForSelectorOnHost(host, selector, options, opts) {
-  const state2 = options?.state ?? "visible";
-  if (state2 !== "attached" && state2 !== "detached" && state2 !== "visible" && state2 !== "hidden") {
-    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
-  }
-  const rawTimeout = options?.timeout ?? host.defaultTimeout();
-  const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
-  const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeout;
-  while (true) {
-    try {
-      const handle = await queryHandleOnHost(host, selector, opts);
-      if (state2 === "detached") {
-        if (!handle)
-          return null;
-        await handle.dispose();
-      } else if (state2 === "hidden") {
-        if (!handle)
-          return null;
-        const hidden = await handle.isHidden();
-        await handle.dispose();
-        if (hidden)
-          return null;
-      } else if (state2 === "attached") {
-        if (handle)
-          return handle;
-      } else {
-        if (handle) {
-          if (await handle.isVisible())
-            return handle;
-          await handle.dispose();
-        }
-      }
-    } catch (err) {
-      if (isTestAbortedError(err))
-        throw err;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state2}`);
-    }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
-
-// src/locator.ts
-function buildScreenshotQuery(options) {
-  let type = options?.type ?? "png";
-  if (!options?.type && options?.path) {
-    const ext = path2.extname(options.path).toLowerCase();
-    if (ext === ".jpg" || ext === ".jpeg") {
-      type = "jpeg";
-    }
-  }
-  if (options?.quality !== undefined) {
-    if (type !== "jpeg") {
-      throw new Error("quality is unsupported for the png screenshots");
-    }
-    if (typeof options.quality !== "number" || !Number.isFinite(options.quality) || options.quality < 0 || options.quality > 100) {
-      throw new Error("quality must be between 0 and 100");
-    }
-  }
-  if (options?.clip !== undefined) {
-    const { x, y, width, height } = options.clip;
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-      throw new Error("Clipped area is either empty or outside the resulting image");
-    }
-  }
-  const maskChains = (options?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
-  const query = {
-    query: "screenshot",
-    full_page: !!options?.fullPage,
-    type
-  };
-  if (options?.clip !== undefined) {
-    query.clip = {
-      x: options.clip.x,
-      y: options.clip.y,
-      width: options.clip.width,
-      height: options.clip.height
-    };
-  }
-  if (options?.quality !== undefined) {
-    query.quality = Math.round(options.quality);
-  }
-  if (options?.omitBackground !== undefined) {
-    query.omit_background = !!options.omitBackground;
-  }
-  if (maskChains.length > 0) {
-    query.mask = maskChains;
-  }
-  if (options?.maskColor !== undefined) {
-    query.mask_color = options.maskColor;
-  }
-  if (options?.animations !== undefined) {
-    query.animations = options.animations;
-  }
-  if (options?.caret !== undefined) {
-    query.caret = options.caret;
-  }
-  if (options?.scale !== undefined) {
-    query.scale = options.scale;
-  }
-  return query;
-}
-function toStringMatcher(input, exact) {
-  if (input instanceof RegExp) {
-    return {
-      match_kind: "regex",
-      source: input.source,
-      flags: input.flags.replace(/g/g, "")
-    };
-  }
-  return exact ? { match_kind: "exact", value: input } : { match_kind: "substring", value: input };
-}
-var SET_INPUT_FILES_FN = `(input, payloads) => {
-  // retarget(node, 'follow-label'): a <label> stands for its control.
-  if (!input.matches('input, textarea, select') && !input.isContentEditable) {
-    input = input.closest('button, [role=button], [role=checkbox], [role=radio]') || input;
-  }
-  if (!input.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')
-      && !input.isContentEditable) {
-    const label = input.closest('label');
-    if (label && label.control) input = label.control;
-  }
-  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
-  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
-  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
-  const dt = new DataTransfer();
-  for (const p of payloads) {
-    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
-    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
-  }
-  input.files = dt.files;
-  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-  return null;
-}`;
-var MIME_BY_EXT2 = {
-  txt: "text/plain",
-  html: "text/html",
-  htm: "text/html",
-  css: "text/css",
-  csv: "text/csv",
-  js: "text/javascript",
-  mjs: "text/javascript",
-  json: "application/json",
-  xml: "application/xml",
-  pdf: "application/pdf",
-  zip: "application/zip",
-  gz: "application/gzip",
-  md: "text/markdown",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  svg: "image/svg+xml",
-  ico: "image/vnd.microsoft.icon",
-  bmp: "image/bmp",
-  avif: "image/avif",
-  mp3: "audio/mpeg",
-  wav: "audio/wav",
-  ogg: "audio/ogg",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  wasm: "application/wasm",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-};
-function guessMimeType2(name) {
-  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-  return MIME_BY_EXT2[ext] ?? "application/octet-stream";
-}
-var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
-function isLocatorLike(val) {
-  return val instanceof LocatorImpl || typeof val === "object" && val !== null && val[LOCATOR_BRAND] === true;
-}
-var RETRYABLE_ACTION_CODES = new Set([
-  "ELEMENT_NOT_FOUND",
-  "ELEMENT_NOT_VISIBLE",
-  "ELEMENT_DISABLED",
-  "ELEMENT_OBSCURED",
-  "ELEMENT_NOT_STABLE",
-  "STALE_REF"
-]);
-function isRetryableActionError(err) {
-  if (isTestAbortedError(err))
-    return false;
-  return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
-}
-
-class LocatorImpl {
-  [LOCATOR_BRAND] = true;
-  chain;
-  client;
-  sessionId;
-  defaultTimeoutProvider;
-  settleMode;
-  beforeAction;
-  onUrlUpdate;
-  handlerHooks;
-  handleHost;
-  get defaultTimeout() {
-    return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
-  }
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks, handleHost) {
-    this.client = client;
-    this.sessionId = sessionId;
-    this.chain = { steps };
-    this.defaultTimeoutProvider = defaultTimeout;
-    this.settleMode = settleMode;
-    this.beforeAction = beforeAction;
-    this.onUrlUpdate = onUrlUpdate;
-    this.handlerHooks = handlerHooks;
-    this.handleHost = handleHost;
-  }
-  append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks, this.handleHost);
-  }
-  locator(selector, options) {
-    let next = selector.startsWith("xpath=") || selector.startsWith("//") || selector.startsWith("..") ? this.append({
-      kind: "x_path",
-      expression: selector.startsWith("xpath=") ? selector.slice(6) : selector
-    }) : this.append({ kind: "css", selector });
-    if (options) {
-      next = next.filter(options);
-    }
-    return next;
-  }
-  getByRole(role, options) {
-    return this.append({
-      kind: "role",
-      role,
-      name: options?.name !== undefined ? toStringMatcher(options.name, !!options?.exact) : undefined,
-      exact: options?.exact,
-      checked: options?.checked,
-      disabled: options?.disabled,
-      level: options?.level,
-      pressed: options?.pressed,
-      expanded: options?.expanded,
-      selected: options?.selected,
-      include_hidden: options?.includeHidden || undefined
-    });
-  }
-  getByText(text, options) {
-    const exact = !!options?.exact;
-    return this.append({
-      kind: "text",
-      matcher: toStringMatcher(text, exact),
-      exact
-    });
-  }
-  getByLabel(text, options) {
-    const exact = !!options?.exact;
-    return this.append({
-      kind: "label",
-      matcher: toStringMatcher(text, exact),
-      exact
-    });
-  }
-  getByPlaceholder(text, options) {
-    const exact = !!options?.exact;
-    return this.append({
-      kind: "placeholder",
-      matcher: toStringMatcher(text, exact),
-      exact
-    });
-  }
-  getByAltText(text, options) {
-    const exact = !!options?.exact;
-    return this.append({
-      kind: "alt_text",
-      matcher: toStringMatcher(text, exact),
-      exact
-    });
-  }
-  getByTitle(text, options) {
-    const exact = !!options?.exact;
-    return this.append({
-      kind: "title",
-      matcher: toStringMatcher(text, exact),
-      exact
-    });
-  }
-  getByTestId(testId) {
-    const attr = getTestIdAttribute();
-    return this.append({
-      kind: "test_id",
-      matcher: toStringMatcher(testId, true),
-      ...attr !== "data-testid" ? { attribute: attr } : {}
-    });
-  }
-  relativeChainIfSharedFrame(sub) {
-    let lastEnterIdx = -1;
-    for (let i = 0;i < this.chain.steps.length; i++) {
-      if (this.chain.steps[i].kind === "enter_frame") {
-        lastEnterIdx = i;
-      }
-    }
-    if (lastEnterIdx >= 0 && sub.chain.steps.length > lastEnterIdx + 1) {
-      const parentPrefix = JSON.stringify(this.chain.steps.slice(0, lastEnterIdx + 1));
-      const subPrefix = JSON.stringify(sub.chain.steps.slice(0, lastEnterIdx + 1));
-      if (parentPrefix === subPrefix) {
-        return { steps: sub.chain.steps.slice(lastEnterIdx + 1) };
-      }
-    }
-    return sub.chain;
-  }
-  filter(options) {
-    return this.append({
-      kind: "filter",
-      has_text: options.hasText !== undefined ? toStringMatcher(options.hasText, false) : undefined,
-      has_not_text: options.hasNotText !== undefined ? toStringMatcher(options.hasNotText, false) : undefined,
-      has: isLocatorLike(options.has) ? this.relativeChainIfSharedFrame(options.has) : undefined,
-      has_not: isLocatorLike(options.hasNot) ? this.relativeChainIfSharedFrame(options.hasNot) : undefined
-    });
-  }
-  and(other) {
-    if (!isLocatorLike(other)) {
-      throw new Error("and() requires a PlayRight Locator");
-    }
-    return this.append({ kind: "and", other: other.chain });
-  }
-  or(other) {
-    if (!isLocatorLike(other)) {
-      throw new Error("or() requires a PlayRight Locator");
-    }
-    return this.append({ kind: "or", other: other.chain });
-  }
-  first() {
-    return this.append({ kind: "nth", index: 0 });
-  }
-  last() {
-    return this.append({ kind: "nth", index: -1 });
-  }
-  nth(index) {
-    return this.append({ kind: "nth", index });
-  }
-  noteFailure(err) {
-    const ctx = globalThis.__playrightExpectContext;
-    if (ctx && err instanceof PlayRightRpcError) {
-      ctx.lastFailedLocator = this.describe();
-      if (err.nearMatches)
-        ctx.lastNearMatches = err.nearMatches;
-    }
-    throw err;
-  }
-  async sendLocatorAction(action, timeoutMs, noWaitAfter) {
-    const resp = await this.client.send(this.sessionId, "locator_action", {
-      locator: this.chain,
-      action,
-      timeout_ms: timeoutMs,
-      settle_mode: noWaitAfter ? "none" : this.settleMode
-    });
-    const payload = resp.data?.payload;
-    if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
-      this.onUrlUpdate?.(payload.message);
-    }
-    return resp.data?.payload;
-  }
-  async runAction(action, timeout, noWaitAfter) {
-    if (this.beforeAction) {
-      await this.beforeAction();
-    }
-    const rawTimeout = timeout ?? this.defaultTimeout;
-    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
-    const force = typeof action === "object" && action !== null && action.force === true;
-    const hooks = this.handlerHooks;
-    const useHandlers = !force && !!hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler();
-    if (!useHandlers) {
-      return await this.sendLocatorAction(action, timeoutMs, noWaitAfter).catch((err) => this.noteFailure(err));
-    }
-    const deadline = Date.now() + timeoutMs;
-    const ranNoWaitAfter = new Set;
-    await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
-    const SLICE_MS = 300;
-    while (true) {
-      const remaining = Math.max(1, deadline - Date.now());
-      const handlersActive = hooks.hasLocatorHandlers();
-      const attemptTimeout = handlersActive ? Math.min(remaining, SLICE_MS) : remaining;
-      try {
-        return await this.sendLocatorAction(action, attemptTimeout, noWaitAfter);
-      } catch (err) {
-        if (!handlersActive || !isRetryableActionError(err) || Date.now() >= deadline) {
-          this.noteFailure(err);
-        }
-        await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
-        if (Date.now() >= deadline) {
-          this.noteFailure(err);
-        }
-      }
-    }
-  }
-  async runQuery(query, timeout, allowZero = false) {
-    const rawTimeout = timeout ?? this.defaultTimeout;
-    const timeoutMs = allowZero && rawTimeout === 0 ? 0 : rawTimeout === 0 ? 300000 : rawTimeout;
-    const resp = await this.client.send(this.sessionId, "locator_query", {
-      locator: this.chain,
-      query,
-      timeout_ms: timeoutMs
-    }).catch((err) => this.noteFailure(err));
-    return resp.data?.payload;
-  }
-  async runEvaluate(kind, fn, arg, timeout, allowZero = false) {
-    const boxed = await this.runQuery({
-      query: kind,
-      expression: typeof fn === "function" ? fn.toString() : fn,
-      arg: arg === undefined ? null : arg
-    }, timeout, allowZero || kind === "evaluate_all");
-    if (boxed && typeof boxed === "object") {
-      if (typeof boxed.__pr_eval_error === "string") {
-        throw new Error(`${this.describe()}.${kind === "evaluate" ? "evaluate" : "evaluateAll"}: ${boxed.__pr_eval_error}`);
-      }
-      if ("__pr_val" in boxed)
-        return boxed.__pr_val;
-    }
-    return;
-  }
-  async evaluateImmediate(fn, arg) {
-    return this.runEvaluate("evaluate", fn, arg, 0, true);
-  }
-  async evaluate(fn, arg, options) {
-    if (arg !== undefined && containsJSHandle(arg) && this.handleHost) {
-      const handle = await this.elementHandle(options);
-      if (!handle) {
-        throw new Error(`${this.describe()}.evaluate: Element not found`);
-      }
-      try {
-        return await handle.evaluate(fn, arg);
-      } finally {
-        await handle.dispose();
-      }
-    }
-    return this.runEvaluate("evaluate", fn, arg, options?.timeout);
-  }
-  async evaluateAll(fn, arg) {
-    return this.runEvaluate("evaluate_all", fn, arg, 0);
-  }
-  async evaluateHandle(fn, arg, options) {
-    const handle = await this.elementHandle(options);
-    if (!handle) {
-      throw new Error(`${this.describe()}.evaluateHandle: Element not found`);
-    }
-    try {
-      return await handle.evaluateHandle(fn, arg);
-    } finally {
-      await handle.dispose();
-    }
-  }
-  async resolveFrameChainForHandle() {
-    if (!this.handleHost)
-      return null;
-    const steps = this.chain.steps;
-    const hasEnterFrame = steps.some((s) => s.kind === "enter_frame");
-    if (!hasEnterFrame) {
-      return { frameId: undefined, locator: this.chain };
-    }
-    let currentFrameId;
-    let segment = [];
-    for (const step of steps) {
-      if (step.kind === "enter_frame") {
-        const iframeEl = await queryHandleOnHost(this.handleHost, "", {
-          frameId: currentFrameId,
-          locator: { steps: segment }
-        });
-        if (!iframeEl)
-          return null;
-        try {
-          const cf = await iframeEl.contentFrame();
-          const fid = cf?.frameId;
-          if (!fid)
-            return null;
-          currentFrameId = fid;
-        } finally {
-          await iframeEl.dispose().catch(() => {});
-        }
-        segment = [];
-      } else {
-        segment.push(step);
-      }
-    }
-    return { frameId: currentFrameId, locator: { steps: segment } };
-  }
-  async elementHandle(options) {
-    if (!this.handleHost) {
-      throw new Error("locator.elementHandle: missing handle host");
-    }
-    const hasEnterFrame = this.chain.steps.some((s) => s.kind === "enter_frame");
-    if (!hasEnterFrame) {
-      await this.waitFor({ state: "attached", timeout: options?.timeout });
-      return queryHandleOnHost(this.handleHost, "", { locator: this.chain });
-    }
-    const rawTimeout = options?.timeout ?? this.defaultTimeout;
-    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
-    const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeoutMs;
-    while (true) {
-      const resolved = await this.resolveFrameChainForHandle();
-      if (resolved) {
-        const el = await queryHandleOnHost(this.handleHost, "", {
-          frameId: resolved.frameId,
-          locator: resolved.locator
-        });
-        if (el)
-          return el;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`);
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-  async elementHandles() {
-    if (!this.handleHost) {
-      throw new Error("locator.elementHandles: missing handle host");
-    }
-    const resolved = await this.resolveFrameChainForHandle();
-    if (!resolved)
-      return [];
-    return queryHandlesOnHost(this.handleHost, "", {
-      frameId: resolved.frameId,
-      locator: resolved.locator
-    });
-  }
-  async click(options) {
-    await this.runAction({
-      action: "click",
-      button: options?.button ?? "left",
-      click_count: options?.clickCount ?? 1,
-      force: !!options?.force,
-      modifiers: options?.modifiers ?? []
-    }, options?.timeout, options?.noWaitAfter);
-  }
-  async dblclick(options) {
-    await this.runAction({
-      action: "click",
-      button: options?.button ?? "left",
-      click_count: 2,
-      force: !!options?.force,
-      modifiers: options?.modifiers ?? []
-    }, options?.timeout, this.settleMode === "navigation");
-  }
-  async fill(value, options) {
-    await this.runAction({ action: "fill", value }, options?.timeout);
-  }
-  async clear(options) {
-    await this.runAction({ action: "clear" }, options?.timeout);
-  }
-  async press(key, options) {
-    await this.runAction({ action: "press", key }, options?.timeout, options?.noWaitAfter);
-  }
-  async pressSequentially(text, options) {
-    await this.runAction({ action: "press_sequentially", text, delay_ms: options?.delay ?? 0 }, options?.timeout);
-  }
-  async selectOption(values, options) {
-    const rawArr = Array.isArray(values) ? values : [values];
-    const stringValues = [];
-    const specs = [];
-    for (const item of rawArr) {
-      if (typeof item === "string") {
-        stringValues.push(item);
-      } else if (item && typeof item === "object") {
-        specs.push({
-          value: item.value,
-          label: item.label,
-          index: item.index
-        });
-      }
-    }
-    const payload = await this.runAction({ action: "select_option", values: stringValues, specs }, options?.timeout);
-    if (Array.isArray(payload)) {
-      return payload.map((x) => String(x));
-    }
-    return stringValues;
-  }
-  async check(options) {
-    await this.runAction({ action: "check", force: !!options?.force }, options?.timeout);
-  }
-  async uncheck(options) {
-    await this.runAction({ action: "uncheck", force: !!options?.force }, options?.timeout);
-  }
-  async setChecked(checked, options) {
-    if (checked)
-      await this.check(options);
-    else
-      await this.uncheck(options);
-  }
-  async hover(options) {
-    await this.runAction({ action: "hover", force: !!options?.force, modifiers: options?.modifiers ?? [] }, options?.timeout);
-  }
-  async focus(options) {
-    await this.runAction({ action: "focus" }, options?.timeout);
-  }
-  async blur(options) {
-    await this.runAction({ action: "blur" }, options?.timeout);
-  }
-  async tap(options) {
-    await this.runAction({
-      action: "tap",
-      force: !!options?.force,
-      modifiers: options?.modifiers ?? [],
-      trial: !!options?.trial
-    }, options?.timeout, options?.noWaitAfter);
-  }
-  async selectText(options) {
-    await this.runAction({ action: "select_text", force: !!options?.force }, options?.timeout);
-  }
-  async highlight() {
-    await this.runAction({ action: "highlight" });
-  }
-  async scrollIntoViewIfNeeded(options) {
-    await this.runAction({ action: "scroll_into_view" }, options?.timeout);
-  }
-  async setInputFiles(files, options) {
-    const list = Array.isArray(files) ? files : [files];
-    const hasPaths = list.some((f) => typeof f === "string");
-    if (hasPaths && !list.every((f) => typeof f === "string")) {
-      throw new Error("File paths cannot be mixed with buffers");
-    }
-    if (!hasPaths) {
-      const payloads = list.map((f) => {
-        if (!f || typeof f !== "object" || typeof f.name !== "string" || f.buffer === undefined) {
-          throw new Error("setInputFiles expects file paths or { name, mimeType, buffer } objects");
-        }
-        return {
-          name: f.name,
-          mimeType: f.mimeType || guessMimeType2(f.name),
-          buffer: Buffer.from(f.buffer).toString("base64")
-        };
-      });
-      if (this.beforeAction)
-        await this.beforeAction();
-      const rawTimeout = options?.timeout ?? this.defaultTimeout;
-      const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
-      const hooks = this.handlerHooks;
-      if (hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler()) {
-        await hooks.runLocatorHandlers(Date.now() + timeoutMs, new Set);
-      }
-      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: rawTimeout });
-      if (error)
-        throw new Error(`${this.describe()}.setInputFiles: ${error}`);
-      return;
-    }
-    const arr = list.map((f) => {
-      if (typeof f !== "string" || !f.trim()) {
-        throw new Error("setInputFiles requires non-empty file path string(s)");
-      }
-      return path2.resolve(f);
-    });
-    await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
-  }
-  async textContent(options) {
-    return this.runQuery({ query: "text_content" }, options?.timeout);
-  }
-  async allTextContents() {
-    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.textContent ?? "")', undefined, 0);
-  }
-  async ariaSnapshot(options) {
-    return this.runQuery({ query: "aria_snapshot" }, options?.timeout);
-  }
-  async innerText(options) {
-    return this.runQuery({ query: "inner_text" }, options?.timeout);
-  }
-  async allInnerTexts() {
-    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.innerText ?? "")', undefined, 0);
-  }
-  async innerHTML(options) {
-    return this.runEvaluate("evaluate", "(el) => el.innerHTML", undefined, options?.timeout);
-  }
-  async inputValue(options) {
-    return this.runQuery({ query: "input_value" }, options?.timeout);
-  }
-  async getAttribute(name, options) {
-    return this.runQuery({ query: "get_attribute", name }, options?.timeout);
-  }
-  async isVisible(options) {
-    return this.runQuery({ query: "is_visible" }, options?.timeout);
-  }
-  async isHidden(options) {
-    return !await this.runQuery({ query: "is_visible" }, options?.timeout);
-  }
-  async isEnabled(options) {
-    return this.runQuery({ query: "is_enabled" }, options?.timeout);
-  }
-  async isDisabled(options) {
-    return !await this.runQuery({ query: "is_enabled" }, options?.timeout);
-  }
-  async isEditable(options) {
-    const res = await this.runQuery({ query: "is_editable" }, options?.timeout);
-    if (res && typeof res === "object" && typeof res.__pr_query_error === "string") {
-      throw new Error(`${this.describe()}.isEditable: ${res.__pr_query_error}`);
-    }
-    return Boolean(res);
-  }
-  async isChecked(options) {
-    return this.runQuery({ query: "is_checked" }, options?.timeout);
-  }
-  async waitFor(options) {
-    const state2 = options?.state ?? "visible";
-    let assertion;
-    switch (state2) {
-      case "visible":
-        assertion = { assert: "to_be_visible" };
-        break;
-      case "hidden":
-        assertion = { assert: "to_be_hidden" };
-        break;
-      case "attached":
-        assertion = { assert: "to_be_attached", attached: true };
-        break;
-      case "detached":
-        assertion = { assert: "to_be_attached", attached: false };
-        break;
-      default:
-        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
-    }
-    const rawTimeout = options?.timeout ?? this.defaultTimeout;
-    const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
-    await this.client.send(this.sessionId, "assert_locator", {
-      locator: this.chain,
-      assertion,
-      negate: false,
-      timeout_ms: timeout
-    }).catch((err) => {
-      if (err instanceof PlayRightRpcError && err.code === "ASSERTION_FAILED") {
-        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state2}`;
-      }
-      return this.noteFailure(err);
-    });
-  }
-  async count() {
-    return this.runQuery({ query: "count" });
-  }
-  async all() {
-    const total = await this.count();
-    const out = [];
-    for (let i = 0;i < total; i++) {
-      out.push(this.nth(i));
-    }
-    return out;
-  }
-  async boundingBox(options) {
-    return this.runQuery({ query: "bounding_box" }, options?.timeout);
-  }
-  async screenshot(options) {
-    const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
-    const buf = Buffer.from(res.base64, "base64");
-    if (options?.path) {
-      await fs3.mkdir(path2.dirname(options.path), { recursive: true });
-      await fs3.writeFile(options.path, buf);
-    }
-    return buf;
-  }
-  async dragTo(target, options) {
-    if (!isLocatorLike(target)) {
-      throw new Error("dragTo() requires a PlayRight Locator");
-    }
-    if (target.sessionId !== this.sessionId) {
-      throw new Error("dragTo() target locator must belong to the same Page");
-    }
-    await this.runAction({
-      action: "drag_to",
-      target: target.chain,
-      force: !!options?.force
-    }, options?.timeout);
-  }
-  contentFrame() {
-    return new FrameLocatorImpl(this);
-  }
-  describe() {
-    return this.chain.steps.map((s) => {
-      switch (s.kind) {
-        case "css":
-          return `locator(${JSON.stringify(s.selector)})`;
-        case "x_path":
-          return `locator(${JSON.stringify("xpath=" + s.expression)})`;
-        case "role":
-          return s.name ? `getByRole(${JSON.stringify(s.role)}, { name: ${fmtMatcher(s.name)} })` : `getByRole(${JSON.stringify(s.role)})`;
-        case "text":
-          return `getByText(${fmtMatcher(s.matcher)})`;
-        case "label":
-          return `getByLabel(${fmtMatcher(s.matcher)})`;
-        case "placeholder":
-          return `getByPlaceholder(${fmtMatcher(s.matcher)})`;
-        case "alt_text":
-          return `getByAltText(${fmtMatcher(s.matcher)})`;
-        case "title":
-          return `getByTitle(${fmtMatcher(s.matcher)})`;
-        case "test_id":
-          return `getByTestId(${fmtMatcher(s.matcher)})`;
-        case "filter":
-          return "filter(...)";
-        case "and":
-          return "and(...)";
-        case "or":
-          return "or(...)";
-        case "nth":
-          return s.index === 0 ? "first()" : s.index === -1 ? "last()" : `nth(${s.index})`;
-        case "enter_frame":
-          return "contentFrame()";
-      }
-    }).join(".");
-  }
-}
-
-class FrameLocatorImpl {
-  frameOwner;
-  constructor(frameOwner) {
-    this.frameOwner = frameOwner;
-  }
-  entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks, this.frameOwner.handleHost);
-  }
-  locator(selector, options) {
-    return this.entered().locator(selector, options);
-  }
-  frameLocator(selector) {
-    return new FrameLocatorImpl(this.entered().locator(selector));
-  }
-  getByRole(role, options) {
-    return this.entered().getByRole(role, options);
-  }
-  getByText(text, options) {
-    return this.entered().getByText(text, options);
-  }
-  getByLabel(text, options) {
-    return this.entered().getByLabel(text, options);
-  }
-  getByPlaceholder(text, options) {
-    return this.entered().getByPlaceholder(text, options);
-  }
-  getByAltText(text, options) {
-    return this.entered().getByAltText(text, options);
-  }
-  getByTitle(text, options) {
-    return this.entered().getByTitle(text, options);
-  }
-  getByTestId(testId) {
-    return this.entered().getByTestId(testId);
-  }
-  owner() {
-    return this.frameOwner;
-  }
-  first() {
-    return new FrameLocatorImpl(this.frameOwner.first());
-  }
-  last() {
-    return new FrameLocatorImpl(this.frameOwner.last());
-  }
-  nth(index) {
-    return new FrameLocatorImpl(this.frameOwner.nth(index));
-  }
-}
-function fmtMatcher(m) {
-  if (m.match_kind === "regex")
-    return `/${m.source}/${m.flags}`;
-  return JSON.stringify(m.value);
-}
-instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
-  "describe",
-  "runAction",
-  "runQuery",
-  "runEvaluate"
-]);
-
-// src/page.ts
-import fsSync from "node:fs";
-import fs7 from "node:fs/promises";
-import https from "node:https";
-import path6 from "node:path";
-import zlib2 from "node:zlib";
 
 // src/cdpSession.ts
 var POLL_WAIT_MS = 500;
@@ -5203,9 +1658,9 @@ function parseTime(time) {
 }
 
 // src/download.ts
-import fs4 from "node:fs/promises";
+import fs2 from "node:fs/promises";
 import { createReadStream } from "node:fs";
-import path3 from "node:path";
+import path from "node:path";
 async function readDownloadEvents(client, sessionId) {
   const resp = await client.send(sessionId, "get_downloads", { since_seq: 0 }, { privileged: true });
   const list = resp.data?.payload ?? [];
@@ -5259,9 +1714,9 @@ class DownloadImpl {
         for (const ev of events) {
           if (ev.kind.download_id !== this.id)
             continue;
-          const state2 = ev.kind.state ?? "";
-          if (state2 === "completed" || state2 === "canceled" || state2 === "failed") {
-            this.final = { state: state2, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+          const state = ev.kind.state ?? "";
+          if (state === "completed" || state === "canceled" || state === "failed") {
+            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
             return this.final;
           }
         }
@@ -5283,8 +1738,8 @@ class DownloadImpl {
   }
   async saveAs(destination) {
     const source = await this.path();
-    await fs4.mkdir(path3.dirname(path3.resolve(destination)), { recursive: true });
-    await fs4.copyFile(source, destination);
+    await fs2.mkdir(path.dirname(path.resolve(destination)), { recursive: true });
+    await fs2.copyFile(source, destination);
   }
   async failure() {
     const f = await this.finished();
@@ -5299,7 +1754,7 @@ class DownloadImpl {
   async delete() {
     const f = await this.finished();
     if (f.path)
-      await fs4.rm(f.path, { force: true });
+      await fs2.rm(f.path, { force: true });
   }
   async cancel() {
     if (this.final)
@@ -5398,12 +1853,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path4 = c.path;
+      let path2 = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path4 = path4 ?? "/";
+        path2 = path2 ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -5412,7 +1867,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path4 ?? "/",
+        path: path2 ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -5506,8 +1961,8 @@ class CookieJar {
 
 // src/har.ts
 import { createHash, randomUUID } from "node:crypto";
-import fs5 from "node:fs/promises";
-import path4 from "node:path";
+import fs3 from "node:fs/promises";
+import path2 from "node:path";
 import zlib from "node:zlib";
 var CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -5902,14 +2357,14 @@ function getHeaderValue(headers, name) {
   return;
 }
 async function atomicWriteFile(targetPath, data) {
-  const dir = path4.dirname(targetPath);
-  await fs5.mkdir(dir, { recursive: true });
-  const tmpPath = path4.join(dir, `${path4.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
+  const dir = path2.dirname(targetPath);
+  await fs3.mkdir(dir, { recursive: true });
+  const tmpPath = path2.join(dir, `${path2.basename(targetPath)}.playright-${process.pid}-${randomUUID()}.tmp`);
   try {
-    await fs5.writeFile(tmpPath, data);
-    await fs5.rename(tmpPath, targetPath);
+    await fs3.writeFile(tmpPath, data);
+    await fs3.rename(tmpPath, targetPath);
   } catch (err) {
-    await fs5.unlink(tmpPath).catch(() => {
+    await fs3.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -5981,15 +2436,15 @@ class HarRouter {
   usedIndices = new Set;
   constructor(harPath, entries, zipFiles, notFound) {
     this.harPath = harPath;
-    this.harDir = path4.dirname(harPath);
+    this.harDir = path2.dirname(harPath);
     this.entries = entries;
     this.parsedUrls = entries.map((e) => parseUrlForMatch(e.request?.url ?? ""));
     this.zipFiles = zipFiles;
     this.notFound = notFound;
   }
   static async create(harFilePath, options) {
-    const resolved = path4.resolve(harFilePath);
-    const raw = await fs5.readFile(resolved);
+    const resolved = path2.resolve(harFilePath);
+    const raw = await fs3.readFile(resolved);
     let zipFiles = null;
     let harJson;
     const isZip = resolved.toLowerCase().endsWith(".zip") || raw.length >= 4 && raw[0] === 80 && raw[1] === 75 && raw[2] === 3 && raw[3] === 4;
@@ -6114,12 +2569,12 @@ class HarRouter {
         }
         return fromZip;
       }
-      const diskPath = path4.resolve(this.harDir, safeFile);
-      const baseWithSep = this.harDir.endsWith(path4.sep) ? this.harDir : this.harDir + path4.sep;
+      const diskPath = path2.resolve(this.harDir, safeFile);
+      const baseWithSep = this.harDir.endsWith(path2.sep) ? this.harDir : this.harDir + path2.sep;
       if (!diskPath.startsWith(baseWithSep)) {
         throw new Error(`Invalid HAR external file path: ${content._file}`);
       }
-      return await fs5.readFile(diskPath);
+      return await fs3.readFile(diskPath);
     }
     if (typeof content.text === "string") {
       if (content.encoding === "base64") {
@@ -6184,14 +2639,14 @@ class HarRecorder {
   pendingCaptures = new Set;
   flushPromise = null;
   constructor(config) {
-    this.targetPath = path4.resolve(config.path);
+    this.targetPath = path2.resolve(config.path);
     this.mode = config.mode;
     this.contentMode = config.content;
     this.urlFilter = config.urlFilter;
     this.browserName = config.browserName ?? "chromium";
   }
   static fromRecordHarOptions(options, baseDir, browserName) {
-    const resolvedPath = baseDir ? path4.resolve(baseDir, options.path) : path4.resolve(options.path);
+    const resolvedPath = baseDir ? path2.resolve(baseDir, options.path) : path2.resolve(options.path);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options.omitContent ? "omit" : options.content ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -6203,7 +2658,7 @@ class HarRecorder {
     });
   }
   static fromRouteUpdateOptions(harPath, options, browserName) {
-    const resolvedPath = path4.resolve(harPath);
+    const resolvedPath = path2.resolve(harPath);
     const isZip = resolvedPath.toLowerCase().endsWith(".zip");
     const content = options?.updateContent ?? (isZip ? "attach" : "embed");
     return new HarRecorder({
@@ -6400,10 +2855,10 @@ class HarRecorder {
       const zipBuf = createZipArchive(zipEntries);
       await atomicWriteFile(this.targetPath, zipBuf);
     } else {
-      const dir = path4.dirname(this.targetPath);
-      await fs5.mkdir(dir, { recursive: true });
+      const dir = path2.dirname(this.targetPath);
+      await fs3.mkdir(dir, { recursive: true });
       for (const [name, data] of attachedFiles.entries()) {
-        await atomicWriteFile(path4.join(dir, name), data);
+        await atomicWriteFile(path2.join(dir, name), data);
       }
       await atomicWriteFile(this.targetPath, harJson);
     }
@@ -6412,8 +2867,130 @@ class HarRecorder {
 
 // src/tracing.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import fs6 from "node:fs/promises";
-import path5 from "node:path";
+import fs4 from "node:fs/promises";
+import path3 from "node:path";
+
+// src/apiCall.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+var API_CALL_SITE = Symbol.for("playright.apiCallSite");
+function state() {
+  const g = globalThis;
+  if (!g.__playrightApiCalls) {
+    g.__playrightApiCalls = {
+      calls: new AsyncLocalStorage,
+      scopes: new AsyncLocalStorage,
+      current: null,
+      observers: new Set,
+      nextCallSeq: 1
+    };
+  } else {
+    const existing = g.__playrightApiCalls;
+    if (!existing.observers)
+      existing.observers = new Set;
+    if (typeof existing.nextCallSeq !== "number")
+      existing.nextCallSeq = 1;
+  }
+  return g.__playrightApiCalls;
+}
+function addApiCallObserver(observer) {
+  state().observers.add(observer);
+}
+function removeApiCallObserver(observer) {
+  state().observers.delete(observer);
+}
+function isThenable(v) {
+  return (typeof v === "object" || typeof v === "function") && v !== null && typeof v.then === "function";
+}
+function trackApiCall(name, describeLocator, fn, target, args) {
+  const st = state();
+  const scope = st.scopes.getStore();
+  const hasObservers = st.observers.size > 0;
+  if (!scope && !hasObservers || st.calls.getStore())
+    return fn();
+  const call = { name, stack: "" };
+  const startTime = performance.now();
+  let callEvent = null;
+  if (hasObservers) {
+    let locatorDesc;
+    try {
+      locatorDesc = describeLocator?.();
+    } catch {}
+    callEvent = {
+      callId: `call@${st.nextCallSeq++}`,
+      name,
+      locator: locatorDesc,
+      args,
+      stack: new Error().stack ?? "",
+      target,
+      startTime
+    };
+  }
+  const out = st.calls.run(call, fn);
+  if (!isThenable(out))
+    return out;
+  call.stack = callEvent ? callEvent.stack : new Error().stack ?? "";
+  if (callEvent) {
+    call.locator = callEvent.locator;
+  } else {
+    try {
+      call.locator = describeLocator?.();
+    } catch {}
+  }
+  if (scope)
+    scope.pending.add(call);
+  if (callEvent && st.observers.size > 0) {
+    for (const obs of st.observers) {
+      try {
+        obs.onBefore?.(callEvent);
+      } catch {}
+    }
+  }
+  const tracked = (async () => {
+    let caughtError = undefined;
+    let hadError = false;
+    try {
+      return await out;
+    } catch (err) {
+      hadError = true;
+      caughtError = err;
+      if (err instanceof Error && !isTestAbortedError(err) && Object.isExtensible(err) && !Object.prototype.hasOwnProperty.call(err, API_CALL_SITE)) {
+        Object.defineProperty(err, API_CALL_SITE, { value: call.stack, configurable: true });
+      }
+      throw err;
+    } finally {
+      if (scope)
+        scope.pending.delete(call);
+      if (callEvent && st.observers.size > 0) {
+        const endTime = performance.now();
+        for (const obs of st.observers) {
+          try {
+            obs.onAfter?.(callEvent, endTime, hadError ? caughtError : undefined);
+          } catch {}
+        }
+      }
+    }
+  })();
+  return tracked;
+}
+function instrumentApi(proto, prefix, describe, skip = []) {
+  for (const key of Object.getOwnPropertyNames(proto)) {
+    if (key === "constructor" || skip.includes(key))
+      continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (!desc || typeof desc.value !== "function")
+      continue;
+    const original = desc.value;
+    const name = `${prefix}.${key}`;
+    Object.defineProperty(proto, key, {
+      ...desc,
+      value: function(...args) {
+        return trackApiCall(name, describe ? () => describe(this) : undefined, () => original.apply(this, args), this, args);
+      }
+    });
+  }
+}
+
+// src/tracing.ts
 var CAPTURE_METHODS = new Set([
   "page.goto",
   "page.reload",
@@ -6450,12 +3027,12 @@ var MAX_TRACE_RESOURCE_BYTES = 64 * 1024 * 1024;
 var CAPTURE_THROTTLE_MS = 100;
 var CAPTURE_FLUSH_TIMEOUT_MS = 2500;
 var LOCATOR_PROBE_TIMEOUT_MS = 400;
-var LOCATOR_BRAND2 = Symbol.for("playright.LocatorImpl");
+var LOCATOR_BRAND = Symbol.for("playright.LocatorImpl");
 function asLocatorTarget(target) {
   if (typeof target !== "object" || target === null)
     return null;
   const rec = target;
-  if (rec[LOCATOR_BRAND2] !== true)
+  if (rec[LOCATOR_BRAND] !== true)
     return null;
   if (typeof rec.sessionId === "string" && rec.chain !== undefined && typeof rec.client === "object" && rec.client !== null && typeof rec.client.send === "function") {
     return target;
@@ -6872,18 +3449,18 @@ function parseQueryParams(rawUrl) {
   }
 }
 async function atomicWriteFile2(targetPath, data) {
-  const resolved = path5.resolve(targetPath);
-  const dir = path5.dirname(resolved);
-  await fs6.mkdir(dir, { recursive: true });
-  const tmpPath = path5.join(dir, `${path5.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
+  const resolved = path3.resolve(targetPath);
+  const dir = path3.dirname(resolved);
+  await fs4.mkdir(dir, { recursive: true });
+  const tmpPath = path3.join(dir, `${path3.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
   try {
-    await fs6.writeFile(tmpPath, data, { mode: 384 });
-    await fs6.chmod(tmpPath, 384).catch(() => {
+    await fs4.writeFile(tmpPath, data, { mode: 384 });
+    await fs4.chmod(tmpPath, 384).catch(() => {
       return;
     });
-    await fs6.rename(tmpPath, resolved);
+    await fs4.rename(tmpPath, resolved);
   } catch (err) {
-    await fs6.unlink(tmpPath).catch(() => {
+    await fs4.unlink(tmpPath).catch(() => {
       return;
     });
     throw err;
@@ -7440,10 +4017,10 @@ class TracingImpl {
     if (this.captureSources && chunk.sourceFiles.size > 0) {
       for (const filePath of chunk.sourceFiles) {
         try {
-          const stat = await fs6.stat(filePath);
+          const stat = await fs4.stat(filePath);
           if (!stat.isFile() || stat.size > MAX_SOURCE_FILE_BYTES)
             continue;
-          const content = await fs6.readFile(filePath);
+          const content = await fs4.readFile(filePath);
           const key = `resources/src@${sha1Hex(filePath)}.txt`;
           addChunkResource(chunk, key, content);
         } catch {}
@@ -7464,6 +4041,2500 @@ class TracingImpl {
     }
     const zipBuf = createZipArchive(files);
     await atomicWriteFile2(targetPath, zipBuf);
+  }
+}
+
+// src/handles.ts
+import fs6 from "node:fs/promises";
+import path5 from "node:path";
+
+// src/locator.ts
+import fs5 from "node:fs/promises";
+import path4 from "node:path";
+
+// src/selectors.ts
+var TEST_ID_ATTR_KEY = Symbol.for("playright.testIdAttribute");
+function getTestIdAttribute() {
+  const val = globalThis[TEST_ID_ATTR_KEY];
+  return typeof val === "string" && val.length > 0 ? val : "data-testid";
+}
+var selectors = {
+  setTestIdAttribute(attributeName) {
+    if (!attributeName || typeof attributeName !== "string") {
+      throw new Error("selectors.setTestIdAttribute: attributeName must be a non-empty string");
+    }
+    globalThis[TEST_ID_ATTR_KEY] = attributeName;
+  }
+};
+
+// src/locator.ts
+function buildScreenshotQuery(options) {
+  let type = options?.type ?? "png";
+  if (!options?.type && options?.path) {
+    const ext = path4.extname(options.path).toLowerCase();
+    if (ext === ".jpg" || ext === ".jpeg") {
+      type = "jpeg";
+    }
+  }
+  if (options?.quality !== undefined) {
+    if (type !== "jpeg") {
+      throw new Error("quality is unsupported for the png screenshots");
+    }
+    if (typeof options.quality !== "number" || !Number.isFinite(options.quality) || options.quality < 0 || options.quality > 100) {
+      throw new Error("quality must be between 0 and 100");
+    }
+  }
+  if (options?.clip !== undefined) {
+    const { x, y, width, height } = options.clip;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      throw new Error("Clipped area is either empty or outside the resulting image");
+    }
+  }
+  const maskChains = (options?.mask ?? []).filter((m) => isLocatorLike(m)).map((m) => m.chain);
+  const query = {
+    query: "screenshot",
+    full_page: !!options?.fullPage,
+    type
+  };
+  if (options?.clip !== undefined) {
+    query.clip = {
+      x: options.clip.x,
+      y: options.clip.y,
+      width: options.clip.width,
+      height: options.clip.height
+    };
+  }
+  if (options?.quality !== undefined) {
+    query.quality = Math.round(options.quality);
+  }
+  if (options?.omitBackground !== undefined) {
+    query.omit_background = !!options.omitBackground;
+  }
+  if (maskChains.length > 0) {
+    query.mask = maskChains;
+  }
+  if (options?.maskColor !== undefined) {
+    query.mask_color = options.maskColor;
+  }
+  if (options?.animations !== undefined) {
+    query.animations = options.animations;
+  }
+  if (options?.caret !== undefined) {
+    query.caret = options.caret;
+  }
+  if (options?.scale !== undefined) {
+    query.scale = options.scale;
+  }
+  return query;
+}
+function toStringMatcher(input, exact) {
+  if (input instanceof RegExp) {
+    return {
+      match_kind: "regex",
+      source: input.source,
+      flags: input.flags.replace(/g/g, "")
+    };
+  }
+  return exact ? { match_kind: "exact", value: input } : { match_kind: "substring", value: input };
+}
+var SET_INPUT_FILES_FN = `(input, payloads) => {
+  // retarget(node, 'follow-label'): a <label> stands for its control.
+  if (!input.matches('input, textarea, select') && !input.isContentEditable) {
+    input = input.closest('button, [role=button], [role=checkbox], [role=radio]') || input;
+  }
+  if (!input.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]')
+      && !input.isContentEditable) {
+    const label = input.closest('label');
+    if (label && label.control) input = label.control;
+  }
+  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
+  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
+  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
+  const dt = new DataTransfer();
+  for (const p of payloads) {
+    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return null;
+}`;
+var MIME_BY_EXT = {
+  txt: "text/plain",
+  html: "text/html",
+  htm: "text/html",
+  css: "text/css",
+  csv: "text/csv",
+  js: "text/javascript",
+  mjs: "text/javascript",
+  json: "application/json",
+  xml: "application/xml",
+  pdf: "application/pdf",
+  zip: "application/zip",
+  gz: "application/gzip",
+  md: "text/markdown",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  ico: "image/vnd.microsoft.icon",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  wasm: "application/wasm",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+};
+function guessMimeType(name) {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+var LOCATOR_BRAND2 = Symbol.for("playright.LocatorImpl");
+function isLocatorLike(val) {
+  return val instanceof LocatorImpl || typeof val === "object" && val !== null && val[LOCATOR_BRAND2] === true;
+}
+var RETRYABLE_ACTION_CODES = new Set([
+  "ELEMENT_NOT_FOUND",
+  "ELEMENT_NOT_VISIBLE",
+  "ELEMENT_DISABLED",
+  "ELEMENT_OBSCURED",
+  "ELEMENT_NOT_STABLE",
+  "STALE_REF"
+]);
+function isRetryableActionError(err) {
+  if (isTestAbortedError(err))
+    return false;
+  return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
+}
+function splitChainedSelector(selector) {
+  const parts = [];
+  let br = 0;
+  let pr = 0;
+  let q = "";
+  let start = 0;
+  for (let i = 0;i < selector.length; i++) {
+    const c = selector[i];
+    if (q) {
+      if (c === "\\")
+        i++;
+      else if (c === q)
+        q = "";
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      continue;
+    }
+    if (c === "[") {
+      br++;
+      continue;
+    }
+    if (c === "]") {
+      if (br > 0)
+        br--;
+      continue;
+    }
+    if (c === "(") {
+      pr++;
+      continue;
+    }
+    if (c === ")") {
+      if (pr > 0)
+        pr--;
+      continue;
+    }
+    if (br === 0 && pr === 0 && c === ">" && selector[i + 1] === ">") {
+      const part = selector.slice(start, i).trim();
+      if (part)
+        parts.push(part);
+      i++;
+      start = i + 1;
+    }
+  }
+  const tail = selector.slice(start).trim();
+  if (tail)
+    parts.push(tail);
+  return parts;
+}
+function parseSelectorRegex(raw) {
+  const s = raw.trim();
+  const m = s.match(/^\/((?:\\.|[^\\/])+)\/([gimsuyd]*)$/);
+  if (!m)
+    return null;
+  try {
+    return new RegExp(m[1], m[2]);
+  } catch {
+    return null;
+  }
+}
+function hasTopLevelCombinator(rest) {
+  let br = 0;
+  let pr = 0;
+  let q = "";
+  for (let i = 0;i < rest.length; i++) {
+    const c = rest[i];
+    if (q) {
+      if (c === "\\")
+        i++;
+      else if (c === q)
+        q = "";
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'")
+      q = c;
+    else if (c === "[")
+      br++;
+    else if (c === "]" && br > 0)
+      br--;
+    else if (c === "(")
+      pr++;
+    else if (c === ")" && pr > 0)
+      pr--;
+    else if (br === 0 && pr === 0 && (/\s/.test(c) || c === ">" || c === "+" || c === "~" || c === ",")) {
+      return true;
+    }
+  }
+  return false;
+}
+function unquoteSelectorText(raw) {
+  const s = raw.trim();
+  if (s.length >= 2 && (s[0] === '"' && s[s.length - 1] === '"' || s[0] === "'" && s[s.length - 1] === "'")) {
+    const quote = s[0];
+    let out = "";
+    for (let i = 1;i < s.length - 1; i++) {
+      if (s[i] === "\\" && i + 1 < s.length - 1) {
+        const next = s[++i];
+        out += next === "n" ? `
+` : next === "t" ? "\t" : next === "r" ? "\r" : next === quote ? quote : next;
+      } else {
+        out += s[i];
+      }
+    }
+    return { value: out, quoted: true };
+  }
+  return { value: s, quoted: false };
+}
+function extractTextPseudos(segment) {
+  {
+    let br2 = 0;
+    let pr2 = 0;
+    let q2 = "";
+    for (let i2 = 0;i2 < segment.length; i2++) {
+      const c = segment[i2];
+      if (q2) {
+        if (c === "\\")
+          i2++;
+        else if (c === q2)
+          q2 = "";
+        continue;
+      }
+      if (c === "\\") {
+        i2++;
+        continue;
+      }
+      if (c === '"' || c === "'")
+        q2 = c;
+      else if (c === "[")
+        br2++;
+      else if (c === "]" && br2 > 0)
+        br2--;
+      else if (c === "(")
+        pr2++;
+      else if (c === ")" && pr2 > 0)
+        pr2--;
+      else if (br2 === 0 && pr2 === 0 && c === ",") {
+        return { css: segment.trim(), pseudos: [] };
+      }
+    }
+  }
+  const pseudos = [];
+  let out = "";
+  let br = 0;
+  let pr = 0;
+  let q = "";
+  let i = 0;
+  while (i < segment.length) {
+    const c = segment[i];
+    if (q) {
+      out += c;
+      if (c === "\\" && i + 1 < segment.length) {
+        out += segment[++i];
+      } else if (c === q) {
+        q = "";
+      }
+      i++;
+      continue;
+    }
+    if (c === "\\" && i + 1 < segment.length) {
+      out += c + segment[++i];
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === "[") {
+      br++;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === "]") {
+      if (br > 0)
+        br--;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === "(") {
+      pr++;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === ")") {
+      if (pr > 0)
+        pr--;
+      out += c;
+      i++;
+      continue;
+    }
+    if (br === 0 && pr === 0 && c === ":") {
+      let matched = null;
+      let prefixLen = 0;
+      if (segment.startsWith(":has-text(", i)) {
+        matched = "has-text";
+        prefixLen = ":has-text(".length;
+      } else if (segment.startsWith(":text-is(", i)) {
+        matched = "text-is";
+        prefixLen = ":text-is(".length;
+      } else if (segment.startsWith(":text(", i)) {
+        matched = "text";
+        prefixLen = ":text(".length;
+      }
+      if (matched) {
+        let j = i + prefixLen;
+        let depth = 1;
+        let pq = "";
+        while (j < segment.length && depth > 0) {
+          const pc = segment[j];
+          if (pq) {
+            if (pc === "\\")
+              j++;
+            else if (pc === pq)
+              pq = "";
+          } else if (pc === '"' || pc === "'") {
+            pq = pc;
+          } else if (pc === "(") {
+            depth++;
+          } else if (pc === ")") {
+            depth--;
+            if (depth === 0)
+              break;
+          }
+          j++;
+        }
+        if (depth === 0) {
+          const rest = segment.slice(j + 1).trim();
+          if (!hasTopLevelCombinator(rest)) {
+            const inner = segment.slice(i + prefixLen, j);
+            const { value, quoted } = unquoteSelectorText(inner);
+            const regexVal = !quoted && matched !== "text-is" ? parseSelectorRegex(inner) : null;
+            pseudos.push({ kind: matched, value: regexVal ?? value });
+            i = j + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out += c;
+    i++;
+  }
+  return { css: out.trim(), pseudos };
+}
+function parseNthMatchSegment(segment) {
+  if (!segment.startsWith(":nth-match(") || !segment.endsWith(")"))
+    return null;
+  let depth = 0;
+  let br = 0;
+  let q = "";
+  let commaIdx = -1;
+  for (let i = ":nth-match(".length - 1;i < segment.length; i++) {
+    const c = segment[i];
+    if (q) {
+      if (c === "\\")
+        i++;
+      else if (c === q)
+        q = "";
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      continue;
+    }
+    if (c === "[")
+      br++;
+    else if (c === "]" && br > 0)
+      br--;
+    else if (c === "(")
+      depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth === 0 && i !== segment.length - 1)
+        return null;
+    } else if (depth === 1 && br === 0 && c === ",") {
+      commaIdx = i;
+    }
+  }
+  if (depth !== 0 || commaIdx < 0)
+    return null;
+  const subSel = segment.slice(":nth-match(".length, commaIdx).trim();
+  const idxOneBased = Number(segment.slice(commaIdx + 1, -1).trim());
+  if (!subSel || !Number.isInteger(idxOneBased) || idxOneBased < 1)
+    return null;
+  return { subSel, index: idxOneBased - 1 };
+}
+function selectorToSteps(rawSelector) {
+  const trimmed = rawSelector.trim();
+  const parts = splitChainedSelector(trimmed);
+  if (parts.length === 0) {
+    return [{ kind: "css", selector: rawSelector }];
+  }
+  const steps = [];
+  for (const part of parts) {
+    const nthMatch = parseNthMatchSegment(part);
+    if (nthMatch) {
+      steps.push(...selectorToSteps(nthMatch.subSel), { kind: "nth", index: nthMatch.index });
+      continue;
+    }
+    if (part.startsWith("xpath=") || part.startsWith("//") || part.startsWith("..")) {
+      steps.push({
+        kind: "x_path",
+        expression: part.startsWith("xpath=") ? part.slice(6) : part
+      });
+      continue;
+    }
+    if (part.startsWith("nth=")) {
+      const rawIdx = part.slice(4).trim();
+      const idx = Math.trunc(Number(rawIdx));
+      if (rawIdx !== "" && Number.isFinite(idx)) {
+        steps.push({ kind: "nth", index: idx });
+        continue;
+      }
+    }
+    const attrEngineMatch = part.match(/^(id|data-testid|data-test-id|data-test)=(.*)$/s);
+    if (attrEngineMatch) {
+      const attrName = attrEngineMatch[1];
+      const { value } = unquoteSelectorText(attrEngineMatch[2]);
+      steps.push({ kind: "test_id", attribute: attrName, matcher: toStringMatcher(value, true) });
+      continue;
+    }
+    if (part.startsWith("text=")) {
+      const body = part.slice(5);
+      const { value, quoted } = unquoteSelectorText(body);
+      const regexVal = !quoted ? parseSelectorRegex(body) : null;
+      steps.push({
+        kind: "text",
+        matcher: toStringMatcher(regexVal ?? value, quoted),
+        exact: quoted
+      });
+      continue;
+    }
+    const cssPart = part.startsWith("css=") ? part.slice(4).trim() : part;
+    const { css, pseudos } = extractTextPseudos(cssPart);
+    if (pseudos.length === 0) {
+      steps.push({ kind: "css", selector: cssPart });
+      continue;
+    }
+    const pseudoFilterMatcher = (p) => {
+      if (p.kind === "text-is" && typeof p.value === "string") {
+        const escaped = p.value.trim().split(/\s+/).filter(Boolean).map((tok) => tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+        return toStringMatcher(new RegExp(`^\\s*${escaped}\\s*$`), true);
+      }
+      return toStringMatcher(p.value, false);
+    };
+    if (css) {
+      steps.push({ kind: "css", selector: css });
+      for (const p of pseudos) {
+        steps.push({ kind: "filter", has_text: pseudoFilterMatcher(p) });
+      }
+    } else {
+      const first = pseudos[0];
+      const exact = first.kind === "text-is";
+      steps.push({
+        kind: "text",
+        matcher: toStringMatcher(first.value, exact),
+        exact
+      });
+      for (const p of pseudos.slice(1)) {
+        steps.push({ kind: "filter", has_text: pseudoFilterMatcher(p) });
+      }
+    }
+  }
+  return steps;
+}
+
+class LocatorImpl {
+  [LOCATOR_BRAND2] = true;
+  chain;
+  client;
+  sessionId;
+  defaultTimeoutProvider;
+  settleMode;
+  beforeAction;
+  onUrlUpdate;
+  handlerHooks;
+  handleHost;
+  get defaultTimeout() {
+    return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
+  }
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks, handleHost) {
+    this.client = client;
+    this.sessionId = sessionId;
+    this.chain = { steps };
+    this.defaultTimeoutProvider = defaultTimeout;
+    this.settleMode = settleMode;
+    this.beforeAction = beforeAction;
+    this.onUrlUpdate = onUrlUpdate;
+    this.handlerHooks = handlerHooks;
+    this.handleHost = handleHost;
+  }
+  append(step) {
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks, this.handleHost);
+  }
+  locator(selector, options) {
+    let next = this;
+    for (const step of selectorToSteps(selector)) {
+      next = next.append(step);
+    }
+    if (options) {
+      next = next.filter(options);
+    }
+    return next;
+  }
+  getByRole(role, options) {
+    return this.append({
+      kind: "role",
+      role,
+      name: options?.name !== undefined ? toStringMatcher(options.name, !!options?.exact) : undefined,
+      exact: options?.exact,
+      checked: options?.checked,
+      disabled: options?.disabled,
+      level: options?.level,
+      pressed: options?.pressed,
+      expanded: options?.expanded,
+      selected: options?.selected,
+      include_hidden: options?.includeHidden || undefined
+    });
+  }
+  getByText(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "text",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByLabel(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "label",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByPlaceholder(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "placeholder",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByAltText(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "alt_text",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByTitle(text, options) {
+    const exact = !!options?.exact;
+    return this.append({
+      kind: "title",
+      matcher: toStringMatcher(text, exact),
+      exact
+    });
+  }
+  getByTestId(testId) {
+    const attr = getTestIdAttribute();
+    return this.append({
+      kind: "test_id",
+      matcher: toStringMatcher(testId, true),
+      ...attr !== "data-testid" ? { attribute: attr } : {}
+    });
+  }
+  relativeChainIfSharedFrame(sub) {
+    let lastEnterIdx = -1;
+    for (let i = 0;i < this.chain.steps.length; i++) {
+      if (this.chain.steps[i].kind === "enter_frame") {
+        lastEnterIdx = i;
+      }
+    }
+    if (lastEnterIdx >= 0 && sub.chain.steps.length > lastEnterIdx + 1) {
+      const parentPrefix = JSON.stringify(this.chain.steps.slice(0, lastEnterIdx + 1));
+      const subPrefix = JSON.stringify(sub.chain.steps.slice(0, lastEnterIdx + 1));
+      if (parentPrefix === subPrefix) {
+        return { steps: sub.chain.steps.slice(lastEnterIdx + 1) };
+      }
+    }
+    return sub.chain;
+  }
+  filter(options) {
+    return this.append({
+      kind: "filter",
+      has_text: options.hasText !== undefined ? toStringMatcher(options.hasText, false) : undefined,
+      has_not_text: options.hasNotText !== undefined ? toStringMatcher(options.hasNotText, false) : undefined,
+      has: isLocatorLike(options.has) ? this.relativeChainIfSharedFrame(options.has) : undefined,
+      has_not: isLocatorLike(options.hasNot) ? this.relativeChainIfSharedFrame(options.hasNot) : undefined
+    });
+  }
+  and(other) {
+    if (!isLocatorLike(other)) {
+      throw new Error("and() requires a PlayRight Locator");
+    }
+    return this.append({ kind: "and", other: other.chain });
+  }
+  or(other) {
+    if (!isLocatorLike(other)) {
+      throw new Error("or() requires a PlayRight Locator");
+    }
+    return this.append({ kind: "or", other: other.chain });
+  }
+  first() {
+    return this.append({ kind: "nth", index: 0 });
+  }
+  last() {
+    return this.append({ kind: "nth", index: -1 });
+  }
+  nth(index) {
+    const n = Math.trunc(Number(index));
+    if (!Number.isFinite(n)) {
+      throw new TypeError(`locator.nth: expected a finite integer index, received ${String(index)}`);
+    }
+    return this.append({ kind: "nth", index: n });
+  }
+  noteFailure(err) {
+    const ctx = globalThis.__playrightExpectContext;
+    if (ctx && err instanceof PlayRightRpcError) {
+      ctx.lastFailedLocator = this.describe();
+      if (err.nearMatches)
+        ctx.lastNearMatches = err.nearMatches;
+    }
+    throw err;
+  }
+  async sendLocatorAction(action, timeoutMs, noWaitAfter) {
+    const resp = await this.client.send(this.sessionId, "locator_action", {
+      locator: this.chain,
+      action,
+      timeout_ms: timeoutMs,
+      settle_mode: noWaitAfter ? "none" : this.settleMode
+    });
+    const payload = resp.data?.payload;
+    if (payload && typeof payload.message === "string" && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(payload.message)) {
+      this.onUrlUpdate?.(payload.message);
+    }
+    return resp.data?.payload;
+  }
+  async runAction(action, timeout, noWaitAfter) {
+    if (this.beforeAction) {
+      await this.beforeAction();
+    }
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+    const force = typeof action === "object" && action !== null && action.force === true;
+    const hooks = this.handlerHooks;
+    const useHandlers = !force && !!hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler();
+    if (!useHandlers) {
+      return await this.sendLocatorAction(action, timeoutMs, noWaitAfter).catch((err) => this.noteFailure(err));
+    }
+    const deadline = Date.now() + timeoutMs;
+    const ranNoWaitAfter = new Set;
+    await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+    const SLICE_MS = 300;
+    while (true) {
+      const remaining = Math.max(1, deadline - Date.now());
+      const handlersActive = hooks.hasLocatorHandlers();
+      const attemptTimeout = handlersActive ? Math.min(remaining, SLICE_MS) : remaining;
+      try {
+        return await this.sendLocatorAction(action, attemptTimeout, noWaitAfter);
+      } catch (err) {
+        if (!handlersActive || !isRetryableActionError(err) || Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+        await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
+        if (Date.now() >= deadline) {
+          this.noteFailure(err);
+        }
+      }
+    }
+  }
+  async runQuery(query, timeout, allowZero = false) {
+    const rawTimeout = timeout ?? this.defaultTimeout;
+    const timeoutMs = allowZero && rawTimeout === 0 ? 0 : rawTimeout === 0 ? 300000 : rawTimeout;
+    const resp = await this.client.send(this.sessionId, "locator_query", {
+      locator: this.chain,
+      query,
+      timeout_ms: timeoutMs
+    }).catch((err) => this.noteFailure(err));
+    return resp.data?.payload;
+  }
+  async runEvaluate(kind, fn, arg, timeout, allowZero = false) {
+    const boxed = await this.runQuery({
+      query: kind,
+      expression: typeof fn === "function" ? fn.toString() : fn,
+      arg: arg === undefined ? null : arg
+    }, timeout, allowZero || kind === "evaluate_all");
+    if (boxed && typeof boxed === "object") {
+      if (typeof boxed.__pr_eval_error === "string") {
+        throw new Error(`${this.describe()}.${kind === "evaluate" ? "evaluate" : "evaluateAll"}: ${boxed.__pr_eval_error}`);
+      }
+      if ("__pr_val" in boxed)
+        return boxed.__pr_val;
+    }
+    return;
+  }
+  async evaluateImmediate(fn, arg) {
+    return this.runEvaluate("evaluate", fn, arg, 0, true);
+  }
+  async evaluate(fn, arg, options) {
+    if (arg !== undefined && containsJSHandle(arg) && this.handleHost) {
+      const handle = await this.elementHandle(options);
+      if (!handle) {
+        throw new Error(`${this.describe()}.evaluate: Element not found`);
+      }
+      try {
+        return await handle.evaluate(fn, arg);
+      } finally {
+        await handle.dispose();
+      }
+    }
+    return this.runEvaluate("evaluate", fn, arg, options?.timeout);
+  }
+  async evaluateAll(fn, arg) {
+    return this.runEvaluate("evaluate_all", fn, arg, 0);
+  }
+  async evaluateHandle(fn, arg, options) {
+    const handle = await this.elementHandle(options);
+    if (!handle) {
+      throw new Error(`${this.describe()}.evaluateHandle: Element not found`);
+    }
+    try {
+      return await handle.evaluateHandle(fn, arg);
+    } finally {
+      await handle.dispose();
+    }
+  }
+  async resolveFrameChainForHandle() {
+    if (!this.handleHost)
+      return null;
+    const steps = this.chain.steps;
+    const hasEnterFrame = steps.some((s) => s.kind === "enter_frame");
+    if (!hasEnterFrame) {
+      return { frameId: undefined, locator: this.chain };
+    }
+    let currentFrameId;
+    let segment = [];
+    for (const step of steps) {
+      if (step.kind === "enter_frame") {
+        const iframeEl = await queryHandleOnHost(this.handleHost, "", {
+          frameId: currentFrameId,
+          locator: { steps: segment }
+        });
+        if (!iframeEl)
+          return null;
+        try {
+          const cf = await iframeEl.contentFrame();
+          const fid = cf?.frameId;
+          if (!fid)
+            return null;
+          currentFrameId = fid;
+        } finally {
+          await iframeEl.dispose().catch(() => {});
+        }
+        segment = [];
+      } else {
+        segment.push(step);
+      }
+    }
+    return { frameId: currentFrameId, locator: { steps: segment } };
+  }
+  async elementHandle(options) {
+    if (!this.handleHost) {
+      throw new Error("locator.elementHandle: missing handle host");
+    }
+    const hasEnterFrame = this.chain.steps.some((s) => s.kind === "enter_frame");
+    if (!hasEnterFrame) {
+      await this.waitFor({ state: "attached", timeout: options?.timeout });
+      return queryHandleOnHost(this.handleHost, "", { locator: this.chain });
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+    const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeoutMs;
+    while (true) {
+      const resolved = await this.resolveFrameChainForHandle();
+      if (resolved) {
+        const el = await queryHandleOnHost(this.handleHost, "", {
+          frameId: resolved.frameId,
+          locator: resolved.locator
+        });
+        if (el)
+          return el;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async elementHandles() {
+    if (!this.handleHost) {
+      throw new Error("locator.elementHandles: missing handle host");
+    }
+    const resolved = await this.resolveFrameChainForHandle();
+    if (!resolved)
+      return [];
+    return queryHandlesOnHost(this.handleHost, "", {
+      frameId: resolved.frameId,
+      locator: resolved.locator
+    });
+  }
+  async click(options) {
+    await this.runAction({
+      action: "click",
+      button: options?.button ?? "left",
+      click_count: options?.clickCount ?? 1,
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? []
+    }, options?.timeout, options?.noWaitAfter);
+  }
+  async dblclick(options) {
+    await this.runAction({
+      action: "click",
+      button: options?.button ?? "left",
+      click_count: 2,
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? []
+    }, options?.timeout, this.settleMode === "navigation");
+  }
+  async fill(value, options) {
+    await this.runAction({ action: "fill", value }, options?.timeout);
+  }
+  async clear(options) {
+    await this.runAction({ action: "clear" }, options?.timeout);
+  }
+  async press(key, options) {
+    await this.runAction({ action: "press", key }, options?.timeout, options?.noWaitAfter);
+  }
+  async pressSequentially(text, options) {
+    await this.runAction({ action: "press_sequentially", text, delay_ms: options?.delay ?? 0 }, options?.timeout);
+  }
+  async selectOption(values, options) {
+    const rawArr = Array.isArray(values) ? values : [values];
+    const stringValues = [];
+    const specs = [];
+    for (const item of rawArr) {
+      if (typeof item === "string") {
+        stringValues.push(item);
+      } else if (item && typeof item === "object") {
+        specs.push({
+          value: item.value,
+          label: item.label,
+          index: item.index
+        });
+      }
+    }
+    const payload = await this.runAction({ action: "select_option", values: stringValues, specs }, options?.timeout);
+    if (Array.isArray(payload)) {
+      return payload.map((x) => String(x));
+    }
+    return stringValues;
+  }
+  async check(options) {
+    await this.runAction({ action: "check", force: !!options?.force }, options?.timeout);
+  }
+  async uncheck(options) {
+    await this.runAction({ action: "uncheck", force: !!options?.force }, options?.timeout);
+  }
+  async setChecked(checked, options) {
+    if (checked)
+      await this.check(options);
+    else
+      await this.uncheck(options);
+  }
+  async hover(options) {
+    await this.runAction({ action: "hover", force: !!options?.force, modifiers: options?.modifiers ?? [] }, options?.timeout);
+  }
+  async focus(options) {
+    await this.runAction({ action: "focus" }, options?.timeout);
+  }
+  async blur(options) {
+    await this.runAction({ action: "blur" }, options?.timeout);
+  }
+  async tap(options) {
+    await this.runAction({
+      action: "tap",
+      force: !!options?.force,
+      modifiers: options?.modifiers ?? [],
+      trial: !!options?.trial
+    }, options?.timeout, options?.noWaitAfter);
+  }
+  async selectText(options) {
+    await this.runAction({ action: "select_text", force: !!options?.force }, options?.timeout);
+  }
+  async highlight() {
+    await this.runAction({ action: "highlight" });
+  }
+  async scrollIntoViewIfNeeded(options) {
+    await this.runAction({ action: "scroll_into_view" }, options?.timeout);
+  }
+  async setInputFiles(files, options) {
+    const list = Array.isArray(files) ? files : [files];
+    const hasPaths = list.some((f) => typeof f === "string");
+    if (hasPaths && !list.every((f) => typeof f === "string")) {
+      throw new Error("File paths cannot be mixed with buffers");
+    }
+    if (!hasPaths) {
+      const payloads = list.map((f) => {
+        if (!f || typeof f !== "object" || typeof f.name !== "string" || f.buffer === undefined) {
+          throw new Error("setInputFiles expects file paths or { name, mimeType, buffer } objects");
+        }
+        return {
+          name: f.name,
+          mimeType: f.mimeType || guessMimeType(f.name),
+          buffer: Buffer.from(f.buffer).toString("base64")
+        };
+      });
+      if (this.beforeAction)
+        await this.beforeAction();
+      const rawTimeout = options?.timeout ?? this.defaultTimeout;
+      const timeoutMs = rawTimeout === 0 ? 300000 : rawTimeout;
+      const hooks = this.handlerHooks;
+      if (hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler()) {
+        await hooks.runLocatorHandlers(Date.now() + timeoutMs, new Set);
+      }
+      const error = await this.evaluate(SET_INPUT_FILES_FN, payloads, { timeout: rawTimeout });
+      if (error)
+        throw new Error(`${this.describe()}.setInputFiles: ${error}`);
+      return;
+    }
+    const arr = list.map((f) => {
+      if (typeof f !== "string" || !f.trim()) {
+        throw new Error("setInputFiles requires non-empty file path string(s)");
+      }
+      return path4.resolve(f);
+    });
+    await this.runAction({ action: "set_input_files", files: arr }, options?.timeout);
+  }
+  async textContent(options) {
+    return this.runQuery({ query: "text_content" }, options?.timeout);
+  }
+  async allTextContents() {
+    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.textContent ?? "")', undefined, 0);
+  }
+  async ariaSnapshot(options) {
+    return this.runQuery({ query: "aria_snapshot" }, options?.timeout);
+  }
+  async innerText(options) {
+    return this.runQuery({ query: "inner_text" }, options?.timeout);
+  }
+  async allInnerTexts() {
+    return this.runEvaluate("evaluate_all", '(els) => els.map((e) => e.innerText ?? "")', undefined, 0);
+  }
+  async innerHTML(options) {
+    return this.runEvaluate("evaluate", "(el) => el.innerHTML", undefined, options?.timeout);
+  }
+  async inputValue(options) {
+    return this.runQuery({ query: "input_value" }, options?.timeout);
+  }
+  async getAttribute(name, options) {
+    return this.runQuery({ query: "get_attribute", name }, options?.timeout);
+  }
+  async isVisible(options) {
+    return this.runQuery({ query: "is_visible" }, options?.timeout);
+  }
+  async isHidden(options) {
+    return !await this.runQuery({ query: "is_visible" }, options?.timeout);
+  }
+  async isEnabled(options) {
+    return this.runQuery({ query: "is_enabled" }, options?.timeout);
+  }
+  async isDisabled(options) {
+    return !await this.runQuery({ query: "is_enabled" }, options?.timeout);
+  }
+  async isEditable(options) {
+    const res = await this.runQuery({ query: "is_editable" }, options?.timeout);
+    if (res && typeof res === "object" && typeof res.__pr_query_error === "string") {
+      throw new Error(`${this.describe()}.isEditable: ${res.__pr_query_error}`);
+    }
+    return Boolean(res);
+  }
+  async isChecked(options) {
+    return this.runQuery({ query: "is_checked" }, options?.timeout);
+  }
+  async waitFor(options) {
+    const state2 = options?.state ?? "visible";
+    let assertion;
+    switch (state2) {
+      case "visible":
+        assertion = { assert: "to_be_visible" };
+        break;
+      case "hidden":
+        assertion = { assert: "to_be_hidden" };
+        break;
+      case "attached":
+        assertion = { assert: "to_be_attached", attached: true };
+        break;
+      case "detached":
+        assertion = { assert: "to_be_attached", attached: false };
+        break;
+      default:
+        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+    }
+    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
+    await this.client.send(this.sessionId, "assert_locator", {
+      locator: this.chain,
+      assertion,
+      negate: false,
+      timeout_ms: timeout
+    }).catch((err) => {
+      if (err instanceof PlayRightRpcError && err.code === "ASSERTION_FAILED") {
+        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state2}`;
+      }
+      return this.noteFailure(err);
+    });
+  }
+  async count() {
+    return this.runQuery({ query: "count" });
+  }
+  async all() {
+    const total = await this.count();
+    const out = [];
+    for (let i = 0;i < total; i++) {
+      out.push(this.nth(i));
+    }
+    return out;
+  }
+  async boundingBox(options) {
+    return this.runQuery({ query: "bounding_box" }, options?.timeout);
+  }
+  async screenshot(options) {
+    const res = await this.runQuery(buildScreenshotQuery(options), options?.timeout);
+    const buf = Buffer.from(res.base64, "base64");
+    if (options?.path) {
+      await fs5.mkdir(path4.dirname(options.path), { recursive: true });
+      await fs5.writeFile(options.path, buf);
+    }
+    return buf;
+  }
+  async dragTo(target, options) {
+    if (!isLocatorLike(target)) {
+      throw new Error("dragTo() requires a PlayRight Locator");
+    }
+    if (target.sessionId !== this.sessionId) {
+      throw new Error("dragTo() target locator must belong to the same Page");
+    }
+    await this.runAction({
+      action: "drag_to",
+      target: target.chain,
+      force: !!options?.force
+    }, options?.timeout);
+  }
+  contentFrame() {
+    return new FrameLocatorImpl(this);
+  }
+  describe() {
+    return this.chain.steps.map((s) => {
+      switch (s.kind) {
+        case "css":
+          return `locator(${JSON.stringify(s.selector)})`;
+        case "x_path":
+          return `locator(${JSON.stringify("xpath=" + s.expression)})`;
+        case "role":
+          return s.name ? `getByRole(${JSON.stringify(s.role)}, { name: ${fmtMatcher(s.name)} })` : `getByRole(${JSON.stringify(s.role)})`;
+        case "text":
+          return `getByText(${fmtMatcher(s.matcher)})`;
+        case "label":
+          return `getByLabel(${fmtMatcher(s.matcher)})`;
+        case "placeholder":
+          return `getByPlaceholder(${fmtMatcher(s.matcher)})`;
+        case "alt_text":
+          return `getByAltText(${fmtMatcher(s.matcher)})`;
+        case "title":
+          return `getByTitle(${fmtMatcher(s.matcher)})`;
+        case "test_id":
+          return `getByTestId(${fmtMatcher(s.matcher)})`;
+        case "filter":
+          return "filter(...)";
+        case "and":
+          return "and(...)";
+        case "or":
+          return "or(...)";
+        case "nth":
+          return s.index === 0 ? "first()" : s.index === -1 ? "last()" : `nth(${s.index})`;
+        case "enter_frame":
+          return "contentFrame()";
+      }
+    }).join(".");
+  }
+}
+
+class FrameLocatorImpl {
+  frameOwner;
+  constructor(frameOwner) {
+    this.frameOwner = frameOwner;
+  }
+  entered() {
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks, this.frameOwner.handleHost);
+  }
+  locator(selector, options) {
+    return this.entered().locator(selector, options);
+  }
+  frameLocator(selector) {
+    return new FrameLocatorImpl(this.entered().locator(selector));
+  }
+  getByRole(role, options) {
+    return this.entered().getByRole(role, options);
+  }
+  getByText(text, options) {
+    return this.entered().getByText(text, options);
+  }
+  getByLabel(text, options) {
+    return this.entered().getByLabel(text, options);
+  }
+  getByPlaceholder(text, options) {
+    return this.entered().getByPlaceholder(text, options);
+  }
+  getByAltText(text, options) {
+    return this.entered().getByAltText(text, options);
+  }
+  getByTitle(text, options) {
+    return this.entered().getByTitle(text, options);
+  }
+  getByTestId(testId) {
+    return this.entered().getByTestId(testId);
+  }
+  owner() {
+    return this.frameOwner;
+  }
+  first() {
+    return new FrameLocatorImpl(this.frameOwner.first());
+  }
+  last() {
+    return new FrameLocatorImpl(this.frameOwner.last());
+  }
+  nth(index) {
+    return new FrameLocatorImpl(this.frameOwner.nth(index));
+  }
+}
+function fmtMatcher(m) {
+  if (m.match_kind === "regex")
+    return `/${m.source}/${m.flags}`;
+  return JSON.stringify(m.value);
+}
+instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
+  "describe",
+  "runAction",
+  "runQuery",
+  "runEvaluate"
+]);
+
+// src/serializeArg.ts
+function jsString(value) {
+  return JSON.stringify(value).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029").replace(/<\//g, "<\\/");
+}
+function serializeEvaluateArg(value, seen = new Set) {
+  if (value === undefined)
+    return "undefined";
+  if (value === null)
+    return "null";
+  const t = typeof value;
+  if (t === "boolean")
+    return value ? "true" : "false";
+  if (t === "string")
+    return jsString(value);
+  if (t === "bigint")
+    return `${value}n`;
+  if (t === "number") {
+    const n = value;
+    if (Object.is(n, -0))
+      return "-0";
+    if (Number.isNaN(n))
+      return "NaN";
+    if (n === Infinity)
+      return "Infinity";
+    if (n === -Infinity)
+      return "-Infinity";
+    return String(n);
+  }
+  if (t !== "object") {
+    return "undefined";
+  }
+  const obj = value;
+  if (obj instanceof String)
+    return jsString(obj.valueOf());
+  if (obj instanceof Number)
+    return serializeEvaluateArg(obj.valueOf(), seen);
+  if (obj instanceof Boolean)
+    return obj.valueOf() ? "true" : "false";
+  if (obj instanceof RegExp) {
+    return `new RegExp(${jsString(obj.source)},${jsString(obj.flags)})`;
+  }
+  if (obj instanceof Date) {
+    const ms = obj.getTime();
+    return `new Date(${typeof ms === "number" && Number.isFinite(ms) ? ms : "NaN"})`;
+  }
+  if (obj instanceof URL) {
+    return `new URL(${jsString(obj.href)})`;
+  }
+  if (obj instanceof Uint8Array) {
+    return `new Uint8Array([${Array.from(obj).join(",")}])`;
+  }
+  if (obj instanceof Error) {
+    return `(() => { const e = new Error(${jsString(obj.message)}); e.name = ${jsString(obj.name)}; return e; })()`;
+  }
+  if (seen.has(obj)) {
+    return "undefined";
+  }
+  seen.add(obj);
+  try {
+    if (obj instanceof Map) {
+      const pairs = [];
+      for (const [k, v] of obj.entries()) {
+        pairs.push(`[${serializeEvaluateArg(k, seen)},${serializeEvaluateArg(v, seen)}]`);
+      }
+      return `new Map([${pairs.join(",")}])`;
+    }
+    if (obj instanceof Set) {
+      const items = [];
+      for (const v of obj.values()) {
+        items.push(serializeEvaluateArg(v, seen));
+      }
+      return `new Set([${items.join(",")}])`;
+    }
+    if (Array.isArray(obj)) {
+      const items = [];
+      for (let i = 0;i < obj.length; i++) {
+        items.push(serializeEvaluateArg(obj[i], seen));
+      }
+      return `[${items.join(",")}]`;
+    }
+    const entries = [];
+    for (const [k, v] of Object.entries(obj)) {
+      const keyLit = k === "__proto__" ? '["__proto__"]' : jsString(k);
+      entries.push(`${keyLit}:${serializeEvaluateArg(v, seen)}`);
+    }
+    return `{${entries.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+// src/handles.ts
+var HANDLE_BRAND = Symbol.for("playright.JSHandleImpl");
+function normalizeFnSource(src) {
+  const trimmed = src.trim();
+  if (trimmed.startsWith("function") || trimmed.startsWith("async function") || trimmed.startsWith("(") || trimmed.startsWith("async (") || /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("async ")) {
+    return `async function ${trimmed.slice(6)}`;
+  }
+  return `function ${trimmed}`;
+}
+function isJSHandleLike(val) {
+  return val instanceof RemoteJSHandleImpl || typeof val === "object" && val !== null && val[HANDLE_BRAND] === true;
+}
+function containsJSHandle(val, seen = new Set) {
+  if (isJSHandleLike(val))
+    return true;
+  if (!val || typeof val !== "object")
+    return false;
+  if (seen.has(val))
+    return false;
+  seen.add(val);
+  if (Array.isArray(val)) {
+    return val.some((item) => containsJSHandle(item, seen));
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto === Object.prototype || proto === null) {
+    for (const v of Object.values(val)) {
+      if (containsJSHandle(v, seen))
+        return true;
+    }
+  }
+  return false;
+}
+function decodeUnserializable(raw) {
+  switch (raw) {
+    case "NaN":
+      return Number.NaN;
+    case "Infinity":
+      return Number.POSITIVE_INFINITY;
+    case "-Infinity":
+      return Number.NEGATIVE_INFINITY;
+    case "-0":
+      return -0;
+    default:
+      if (raw.endsWith("n")) {
+        try {
+          return BigInt(raw.slice(0, -1));
+        } catch {
+          return raw;
+        }
+      }
+      return raw;
+  }
+}
+function unwrapReturnByValue(payload) {
+  if (payload && typeof payload === "object") {
+    const rec = payload;
+    if (rec.undefined) {
+      return;
+    }
+    if (typeof rec.unserializable_value === "string") {
+      return decodeUnserializable(rec.unserializable_value);
+    }
+    if ("value" in rec) {
+      return rec.value;
+    }
+  }
+  return payload;
+}
+function marshalSingleArg(arg) {
+  if (arg === undefined) {
+    return { wireArgs: [], needsHydration: false };
+  }
+  if (isJSHandleLike(arg)) {
+    arg.assertNotDisposed();
+    if (arg.handleId !== null) {
+      return {
+        wireArgs: [{ kind: "handle", handle_id: arg.handleId }],
+        needsHydration: false
+      };
+    }
+    return {
+      wireArgs: arg.localValue === undefined ? [{ kind: "undefined" }] : [{ kind: "value", value: arg.localValue }],
+      needsHydration: false
+    };
+  }
+  if (!containsJSHandle(arg)) {
+    return {
+      wireArgs: [{ kind: "value", value: arg }],
+      needsHydration: false
+    };
+  }
+  const handleArgs = [];
+  const walk = (v) => {
+    if (isJSHandleLike(v)) {
+      v.assertNotDisposed();
+      if (v.handleId !== null) {
+        const idx = handleArgs.length;
+        handleArgs.push({ kind: "handle", handle_id: v.handleId });
+        return { __pr_href: idx };
+      }
+      return v.localValue;
+    }
+    if (Array.isArray(v)) {
+      return v.map(walk);
+    }
+    if (v && typeof v === "object") {
+      const proto = Object.getPrototypeOf(v);
+      if (proto === Object.prototype || proto === null) {
+        const out = {};
+        for (const [k, item] of Object.entries(v)) {
+          out[k] = walk(item);
+        }
+        return out;
+      }
+    }
+    return v;
+  };
+  const tree = walk(arg);
+  return {
+    wireArgs: [{ kind: "value", value: tree }, ...handleArgs],
+    needsHydration: true,
+    tree
+  };
+}
+var HYDRATE_HELPER_SRC = `const __prHydrate = (v, handles) => {
+  if (!v || typeof v !== 'object') return v;
+  if ('__pr_href' in v && Object.keys(v).length === 1) return handles[v.__pr_href];
+  if (Array.isArray(v)) return v.map((x) => __prHydrate(x, handles));
+  const out = {};
+  for (const [k, val] of Object.entries(v)) out[k] = __prHydrate(val, handles);
+  return out;
+};`;
+function buildFnSource(fn) {
+  return typeof fn === "function" ? normalizeFnSource(fn.toString()) : fn;
+}
+var MIME_BY_EXT2 = {
+  txt: "text/plain",
+  html: "text/html",
+  htm: "text/html",
+  css: "text/css",
+  csv: "text/csv",
+  js: "text/javascript",
+  mjs: "text/javascript",
+  json: "application/json",
+  xml: "application/xml",
+  pdf: "application/pdf",
+  zip: "application/zip",
+  gz: "application/gzip",
+  md: "text/markdown",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  ico: "image/vnd.microsoft.icon",
+  bmp: "image/bmp",
+  avif: "image/avif"
+};
+function guessMimeType2(name) {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return MIME_BY_EXT2[ext] ?? "application/octet-stream";
+}
+var ELEMENT_VISIBILITY_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  const style = window.getComputedStyle(this);
+  if (!style || style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none') {
+    return false;
+  }
+  const rect = this.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}`;
+var ELEMENT_ENABLED_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  if (this.disabled === true) return false;
+  if (this.getAttribute && this.getAttribute('aria-disabled') === 'true') return false;
+  let parent = this.parentElement;
+  while (parent) {
+    if (parent.tagName === 'FIELDSET' && parent.disabled) {
+      const legend = parent.querySelector(':scope > legend');
+      if (!legend || !legend.contains(this)) return false;
+    }
+    parent = parent.parentElement;
+  }
+  return true;
+}`;
+var ELEMENT_EDITABLE_FN = `function() {
+  if (!this || !this.isConnected) return false;
+  const tag = this.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (this.disabled || this.readOnly) return false;
+    if (tag === 'INPUT') {
+      const t = (this.type || 'text').toLowerCase();
+      if (['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'hidden'].includes(t)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (this.isContentEditable) return true;
+  return false;
+}`;
+var ELEMENT_CHECKED_FN = `function() {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
+    return Boolean(this.checked);
+  }
+  const role = (this.getAttribute && this.getAttribute('role')) || '';
+  if (role === 'checkbox' || role === 'radio' || role === 'switch') {
+    return this.getAttribute('aria-checked') === 'true';
+  }
+  throw new Error('Not a checkbox or radio button');
+}`;
+var ELEMENT_FILL_FN = `function(value) {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  const tag = this.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (this.disabled) throw new Error('Element is disabled');
+    if (this.readOnly) throw new Error('Element is readonly');
+    this.focus();
+    const proto = tag === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(this, value);
+    else this.value = value;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+  if (this.isContentEditable) {
+    this.focus();
+    this.textContent = value;
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    return;
+  }
+  throw new Error('Element is not an <input>, <textarea> or [contenteditable] element');
+}`;
+var ELEMENT_SELECT_OPTION_FN = `function(specs, values) {
+  if (!this || !this.isConnected) throw new Error('Element is not attached to the DOM');
+  if (this.tagName !== 'SELECT') throw new Error('Element is not a <select> element');
+  const options = Array.from(this.options || []);
+  const selected = [];
+  const toMatch = [];
+  for (const v of values) toMatch.push({ value: v });
+  for (const s of specs) toMatch.push(s);
+  const matched = new Set();
+  for (const spec of toMatch) {
+    let found = null;
+    if (spec.index !== undefined && spec.index !== null) {
+      found = options[spec.index] || null;
+    } else if (spec.value !== undefined && spec.value !== null) {
+      found = options.find((o) => o.value === spec.value) || null;
+    } else if (spec.label !== undefined && spec.label !== null) {
+      found = options.find((o) => o.label === spec.label || (o.textContent || '').trim() === spec.label) || null;
+    }
+    if (found) matched.add(found);
+  }
+  let picked = false;
+  for (const opt of options) {
+    if (this.multiple) {
+      opt.selected = matched.has(opt);
+    } else if (matched.has(opt) && !picked) {
+      opt.selected = true;
+      picked = true;
+    } else {
+      opt.selected = false;
+    }
+  }
+  for (const opt of options) {
+    if (opt.selected) selected.push(opt.value);
+  }
+  this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return selected;
+}`;
+var ELEMENT_SET_INPUT_FILES_FN = `function(payloads) {
+  let input = this;
+  if (!input || !input.isConnected) return 'Element is not attached to the DOM';
+  if (input.nodeName !== 'INPUT') {
+    const label = input.closest && input.closest('label');
+    if (label && label.control) input = label.control;
+  }
+  if (input.nodeName !== 'INPUT') return 'Node is not an HTMLInputElement';
+  if ((input.getAttribute('type') || '').toLowerCase() !== 'file') return 'Not an input[type=file] element';
+  if (!input.multiple && payloads.length > 1) return 'Non-multiple file input can only accept single file';
+  const dt = new DataTransfer();
+  for (const p of payloads) {
+    const bytes = Uint8Array.from(atob(p.buffer), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], p.name, { type: p.mimeType }));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return null;
+}`;
+
+class RemoteJSHandleImpl {
+  [HANDLE_BRAND] = true;
+  host;
+  fallbackPage;
+  handleId;
+  frameId;
+  localValue;
+  localUnserializable;
+  unserializableValue;
+  preview;
+  disposed = false;
+  constructor(opts) {
+    this.host = opts.host ?? null;
+    this.fallbackPage = opts.fallbackPage ?? null;
+    this.handleId = opts.handleId ?? null;
+    this.frameId = opts.frameId ?? null;
+    this.localValue = opts.localValue;
+    this.localUnserializable = !!opts.localUnserializable;
+    this.unserializableValue = opts.unserializableValue ?? null;
+    this.preview = opts.preview ?? (this.localUnserializable ? "JSHandle@object" : `JSHandle@${String(this.localValue)}`);
+  }
+  assertNotDisposed() {
+    if (this.disposed) {
+      throw new Error("JSHandle is disposed!");
+    }
+  }
+  async jsonValue() {
+    this.assertNotDisposed();
+    if (this.unserializableValue !== null) {
+      return decodeUnserializable(this.unserializableValue);
+    }
+    if (this.handleId === null) {
+      if (this.localUnserializable) {
+        throw new Error("JSHandle.jsonValue: value is not JSON-serializable");
+      }
+      return this.localValue;
+    }
+    if (!this.host) {
+      throw new Error("JSHandle.jsonValue: missing handle host");
+    }
+    const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+      handle_id: this.handleId,
+      function_declaration: "function() { return this; }",
+      args: [],
+      return_by_value: true,
+      await_promise: false
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  }
+  async dispose() {
+    if (this.disposed)
+      return;
+    this.disposed = true;
+    if (this.handleId !== null && this.host) {
+      await this.host.client.send(this.host.sessionId, "release_handle", { handle_id: this.handleId }).catch(() => {});
+    }
+  }
+  async evaluate(fn, arg) {
+    this.assertNotDisposed();
+    const fnSrc = buildFnSource(fn);
+    if (this.handleId !== null && this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: functionDeclaration,
+        args: wireArgs,
+        return_by_value: true,
+        await_promise: true
+      });
+      await this.host.syncUrlBestEffort();
+      return unwrapReturnByValue(resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.evaluate: value is not JSON-serializable");
+    }
+    if (this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
+      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
+      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
+        expression,
+        args: [selfArg, ...wireArgs],
+        return_by_value: true,
+        await_promise: true,
+        frame_id: this.frameId ?? undefined
+      });
+      return unwrapReturnByValue(resp.data?.payload);
+    }
+    if (this.fallbackPage) {
+      const selfLit = serializeEvaluateArg(this.localValue);
+      const serializedArgs = arg !== undefined ? `${selfLit}, ${serializeEvaluateArg(arg)}` : selfLit;
+      return this.fallbackPage.evaluate(`((${fnSrc})(${serializedArgs}))`);
+    }
+    throw new Error("JSHandle.evaluate: handle has no page host");
+  }
+  async evaluateHandle(fn, arg) {
+    this.assertNotDisposed();
+    const fnSrc = buildFnSource(fn);
+    if (this.handleId !== null && this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const functionDeclaration = needsHydration ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `function(__arg) { return (${fnSrc})(this, __arg); }` : `function() { return (${fnSrc})(this); }`;
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: functionDeclaration,
+        args: wireArgs,
+        return_by_value: false,
+        await_promise: true
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.evaluateHandle: value is not JSON-serializable");
+    }
+    if (this.host) {
+      const { wireArgs, needsHydration } = marshalSingleArg(arg);
+      const selfArg = this.localValue === undefined ? { kind: "undefined" } : { kind: "value", value: this.localValue };
+      const expression = needsHydration ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }` : wireArgs.length > 0 ? `(__self, __arg) => (${fnSrc})(__self, __arg)` : `(__self) => (${fnSrc})(__self)`;
+      const resp = await this.host.client.send(this.host.sessionId, "eval_handle", {
+        expression,
+        args: [selfArg, ...wireArgs],
+        return_by_value: false,
+        await_promise: true,
+        frame_id: this.frameId ?? undefined
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    const val = await this.evaluate(fn, arg);
+    return new RemoteJSHandleImpl({
+      fallbackPage: this.fallbackPage,
+      localValue: val
+    });
+  }
+  async getProperty(propertyName) {
+    this.assertNotDisposed();
+    if (this.handleId !== null && this.host) {
+      const resp = await this.host.client.send(this.host.sessionId, "call_on_handle", {
+        handle_id: this.handleId,
+        function_declaration: "function(k) { return this == null ? undefined : this[k]; }",
+        args: [{ kind: "value", value: propertyName }],
+        return_by_value: false,
+        await_promise: false
+      });
+      return createHandleFromDescriptor(this.host, resp.data?.payload);
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.getProperty: value is not JSON-serializable");
+    }
+    const propVal = this.localValue !== null && this.localValue !== undefined ? this.localValue[propertyName] : undefined;
+    return new RemoteJSHandleImpl({
+      host: this.host,
+      fallbackPage: this.fallbackPage,
+      localValue: propVal
+    });
+  }
+  async getProperties() {
+    this.assertNotDisposed();
+    if (this.handleId !== null && this.host) {
+      const resp = await this.host.client.send(this.host.sessionId, "get_handle_properties", {
+        handle_id: this.handleId
+      });
+      const entries = resp.data?.payload ?? [];
+      const map2 = new Map;
+      for (const entry of entries) {
+        map2.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
+      }
+      return map2;
+    }
+    if (this.localUnserializable) {
+      throw new Error("JSHandle.getProperties: value is not JSON-serializable");
+    }
+    const map = new Map;
+    if (this.localValue !== null && typeof this.localValue === "object") {
+      for (const [k, v] of Object.entries(this.localValue)) {
+        map.set(k, new RemoteJSHandleImpl({
+          host: this.host,
+          fallbackPage: this.fallbackPage,
+          localValue: v
+        }));
+      }
+    }
+    return map;
+  }
+  asElement() {
+    return null;
+  }
+  toString() {
+    if (this.disposed)
+      return "JSHandle@disposed";
+    return this.preview;
+  }
+}
+
+class ElementHandleImpl extends RemoteJSHandleImpl {
+  requireHost(method) {
+    this.assertNotDisposed();
+    if (!this.host || !this.handleId) {
+      throw new Error(`elementHandle.${method}: ElementHandle is not bound to a remote element`);
+    }
+    return { host: this.host, handleId: this.handleId };
+  }
+  asElement() {
+    return this;
+  }
+  async callSelf(fnDecl, args = [], awaitPromise = false) {
+    const { host, handleId } = this.requireHost("call");
+    const resp = await host.client.send(host.sessionId, "call_on_handle", {
+      handle_id: handleId,
+      function_declaration: fnDecl,
+      args,
+      return_by_value: true,
+      await_promise: awaitPromise
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  }
+  async $(selector) {
+    const { host, handleId } = this.requireHost("$");
+    return queryHandleOnHost(host, selector, { parentHandleId: handleId });
+  }
+  async $$(selector) {
+    const { host, handleId } = this.requireHost("$$");
+    return queryHandlesOnHost(host, selector, { parentHandleId: handleId });
+  }
+  async $eval(selector, pageFunction, arg) {
+    const { host, handleId } = this.requireHost("$eval");
+    return dollarEvalOnHost(host, selector, pageFunction, arg, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
+  }
+  async $$eval(selector, pageFunction, arg) {
+    const { host, handleId } = this.requireHost("$$eval");
+    return doubleDollarEvalOnHost(host, selector, pageFunction, arg, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
+  }
+  async waitForSelector(selector, options) {
+    const { host, handleId } = this.requireHost("waitForSelector");
+    return waitForSelectorOnHost(host, selector, options, {
+      parentHandleId: handleId,
+      frameId: this.frameId ?? undefined
+    });
+  }
+  async scrollIntoViewIfNeeded(_options) {
+    this.requireHost("scrollIntoViewIfNeeded");
+    await this.callSelf(`function() {
+        if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+        const r = this.getBoundingClientRect();
+        const inView = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
+        if (!inView) this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      }`);
+  }
+  async ancestorFrameOffset() {
+    if (!this.frameId || this.frameId === "main") {
+      return { x: 0, y: 0 };
+    }
+    const owner = await this.ownerFrame();
+    if (!owner || !owner.parentFrame()) {
+      return { x: 0, y: 0 };
+    }
+    let ox = 0;
+    let oy = 0;
+    let cur = owner;
+    while (cur && cur.parentFrame()) {
+      const parent = cur.parentFrame();
+      const fname = cur.name();
+      const furl = cur.url();
+      let found = null;
+      try {
+        const iframes = await parent.$$("iframe, frame");
+        try {
+          for (const el of iframes) {
+            const matches = await el.evaluate((node, spec) => {
+              const n = node.getAttribute("name") || "";
+              const id = node.id || "";
+              const src = node.getAttribute("src") || "";
+              if (spec.name && (n === spec.name || id === spec.name))
+                return true;
+              if (spec.url && src && (spec.url === src || spec.url.endsWith(src)))
+                return true;
+              try {
+                if (spec.url && node.contentWindow?.location?.href === spec.url)
+                  return true;
+              } catch {}
+              return false;
+            }, { name: fname, url: furl });
+            if (matches) {
+              const r = await el.evaluate((node) => {
+                const rect = node.getBoundingClientRect();
+                const cs = window.getComputedStyle(node);
+                const bl = parseFloat(cs.borderLeftWidth) || 0;
+                const bt = parseFloat(cs.borderTopWidth) || 0;
+                const pl = parseFloat(cs.paddingLeft) || 0;
+                const pt = parseFloat(cs.paddingTop) || 0;
+                return { x: rect.x + bl + pl, y: rect.y + bt + pt };
+              });
+              found = r;
+              break;
+            }
+          }
+        } finally {
+          await Promise.all(iframes.map((el) => el.dispose().catch(() => {})));
+        }
+      } catch {}
+      if (found) {
+        ox += found.x;
+        oy += found.y;
+      }
+      cur = parent;
+    }
+    return { x: ox, y: oy };
+  }
+  async boundingBox() {
+    this.requireHost("boundingBox");
+    const local = await this.callSelf(`function() {
+        if (!this.isConnected) return null;
+        const r = this.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return null;
+        let ox = 0;
+        let oy = 0;
+        let reachedTop = true;
+        try {
+          let win = this.ownerDocument && this.ownerDocument.defaultView ? this.ownerDocument.defaultView : window;
+          while (win && win !== win.top) {
+            const fe = win.frameElement;
+            if (!fe) { reachedTop = false; break; }
+            const fr = fe.getBoundingClientRect();
+            const cs = win.parent.getComputedStyle(fe);
+            ox += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+            oy += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+            win = win.parent;
+          }
+        } catch {
+          reachedTop = false;
+        }
+        return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, reachedTop };
+      }`);
+    if (!local)
+      return null;
+    if (!local.reachedTop) {
+      const extra = await this.ancestorFrameOffset();
+      return {
+        x: local.x + extra.x,
+        y: local.y + extra.y,
+        width: local.width,
+        height: local.height
+      };
+    }
+    return { x: local.x, y: local.y, width: local.width, height: local.height };
+  }
+  async clickPoint(method, options) {
+    const { host } = this.requireHost(method);
+    const timeout = options?.timeout ?? host.defaultTimeout();
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    while (true) {
+      if (!options?.force) {
+        const visible = await this.isVisible();
+        const enabled = await this.isEnabled();
+        if (visible && enabled) {
+          await this.scrollIntoViewIfNeeded();
+          const box = await this.boundingBox();
+          if (box && box.width > 0 && box.height > 0) {
+            return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+          }
+        }
+      } else {
+        await this.scrollIntoViewIfNeeded();
+        const box = await this.boundingBox();
+        if (box) {
+          return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async withModifiers(modifiers, fn) {
+    const page = this.host.page();
+    const mods = modifiers ?? [];
+    for (const m of mods) {
+      await page.keyboard.down(m);
+    }
+    try {
+      await fn();
+    } finally {
+      for (let i = mods.length - 1;i >= 0; i--) {
+        await page.keyboard.up(mods[i]);
+      }
+    }
+  }
+  async click(options) {
+    const { host } = this.requireHost("click");
+    const pt = await this.clickPoint("click", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.click(pt.x, pt.y, {
+        button: options?.button ?? "left",
+        clickCount: options?.clickCount ?? 1
+      });
+    });
+    await host.syncUrlBestEffort();
+  }
+  async dblclick(options) {
+    const { host } = this.requireHost("dblclick");
+    const pt = await this.clickPoint("dblclick", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.dblclick(pt.x, pt.y, {
+        button: options?.button ?? "left"
+      });
+    });
+    await host.syncUrlBestEffort();
+  }
+  async hover(options) {
+    const { host } = this.requireHost("hover");
+    const pt = await this.clickPoint("hover", options);
+    await this.withModifiers(options?.modifiers, async () => {
+      await host.page().mouse.move(pt.x, pt.y);
+    });
+  }
+  async fill(value, _options) {
+    this.requireHost("fill");
+    await this.callSelf(ELEMENT_FILL_FN, [{ kind: "value", value }]);
+  }
+  async focus() {
+    this.requireHost("focus");
+    await this.callSelf(`function() {
+      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+      this.focus();
+    }`);
+  }
+  async blur() {
+    this.requireHost("blur");
+    await this.callSelf(`function() {
+      if (!this.isConnected) throw new Error('Element is not attached to the DOM');
+      this.blur();
+    }`);
+  }
+  async type(text, options) {
+    const { host } = this.requireHost("type");
+    await this.focus();
+    await host.page().keyboard.type(text, { delay: options?.delay });
+  }
+  async press(key, options) {
+    const { host } = this.requireHost("press");
+    await this.focus();
+    await host.page().keyboard.press(key);
+    if (!options?.noWaitAfter) {
+      await host.syncUrlBestEffort();
+    }
+  }
+  async check(options) {
+    this.requireHost("check");
+    if (await this.isChecked())
+      return;
+    await this.click({ force: options?.force, timeout: options?.timeout });
+    if (!await this.isChecked()) {
+      await this.callSelf(`function() {
+        if (this.tagName === 'INPUT') {
+          this.checked = true;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }`);
+    }
+  }
+  async uncheck(options) {
+    this.requireHost("uncheck");
+    if (!await this.isChecked())
+      return;
+    await this.click({ force: options?.force, timeout: options?.timeout });
+    if (await this.isChecked()) {
+      await this.callSelf(`function() {
+        if (this.tagName === 'INPUT') {
+          this.checked = false;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }`);
+    }
+  }
+  async selectOption(values, _options) {
+    this.requireHost("selectOption");
+    const rawArr = Array.isArray(values) ? values : [values];
+    const stringValues = [];
+    const specs = [];
+    for (const item of rawArr) {
+      if (typeof item === "string") {
+        stringValues.push(item);
+      } else if (isJSHandleLike(item)) {
+        const val = await item.getAttribute("value");
+        if (val !== null)
+          stringValues.push(val);
+      } else if (item && typeof item === "object") {
+        specs.push({ value: item.value, label: item.label, index: item.index });
+      }
+    }
+    return this.callSelf(ELEMENT_SELECT_OPTION_FN, [
+      { kind: "value", value: specs },
+      { kind: "value", value: stringValues }
+    ]);
+  }
+  async setInputFiles(files, _options) {
+    this.requireHost("setInputFiles");
+    const list = Array.isArray(files) ? files : [files];
+    const payloads = [];
+    for (const item of list) {
+      if (typeof item === "string") {
+        const resolved = path5.resolve(item);
+        const bytes = await fs6.readFile(resolved);
+        const name = path5.basename(resolved);
+        payloads.push({
+          name,
+          mimeType: guessMimeType2(name),
+          buffer: bytes.toString("base64")
+        });
+      } else if (item && typeof item === "object" && typeof item.name === "string") {
+        payloads.push({
+          name: item.name,
+          mimeType: item.mimeType || guessMimeType2(item.name),
+          buffer: Buffer.from(item.buffer).toString("base64")
+        });
+      } else {
+        throw new Error("elementHandle.setInputFiles expects file path(s) or FilePayload(s)");
+      }
+    }
+    const errMsg = await this.callSelf(ELEMENT_SET_INPUT_FILES_FN, [
+      { kind: "value", value: payloads }
+    ]);
+    if (errMsg) {
+      throw new Error(`elementHandle.setInputFiles: ${errMsg}`);
+    }
+  }
+  async screenshot(options) {
+    const { host } = this.requireHost("screenshot");
+    await this.scrollIntoViewIfNeeded();
+    const box = await this.boundingBox();
+    if (!box || box.width <= 0 || box.height <= 0) {
+      throw new Error("elementHandle.screenshot: Element is not visible");
+    }
+    return host.page().screenshot({
+      ...options,
+      clip: box
+    });
+  }
+  async textContent() {
+    this.requireHost("textContent");
+    return this.callSelf("function() { return this.textContent; }");
+  }
+  async innerText() {
+    this.requireHost("innerText");
+    return this.callSelf('function() { return this.innerText ?? ""; }');
+  }
+  async innerHTML() {
+    this.requireHost("innerHTML");
+    return this.callSelf('function() { return this.innerHTML ?? ""; }');
+  }
+  async getAttribute(name) {
+    this.requireHost("getAttribute");
+    return this.callSelf("function(n) { return this.getAttribute(n); }", [
+      { kind: "value", value: name }
+    ]);
+  }
+  async inputValue(_options) {
+    this.requireHost("inputValue");
+    return this.callSelf(`function() {
+      const tag = this.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        throw new Error('Node is not an <input>, <textarea> or <select> element');
+      }
+      return String(this.value ?? '');
+    }`);
+  }
+  async isVisible() {
+    this.requireHost("isVisible");
+    return Boolean(await this.callSelf(ELEMENT_VISIBILITY_FN));
+  }
+  async isHidden() {
+    return !await this.isVisible();
+  }
+  async isEnabled() {
+    this.requireHost("isEnabled");
+    return Boolean(await this.callSelf(ELEMENT_ENABLED_FN));
+  }
+  async isDisabled() {
+    return !await this.isEnabled();
+  }
+  async isChecked() {
+    this.requireHost("isChecked");
+    return Boolean(await this.callSelf(ELEMENT_CHECKED_FN));
+  }
+  async isEditable() {
+    this.requireHost("isEditable");
+    return Boolean(await this.callSelf(ELEMENT_EDITABLE_FN));
+  }
+  async waitForElementState(state2, options) {
+    const { host } = this.requireHost("waitForElementState");
+    const timeout = options?.timeout ?? host.defaultTimeout();
+    const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
+    let lastBox = null;
+    while (true) {
+      let satisfied = false;
+      try {
+        switch (state2) {
+          case "visible":
+            satisfied = await this.isVisible();
+            break;
+          case "hidden":
+            satisfied = await this.isHidden();
+            break;
+          case "enabled":
+            satisfied = await this.isEnabled();
+            break;
+          case "disabled":
+            satisfied = await this.isDisabled();
+            break;
+          case "editable":
+            satisfied = await this.isEditable();
+            break;
+          case "stable": {
+            const box = await this.boundingBox();
+            if (box && lastBox && Math.abs(box.x - lastBox.x) < 0.5 && Math.abs(box.y - lastBox.y) < 0.5 && Math.abs(box.width - lastBox.width) < 0.5 && Math.abs(box.height - lastBox.height) < 0.5) {
+              satisfied = true;
+            }
+            lastBox = box;
+            break;
+          }
+          default:
+            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state2)}`);
+        }
+      } catch (err) {
+        if (isTestAbortedError(err))
+          throw err;
+        if (state2 === "hidden")
+          return;
+        throw err;
+      }
+      if (satisfied)
+        return;
+      if (Date.now() >= deadline) {
+        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state2}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  async contentFrame() {
+    const { host } = this.requireHost("contentFrame");
+    const info = await this.callSelf(`function() {
+        if (!this || !this.isConnected) return null;
+        if (this.tagName !== 'IFRAME' && this.tagName !== 'FRAME') return null;
+        let src = this.getAttribute('src') || '';
+        try {
+          if (this.contentWindow && this.contentWindow.location && this.contentWindow.location.href) {
+            src = this.contentWindow.location.href;
+          }
+        } catch {}
+        return { name: this.getAttribute('name') || '', id: this.id || '', src };
+      }`);
+    if (!info)
+      return null;
+    return host.resolveContentFrame(info);
+  }
+  async ownerFrame() {
+    const { host } = this.requireHost("ownerFrame");
+    return host.resolveFrameById(this.frameId);
+  }
+}
+function createHandleFromDescriptor(host, desc) {
+  if (!desc) {
+    return new RemoteJSHandleImpl({
+      host,
+      handleId: null,
+      localValue: undefined,
+      preview: "JSHandle@undefined"
+    });
+  }
+  if (desc.is_element && desc.handle_id) {
+    return new ElementHandleImpl({
+      host,
+      handleId: desc.handle_id,
+      frameId: desc.frame_id ?? null,
+      preview: desc.preview
+    });
+  }
+  return new RemoteJSHandleImpl({
+    host,
+    handleId: desc.handle_id ?? null,
+    frameId: desc.frame_id ?? null,
+    localValue: desc.value,
+    unserializableValue: desc.unserializable_value ?? null,
+    preview: desc.preview
+  });
+}
+async function evalWithHandlesOnHost(host, fn, arg, frameId) {
+  await host.waitDialogReady();
+  const fnSrc = buildFnSource(fn);
+  const { wireArgs, needsHydration } = marshalSingleArg(arg);
+  let expression;
+  let args;
+  if (typeof fn === "string" && arg === undefined) {
+    expression = fn;
+    args = [];
+  } else if (needsHydration) {
+    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    args = wireArgs;
+  } else if (wireArgs.length > 0) {
+    expression = fnSrc;
+    args = wireArgs;
+  } else {
+    expression = `(${fnSrc})()`;
+    args = [];
+  }
+  const resp = await host.client.send(host.sessionId, "eval_handle", {
+    expression,
+    args,
+    return_by_value: true,
+    await_promise: true,
+    frame_id: frameId || undefined,
+    timeout_ms: host.defaultTimeout() || undefined
+  });
+  await host.syncUrlBestEffort();
+  return unwrapReturnByValue(resp.data?.payload);
+}
+async function evalHandleOnHost(host, fn, arg, frameId) {
+  await host.waitDialogReady();
+  const fnSrc = buildFnSource(fn);
+  const { wireArgs, needsHydration } = marshalSingleArg(arg);
+  let expression;
+  let args;
+  if (typeof fn === "string" && arg === undefined) {
+    expression = fn;
+    args = [];
+  } else if (needsHydration) {
+    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    args = wireArgs;
+  } else if (wireArgs.length > 0) {
+    expression = fnSrc;
+    args = wireArgs;
+  } else {
+    expression = `(${fnSrc})()`;
+    args = [];
+  }
+  const resp = await host.client.send(host.sessionId, "eval_handle", {
+    expression,
+    args,
+    return_by_value: false,
+    await_promise: true,
+    frame_id: frameId || undefined,
+    timeout_ms: host.defaultTimeout() || undefined
+  });
+  return createHandleFromDescriptor(host, resp.data?.payload);
+}
+async function queryHandleOnHost(host, selector, opts) {
+  const effectiveLocator = opts?.locator ?? (!opts?.parentHandleId && selector ? { steps: selectorToSteps(selector) } : undefined);
+  const resp = await host.client.send(host.sessionId, "query_handle", {
+    selector,
+    parent_handle_id: opts?.parentHandleId,
+    frame_id: opts?.frameId || undefined,
+    locator: effectiveLocator
+  });
+  const desc = resp.data?.payload;
+  if (!desc || !desc.handle_id || !desc.is_element) {
+    return null;
+  }
+  return createHandleFromDescriptor(host, desc).asElement();
+}
+async function queryHandlesOnHost(host, selector, opts) {
+  const effectiveLocator = opts?.locator ?? (!opts?.parentHandleId && selector ? { steps: selectorToSteps(selector) } : undefined);
+  const resp = await host.client.send(host.sessionId, "query_handles", {
+    selector,
+    parent_handle_id: opts?.parentHandleId,
+    frame_id: opts?.frameId || undefined,
+    locator: effectiveLocator
+  });
+  const list = resp.data?.payload ?? [];
+  const out = [];
+  for (const desc of list) {
+    if (desc && desc.handle_id && desc.is_element) {
+      const el = createHandleFromDescriptor(host, desc).asElement();
+      if (el)
+        out.push(el);
+    }
+  }
+  return out;
+}
+async function dollarEvalOnHost(host, selector, pageFunction, arg, opts) {
+  const handle = await queryHandleOnHost(host, selector, opts);
+  if (!handle) {
+    throw new Error(`Failed to find element matching selector "${selector}"`);
+  }
+  try {
+    return await handle.evaluate(pageFunction, arg);
+  } finally {
+    await handle.dispose();
+  }
+}
+async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
+  const handles = await queryHandlesOnHost(host, selector, opts);
+  try {
+    const fnSrc = buildFnSource(pageFunction);
+    const { wireArgs: extraArgs, needsHydration } = marshalSingleArg(arg);
+    const elemArgs = handles.map((h) => ({
+      kind: "handle",
+      handle_id: h.handleId
+    }));
+    const count = elemArgs.length;
+    let expression;
+    let args;
+    if (needsHydration) {
+      expression = `(...__all) => { ${HYDRATE_HELPER_SRC} const __els = __all.slice(0, ${count}); const __tree = __all[${count}]; const __hs = __all.slice(${count + 1}); return (${fnSrc})(__els, __prHydrate(__tree, __hs)); }`;
+      args = [...elemArgs, ...extraArgs];
+    } else if (extraArgs.length > 0) {
+      expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
+      args = [...elemArgs, ...extraArgs];
+    } else if (elemArgs.length === 0) {
+      expression = `(${fnSrc})([])`;
+      args = [];
+    } else {
+      expression = `(...__els) => (${fnSrc})(__els)`;
+      args = elemArgs;
+    }
+    const resp = await host.client.send(host.sessionId, "eval_handle", {
+      expression,
+      args,
+      return_by_value: true,
+      await_promise: true,
+      frame_id: opts?.frameId || undefined,
+      timeout_ms: host.defaultTimeout() || undefined
+    });
+    return unwrapReturnByValue(resp.data?.payload);
+  } finally {
+    await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
+  }
+}
+async function waitForSelectorOnHost(host, selector, options, opts) {
+  const state2 = options?.state ?? "visible";
+  if (state2 !== "attached" && state2 !== "detached" && state2 !== "visible" && state2 !== "hidden") {
+    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+  }
+  const rawTimeout = options?.timeout ?? host.defaultTimeout();
+  const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
+  const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeout;
+  while (true) {
+    try {
+      const handle = await queryHandleOnHost(host, selector, opts);
+      if (state2 === "detached") {
+        if (!handle)
+          return null;
+        await handle.dispose();
+      } else if (state2 === "hidden") {
+        if (!handle)
+          return null;
+        const hidden = await handle.isHidden();
+        await handle.dispose();
+        if (hidden)
+          return null;
+      } else if (state2 === "attached") {
+        if (handle)
+          return handle;
+      } else {
+        if (handle) {
+          if (await handle.isVisible())
+            return handle;
+          await handle.dispose();
+        }
+      }
+    } catch (err) {
+      if (isTestAbortedError(err))
+        throw err;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state2}`);
+    }
+    await new Promise((r) => setTimeout(r, 25));
   }
 }
 
@@ -7553,7 +6624,7 @@ class FrameImpl {
     if (this.isMain && !this.frameId) {
       return await this.page().evaluate(pageFunction, arg);
     }
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource2(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${serializeEvaluateArg(arg)})` : pageFunction;
     const wrapBox = typeof pageFunction === "function" || arg !== undefined || !/[;{}]/.test(rawExpr);
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const rawPayload = await this.tree.host.evalInFrame(this.frameId, expression, true, this.tree.host.defaultTimeout());
@@ -7663,6 +6734,73 @@ class FrameImpl {
   }
   getByTestId(testId) {
     return this.scope().getByTestId(testId);
+  }
+  targetLocator(selector, options) {
+    const loc = this.locator(selector);
+    return options?.strict ? loc : loc.first();
+  }
+  async click(selector, options) {
+    await this.targetLocator(selector, options).click(options);
+  }
+  async dblclick(selector, options) {
+    await this.targetLocator(selector, options).dblclick(options);
+  }
+  async fill(selector, value, options) {
+    await this.targetLocator(selector, options).fill(value, options);
+  }
+  async focus(selector, options) {
+    await this.targetLocator(selector, options).focus(options);
+  }
+  async hover(selector, options) {
+    await this.targetLocator(selector, options).hover(options);
+  }
+  async press(selector, key, options) {
+    await this.targetLocator(selector, options).press(key, options);
+  }
+  async check(selector, options) {
+    await this.targetLocator(selector, options).check(options);
+  }
+  async uncheck(selector, options) {
+    await this.targetLocator(selector, options).uncheck(options);
+  }
+  async selectOption(selector, values, options) {
+    return this.targetLocator(selector, options).selectOption(values === null ? [] : values, options);
+  }
+  async setInputFiles(selector, files, options) {
+    await this.targetLocator(selector, options).setInputFiles(files, options);
+  }
+  async textContent(selector, options) {
+    return this.targetLocator(selector, options).textContent(options);
+  }
+  async innerText(selector, options) {
+    return this.targetLocator(selector, options).innerText(options);
+  }
+  async innerHTML(selector, options) {
+    return this.targetLocator(selector, options).innerHTML(options);
+  }
+  async getAttribute(selector, name, options) {
+    return this.targetLocator(selector, options).getAttribute(name, options);
+  }
+  async inputValue(selector, options) {
+    return this.targetLocator(selector, options).inputValue(options);
+  }
+  async isVisible(selector, options) {
+    return this.targetLocator(selector, options).isVisible(options);
+  }
+  async isHidden(selector, options) {
+    return this.targetLocator(selector, options).isHidden(options);
+  }
+  async isEnabled(selector, options) {
+    return this.targetLocator(selector, options).isEnabled(options);
+  }
+  async isDisabled(selector, options) {
+    return this.targetLocator(selector, options).isDisabled(options);
+  }
+  async isChecked(selector, options) {
+    return this.targetLocator(selector, options).isChecked(options);
+  }
+  async isEditable(selector, options) {
+    return this.targetLocator(selector, options).isEditable(options);
   }
 }
 
@@ -9130,7 +8268,7 @@ function normalizeFnSource3(raw) {
 }
 async function resolveInitScriptSource(script, arg) {
   if (typeof script === "function") {
-    return `(${normalizeFnSource3(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""});`;
+    return `(${normalizeFnSource3(script.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ""});`;
   }
   if (arg !== undefined) {
     throw new Error("addInitScript only accepts an argument when script is a function");
@@ -9366,7 +8504,7 @@ class WorkerImpl {
       throw new Error("worker.evaluate: Worker has been closed");
     }
     const wrapBox = typeof pageFunction === "function";
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${serializeEvaluateArg(arg)})` : pageFunction;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval_in_worker", {
       worker_id: this.workerId,
@@ -10640,8 +9778,72 @@ class PageImpl {
       return target;
     return new URL(target, this.baseURL).toString();
   }
+  targetLocator(selector, options) {
+    const loc = this.locator(selector);
+    return options?.strict ? loc : loc.first();
+  }
   async fill(selector, value, options) {
-    await this.locator(selector).fill(value, options);
+    await this.targetLocator(selector, options).fill(value, options);
+  }
+  async click(selector, options) {
+    await this.targetLocator(selector, options).click(options);
+  }
+  async dblclick(selector, options) {
+    await this.targetLocator(selector, options).dblclick(options);
+  }
+  async focus(selector, options) {
+    await this.targetLocator(selector, options).focus(options);
+  }
+  async hover(selector, options) {
+    await this.targetLocator(selector, options).hover(options);
+  }
+  async press(selector, key, options) {
+    await this.targetLocator(selector, options).press(key, options);
+  }
+  async check(selector, options) {
+    await this.targetLocator(selector, options).check(options);
+  }
+  async uncheck(selector, options) {
+    await this.targetLocator(selector, options).uncheck(options);
+  }
+  async selectOption(selector, values, options) {
+    return this.targetLocator(selector, options).selectOption(values === null ? [] : values, options);
+  }
+  async setInputFiles(selector, files, options) {
+    await this.targetLocator(selector, options).setInputFiles(files, options);
+  }
+  async textContent(selector, options) {
+    return this.targetLocator(selector, options).textContent(options);
+  }
+  async innerText(selector, options) {
+    return this.targetLocator(selector, options).innerText(options);
+  }
+  async innerHTML(selector, options) {
+    return this.targetLocator(selector, options).innerHTML(options);
+  }
+  async getAttribute(selector, name, options) {
+    return this.targetLocator(selector, options).getAttribute(name, options);
+  }
+  async inputValue(selector, options) {
+    return this.targetLocator(selector, options).inputValue(options);
+  }
+  async isVisible(selector, options) {
+    return this.targetLocator(selector, options).isVisible(options);
+  }
+  async isHidden(selector, options) {
+    return this.targetLocator(selector, options).isHidden(options);
+  }
+  async isEnabled(selector, options) {
+    return this.targetLocator(selector, options).isEnabled(options);
+  }
+  async isDisabled(selector, options) {
+    return this.targetLocator(selector, options).isDisabled(options);
+  }
+  async isChecked(selector, options) {
+    return this.targetLocator(selector, options).isChecked(options);
+  }
+  async isEditable(selector, options) {
+    return this.targetLocator(selector, options).isEditable(options);
   }
   navigationWaitUntil(waitUntil) {
     const effective = waitUntil ?? (this.settleMode === "navigation" ? "load" : "smart");
@@ -10750,7 +9952,7 @@ class PageImpl {
     }
     await this.waitDialogReady();
     const wrapBox = typeof fn === "function" || arg !== undefined;
-    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource3(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${fn})(${JSON.stringify(arg)})` : fn;
+    const rawExpr = typeof fn === "function" ? `(${normalizeFnSource3(fn.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ""})` : arg !== undefined ? `(${fn})(${serializeEvaluateArg(arg)})` : fn;
     const expression = wrapBox ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()` : rawExpr;
     const resp = await this.client.send(this.sessionId, "eval", { expression });
     try {
@@ -10802,7 +10004,7 @@ class PageImpl {
     const timeoutLabel = Math.max(0, rawTimeout);
     const deadline = hasTimeout ? Date.now() + timeoutLabel : Infinity;
     const intervalMs = polling === "raf" ? 16 : polling;
-    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${JSON.stringify(arg)})` : pageFunction;
+    const rawExpr = typeof pageFunction === "function" ? `(${normalizeFnSource3(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ""})` : arg !== undefined ? `(${pageFunction})(${serializeEvaluateArg(arg)})` : pageFunction;
     const expression = `(async () => {
   const __v = await (
 ${rawExpr}
@@ -11130,36 +10332,112 @@ ${rawExpr}
       throw new Error(`page.addStyleTag: ${result.error}`);
     }
   }
+  isFatalPollError(err) {
+    if (isTestAbortedError(err) || this.closed)
+      return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return msg.includes("DaemonSocketClient is closed") || msg.includes("SESSION_NOT_FOUND") || msg.includes("Target closed") || msg.includes("Session closed");
+  }
   async waitForURL(url, options) {
     const timeout = this.resolveNavTimeout(options?.timeout);
-    if (typeof url === "function") {
-      const start = Date.now();
-      while (Date.now() - start < timeout) {
-        const resp2 = await this.client.send(this.sessionId, "locator_query", {
-          query: { query: "page_url" }
-        });
-        const cur = String(resp2.data?.payload ?? "");
-        this.currentUrl = cur;
-        if (url(new URL(cur)))
-          return;
-        await this.waitForTimeout(30);
+    const matcher = typeof url === "function" ? (cur) => {
+      try {
+        return Boolean(url(new URL(cur)));
+      } catch {
+        return false;
       }
-      throw new Error(`waitForURL timed out after ${timeout}ms`);
+    } : url instanceof RegExp ? (() => {
+      const re = new RegExp(url.source, url.flags.replace(/g/g, ""));
+      return (cur) => re.test(cur);
+    })() : (() => {
+      const re = globToRegex2(this.resolveUrl(url));
+      return (cur) => re.test(cur);
+    })();
+    const start = Date.now();
+    let lastUrl = this.currentUrl;
+    while (true) {
+      if (this.closed) {
+        throw new Error("waitForURL: page was closed");
+      }
+      const remaining = Math.max(1, timeout - (Date.now() - start));
+      try {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
+          query: { query: "page_url" },
+          timeout_ms: Math.min(5000, remaining)
+        });
+        const cur = String(resp.data?.payload ?? "");
+        this.currentUrl = cur;
+        lastUrl = cur;
+        if (matcher(cur))
+          return;
+      } catch (err) {
+        if (this.isFatalPollError(err))
+          throw err;
+      }
+      const left = timeout - (Date.now() - start);
+      if (left <= 0) {
+        throw new Error(`waitForURL timed out after ${timeout}ms (last URL: ${lastUrl})`);
+      }
+      await abortableDelay(Math.min(30, left));
     }
-    const expected = url instanceof RegExp ? {
-      match_kind: "regex",
-      source: url.source,
-      flags: url.flags.replace(/g/g, "")
-    } : { match_kind: "regex", source: globToRegex2(this.resolveUrl(url)).source, flags: "" };
-    await this.client.send(this.sessionId, "assert_page", {
-      assertion: { assert: "to_have_url", expected },
-      negate: false,
-      timeout_ms: timeout
-    });
-    const resp = await this.client.send(this.sessionId, "locator_query", {
-      query: { query: "page_url" }
-    });
-    this.currentUrl = String(resp.data?.payload ?? this.currentUrl);
+  }
+  async waitForNavigation(options) {
+    const timeout = this.resolveNavTimeout(options?.timeout);
+    const waitUntil = options?.waitUntil ?? "load";
+    const start = Date.now();
+    const awaitLoadIfNeeded = async () => {
+      if (waitUntil !== "commit") {
+        const remaining = Math.max(100, timeout - (Date.now() - start));
+        await this.waitForLoadState(waitUntil, { timeout: remaining });
+      }
+    };
+    if (options?.url !== undefined) {
+      await this.waitForURL(options.url, { timeout });
+      await awaitLoadIfNeeded();
+      return null;
+    }
+    let startUrl = this.currentUrl;
+    if (!startUrl) {
+      try {
+        const initResp = await this.client.send(this.sessionId, "locator_query", {
+          query: { query: "page_url" },
+          timeout_ms: Math.min(5000, timeout)
+        });
+        if (initResp.data?.payload) {
+          startUrl = String(initResp.data.payload);
+          this.currentUrl = startUrl;
+        }
+      } catch (err) {
+        if (this.isFatalPollError(err))
+          throw err;
+      }
+    }
+    while (true) {
+      if (this.closed) {
+        throw new Error("waitForNavigation: page was closed");
+      }
+      const remaining = Math.max(1, timeout - (Date.now() - start));
+      try {
+        const resp = await this.client.send(this.sessionId, "locator_query", {
+          query: { query: "page_url" },
+          timeout_ms: Math.min(5000, remaining)
+        });
+        const cur = String(resp.data?.payload ?? "");
+        this.currentUrl = cur;
+        if (cur && cur !== startUrl) {
+          await awaitLoadIfNeeded();
+          return null;
+        }
+      } catch (err) {
+        if (this.isFatalPollError(err))
+          throw err;
+      }
+      const left = timeout - (Date.now() - start);
+      if (left <= 0) {
+        throw new Error(`waitForNavigation timed out after ${timeout}ms`);
+      }
+      await abortableDelay(Math.min(30, left));
+    }
   }
   async waitForTimeout(timeout) {
     await abortableDelay(timeout);
@@ -13283,6 +12561,9 @@ class APIRequestContextImpl {
     return this.fetch(url, { ...options, method: "DELETE" });
   }
   async storageState(options) {
+    if (this.disposed !== null) {
+      throw new Error(`apiRequestContext.storageState: ${this.disposed}`);
+    }
     const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
       await fs7.mkdir(path6.dirname(options.path), { recursive: true });
@@ -13598,6 +12879,1436 @@ instrumentApi(VideoImpl.prototype, "video", undefined, [
   "markFailed",
   "isFinalized"
 ]);
+async function createStandaloneRequestContext(options = {}) {
+  const jar = new CookieJar;
+  if (options.storageState) {
+    let state2;
+    if (typeof options.storageState === "string") {
+      const raw = await fs7.readFile(path6.resolve(process.cwd(), options.storageState), "utf8");
+      state2 = JSON.parse(raw);
+    } else {
+      state2 = options.storageState;
+    }
+    if (Array.isArray(state2?.cookies)) {
+      jar.add(state2.cookies);
+    }
+  }
+  return new APIRequestContextImpl({
+    baseURL: options.baseURL,
+    extraHTTPHeaders: options.extraHTTPHeaders,
+    ignoreHTTPSErrors: options.ignoreHTTPSErrors,
+    cookies: jarCookieStore(jar),
+    timeout: options.timeout
+  });
+}
+
+// src/expect.ts
+import assert from "node:assert/strict";
+import fs8 from "node:fs";
+import { STATUS_CODES } from "node:http";
+import path7 from "node:path";
+
+// src/ariaTemplate.ts
+function unshiftAriaTemplate(snapshot) {
+  const lines = snapshot.split(/\r\n|\n|\r/);
+  let start = 0;
+  while (start < lines.length && !lines[start].trim())
+    start++;
+  let end = lines.length;
+  while (end > start && !lines[end - 1].trim())
+    end--;
+  const trimmed = lines.slice(start, end);
+  if (!trimmed.length)
+    return "";
+  let prefix = Infinity;
+  for (const line of trimmed) {
+    if (!line.trim())
+      continue;
+    const m = line.match(/^(\s*)/);
+    if (m && m[1].length < prefix)
+      prefix = m[1].length;
+  }
+  if (!Number.isFinite(prefix))
+    prefix = 0;
+  return trimmed.map((line) => line.trim() ? line.substring(prefix) : "").join(`
+`);
+}
+function normalizeWhitespace(text) {
+  return text.replace(/[\u200b\u00ad]/g, "").replace(/[\r\n\s\t]+/g, " ").trim();
+}
+function textValue(value) {
+  return { raw: value, normalized: normalizeWhitespace(value) };
+}
+
+class YamlError extends Error {
+}
+function resolvePlain(raw) {
+  if (raw === "" || raw === "~" || /^(null|Null|NULL)$/.test(raw))
+    return null;
+  if (/^(true|True|TRUE)$/.test(raw))
+    return true;
+  if (/^(false|False|FALSE)$/.test(raw))
+    return false;
+  if (/^[-+]?(0|[1-9][0-9]*)$/.test(raw))
+    return Number(raw);
+  if (/^0o[0-7]+$/.test(raw))
+    return parseInt(raw.slice(2), 8);
+  if (/^0x[0-9a-fA-F]+$/.test(raw))
+    return parseInt(raw.slice(2), 16);
+  if (/^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$/.test(raw))
+    return Number(raw);
+  if (/^[-+]?\.(inf|Inf|INF)$/.test(raw))
+    return raw.startsWith("-") ? -Infinity : Infinity;
+  if (/^\.(nan|NaN|NAN)$/.test(raw))
+    return NaN;
+  return raw;
+}
+function applyTagToPlain(raw, tag) {
+  if (tag === "!!str" || tag === "!" || tag === "tag:yaml.org,2002:str" || tag === "!<tag:yaml.org,2002:str>") {
+    return raw;
+  }
+  if (tag === "!!null" || tag === "tag:yaml.org,2002:null" || tag === "!<tag:yaml.org,2002:null>") {
+    return null;
+  }
+  if (tag === "!!bool" || tag === "tag:yaml.org,2002:bool" || tag === "!<tag:yaml.org,2002:bool>") {
+    if (/^(true|True|TRUE)$/.test(raw))
+      return true;
+    if (/^(false|False|FALSE)$/.test(raw))
+      return false;
+  }
+  return resolvePlain(raw);
+}
+var DQ_ESCAPES = {
+  "0": "\x00",
+  a: "\x07",
+  b: "\b",
+  t: "\t",
+  "\t": "\t",
+  n: `
+`,
+  v: "\v",
+  f: "\f",
+  r: "\r",
+  e: "\x1B",
+  " ": " ",
+  '"': '"',
+  "/": "/",
+  "\\": "\\",
+  N: "",
+  _: " ",
+  L: "\u2028",
+  P: "\u2029"
+};
+function skipSpaces(text, pos) {
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t"))
+    pos++;
+  return pos;
+}
+function atLineEnd(text, pos) {
+  const p = skipSpaces(text, pos);
+  return p >= text.length || text[p] === "#";
+}
+function isSeqLine(text) {
+  return text === "-" || text.startsWith("- ") || text.startsWith("-\t");
+}
+function isDocStart(raw) {
+  return raw === "---" || /^---[\s\t]/.test(raw);
+}
+function isDocEnd(raw) {
+  return raw === "..." || /^\.\.\.[\s\t]/.test(raw);
+}
+function leadingSpaces(raw) {
+  let n = 0;
+  while (n < raw.length && raw[n] === " ")
+    n++;
+  return n;
+}
+function readProps(text, pos, lineNo) {
+  let anchor;
+  let tag;
+  let p = skipSpaces(text, pos);
+  while (p < text.length) {
+    const ch = text[p];
+    if (ch === "&") {
+      if (anchor !== undefined)
+        throw new YamlError(`Duplicate anchor at line ${lineNo}`);
+      const start = p + 1;
+      let end = start;
+      while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+        end++;
+      if (end === start)
+        throw new YamlError(`Empty anchor name at line ${lineNo}`);
+      anchor = text.slice(start, end);
+      p = skipSpaces(text, end);
+      continue;
+    }
+    if (ch === "!") {
+      if (tag !== undefined)
+        throw new YamlError(`Duplicate tag at line ${lineNo}`);
+      let end = p + 1;
+      if (text[end] === "<") {
+        end++;
+        while (end < text.length && text[end] !== ">")
+          end++;
+        if (end >= text.length)
+          throw new YamlError(`Unterminated verbatim tag at line ${lineNo}`);
+        end++;
+      } else {
+        while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+          end++;
+      }
+      tag = text.slice(p, end);
+      p = skipSpaces(text, end);
+      continue;
+    }
+    break;
+  }
+  return { anchor, tag, pos: p };
+}
+function readAliasName(text, pos, lineNo) {
+  const start = pos + 1;
+  let end = start;
+  while (end < text.length && !/[\s\[\]{},]/.test(text[end]))
+    end++;
+  if (end === start)
+    throw new YamlError(`Empty alias name at line ${lineNo}`);
+  return { name: text.slice(start, end), end };
+}
+function finalizeMapEntries(rawEntries, lineNo) {
+  const hasMerge = rawEntries.some((e) => !e.key.quoted && e.key.value === "<<");
+  if (!hasMerge)
+    return rawEntries;
+  const explicitKeys = new Set;
+  for (const e of rawEntries) {
+    if (!e.key.quoted && e.key.value === "<<")
+      continue;
+    explicitKeys.add(String(e.key.value));
+  }
+  const out = [];
+  const mergedKeys = new Set;
+  const addFromMap = (m) => {
+    for (const entry of m.entries) {
+      const k = String(entry.key.value);
+      if (!explicitKeys.has(k) && !mergedKeys.has(k)) {
+        mergedKeys.add(k);
+        out.push(entry);
+      }
+    }
+  };
+  for (const e of rawEntries) {
+    if (!e.key.quoted && e.key.value === "<<") {
+      if (e.value.kind === "map") {
+        addFromMap(e.value);
+      } else if (e.value.kind === "seq") {
+        for (const item of e.value.items) {
+          if (item.kind !== "map") {
+            throw new YamlError(`Merge key "<<" sequence must contain only mappings (line ${lineNo})`);
+          }
+          addFromMap(item);
+        }
+      } else {
+        throw new YamlError(`Merge key "<<" value must be a mapping or sequence of mappings (line ${lineNo})`);
+      }
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+function lineHasMappingColon(trimmed) {
+  if (!trimmed || trimmed.startsWith("#") || isSeqLine(trimmed))
+    return false;
+  let i = 0;
+  const ch = trimmed[0];
+  if (ch === '"') {
+    i++;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        i++;
+        break;
+      }
+      i++;
+    }
+    i = skipSpaces(trimmed, i);
+    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
+  }
+  if (ch === "'") {
+    i++;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        i++;
+        break;
+      }
+      i++;
+    }
+    i = skipSpaces(trimmed, i);
+    return trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1]));
+  }
+  while (i < trimmed.length) {
+    if (trimmed[i] === "#" && i > 0 && /\s/.test(trimmed[i - 1]))
+      return false;
+    if (trimmed[i] === ":" && (i + 1 === trimmed.length || /\s/.test(trimmed[i + 1])))
+      return true;
+    i++;
+  }
+  return false;
+}
+
+class YamlReader {
+  rawLines;
+  lineIdx = 0;
+  overlay = null;
+  anchors = new Map;
+  constructor(source) {
+    this.rawLines = source.split(/\r\n|\n|\r/);
+  }
+  advanceLine(toIdx) {
+    this.lineIdx = toIdx ?? this.lineIdx + 1;
+    this.overlay = null;
+  }
+  skipBlankAndComments() {
+    if (this.overlay && this.overlay.lineIdx === this.lineIdx)
+      return;
+    while (this.lineIdx < this.rawLines.length) {
+      const raw = this.rawLines[this.lineIdx];
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) {
+        this.lineIdx++;
+        continue;
+      }
+      break;
+    }
+  }
+  peekLine() {
+    if (this.overlay && this.overlay.lineIdx === this.lineIdx) {
+      return {
+        indent: this.overlay.indent,
+        text: this.overlay.text,
+        no: this.lineIdx + 1,
+        rawCol: this.overlay.rawCol
+      };
+    }
+    this.skipBlankAndComments();
+    if (this.lineIdx >= this.rawLines.length)
+      return null;
+    const raw = this.rawLines[this.lineIdx];
+    const leadMatch = raw.match(/^\s*/);
+    if (/\t/.test(leadMatch[0])) {
+      throw new YamlError(`Tabs are not allowed as indentation (line ${this.lineIdx + 1})`);
+    }
+    const text = raw.trimEnd();
+    const trimmed = text.trimStart();
+    const indent = text.length - trimmed.length;
+    return { indent, text: trimmed, no: this.lineIdx + 1, rawCol: indent };
+  }
+  resolveAlias(name, lineNo) {
+    const target = this.anchors.get(name);
+    if (!target)
+      throw new YamlError(`Undefined alias *${name} at line ${lineNo}`);
+    return target;
+  }
+  registerAnchor(anchor, node) {
+    if (anchor !== undefined)
+      this.anchors.set(anchor, node);
+    return node;
+  }
+  parseDocument() {
+    this.skipBlankAndComments();
+    if (this.lineIdx >= this.rawLines.length)
+      return null;
+    const firstRaw = this.rawLines[this.lineIdx];
+    if (isDocStart(firstRaw)) {
+      const rest = firstRaw.slice(3).trim();
+      if (!rest || rest.startsWith("#")) {
+        this.advanceLine();
+        this.skipBlankAndComments();
+        if (this.lineIdx >= this.rawLines.length)
+          return null;
+      } else {
+        const startCol = firstRaw.indexOf(rest, 3);
+        this.overlay = { lineIdx: this.lineIdx, indent: 0, text: rest, rawCol: startCol };
+      }
+    }
+    const first = this.peekLine();
+    if (!first || first.indent === 0 && isDocEnd(first.text))
+      return null;
+    const node = this.parseBlockNodeAt(first, -1);
+    const trailing = this.peekLine();
+    if (trailing && trailing.indent === 0 && isDocEnd(trailing.text)) {
+      return node;
+    }
+    if (trailing) {
+      throw new YamlError(`Unexpected content at line ${trailing.no}: ${trailing.text}`);
+    }
+    return node;
+  }
+  parseSeq(indent) {
+    const startLine = this.peekLine();
+    const seq = { kind: "seq", items: [], line: startLine.no };
+    for (;; ) {
+      const l = this.peekLine();
+      if (!l)
+        break;
+      if (l.indent === 0 && (isDocStart(l.text) || isDocEnd(l.text)))
+        break;
+      if (l.indent < indent)
+        break;
+      if (l.indent > indent)
+        throw new YamlError(`Bad indentation of a sequence entry (line ${l.no})`);
+      if (!isSeqLine(l.text))
+        break;
+      const rest = l.text.slice(1);
+      const contentOffset = rest.length - rest.trimStart().length + 1;
+      const content = l.text.slice(contentOffset);
+      const itemCol = indent + contentOffset;
+      const itemRawCol = l.rawCol + contentOffset;
+      if (!content || content.startsWith("#")) {
+        this.advanceLine();
+        const next = this.peekLine();
+        if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+          seq.items.push(this.parseBlockNodeAt(next, indent));
+        } else {
+          seq.items.push({ kind: "scalar", value: null, line: l.no });
+        }
+        continue;
+      }
+      if (isSeqLine(content)) {
+        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
+        seq.items.push(this.parseSeq(itemCol));
+        continue;
+      }
+      if (content[0] === "&" || content[0] === "!") {
+        const props = readProps(content, 0, l.no);
+        if (atLineEnd(content, props.pos)) {
+          this.advanceLine();
+          const next = this.peekLine();
+          let itemNode;
+          if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+            itemNode = this.parseBlockNodeAt(next, indent, props.tag);
+          } else {
+            itemNode = { kind: "scalar", value: applyTagToPlain("", props.tag), line: l.no };
+          }
+          seq.items.push(this.registerAnchor(props.anchor, itemNode));
+          continue;
+        }
+        const afterProps = content.slice(props.pos);
+        const afterRawCol = itemRawCol + props.pos;
+        if (afterProps[0] === "[" || afterProps[0] === "{") {
+          const flowNode = this.parseFlowFrom(this.lineIdx, afterRawCol);
+          seq.items.push(this.registerAnchor(props.anchor, flowNode));
+          continue;
+        }
+        if (afterProps[0] === "|" || afterProps[0] === ">") {
+          const blockNode = this.parseBlockScalar(afterProps, 0, indent, l.no);
+          seq.items.push(this.registerAnchor(props.anchor, blockNode));
+          continue;
+        }
+        if (afterProps[0] === "*") {
+          const { name, end } = readAliasName(afterProps, 0, l.no);
+          if (!atLineEnd(afterProps, end))
+            throw new YamlError(`Unexpected content after alias at line ${l.no}`);
+          this.advanceLine();
+          seq.items.push(this.registerAnchor(props.anchor, this.resolveAlias(name, l.no)));
+          continue;
+        }
+        if (isSeqLine(afterProps)) {
+          this.overlay = { lineIdx: this.lineIdx, indent: itemCol + props.pos, text: afterProps, rawCol: afterRawCol };
+          seq.items.push(this.registerAnchor(props.anchor, this.parseSeq(itemCol + props.pos)));
+          continue;
+        }
+        this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: afterProps, rawCol: afterRawCol };
+        const node = this.parseMapOrScalar(itemCol, indent, props.tag);
+        seq.items.push(this.registerAnchor(props.anchor, node));
+        continue;
+      }
+      if (content[0] === "*") {
+        const { name, end } = readAliasName(content, 0, l.no);
+        if (!atLineEnd(content, end)) {
+          throw new YamlError(`Unexpected content after alias at line ${l.no}`);
+        }
+        this.advanceLine();
+        seq.items.push(this.resolveAlias(name, l.no));
+        continue;
+      }
+      if (content[0] === "[" || content[0] === "{") {
+        seq.items.push(this.parseFlowFrom(this.lineIdx, itemRawCol));
+        continue;
+      }
+      if (content[0] === "|" || content[0] === ">") {
+        seq.items.push(this.parseBlockScalar(content, 0, indent, l.no));
+        continue;
+      }
+      this.overlay = { lineIdx: this.lineIdx, indent: itemCol, text: content, rawCol: itemRawCol };
+      seq.items.push(this.parseMapOrScalar(itemCol, indent));
+    }
+    return seq;
+  }
+  parseBlockNodeAt(next, parentIndent, tag) {
+    if (isSeqLine(next.text))
+      return this.parseSeq(next.indent);
+    if (next.text[0] === "[" || next.text[0] === "{")
+      return this.parseFlowFrom(this.lineIdx, next.rawCol);
+    if (next.text[0] === "|" || next.text[0] === ">")
+      return this.parseBlockScalar(next.text, 0, parentIndent, next.no);
+    if (next.text[0] === "&" || next.text[0] === "!") {
+      const props = readProps(next.text, 0, next.no);
+      const effTag = props.tag ?? tag;
+      if (atLineEnd(next.text, props.pos)) {
+        this.advanceLine();
+        const deeper = this.peekLine();
+        const inner = deeper && deeper.indent > parentIndent ? this.parseBlockNodeAt(deeper, parentIndent, effTag) : { kind: "scalar", value: applyTagToPlain("", effTag), line: next.no };
+        return this.registerAnchor(props.anchor, inner);
+      }
+      const after = next.text.slice(props.pos);
+      const afterRawCol = next.rawCol + props.pos;
+      if (after[0] === "[" || after[0] === "{") {
+        return this.registerAnchor(props.anchor, this.parseFlowFrom(this.lineIdx, afterRawCol));
+      }
+      if (after[0] === "|" || after[0] === ">") {
+        return this.registerAnchor(props.anchor, this.parseBlockScalar(after, 0, parentIndent, next.no));
+      }
+      if (after[0] === "*") {
+        const { name, end } = readAliasName(after, 0, next.no);
+        if (!atLineEnd(after, end))
+          throw new YamlError(`Unexpected content after alias at line ${next.no}`);
+        this.advanceLine();
+        return this.registerAnchor(props.anchor, this.resolveAlias(name, next.no));
+      }
+      this.overlay = { lineIdx: this.lineIdx, indent: next.indent, text: after, rawCol: afterRawCol };
+      return this.registerAnchor(props.anchor, this.parseMapOrScalar(next.indent, parentIndent, effTag));
+    }
+    if (next.text[0] === "*") {
+      const { name, end } = readAliasName(next.text, 0, next.no);
+      if (!atLineEnd(next.text, end))
+        throw new YamlError(`Unexpected content after alias at line ${next.no}`);
+      this.advanceLine();
+      return this.resolveAlias(name, next.no);
+    }
+    return this.parseMapOrScalar(next.indent, parentIndent, tag);
+  }
+  readQuotedScalar(startLineIdx, startCol, quote) {
+    const startLineNo = startLineIdx + 1;
+    let out = "";
+    let li = startLineIdx;
+    let col = startCol + 1;
+    const isDouble = quote === '"';
+    for (;; ) {
+      if (li >= this.rawLines.length) {
+        throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
+      }
+      const line = this.rawLines[li];
+      if (col >= line.length) {
+        out = out.replace(/[ \t]+$/, "");
+        let emptyCount = 0;
+        li++;
+        while (li < this.rawLines.length && this.rawLines[li].trim() === "") {
+          emptyCount++;
+          li++;
+        }
+        if (li >= this.rawLines.length) {
+          throw new YamlError(`Missing closing ${quote}quote at line ${startLineNo}`);
+        }
+        out += emptyCount === 0 ? " " : `
+`.repeat(emptyCount);
+        col = skipSpaces(this.rawLines[li], 0);
+        continue;
+      }
+      const ch = line[col];
+      if (isDouble) {
+        if (ch === '"') {
+          return {
+            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
+            endLineIdx: li,
+            endCol: col + 1
+          };
+        }
+        if (ch === "\\") {
+          const n = line[col + 1];
+          if (n === undefined) {
+            li++;
+            if (li >= this.rawLines.length) {
+              throw new YamlError(`Missing closing "quote at line ${startLineNo}`);
+            }
+            col = skipSpaces(this.rawLines[li], 0);
+            continue;
+          }
+          if (n === "x" || n === "u" || n === "U") {
+            const len = n === "x" ? 2 : n === "u" ? 4 : 8;
+            const hex = line.slice(col + 2, col + 2 + len);
+            if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len) {
+              throw new YamlError(`Invalid escape sequence at line ${li + 1}`);
+            }
+            out += String.fromCodePoint(parseInt(hex, 16));
+            col += 2 + len;
+            continue;
+          }
+          if (!(n in DQ_ESCAPES)) {
+            throw new YamlError(`Invalid escape sequence \\${n} at line ${li + 1}`);
+          }
+          out += DQ_ESCAPES[n];
+          col += 2;
+          continue;
+        }
+        out += ch;
+        col++;
+      } else {
+        if (ch === "'") {
+          if (line[col + 1] === "'") {
+            out += "'";
+            col += 2;
+            continue;
+          }
+          return {
+            value: { kind: "scalar", value: out, line: startLineNo, quoted: true },
+            endLineIdx: li,
+            endCol: col + 1
+          };
+        }
+        out += ch;
+        col++;
+      }
+    }
+  }
+  readPlainSegment(text, pos, lineNo, asKey) {
+    let i = pos;
+    while (i < text.length) {
+      if (text[i] === "#" && i > pos && /\s/.test(text[i - 1]))
+        break;
+      if (text[i] === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+        if (asKey)
+          break;
+        throw new YamlError(`Nested mappings are not allowed in compact mappings (line ${lineNo})`);
+      }
+      i++;
+    }
+    const raw = text.slice(pos, i).trimEnd();
+    return { raw, end: pos + raw.length };
+  }
+  readPlainContinuations(firstRaw, minIndent, tag) {
+    let acc = firstRaw;
+    for (;; ) {
+      let scan = this.lineIdx;
+      let emptyCount = 0;
+      while (scan < this.rawLines.length && this.rawLines[scan].trim() === "") {
+        emptyCount++;
+        scan++;
+      }
+      if (scan >= this.rawLines.length)
+        break;
+      const raw = this.rawLines[scan];
+      const lead = raw.match(/^\s*/)[0];
+      if (/\t/.test(lead))
+        break;
+      const trimmed = raw.trimEnd().trimStart();
+      if (!trimmed || trimmed.startsWith("#"))
+        break;
+      const ind = raw.trimEnd().length - trimmed.length;
+      if (ind < minIndent)
+        break;
+      if (ind === 0 && (isDocStart(trimmed) || isDocEnd(trimmed)))
+        break;
+      if (isSeqLine(trimmed) || lineHasMappingColon(trimmed))
+        break;
+      let end = trimmed.length;
+      for (let i = 1;i < trimmed.length; i++) {
+        if (trimmed[i] === "#" && /\s/.test(trimmed[i - 1])) {
+          end = i;
+          break;
+        }
+      }
+      const part = trimmed.slice(0, end).trimEnd();
+      acc += (emptyCount === 0 ? " " : `
+`.repeat(emptyCount)) + part;
+      this.advanceLine(scan + 1);
+    }
+    return applyTagToPlain(acc, tag);
+  }
+  parseBlockScalar(headerLine, pos, parentIndent, lineNo) {
+    const style = headerLine[pos];
+    let p = pos + 1;
+    let chomp = "clip";
+    let explicitIndent = 0;
+    while (p < headerLine.length && headerLine[p] !== " " && headerLine[p] !== "\t" && headerLine[p] !== "#") {
+      const ch = headerLine[p];
+      if (ch === "-" && chomp === "clip") {
+        chomp = "strip";
+        p++;
+      } else if (ch === "+" && chomp === "clip") {
+        chomp = "keep";
+        p++;
+      } else if (ch >= "1" && ch <= "9" && explicitIndent === 0) {
+        explicitIndent = Number(ch);
+        p++;
+      } else {
+        throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
+      }
+    }
+    if (!atLineEnd(headerLine, p)) {
+      throw new YamlError(`Invalid block scalar header at line ${lineNo}`);
+    }
+    this.advanceLine();
+    let contentIndent;
+    if (explicitIndent > 0) {
+      contentIndent = (parentIndent < 0 ? 0 : parentIndent) + explicitIndent;
+    } else {
+      let scan = this.lineIdx;
+      let maxEmptySpaces = 0;
+      contentIndent = -1;
+      while (scan < this.rawLines.length) {
+        const raw = this.rawLines[scan];
+        if (raw.trim() === "") {
+          const sp = leadingSpaces(raw);
+          if (sp > maxEmptySpaces)
+            maxEmptySpaces = sp;
+          scan++;
+          continue;
+        }
+        const ind = leadingSpaces(raw);
+        if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
+          break;
+        if (ind > parentIndent) {
+          contentIndent = ind;
+        }
+        break;
+      }
+      if (contentIndent === -1) {
+        contentIndent = Math.max(parentIndent + 1, maxEmptySpaces);
+      }
+    }
+    const collected = [];
+    while (this.lineIdx < this.rawLines.length) {
+      const raw = this.rawLines[this.lineIdx];
+      if (raw.trim() === "") {
+        collected.push({ empty: true, text: raw.length > contentIndent ? raw.slice(contentIndent) : "" });
+        this.lineIdx++;
+        continue;
+      }
+      const ind = leadingSpaces(raw);
+      if (ind < contentIndent)
+        break;
+      if (ind === 0 && (isDocStart(raw) || isDocEnd(raw)))
+        break;
+      collected.push({ empty: false, text: raw.slice(contentIndent) });
+      this.lineIdx++;
+    }
+    this.overlay = null;
+    const endedAtEofTrailingEmpty = this.lineIdx === this.rawLines.length && this.rawLines.length > 0 && this.rawLines[this.rawLines.length - 1] === "";
+    let trailingEmpty = 0;
+    while (collected.length > 0 && collected[collected.length - 1].empty) {
+      collected.pop();
+      trailingEmpty++;
+    }
+    if (endedAtEofTrailingEmpty && trailingEmpty > 0) {
+      trailingEmpty--;
+    }
+    if (collected.length === 0) {
+      const val = chomp === "keep" ? `
+`.repeat(trailingEmpty) : "";
+      return { kind: "scalar", value: val, line: lineNo, quoted: true };
+    }
+    let body = "";
+    if (style === "|") {
+      body = collected.map((c) => c.empty ? c.text : c.text).join(`
+`);
+    } else {
+      let idx = 0;
+      let prevMoreIndented = false;
+      let hadContent = false;
+      while (idx < collected.length) {
+        if (collected[idx].empty) {
+          let emptyRun = 0;
+          while (idx < collected.length && collected[idx].empty) {
+            emptyRun++;
+            idx++;
+          }
+          if (!hadContent) {
+            body += `
+`.repeat(emptyRun);
+          } else if (idx < collected.length) {
+            const nextMore = collected[idx].text.startsWith(" ") || collected[idx].text.startsWith("\t");
+            body += `
+`.repeat(prevMoreIndented || nextMore ? emptyRun + 1 : emptyRun);
+          }
+          continue;
+        }
+        const curText = collected[idx].text;
+        const curMore = curText.startsWith(" ") || curText.startsWith("\t");
+        if (hadContent && !collected[idx - 1].empty) {
+          body += prevMoreIndented || curMore ? `
+` : " ";
+        }
+        body += curText;
+        hadContent = true;
+        prevMoreIndented = curMore;
+        idx++;
+      }
+    }
+    if (chomp === "clip")
+      body += `
+`;
+    else if (chomp === "keep")
+      body += `
+`.repeat(1 + trailingEmpty);
+    return { kind: "scalar", value: body, line: lineNo, quoted: true };
+  }
+  parseFlowFrom(startLineIdx, startCol) {
+    const cursor = { line: startLineIdx, col: startCol };
+    const peek = () => {
+      if (cursor.line >= this.rawLines.length)
+        return "";
+      const ln = this.rawLines[cursor.line];
+      return cursor.col < ln.length ? ln[cursor.col] : `
+`;
+    };
+    const advance = () => {
+      if (cursor.line >= this.rawLines.length)
+        return;
+      const ln = this.rawLines[cursor.line];
+      if (cursor.col < ln.length) {
+        cursor.col++;
+      } else {
+        cursor.line++;
+        cursor.col = 0;
+      }
+    };
+    const skipWsAndComments = () => {
+      while (cursor.line < this.rawLines.length) {
+        const ln = this.rawLines[cursor.line];
+        if (cursor.col >= ln.length) {
+          cursor.line++;
+          cursor.col = 0;
+          continue;
+        }
+        const ch = ln[cursor.col];
+        if (ch === " " || ch === "\t") {
+          cursor.col++;
+          continue;
+        }
+        if (ch === "#") {
+          cursor.line++;
+          cursor.col = 0;
+          continue;
+        }
+        break;
+      }
+    };
+    const isFlowIndicator = (ch) => ch === "," || ch === "[" || ch === "]" || ch === "{" || ch === "}";
+    const readFlowQuoted = (quote) => {
+      const res = this.readQuotedScalar(cursor.line, cursor.col, quote);
+      cursor.line = res.endLineIdx;
+      cursor.col = res.endCol;
+      return res.value;
+    };
+    const readFlowPlain = (tag) => {
+      const startLineNo = cursor.line + 1;
+      let acc = "";
+      let firstSegment = true;
+      for (;; ) {
+        const ln = this.rawLines[cursor.line];
+        let segStart = cursor.col;
+        let i = segStart;
+        let hitStop = false;
+        while (i < ln.length) {
+          const ch = ln[i];
+          if (isFlowIndicator(ch)) {
+            hitStop = true;
+            break;
+          }
+          if (ch === "#" && i > segStart && /\s/.test(ln[i - 1])) {
+            hitStop = true;
+            break;
+          }
+          if (ch === ":") {
+            const next = ln[i + 1];
+            if (next === undefined || /\s/.test(next) || isFlowIndicator(next)) {
+              hitStop = true;
+              break;
+            }
+          }
+          i++;
+        }
+        const seg = ln.slice(segStart, i).trimEnd();
+        if (firstSegment) {
+          acc = seg;
+          firstSegment = false;
+        } else {
+          acc += seg;
+        }
+        cursor.col = i;
+        if (hitStop || cursor.col < ln.length)
+          break;
+        let scanLine = cursor.line + 1;
+        let emptyCount = 0;
+        while (scanLine < this.rawLines.length && this.rawLines[scanLine].trim() === "") {
+          emptyCount++;
+          scanLine++;
+        }
+        if (scanLine >= this.rawLines.length)
+          break;
+        const nextLn = this.rawLines[scanLine];
+        const nextCol = skipSpaces(nextLn, 0);
+        const nextCh = nextLn[nextCol];
+        if (!nextCh || nextCh === "#" || isFlowIndicator(nextCh))
+          break;
+        if (nextCh === ":" && (nextCol + 1 >= nextLn.length || /\s/.test(nextLn[nextCol + 1]) || isFlowIndicator(nextLn[nextCol + 1])))
+          break;
+        acc += emptyCount === 0 ? " " : `
+`.repeat(emptyCount);
+        cursor.line = scanLine;
+        cursor.col = nextCol;
+      }
+      return { kind: "scalar", value: applyTagToPlain(acc, tag), line: startLineNo };
+    };
+    const readFlowNode = () => {
+      skipWsAndComments();
+      const lineNo = cursor.line + 1;
+      let anchor;
+      let tag;
+      while (cursor.line < this.rawLines.length) {
+        const ch2 = peek();
+        if (ch2 === "&") {
+          const ln = this.rawLines[cursor.line];
+          const p = readProps(ln, cursor.col, lineNo);
+          if (p.anchor !== undefined)
+            anchor = p.anchor;
+          if (p.tag !== undefined)
+            tag = p.tag;
+          cursor.col = p.pos;
+          skipWsAndComments();
+          continue;
+        }
+        if (ch2 === "!") {
+          const ln = this.rawLines[cursor.line];
+          const p = readProps(ln, cursor.col, lineNo);
+          if (p.anchor !== undefined)
+            anchor = p.anchor;
+          if (p.tag !== undefined)
+            tag = p.tag;
+          cursor.col = p.pos;
+          skipWsAndComments();
+          continue;
+        }
+        break;
+      }
+      const ch = peek();
+      if (ch === "*") {
+        const ln = this.rawLines[cursor.line];
+        const { name, end } = readAliasName(ln, cursor.col, cursor.line + 1);
+        cursor.col = end;
+        return this.registerAnchor(anchor, this.resolveAlias(name, cursor.line + 1));
+      }
+      if (ch === "[") {
+        return this.registerAnchor(anchor, readFlowSeq());
+      }
+      if (ch === "{") {
+        return this.registerAnchor(anchor, readFlowMap());
+      }
+      if (ch === '"' || ch === "'") {
+        return this.registerAnchor(anchor, readFlowQuoted(ch));
+      }
+      return this.registerAnchor(anchor, readFlowPlain(tag));
+    };
+    const readFlowSeq = () => {
+      const seqLine = cursor.line + 1;
+      advance();
+      const items = [];
+      for (;; ) {
+        skipWsAndComments();
+        if (cursor.line >= this.rawLines.length) {
+          throw new YamlError(`Unterminated flow sequence starting at line ${seqLine}`);
+        }
+        if (peek() === "]") {
+          advance();
+          break;
+        }
+        const itemLine = cursor.line + 1;
+        const node = readFlowNode();
+        skipWsAndComments();
+        if (peek() === ":") {
+          const ln = this.rawLines[cursor.line];
+          const nextCh = ln[cursor.col + 1];
+          if (nextCh === undefined || /\s/.test(nextCh) || isFlowIndicator(nextCh)) {
+            if (node.kind !== "scalar") {
+              throw new YamlError(`Complex flow mapping keys are not supported (line ${itemLine})`);
+            }
+            advance();
+            skipWsAndComments();
+            let val;
+            if (peek() === "," || peek() === "]") {
+              val = { kind: "scalar", value: null, line: cursor.line + 1 };
+            } else {
+              val = readFlowNode();
+            }
+            items.push({ kind: "map", entries: [{ key: node, value: val }], line: itemLine });
+          } else {
+            items.push(node);
+          }
+        } else {
+          items.push(node);
+        }
+        skipWsAndComments();
+        const sep = peek();
+        if (sep === ",") {
+          advance();
+          continue;
+        }
+        if (sep === "]") {
+          advance();
+          break;
+        }
+        throw new YamlError(`Expected "," or "]" in flow sequence at line ${cursor.line + 1}`);
+      }
+      return { kind: "seq", items, line: seqLine };
+    };
+    const readFlowMap = () => {
+      const mapLine = cursor.line + 1;
+      advance();
+      const rawEntries = [];
+      for (;; ) {
+        skipWsAndComments();
+        if (cursor.line >= this.rawLines.length) {
+          throw new YamlError(`Unterminated flow mapping starting at line ${mapLine}`);
+        }
+        if (peek() === "}") {
+          advance();
+          break;
+        }
+        const entryLine = cursor.line + 1;
+        const keyNode = readFlowNode();
+        if (keyNode.kind !== "scalar") {
+          throw new YamlError(`Complex flow mapping keys are not supported (line ${entryLine})`);
+        }
+        skipWsAndComments();
+        let value;
+        if (peek() === ":") {
+          advance();
+          skipWsAndComments();
+          if (peek() === "," || peek() === "}") {
+            value = { kind: "scalar", value: null, line: cursor.line + 1 };
+          } else {
+            value = readFlowNode();
+          }
+        } else if (peek() === "," || peek() === "}") {
+          value = { kind: "scalar", value: null, line: entryLine };
+        } else {
+          throw new YamlError(`Expected ":" in flow mapping at line ${cursor.line + 1}`);
+        }
+        rawEntries.push({ key: keyNode, value });
+        skipWsAndComments();
+        const sep = peek();
+        if (sep === ",") {
+          advance();
+          continue;
+        }
+        if (sep === "}") {
+          advance();
+          break;
+        }
+        throw new YamlError(`Expected "," or "}" in flow mapping at line ${cursor.line + 1}`);
+      }
+      return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
+    };
+    const result = readFlowNode();
+    if (cursor.line < this.rawLines.length) {
+      if (!atLineEnd(this.rawLines[cursor.line], cursor.col)) {
+        throw new YamlError(`Unexpected content after flow collection at line ${cursor.line + 1}`);
+      }
+      this.advanceLine(cursor.line + 1);
+    } else {
+      this.advanceLine(cursor.line);
+    }
+    return result;
+  }
+  readLineLeadingScalar(l, asKey, tag) {
+    const ch = l.text[0];
+    if (ch === '"' || ch === "'") {
+      const res = this.readQuotedScalar(this.lineIdx, l.rawCol, ch);
+      return { value: res.value, endLineIdx: res.endLineIdx, endCol: res.endCol, isQuoted: true };
+    }
+    const seg = this.readPlainSegment(l.text, 0, l.no, asKey);
+    return {
+      value: { kind: "scalar", value: applyTagToPlain(seg.raw, tag), line: l.no },
+      endLineIdx: this.lineIdx,
+      endCol: l.rawCol + seg.end,
+      isQuoted: false
+    };
+  }
+  parseMapOrScalar(indent, parentIndent, tag) {
+    const l = this.peekLine();
+    const firstRead = this.readLineLeadingScalar(l, true, tag);
+    const endRawLine = this.rawLines[firstRead.endLineIdx];
+    const afterKey = skipSpaces(endRawLine, firstRead.endCol);
+    const hasColon = endRawLine[afterKey] === ":" && (afterKey + 1 === endRawLine.length || /\s/.test(endRawLine[afterKey + 1]));
+    if (!hasColon) {
+      if (!atLineEnd(endRawLine, firstRead.endCol)) {
+        throw new YamlError(`Unexpected content at line ${firstRead.endLineIdx + 1}: ${l.text}`);
+      }
+      this.advanceLine(firstRead.endLineIdx + 1);
+      if (!firstRead.isQuoted) {
+        const rawFirst = this.readPlainSegment(l.text, 0, l.no, true).raw;
+        const minContIndent = parentIndent < 0 ? indent + 1 : Math.min(indent, parentIndent + 1);
+        const combined = this.readPlainContinuations(rawFirst, minContIndent, tag);
+        return { kind: "scalar", value: combined, line: l.no };
+      }
+      return firstRead.value;
+    }
+    const mapLine = l.no;
+    const rawEntries = [];
+    for (;; ) {
+      const cur = this.peekLine();
+      const keyRead = this.readLineLeadingScalar(cur, true);
+      const keyEndRaw = this.rawLines[keyRead.endLineIdx];
+      const colon = skipSpaces(keyEndRaw, keyRead.endCol);
+      if (keyEndRaw[colon] !== ":") {
+        throw new YamlError(`Implicit map keys need to be followed by map values (line ${cur.no})`);
+      }
+      const valueStart = skipSpaces(keyEndRaw, colon + 1);
+      const valueLineIdx = keyRead.endLineIdx;
+      const valueLineNo = valueLineIdx + 1;
+      let value;
+      if (valueStart < keyEndRaw.length && keyEndRaw[valueStart] !== "#") {
+        const props = readProps(keyEndRaw, valueStart, valueLineNo);
+        if (atLineEnd(keyEndRaw, props.pos)) {
+          this.advanceLine(valueLineIdx + 1);
+          const next = this.peekLine();
+          let blockVal;
+          if (next && isSeqLine(next.text) && next.indent >= indent) {
+            blockVal = this.parseSeq(next.indent);
+          } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+            blockVal = this.parseBlockNodeAt(next, indent, props.tag);
+          } else {
+            blockVal = { kind: "scalar", value: applyTagToPlain("", props.tag), line: valueLineNo };
+          }
+          value = this.registerAnchor(props.anchor, blockVal);
+        } else {
+          const valCh = keyEndRaw[props.pos];
+          if (valCh === "[" || valCh === "{") {
+            value = this.registerAnchor(props.anchor, this.parseFlowFrom(valueLineIdx, props.pos));
+          } else if (valCh === "|" || valCh === ">") {
+            this.lineIdx = valueLineIdx;
+            this.overlay = null;
+            value = this.registerAnchor(props.anchor, this.parseBlockScalar(keyEndRaw, props.pos, indent, valueLineNo));
+          } else if (valCh === "*") {
+            const { name, end } = readAliasName(keyEndRaw, props.pos, valueLineNo);
+            if (!atLineEnd(keyEndRaw, end)) {
+              throw new YamlError(`Unexpected content after alias at line ${valueLineNo}`);
+            }
+            this.advanceLine(valueLineIdx + 1);
+            value = this.registerAnchor(props.anchor, this.resolveAlias(name, valueLineNo));
+          } else if (valCh === '"' || valCh === "'") {
+            const q = this.readQuotedScalar(valueLineIdx, props.pos, valCh);
+            if (!atLineEnd(this.rawLines[q.endLineIdx], q.endCol)) {
+              throw new YamlError(`Unexpected content at line ${q.endLineIdx + 1}`);
+            }
+            this.advanceLine(q.endLineIdx + 1);
+            value = this.registerAnchor(props.anchor, q.value);
+          } else {
+            const seg = this.readPlainSegment(keyEndRaw, props.pos, valueLineNo, false);
+            if (!atLineEnd(keyEndRaw, seg.end)) {
+              throw new YamlError(`Unexpected content at line ${valueLineNo}: ${cur.text}`);
+            }
+            this.advanceLine(valueLineIdx + 1);
+            const combined = this.readPlainContinuations(seg.raw, indent + 1, props.tag);
+            value = this.registerAnchor(props.anchor, { kind: "scalar", value: combined, line: valueLineNo });
+          }
+        }
+      } else {
+        this.advanceLine(valueLineIdx + 1);
+        const next = this.peekLine();
+        if (next && isSeqLine(next.text) && next.indent >= indent) {
+          value = this.parseSeq(next.indent);
+        } else if (next && next.indent > indent && !(next.indent === 0 && (isDocStart(next.text) || isDocEnd(next.text)))) {
+          value = this.parseBlockNodeAt(next, indent);
+        } else {
+          value = { kind: "scalar", value: null, line: cur.no };
+        }
+      }
+      rawEntries.push({ key: keyRead.value, value });
+      const after = this.peekLine();
+      if (!after || after.indent !== indent || isSeqLine(after.text) || after.indent === 0 && (isDocStart(after.text) || isDocEnd(after.text))) {
+        break;
+      }
+    }
+    return { kind: "map", entries: finalizeMapEntries(rawEntries, mapLine), line: mapLine };
+  }
+}
+class ParserError extends Error {
+  pos;
+  constructor(message, pos) {
+    super(message);
+    this.pos = pos;
+  }
+}
+
+class KeyParser {
+  input;
+  pos = 0;
+  length;
+  static parse(text) {
+    try {
+      return new KeyParser(text).parseKey();
+    } catch (e) {
+      if (e instanceof ParserError)
+        throw new Error(e.message + `:
+
+` + text + `
+` + " ".repeat(e.pos) + `^
+`);
+      throw e;
+    }
+  }
+  constructor(input) {
+    this.input = input;
+    this.length = input.length;
+  }
+  peek() {
+    return this.input[this.pos] || "";
+  }
+  next() {
+    return this.pos < this.length ? this.input[this.pos++] : null;
+  }
+  eof() {
+    return this.pos >= this.length;
+  }
+  isWhitespace() {
+    return !this.eof() && /\s/.test(this.peek());
+  }
+  skipWhitespace() {
+    while (this.isWhitespace())
+      this.pos++;
+  }
+  readIdentifier(type) {
+    if (this.eof())
+      this.throwError(`Unexpected end of input when expecting ${type}`);
+    const start = this.pos;
+    while (!this.eof() && /[a-zA-Z]/.test(this.peek()))
+      this.pos++;
+    return this.input.slice(start, this.pos);
+  }
+  readString() {
+    let result = "";
+    let escaped = false;
+    while (!this.eof()) {
+      const ch = this.next();
+      if (escaped) {
+        result += ch;
+        escaped = false;
+      } else if (ch === "\\")
+        escaped = true;
+      else if (ch === '"')
+        return result;
+      else
+        result += ch;
+    }
+    this.throwError("Unterminated string");
+  }
+  throwError(message, offset = 0) {
+    throw new ParserError(message, offset || this.pos);
+  }
+  readRegex() {
+    let result = "";
+    let escaped = false;
+    let insideClass = false;
+    while (!this.eof()) {
+      const ch = this.next();
+      if (escaped) {
+        result += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+        result += ch;
+      } else if (ch === "/" && !insideClass) {
+        try {
+          new RegExp(result);
+        } catch (e) {
+          this.throwError(`Invalid regular expression /${result}/: ${e.message}`);
+        }
+        return { pattern: result };
+      } else if (ch === "[") {
+        insideClass = true;
+        result += ch;
+      } else if (ch === "]" && insideClass) {
+        result += ch;
+        insideClass = false;
+      } else
+        result += ch;
+    }
+    this.throwError("Unterminated regex");
+  }
+  readStringOrRegex() {
+    const ch = this.peek();
+    if (ch === '"') {
+      this.next();
+      return normalizeWhitespace(this.readString());
+    }
+    if (ch === "/") {
+      this.next();
+      return this.readRegex();
+    }
+    return null;
+  }
+  readAttributes(result) {
+    let errorPos = this.pos;
+    for (;; ) {
+      this.skipWhitespace();
+      if (this.peek() !== "[")
+        break;
+      this.next();
+      this.skipWhitespace();
+      errorPos = this.pos;
+      const flagName = this.readIdentifier("attribute");
+      this.skipWhitespace();
+      let flagValue = "";
+      if (this.peek() === "=") {
+        this.next();
+        this.skipWhitespace();
+        errorPos = this.pos;
+        while (this.peek() !== "]" && !this.isWhitespace() && !this.eof())
+          flagValue += this.next();
+      }
+      this.skipWhitespace();
+      if (this.peek() !== "]")
+        this.throwError("Expected ]");
+      this.next();
+      this.applyAttribute(result, flagName, flagValue || "true", errorPos);
+    }
+  }
+  parseKey() {
+    this.skipWhitespace();
+    const role = this.readIdentifier("role");
+    this.skipWhitespace();
+    const name = this.readStringOrRegex() || "";
+    const result = { kind: "role", role, name };
+    this.readAttributes(result);
+    this.skipWhitespace();
+    if (!this.eof())
+      this.throwError("Unexpected input");
+    return result;
+  }
+  applyAttribute(node, key, value, errorPos) {
+    const check = (ok, message) => {
+      if (!ok)
+        this.throwError(message, errorPos);
+    };
+    switch (key) {
+      case "checked":
+        check(value === "true" || value === "false" || value === "mixed", 'Value of "checked" attribute must be a boolean or "mixed"');
+        node.checked = value === "true" ? true : value === "false" ? false : "mixed";
+        return;
+      case "disabled":
+        check(value === "true" || value === "false", 'Value of "disabled" attribute must be a boolean');
+        node.disabled = value === "true";
+        return;
+      case "expanded":
+        check(value === "true" || value === "false", 'Value of "expanded" attribute must be a boolean');
+        node.expanded = value === "true";
+        return;
+      case "active":
+        check(value === "true" || value === "false", 'Value of "active" attribute must be a boolean');
+        node.active = value === "true";
+        return;
+      case "invalid":
+        check(value === "true" || value === "false" || value === "grammar" || value === "spelling", 'Value of "invalid" attribute must be a boolean, "grammar" or "spelling"');
+        node.invalid = value === "true" ? true : value === "false" ? false : value;
+        return;
+      case "level":
+        check(!isNaN(Number(value)), 'Value of "level" attribute must be a number');
+        node.level = Number(value);
+        return;
+      case "pressed":
+        check(value === "true" || value === "false" || value === "mixed", 'Value of "pressed" attribute must be a boolean or "mixed"');
+        node.pressed = value === "true" ? true : value === "false" ? false : "mixed";
+        return;
+      case "selected":
+        check(value === "true" || value === "false", 'Value of "selected" attribute must be a boolean');
+        node.selected = value === "true";
+        return;
+    }
+    check(false, `Unsupported attribute [${key}]`);
+  }
+}
+function parseAriaTemplate(text) {
+  let doc;
+  try {
+    doc = new YamlReader(text).parseDocument();
+  } catch (e) {
+    if (e instanceof YamlError)
+      throw new Error(e.message);
+    throw e;
+  }
+  if (!doc || doc.kind !== "seq")
+    throw new Error('Aria snapshot must be a YAML sequence, elements starting with " -"');
+  const convertSeq = (container, seq) => {
+    for (const item of seq.items) {
+      if (item.kind === "scalar" && typeof item.value === "string") {
+        container.children = container.children || [];
+        container.children.push(KeyParser.parse(item.value));
+        continue;
+      }
+      if (item.kind === "map") {
+        convertMap(container, item);
+        continue;
+      }
+      throw new Error("Sequence items should be strings or maps");
+    }
+  };
+  const convertMap = (container, map) => {
+    for (const { key, value } of map.entries) {
+      container.children = container.children || [];
+      if (typeof key.value !== "string")
+        throw new Error("Only string keys are supported");
+      if (key.value === "text") {
+        if (value.kind !== "scalar" || typeof value.value !== "string")
+          throw new Error("Text value should be a string");
+        container.children.push({ kind: "text", text: textValue(value.value) });
+        continue;
+      }
+      if (key.value === "/children") {
+        if (value.kind !== "scalar" || value.value !== "contain" && value.value !== "equal" && value.value !== "deep-equal") {
+          throw new Error('Strict value should be "contain", "equal" or "deep-equal"');
+        }
+        container.containerMode = value.value;
+        continue;
+      }
+      if (key.value.startsWith("/")) {
+        if (value.kind !== "scalar" || typeof value.value !== "string")
+          throw new Error("Property value should be a string");
+        container.props = container.props ?? {};
+        container.props[key.value.slice(1)] = textValue(value.value);
+        continue;
+      }
+      const childNode = KeyParser.parse(key.value);
+      if (value.kind === "scalar") {
+        const type = typeof value.value;
+        if (value.value === null || type !== "string" && type !== "number" && type !== "boolean") {
+          throw new Error("Node value should be a string or a sequence");
+        }
+        container.children.push({ ...childNode, children: [{ kind: "text", text: textValue(String(value.value)) }] });
+        continue;
+      }
+      if (value.kind === "seq") {
+        container.children.push(childNode);
+        convertSeq(childNode, value);
+        continue;
+      }
+      throw new Error("Map values should be strings or sequences");
+    }
+  };
+  const fragment = { kind: "role", role: "fragment" };
+  convertSeq(fragment, doc);
+  if (fragment.children?.length === 1 && (!fragment.containerMode || fragment.containerMode === "contain")) {
+    return fragment.children[0];
+  }
+  return fragment;
+}
 
 // src/audits/redact.ts
 var SENSITIVE_PARAM_RE = /^(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|token|auth|session[_-]?id|sig|signature)$/i;
@@ -15262,7 +15973,14 @@ function makeLocatorAssertions(loc, negate, soft = false, customMatchers = {}) {
 Expected: ${negate ? "not " : ""}${expectedDesc}
 Received: ${received}`), soft);
   };
+  const rawValueBase = makeValueAssertions(loc, negate, soft, false, {});
+  const valueBase = {};
+  for (const k of Object.keys(rawValueBase)) {
+    if (k !== "not")
+      valueBase[k] = rawValueBase[k];
+  }
   return attachCustomMatchers({
+    ...valueBase,
     get not() {
       return makeLocatorAssertions(loc, !negate, soft, customMatchers);
     },
@@ -15577,7 +16295,14 @@ function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
         throw err;
     }
   };
+  const rawValueBase = makeValueAssertions(page, negate, soft, false, {});
+  const valueBase = {};
+  for (const k of Object.keys(rawValueBase)) {
+    if (k !== "not")
+      valueBase[k] = rawValueBase[k];
+  }
   return attachCustomMatchers({
+    ...valueBase,
     get not() {
       return makePageAssertions(page, !negate, soft, customMatchers);
     },
@@ -16692,19 +17417,33 @@ function buildTestFn(customFixtures, mode = {}) {
     }
     const reg = getRegistry();
     const scope = topScope();
+    if (typeof titleOrCond === "function" && (mode.skip || mode.fixme)) {
+      if (globalThis.__playrightActiveTestInfo) {
+        throw new Error(`test.${mode.fixme ? "fixme" : "skip"}(callback) can only be called at file or describe scope, not inside a test body`);
+      }
+      if (!scope.skipConditions)
+        scope.skipConditions = [];
+      scope.skipConditions.push({
+        fn: titleOrCond,
+        reason: typeof fnOrReason === "string" ? fnOrReason : undefined,
+        fixme: !!mode.fixme
+      });
+      return;
+    }
     if (typeof titleOrCond === "boolean" || titleOrCond === undefined) {
       if (titleOrCond === true) {
         throw new Error(`__PR_SKIP__:${typeof fnOrReason === "string" ? fnOrReason : ""}`);
       }
       return;
     }
-    if (typeof fnOrReason !== "function") {
-      throw new Error("test(title, fn) requires a test body function");
+    if (typeof titleOrCond !== "string" || typeof fnOrReason !== "function") {
+      throw new Error("test(title, fn) requires a test title string and a test body function");
     }
     const allBeforeEach = reg.scopeStack.flatMap((s) => s.beforeEachHooks);
     const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
     const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
     const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    const allSkipConditions = reg.scopeStack.flatMap((s) => s.skipConditions ?? []);
     const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
     const scopeFixme = reg.scopeStack.some((s) => !!s.fixme);
     const scopeOnly = reg.scopeStack.some((s) => !!s.only);
@@ -16735,6 +17474,7 @@ function buildTestFn(customFixtures, mode = {}) {
       afterEachHooks: allAfterEach,
       beforeAllHooks: allBeforeAll,
       afterAllHooks: allAfterAll,
+      skipConditions: allSkipConditions.length > 0 ? allSkipConditions : undefined,
       scopes,
       fn: fnOrReason,
       serialScopeId: serialScope?.scopeId,
@@ -16946,6 +17686,9 @@ function mergeTests(...tests) {
 var test = buildTestFn({});
 
 // src/index.ts
+var request = {
+  newContext: createStandaloneRequestContext
+};
 var DEVICE_PRESETS = {
   "Desktop Chrome": { engine: "chromium", viewport: { width: 1280, height: 720 } },
   "Desktop Edge": { engine: "chromium", viewport: { width: 1280, height: 720 } },
@@ -16982,6 +17725,7 @@ export {
   runSecurityAudit,
   runPerformanceBudget,
   runAccessibilityAudit,
+  request,
   mergeTests,
   mergeExpects,
   expect,

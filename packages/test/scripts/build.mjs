@@ -94,7 +94,7 @@ const runnerSrc = fs.readFileSync(path.join(srcDir, 'runner.ts'), 'utf8');
 
 const expectAssertionsBlock = extractBetween(
   expectSrc,
-  'export interface LocatorAssertions {',
+  "export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {",
   '\nfunction makeLocatorAssertions('
 );
 const expectFnBlock = extractBetween(
@@ -131,6 +131,7 @@ export declare const test: TestType<BuiltinFixtures>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export declare function mergeTests<T extends readonly TestType<any>[]>(...tests: T): TestType<MergedTestFixtures<T>>;
 export declare const devices: Record<string, PlayRightUseOptions>;
+export declare const request: APIRequest;
 export declare const selectors: Selectors;
 export declare function defineConfig(config: PlayRightConfig): PlayRightConfig;
 `;

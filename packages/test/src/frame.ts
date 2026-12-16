@@ -1,17 +1,24 @@
 import type {
   AriaRole,
   ByRoleOptions,
+  ClickOptions,
   ElementHandle,
+  FilePayload,
+  ForceTimeoutOptions,
   Frame,
   FrameLocator,
+  HoverOptions,
   JSHandle,
   Locator,
   LocatorFilterOptions,
   Page,
+  PressOptions,
   Response,
+  SelectOptionInput,
   TimeoutOption,
   WaitForSelectorOptions,
 } from './types.ts';
+import { serializeEvaluateArg } from './serializeArg.ts';
 import {
   containsJSHandle,
   dollarEvalOnHost,
@@ -192,9 +199,9 @@ export class FrameImpl implements Frame {
     }
     const rawExpr =
       typeof pageFunction === 'function'
-        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
         : arg !== undefined
-          ? `(${pageFunction})(${JSON.stringify(arg)})`
+          ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
     const wrapBox =
       typeof pageFunction === 'function' || arg !== undefined || !/[;{}]/.test(rawExpr);
@@ -368,6 +375,103 @@ export class FrameImpl implements Frame {
 
   getByTestId(testId: string | RegExp): Locator {
     return this.scope().getByTestId(testId);
+  }
+
+  private targetLocator(selector: string, options?: { strict?: boolean }): Locator {
+    const loc = this.locator(selector);
+    return options?.strict ? loc : loc.first();
+  }
+
+  async click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).click(options);
+  }
+
+  async dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).dblclick(options);
+  }
+
+  async fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).fill(value, options);
+  }
+
+  async focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).focus(options);
+  }
+
+  async hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).hover(options);
+  }
+
+  async press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).press(key, options);
+  }
+
+  async check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).check(options);
+  }
+
+  async uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).uncheck(options);
+  }
+
+  async selectOption(
+    selector: string,
+    values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<string[]> {
+    return this.targetLocator(selector, options).selectOption(values === null ? [] : values, options);
+  }
+
+  async setInputFiles(
+    selector: string,
+    files: string | string[] | FilePayload | FilePayload[],
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void> {
+    await this.targetLocator(selector, options).setInputFiles(files, options);
+  }
+
+  async textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
+    return this.targetLocator(selector, options).textContent(options);
+  }
+
+  async innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
+    return this.targetLocator(selector, options).innerText(options);
+  }
+
+  async innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
+    return this.targetLocator(selector, options).innerHTML(options);
+  }
+
+  async getAttribute(selector: string, name: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
+    return this.targetLocator(selector, options).getAttribute(name, options);
+  }
+
+  async inputValue(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
+    return this.targetLocator(selector, options).inputValue(options);
+  }
+
+  async isVisible(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isVisible(options);
+  }
+
+  async isHidden(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isHidden(options);
+  }
+
+  async isEnabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isEnabled(options);
+  }
+
+  async isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isDisabled(options);
+  }
+
+  async isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isChecked(options);
+  }
+
+  async isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isEditable(options);
   }
 }
 

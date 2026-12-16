@@ -3838,14 +3838,18 @@ impl EnginePage for ChromiumPage {
 
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError> {
         let parsed = playright_engine::parse_key_chord(key_chord);
-        let modifiers = self.mouse.lock().unwrap().modifiers | parsed.modifiers;
         let key_token = parsed.key;
+        let self_mod = modifier_bit_for_token(key_token);
+        let base_modifiers = self.mouse.lock().unwrap().modifiers | parsed.modifiers;
+        let modifiers = base_modifiers | self_mod;
 
-        let (key, code, vk, text) = map_key_descriptor(key_token);
-        let text = if modifiers & 8 != 0 {
-            text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
+        let (key, code, vk, raw_text) = map_key_descriptor(key_token);
+        let text = if modifiers & (2 | 4) != 0 {
+            None
+        } else if modifiers & 8 != 0 {
+            raw_text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
         } else {
-            text
+            raw_text
         };
         let mut down_params = json!({
             "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
@@ -3859,6 +3863,13 @@ impl EnginePage for ChromiumPage {
             down_params["text"] = json!(t);
             down_params["unmodifiedText"] = json!(t);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let cmds = mac_editing_commands(modifiers, &code);
+            if !cmds.is_empty() {
+                down_params["commands"] = json!(cmds);
+            }
+        }
 
         self.conn
             .call(
@@ -3868,33 +3879,37 @@ impl EnginePage for ChromiumPage {
             )
             .await?;
 
-        self.conn
+        let up_res = self
+            .conn
             .call(
                 Some(&self.cdp_session_id),
                 "Input.dispatchKeyEvent",
                 Some(json!({
                     "type": "keyUp",
-                    "modifiers": modifiers,
+                    "modifiers": modifiers & !self_mod,
                     "key": key,
                     "code": code,
                     "windowsVirtualKeyCode": vk,
                     "nativeVirtualKeyCode": vk,
                 })),
             )
-            .await?;
+            .await;
         // Playwright: press = down + up, so a modifier pressed this way ends released.
-        self.mouse.lock().unwrap().modifiers &= !modifier_bit_for_token(key_token);
+        self.mouse.lock().unwrap().modifiers &= !self_mod;
+        up_res?;
         Ok(())
     }
 
     async fn key_down(&self, key_token: &str) -> Result<(), EngineError> {
         let mod_bit = modifier_bit_for_token(key_token);
         let modifiers = self.mouse.lock().unwrap().modifiers | mod_bit;
-        let (key, code, vk, text) = map_key_descriptor(key_token);
-        let text = if modifiers & 8 != 0 {
-            text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
+        let (key, code, vk, raw_text) = map_key_descriptor(key_token);
+        let text = if modifiers & (2 | 4) != 0 {
+            None
+        } else if modifiers & 8 != 0 {
+            raw_text.map(|t| if t.len() == 1 { t.to_ascii_uppercase() } else { t })
         } else {
-            text
+            raw_text
         };
         let mut down_params = json!({
             "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
@@ -3907,6 +3922,13 @@ impl EnginePage for ChromiumPage {
         if let Some(t) = text {
             down_params["text"] = json!(t);
             down_params["unmodifiedText"] = json!(t);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let cmds = mac_editing_commands(modifiers, &code);
+            if !cmds.is_empty() {
+                down_params["commands"] = json!(cmds);
+            }
         }
         self.conn
             .call(
@@ -8397,6 +8419,90 @@ async fn cdp_event_router(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_editing_commands(modifiers: u32, code: &str) -> &'static [&'static str] {
+    // CDP modifier bits: Alt = 1, Control = 2, Meta = 4, Shift = 8.
+    const ALT: u32 = 1;
+    const CTRL: u32 = 2;
+    const META: u32 = 4;
+    const SHIFT: u32 = 8;
+
+    let normalized_buf;
+    let norm_code = if code.len() == 1 {
+        let ch = code.as_bytes()[0];
+        if ch.is_ascii_alphabetic() {
+            normalized_buf = format!("Key{}", (ch as char).to_ascii_uppercase());
+            normalized_buf.as_str()
+        } else {
+            code
+        }
+    } else {
+        code
+    };
+
+    match (modifiers, norm_code) {
+        (0, "Backspace") => &["deleteBackward"],
+        (0, "Delete") => &["deleteForward"],
+        (0, "ArrowLeft") => &["moveLeft"],
+        (SHIFT, "ArrowLeft") => &["moveLeftAndModifySelection"],
+        (0, "ArrowRight") => &["moveRight"],
+        (SHIFT, "ArrowRight") => &["moveRightAndModifySelection"],
+        (0, "ArrowUp") => &["moveUp"],
+        (SHIFT, "ArrowUp") => &["moveUpAndModifySelection"],
+        (0, "ArrowDown") => &["moveDown"],
+        (SHIFT, "ArrowDown") => &["moveDownAndModifySelection"],
+        (META, "ArrowLeft") => &["moveToLeftEndOfLine"],
+        (m, "ArrowLeft") if m == META | SHIFT => &["moveToLeftEndOfLineAndModifySelection"],
+        (META, "ArrowRight") => &["moveToRightEndOfLine"],
+        (m, "ArrowRight") if m == META | SHIFT => &["moveToRightEndOfLineAndModifySelection"],
+        (META, "ArrowUp") => &["moveToBeginningOfDocument"],
+        (m, "ArrowUp") if m == META | SHIFT => &["moveToBeginningOfDocumentAndModifySelection"],
+        (META, "ArrowDown") => &["moveToEndOfDocument"],
+        (m, "ArrowDown") if m == META | SHIFT => &["moveToEndOfDocumentAndModifySelection"],
+        (META, "Backspace") => &["deleteToBeginningOfLine"],
+        (ALT, "ArrowLeft") => &["moveWordLeft"],
+        (m, "ArrowLeft") if m == ALT | SHIFT => &["moveWordLeftAndModifySelection"],
+        (ALT, "ArrowRight") => &["moveWordRight"],
+        (m, "ArrowRight") if m == ALT | SHIFT => &["moveWordRightAndModifySelection"],
+        (ALT, "ArrowUp") => &["moveBackward", "moveToBeginningOfParagraph"],
+        (m, "ArrowUp") if m == ALT | SHIFT => &["moveParagraphBackwardAndModifySelection"],
+        (ALT, "ArrowDown") => &["moveForward", "moveToEndOfParagraph"],
+        (m, "ArrowDown") if m == ALT | SHIFT => &["moveParagraphForwardAndModifySelection"],
+        (ALT, "Backspace") => &["deleteWordBackward"],
+        (ALT, "Delete") => &["deleteWordForward"],
+        (CTRL, "KeyA") => &["moveToBeginningOfParagraph"],
+        (m, "KeyA") if m == CTRL | SHIFT => &["moveToBeginningOfParagraphAndModifySelection"],
+        (CTRL, "KeyE") => &["moveToEndOfParagraph"],
+        (m, "KeyE") if m == CTRL | SHIFT => &["moveToEndOfParagraphAndModifySelection"],
+        (CTRL, "KeyB") => &["moveBackward"],
+        (m, "KeyB") if m == CTRL | SHIFT => &["moveBackwardAndModifySelection"],
+        (CTRL, "KeyF") => &["moveForward"],
+        (m, "KeyF") if m == CTRL | SHIFT => &["moveForwardAndModifySelection"],
+        (CTRL, "KeyN") => &["moveDown"],
+        (m, "KeyN") if m == CTRL | SHIFT => &["moveDownAndModifySelection"],
+        (CTRL, "KeyP") => &["moveUp"],
+        (m, "KeyP") if m == CTRL | SHIFT => &["moveUpAndModifySelection"],
+        (CTRL, "KeyD") => &["deleteForward"],
+        (CTRL, "KeyH") => &["deleteBackward"],
+        (CTRL, "KeyK") => &["deleteToEndOfParagraph"],
+        (CTRL, "KeyT") => &["transpose"],
+        (CTRL, "KeyO") => &["insertNewlineIgnoringFieldEditor"],
+        (CTRL, "KeyV") => &["pageDown"],
+        (CTRL, "KeyY") => &["yank"],
+        (META, "KeyA") => &["selectAll"],
+        (META, "KeyC") => &["copy"],
+        (META, "KeyV") => &["paste"],
+        (META, "KeyX") => &["cut"],
+        (META, "KeyZ") => &["undo"],
+        (m, "KeyZ") if m == META | SHIFT => &["redo"],
+        (0, "Home") => &["scrollToBeginningOfDocument"],
+        (SHIFT, "Home") => &["moveToBeginningOfDocumentAndModifySelection"],
+        (0, "End") => &["scrollToEndOfDocument"],
+        (SHIFT, "End") => &["moveToEndOfDocumentAndModifySelection"],
+        _ => &[],
     }
 }
 

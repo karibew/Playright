@@ -1,4 +1,9 @@
-import type { PlayRightConfig, PlayRightUseOptions } from './types.ts';
+import type { APIRequest, PlayRightConfig, PlayRightUseOptions } from './types.ts';
+import { createStandaloneRequestContext } from './page.ts';
+
+export const request: APIRequest = {
+  newContext: createStandaloneRequestContext,
+};
 
 export { expect, mergeExpects } from './expect.ts';
 export type {
@@ -28,6 +33,7 @@ export type {
   AddLocatorHandlerOptions,
   AddScriptTagOptions,
   AddStyleTagOptions,
+  APIRequest,
   APIRequestContext,
   APIRequestNewContextOptions,
   APIRequestOptions,
