@@ -1,5 +1,6 @@
 mod blob_report;
 mod client;
+mod compare_cmd;
 mod explore_cmd;
 mod fix_cmd;
 mod flake_diagnosis;
@@ -25,7 +26,7 @@ mod visual_review;
 mod watch;
 mod watch_test;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use playright_daemon::config::RuntimePaths;
 use playright_protocol::{
     parse_batch_step, CheckOpts, ClickOpts, Command, DiffEnginesOpts, EngineKind, EvalOpts,
@@ -139,6 +140,131 @@ impl From<ScrollDirArg> for ScrollDirection {
             ScrollDirArg::Right => ScrollDirection::Right,
         }
     }
+}
+
+#[derive(Args)]
+struct TestArgs {
+    targets: Vec<String>,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(long)]
+    workers: Option<usize>,
+    #[arg(long)]
+    grep: Option<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    reporter: Option<String>,
+    #[arg(short = 'u', long)]
+    update_snapshots: bool,
+    #[arg(long)]
+    retries: Option<usize>,
+    /// Run each test N times (default: 1)
+    #[arg(long, value_name = "N")]
+    repeat_each: Option<usize>,
+    #[arg(long)]
+    forbid_only: bool,
+    /// Folder for output artifacts (overrides `outputDir` in config)
+    #[arg(long, value_name = "DIR")]
+    output: Option<String>,
+    /// Stop after the first N failures (0 disables)
+    #[arg(long, value_name = "N")]
+    max_failures: Option<usize>,
+    /// Stop after the first failure (shorthand for --max-failures=1)
+    #[arg(short = 'x')]
+    fail_fast: bool,
+    /// Maximum time in milliseconds for the whole test run (0 disables)
+    #[arg(long, value_name = "MS")]
+    global_timeout: Option<u64>,
+    /// Only run tests not matching this regular expression
+    #[arg(long, value_name = "PATTERN")]
+    grep_invert: Option<String>,
+    /// Collect all tests and print them without running
+    #[arg(long)]
+    list: bool,
+    /// Exit with code 0 when no tests are found
+    #[arg(long)]
+    pass_with_no_tests: bool,
+    /// Exit with code 1 if any test is flaky (passed on retry)
+    #[arg(long)]
+    fail_on_flaky_tests: bool,
+    /// Only re-run the tests that failed in the last run
+    #[arg(long)]
+    last_failed: bool,
+    /// Only run test files changed since the given git ref (defaults to HEAD)
+    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", value_name = "REF")]
+    only_changed: Option<String>,
+    /// Shard tests and execute only the selected shard (1-based "index/total", e.g. 1/3)
+    #[arg(long, value_name = "CURRENT/TOTAL")]
+    shard: Option<String>,
+    /// Run tests in interactive debug mode (1 worker, headed browser, no timeouts, PWDEBUG=1)
+    #[arg(long)]
+    debug: bool,
+    /// Open interactive UI Mode web dashboard to browse and run tests
+    #[arg(long)]
+    ui: bool,
+    /// Host to bind the UI Mode server to
+    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
+    ui_host: String,
+    /// Port to bind the UI Mode server to (0 picks an available port)
+    #[arg(long, default_value_t = 0, value_name = "PORT")]
+    ui_port: u16,
+    /// Run built-in quality gates after each passing test (comma-separated: a11y,perf,security or all)
+    #[arg(long, value_name = "GATES")]
+    audit: Option<String>,
+    /// Downgrade failures of tests in `.playright/quarantine.json` to warnings (exit 0)
+    #[arg(long)]
+    quarantine: bool,
+    /// Watch files and re-run changed specs automatically on save
+    #[arg(long)]
+    watch: bool,
+    /// Select only specs impacted by git changes (direct, transitive imports, and route impact-map)
+    #[arg(long)]
+    impacted: bool,
+    /// Base git ref for `--impacted` diff (default: working tree vs HEAD, or default branch)
+    #[arg(long, value_name = "REF")]
+    base: Option<String>,
+    /// Override path for the persisted impact map (default: .playright/impact-map.json)
+    #[arg(long, value_name = "PATH")]
+    impact_map: Option<std::path::PathBuf>,
+    /// Deterministic network mock vault mode: record, replay, auto, or off
+    #[arg(long, value_name = "MODE")]
+    mock: Option<String>,
+    /// Override directory storing `.mock.json` vault files (default: .playright/mocks)
+    #[arg(long, value_name = "DIR")]
+    mock_dir: Option<std::path::PathBuf>,
+    /// Run tests across a viewport × theme × engine matrix (default: desktop,mobile x light,dark x chromium,webkit)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "default", value_name = "SPEC")]
+    matrix: Option<String>,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// Base run directory (e.g. test-results-base) or results.json file
+    base: std::path::PathBuf,
+    /// Head run directory (e.g. test-results-head) or results.json file
+    head: std::path::PathBuf,
+    /// Output PR-ready Markdown report
+    #[arg(long)]
+    markdown: bool,
+    /// Write report output atomically (0600, symlink-safe) to this path
+    #[arg(long, value_name = "PATH")]
+    out: Option<std::path::PathBuf>,
+    /// Exit with code 1 when any regression is detected
+    #[arg(long)]
+    fail_on_regression: bool,
+    /// Percentage threshold for CWV performance regressions (default: 15.0)
+    #[arg(long, default_value_t = 15.0, value_name = "PCT")]
+    perf_threshold_pct: f64,
+    /// Percentage threshold for test duration regressions (default: 25.0)
+    #[arg(long, default_value_t = 25.0, value_name = "PCT")]
+    duration_threshold_pct: f64,
+    /// Minimum duration increase in ms to report a duration regression (default: 100)
+    #[arg(long, default_value_t = 100, value_name = "MS")]
+    min_duration_delta_ms: u64,
+    /// Exclude flaky tests from regression counts
+    #[arg(long)]
+    ignore_flaky: bool,
 }
 
 #[derive(Subcommand)]
@@ -335,105 +461,14 @@ enum Subcommands {
         watch: bool,
     },
     /// Run @crewkit/playright E2E suite against warm playrightd
-    Test {
-        targets: Vec<String>,
-        #[arg(long)]
-        config: Option<String>,
-        #[arg(long)]
-        workers: Option<usize>,
-        #[arg(long)]
-        grep: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        reporter: Option<String>,
-        #[arg(short = 'u', long)]
-        update_snapshots: bool,
-        #[arg(long)]
-        retries: Option<usize>,
-        /// Run each test N times (default: 1)
-        #[arg(long, value_name = "N")]
-        repeat_each: Option<usize>,
-        #[arg(long)]
-        forbid_only: bool,
-        /// Folder for output artifacts (overrides `outputDir` in config)
-        #[arg(long, value_name = "DIR")]
-        output: Option<String>,
-        /// Stop after the first N failures (0 disables)
-        #[arg(long, value_name = "N")]
-        max_failures: Option<usize>,
-        /// Stop after the first failure (shorthand for --max-failures=1)
-        #[arg(short = 'x')]
-        fail_fast: bool,
-        /// Maximum time in milliseconds for the whole test run (0 disables)
-        #[arg(long, value_name = "MS")]
-        global_timeout: Option<u64>,
-        /// Only run tests not matching this regular expression
-        #[arg(long, value_name = "PATTERN")]
-        grep_invert: Option<String>,
-        /// Collect all tests and print them without running
-        #[arg(long)]
-        list: bool,
-        /// Exit with code 0 when no tests are found
-        #[arg(long)]
-        pass_with_no_tests: bool,
-        /// Exit with code 1 if any test is flaky (passed on retry)
-        #[arg(long)]
-        fail_on_flaky_tests: bool,
-        /// Only re-run the tests that failed in the last run
-        #[arg(long)]
-        last_failed: bool,
-        /// Only run test files changed since the given git ref (defaults to HEAD)
-        #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", value_name = "REF")]
-        only_changed: Option<String>,
-        /// Shard tests and execute only the selected shard (1-based "index/total", e.g. 1/3)
-        #[arg(long, value_name = "CURRENT/TOTAL")]
-        shard: Option<String>,
-        /// Run tests in interactive debug mode (1 worker, headed browser, no timeouts, PWDEBUG=1)
-        #[arg(long)]
-        debug: bool,
-        /// Open interactive UI Mode web dashboard to browse and run tests
-        #[arg(long)]
-        ui: bool,
-        /// Host to bind the UI Mode server to
-        #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
-        ui_host: String,
-        /// Port to bind the UI Mode server to (0 picks an available port)
-        #[arg(long, default_value_t = 0, value_name = "PORT")]
-        ui_port: u16,
-        /// Run built-in quality gates after each passing test (comma-separated: a11y,perf,security or all)
-        #[arg(long, value_name = "GATES")]
-        audit: Option<String>,
-        /// Downgrade failures of tests in `.playright/quarantine.json` to warnings (exit 0)
-        #[arg(long)]
-        quarantine: bool,
-        /// Watch files and re-run changed specs automatically on save
-        #[arg(long)]
-        watch: bool,
-        /// Select only specs impacted by git changes (direct, transitive imports, and route impact-map)
-        #[arg(long)]
-        impacted: bool,
-        /// Base git ref for `--impacted` diff (default: working tree vs HEAD, or default branch)
-        #[arg(long, value_name = "REF")]
-        base: Option<String>,
-        /// Override path for the persisted impact map (default: .playright/impact-map.json)
-        #[arg(long, value_name = "PATH")]
-        impact_map: Option<std::path::PathBuf>,
-        /// Deterministic network mock vault mode: record, replay, auto, or off
-        #[arg(long, value_name = "MODE")]
-        mock: Option<String>,
-        /// Override directory storing `.mock.json` vault files (default: .playright/mocks)
-        #[arg(long, value_name = "DIR")]
-        mock_dir: Option<std::path::PathBuf>,
-        /// Run tests across a viewport × theme × engine matrix (default: desktop,mobile x light,dark x chromium,webkit)
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "default", value_name = "SPEC")]
-        matrix: Option<String>,
-    },
+    Test(Box<TestArgs>),
     /// Inspect, verify, and clean deterministic network mock vaults
     Mock {
         #[command(subcommand)]
         action: mock_cmd::MockSubcommand,
     },
+    /// Compare two PlayRight test runs across status, duration, a11y, perf, security, and visual diffs
+    Compare(Box<CompareArgs>),
     /// Inspect flake history, flake scores, first-flaky commits, and manage test quarantine
     Flakes {
         /// Maximum number of flaky tests to display (when no subcommand is given)
@@ -1043,13 +1078,8 @@ async fn real_main() -> anyhow::Result<()> {
     }
     setup_cmd::SETUP_QUIET.store(cli.quiet || cli.json, std::sync::atomic::Ordering::Relaxed);
     let is_debug_test = matches!(
-        cli.command,
-        Subcommands::Test {
-            debug: true,
-            list: false,
-            ui: false,
-            ..
-        }
+        &cli.command,
+        Subcommands::Test(t) if t.debug && !t.list && !t.ui
     );
     let effective_headed = cli.headed || is_debug_test;
     if effective_headed {
@@ -1089,6 +1119,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::ShowReport { .. }
             | Subcommands::ShowTrace { .. }
             | Subcommands::Review { .. }
+            | Subcommands::Compare(_)
             | Subcommands::Flakes { .. }
             | Subcommands::Mock { .. }
             | Subcommands::Generate {
@@ -1102,8 +1133,6 @@ async fn real_main() -> anyhow::Result<()> {
             }
             | Subcommands::Record { .. }
             | Subcommands::Codegen { .. }
-            | Subcommands::Test { list: true, .. }
-            | Subcommands::Test { ui: true, .. }
             | Subcommands::Auth {
                 action: AuthSubcommand::Login { .. }
             }
@@ -1114,7 +1143,7 @@ async fn real_main() -> anyhow::Result<()> {
                     | DaemonSubcommand::Run { .. }
                     | DaemonSubcommand::Connect { .. }
             }
-    );
+    ) && !matches!(&cli.command, Subcommands::Test(t) if t.list || t.ui);
     if effective_headed && uses_daemon && !crate::client::is_remote_configured() {
         ensure_daemon_headed_mode(&paths, cli.quiet || cli.json).await?;
     }
@@ -1348,43 +1377,43 @@ async fn real_main() -> anyhow::Result<()> {
         .await;
     }
 
-    if let Subcommands::Test {
-        targets,
-        config,
-        workers,
-        grep,
-        project,
-        reporter,
-        update_snapshots,
-        retries,
-        repeat_each,
-        forbid_only,
-        output,
-        max_failures,
-        fail_fast,
-        global_timeout,
-        grep_invert,
-        list,
-        pass_with_no_tests,
-        fail_on_flaky_tests,
-        last_failed,
-        only_changed,
-        shard,
-        debug,
-        ui,
-        ui_host,
-        ui_port,
-        audit,
-        quarantine,
-        watch,
-        impacted,
-        base,
-        impact_map,
-        mock,
-        mock_dir,
-        matrix,
-    } = cli.command
-    {
+    if let Subcommands::Test(test_args) = cli.command {
+        let TestArgs {
+            targets,
+            config,
+            workers,
+            grep,
+            project,
+            reporter,
+            update_snapshots,
+            retries,
+            repeat_each,
+            forbid_only,
+            output,
+            max_failures,
+            fail_fast,
+            global_timeout,
+            grep_invert,
+            list,
+            pass_with_no_tests,
+            fail_on_flaky_tests,
+            last_failed,
+            only_changed,
+            shard,
+            debug,
+            ui,
+            ui_host,
+            ui_port,
+            audit,
+            quarantine,
+            watch,
+            impacted,
+            base,
+            impact_map,
+            mock,
+            mock_dir,
+            matrix,
+        } = *test_args;
         if let Some(ref raw_audit) = audit {
             test_runner::validate_audit_flag(raw_audit)?;
         }
@@ -1592,6 +1621,36 @@ async fn real_main() -> anyhow::Result<()> {
 
     if let Subcommands::Flakes { limit, all, action } = cli.command {
         let code = flakes_cmd::run_flakes_command(action, limit, all, cli.json)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    if let Subcommands::Compare(compare_args) = cli.command {
+        let CompareArgs {
+            base,
+            head,
+            markdown,
+            out,
+            fail_on_regression,
+            perf_threshold_pct,
+            duration_threshold_pct,
+            min_duration_delta_ms,
+            ignore_flaky,
+        } = *compare_args;
+        let code = compare_cmd::run_compare_command(compare_cmd::CompareOpts {
+            base,
+            head,
+            json: cli.json,
+            markdown,
+            out,
+            fail_on_regression,
+            perf_threshold_pct,
+            duration_threshold_pct,
+            min_duration_delta_ms,
+            ignore_flaky,
+        })?;
         if code != 0 {
             std::process::exit(code);
         }
@@ -2044,11 +2103,12 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::Doctor
         | Subcommands::Top { .. }
         | Subcommands::Gc { .. }
-        | Subcommands::Test { .. }
+        | Subcommands::Test(_)
         | Subcommands::MergeReports { .. }
         | Subcommands::ShowReport { .. }
         | Subcommands::ShowTrace { .. }
         | Subcommands::Review { .. }
+        | Subcommands::Compare(_)
         | Subcommands::Flakes { .. }
         | Subcommands::Mock { .. }
         | Subcommands::Explore { .. }
@@ -2467,23 +2527,14 @@ mod tests {
         ])
         .expect("parse test --debug --ui --audit --quarantine --watch");
         match parsed.command {
-            Subcommands::Test {
-                debug,
-                ui,
-                ui_host,
-                ui_port,
-                audit,
-                quarantine,
-                watch,
-                ..
-            } => {
-                assert!(debug);
-                assert!(ui);
-                assert_eq!(ui_host, "127.0.0.1");
-                assert_eq!(ui_port, 9444);
-                assert_eq!(audit.as_deref(), Some("a11y,perf,security"));
-                assert!(quarantine);
-                assert!(watch);
+            Subcommands::Test(t) => {
+                assert!(t.debug);
+                assert!(t.ui);
+                assert_eq!(t.ui_host, "127.0.0.1");
+                assert_eq!(t.ui_port, 9444);
+                assert_eq!(t.audit.as_deref(), Some("a11y,perf,security"));
+                assert!(t.quarantine);
+                assert!(t.watch);
             }
             _ => panic!("expected Subcommands::Test"),
         }
@@ -2494,11 +2545,9 @@ mod tests {
         let parsed_default = Cli::try_parse_from(["playright", "test", "--matrix", "tests/a.spec.ts"])
             .expect("parse test --matrix with positional target");
         match parsed_default.command {
-            Subcommands::Test {
-                matrix, targets, ..
-            } => {
-                assert_eq!(matrix.as_deref(), Some("default"));
-                assert_eq!(targets, vec!["tests/a.spec.ts".to_string()]);
+            Subcommands::Test(t) => {
+                assert_eq!(t.matrix.as_deref(), Some("default"));
+                assert_eq!(t.targets, vec!["tests/a.spec.ts".to_string()]);
             }
             _ => panic!("expected Subcommands::Test"),
         }
@@ -2511,14 +2560,12 @@ mod tests {
         ])
         .expect("parse test --matrix=<spec>");
         match parsed_custom.command {
-            Subcommands::Test {
-                matrix, targets, ..
-            } => {
+            Subcommands::Test(t) => {
                 assert_eq!(
-                    matrix.as_deref(),
+                    t.matrix.as_deref(),
                     Some("desktop,mobile x light,dark x chromium")
                 );
-                assert_eq!(targets, vec!["tests/home.spec.ts".to_string()]);
+                assert_eq!(t.targets, vec!["tests/home.spec.ts".to_string()]);
             }
             _ => panic!("expected Subcommands::Test"),
         }
@@ -2576,6 +2623,42 @@ mod tests {
                 assert_eq!(llm_model.as_deref(), Some("claude-3-5-sonnet-latest"));
             }
             _ => panic!("expected Subcommands::Generate"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_compare_flags() {
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "compare",
+            "base-dir",
+            "head-dir",
+            "--markdown",
+            "--out",
+            "diff.md",
+            "--fail-on-regression",
+            "--perf-threshold-pct",
+            "10.5",
+            "--duration-threshold-pct",
+            "30",
+            "--min-duration-delta-ms",
+            "200",
+            "--ignore-flaky",
+        ])
+        .expect("parse compare flags");
+        match parsed.command {
+            Subcommands::Compare(c) => {
+                assert_eq!(c.base, std::path::PathBuf::from("base-dir"));
+                assert_eq!(c.head, std::path::PathBuf::from("head-dir"));
+                assert!(c.markdown);
+                assert_eq!(c.out, Some(std::path::PathBuf::from("diff.md")));
+                assert!(c.fail_on_regression);
+                assert!((c.perf_threshold_pct - 10.5).abs() < 1e-9);
+                assert!((c.duration_threshold_pct - 30.0).abs() < 1e-9);
+                assert_eq!(c.min_duration_delta_ms, 200);
+                assert!(c.ignore_flaky);
+            }
+            _ => panic!("expected Subcommands::Compare"),
         }
     }
 

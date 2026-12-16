@@ -428,7 +428,7 @@ Each limit in `config.toml` is optional. The collector removes expired items fir
 
 ---
 
-## 7. Post-Phase 3 Subsystems (v0.4.0–v0.9.0)
+## 7. Post-Phase 3 Subsystems (v0.4.0–v1.1.0)
 
 Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK with nine modular subsystems while preserving the single-daemon architecture, `0600` private storage, and zero-`innerHTML` local UI contracts:
 
@@ -471,3 +471,8 @@ Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK wi
 ### 7.9 Time-Travel Debugger & Redacted AI Prompt Exporter (`crates/playright-cli/src/trace_viewer.rs`, `packages/test/src/tracing.ts`)
 - `packages/test/src/tracing.ts` enriches Playwright Trace Viewer v7 `.zip` archives with synchronized frame timestamps, locator bounding-box/highlight metadata, DOM/ARIA snapshots, console, and network events while redacting sensitive headers/tokens.
 - `playright show-trace` renders a CSP-hardened, zero-`innerHTML` frame-by-frame time-travel scrubber with synchronized screenshot, locator highlight overlay, console, network, and DOM panels, plus a 1-click **"Copy Prompt for AI"** exporter (`build_ai_prompt_markdown` + `redact_ai_prompt_secrets`) that generates a deterministic, secret-scrubbed Markdown debugging bundle.
+
+### 7.10 Unified Regression Diff Engine (`crates/playright-cli/src/compare_cmd.rs`)
+- `playright compare <base> <head>` compares two result directories (auto-loading `results.json`, root/per-test `playright-audit.json`, and `.playright-visual.json`) or two `results.json` files keyed by canonical test ID (`file :: title [project]`).
+- Detects status regressions, fixed/added/removed tests, flaky transitions (`--ignore-flaky`), duration regressions (`--duration-threshold-pct` default `25.0`, `--min-duration-delta-ms` default `100`, guarded against `base == 0`/NaN/Inf), WCAG a11y and passive security diffs, CWV performance regressions (`--perf-threshold-pct` default `15.0`, CLS delta `>= +0.05`), and visual diffs.
+- Scrubs all URLs, error messages, and audit findings via `trace_viewer::redact_ai_prompt_secrets`; writes `--out <path>` atomically with `0600` permissions and symlink rejection; emits terminal, camelCase `--json` (`CompareReport`), or PR-ready `--markdown` output with `--fail-on-regression` exit-code gating.
