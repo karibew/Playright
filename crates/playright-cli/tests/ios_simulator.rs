@@ -115,8 +115,8 @@ async fn linux_ios_safari_driver_returns_unsupported_by_engine() {
     let list_err = list_ios_simulators().await.unwrap_err();
     assert_eq!(list_err.code(), ErrorCode::UnsupportedByEngine);
 
-    let launch_err = IosSafariDriver::launch(std::path::Path::new("/tmp"))
-        .await
-        .unwrap_err();
+    let Err(launch_err) = IosSafariDriver::launch(std::path::Path::new("/tmp")).await else {
+        panic!("iOS Safari should be unsupported outside macOS");
+    };
     assert_eq!(launch_err.code(), ErrorCode::UnsupportedByEngine);
 }
