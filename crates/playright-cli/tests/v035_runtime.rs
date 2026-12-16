@@ -1619,7 +1619,7 @@ test('keyboard.press of a held modifier releases it', async ({ page }) => {
   await page.keyboard.down('Shift');
   await page.keyboard.press('Shift');
   await page.mouse.click(100, 70);
-  expect(await page.evaluate(() => (window as any).__clicks)).toEqual([false]);
+  await expect.poll(() => page.evaluate(() => (window as any).__clicks)).toEqual([false]);
 });
 
 const setup = async (page: any) => {
@@ -1642,7 +1642,7 @@ test('keyboard-held Shift reaches mouse.click', async ({ page }) => {
   await page.mouse.click(100, 70);
   await page.keyboard.up('Shift');
   await page.mouse.click(100, 70);
-  expect(await clicks(page)).toEqual([true, false]);
+  await expect.poll(() => clicks(page)).toEqual([true, false]);
 });
 
 test('keyboard-held Shift reaches locator.click', async ({ page }) => {
@@ -1651,7 +1651,7 @@ test('keyboard-held Shift reaches locator.click', async ({ page }) => {
   await page.locator('#t').click();
   await page.keyboard.up('Shift');
   await page.locator('#t').click();
-  expect(await clicks(page)).toEqual([true, false]);
+  await expect.poll(() => clicks(page)).toEqual([true, false]);
 });
 
 test('click({modifiers}) does not release a Shift the keyboard holds', async ({ page }) => {
@@ -1663,7 +1663,7 @@ test('click({modifiers}) does not release a Shift the keyboard holds', async ({ 
   expect(await shiftUps(page)).toBe(0);
   await page.keyboard.up('Shift');
   expect(await shiftUps(page)).toBe(1);
-  expect(await clicks(page)).toEqual([true, true]);
+  await expect.poll(() => clicks(page)).toEqual([true, true]);
 });
 "#;
 
