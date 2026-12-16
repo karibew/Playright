@@ -156,7 +156,7 @@ Open any `trace.zip` with `playright show-trace <path>` to scrub frame-by-frame 
 
 ## Embedded MCP Server & Agent Skill Integration
 
-### 17-Tool Multi-Session Stdio MCP Server
+### 23-Tool Multi-Session Stdio MCP Server (MCP v2)
 
 Wire Claude Code, Cursor, or Windsurf directly to the `playright` binary in one command:
 
@@ -178,7 +178,10 @@ Manual MCP config:
 }
 ```
 
-Exposed tools (bounded to 32 sessions, 16 tabs/session, and automatic EOF teardown): `browser_session_create`, `browser_session_list`, `browser_session_close`, `browser_tab_new`, `browser_tab_list`, `browser_tab_select`, `browser_tab_close`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_type`, `browser_press`, `browser_evaluate`, `browser_screenshot`, `browser_console`, `browser_network`.
+Exposed tools (bounded to 32 sessions, 16 tabs/session, strict `http://`/`https://` URL validation on navigation/batch open steps, automatic secret redaction on audit/export/AI prompt outputs, and automatic EOF teardown):
+- **Sessions & Tabs (8)**: `browser_session_create`, `browser_session_list`, `browser_session_close`, `browser_session_pin`, `browser_tab_new`, `browser_tab_list`, `browser_tab_select`, `browser_tab_close`
+- **Actions, Batching & Waits (10)**: `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_type`, `browser_press`, `browser_batch`, `browser_wait_for`, `browser_evaluate`, `browser_screenshot`
+- **Telemetry, Audits & Export (5)**: `browser_console`, `browser_network`, `browser_audit`, `browser_export_test`, `browser_ai_prompt`
 
 ### Agent Skill (`SKILL.md`)
 

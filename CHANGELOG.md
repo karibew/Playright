@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- **MCP v2 — 23 Agent-Native Tools (`playright mcp`)**: expands the built-in stdio MCP server from 17 to 23 tools with `browser_batch` (up to 32 `BatchStep` actions in one daemon round-trip), `browser_audit` (opaque-origin-safe `a11y`/`perf`/`security`/`all` passive probe), `browser_export_test` (turn an interactive MCP session into a clean `@crewkit/playright` `.spec.ts`), `browser_ai_prompt` (redacted Markdown session diagnostic bundle), `browser_session_pin` (`Command::SetPinned`), and `browser_wait_for` (`text`/`selector`/`url`/`ms`, bounded `1..=30_000`) (#164).
+- **MCP security hardening**: enforces strict `http://`/`https://` URL validation (`validate_http_url`) on `browser_navigate`, `browser_tab_new`, and `browser_batch` `open`/`navigate` steps, and redacts secrets across `browser_audit`, `browser_export_test`, and `browser_ai_prompt` via `redact_ai_prompt_secrets` (#164).
+
+### Changed
+- **Docs sync**: updated `README.md` (below L186), `docs/site/agent-workflows.md`, `ARCHITECTURE.md` §7.1, and `PROJECT-MAP.md`.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added
