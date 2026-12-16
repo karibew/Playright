@@ -4,15 +4,98 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use playright_daemon::config::RuntimePaths;
 use playright_protocol::{
-    ClickOpts, Command, EngineKind, EvalOpts, FillOpts, MouseButton, OpenOpts, PressOpts,
-    ResponsePayload, ResponseStatus, RpcResponse, SnapOpts, TypeOpts, ViewportConfig,
+    parse_batch_step, BatchStep, ClickOpts, Command, EngineKind, EvalOpts, FillOpts, MouseButton,
+    OpenOpts, PressOpts, ResponsePayload, ResponseStatus, RpcResponse, SnapOpts,
+    TelemetryEventKind, TypeOpts, ViewportConfig, WaitOpts,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::client::{send_command, send_command_no_retry};
+use crate::explore_cmd::{parse_explore_audit_gates, validate_http_url};
 use crate::format::{format_response_human, redact_url_secrets};
+use crate::trace_viewer::redact_ai_prompt_secrets;
+
+/// Maximum number of steps allowed in a single `browser_batch` MCP tool call.
+pub const MAX_MCP_BATCH_STEPS: usize = 32;
+
+/// Maximum timeout (ms) allowed for `browser_wait_for`.
+pub const MAX_MCP_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+const MCP_AUDIT_PROBE_EXPRESSION: &str = r#"(() => {
+  const lang = (document.documentElement.getAttribute('lang') || '').trim();
+  const title = (document.title || '').trim();
+  const missingMain = !document.querySelector('main, [role="main"]');
+  const missingH1 = !document.querySelector('h1');
+  let unnamedButtons = 0;
+  for (const b of Array.from(document.querySelectorAll('button, [role="button"]'))) {
+    const lbl = (b.getAttribute('aria-label') || b.getAttribute('title') || b.textContent || '').trim();
+    if (!lbl) unnamedButtons++;
+  }
+  let missingImgAlt = 0;
+  for (const img of Array.from(document.querySelectorAll('img'))) {
+    const role = (img.getAttribute('role') || '').trim();
+    if (role === 'presentation' || role === 'none') continue;
+    if (!img.hasAttribute('alt') && !(img.getAttribute('aria-label') || '').trim()) missingImgAlt++;
+  }
+  let unlabeledInputs = 0;
+  for (const inp of Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea'))) {
+    const id = inp.getAttribute('id');
+    const hasFor = id ? Boolean(document.querySelector(`label[for="${CSS.escape(id)}"]`)) : false;
+    const hasWrap = Boolean(inp.closest('label'));
+    const hasAria = Boolean((inp.getAttribute('aria-label') || inp.getAttribute('aria-labelledby') || '').trim());
+    if (!hasFor && !hasWrap && !hasAria) unlabeledInputs++;
+  }
+
+  const nav = performance.getEntriesByType('navigation')[0];
+  const loadMs = nav && nav.loadEventEnd > 0 ? Math.round(nav.loadEventEnd) : null;
+  const ttfbMs = nav && nav.responseStart > 0 ? Math.round(nav.responseStart) : null;
+  const domNodes = document.getElementsByTagName('*').length;
+  let transferBytes = 0;
+  for (const r of performance.getEntriesByType('resource')) {
+    if (typeof r.transferSize === 'number' && r.transferSize > 0) transferBytes += r.transferSize;
+  }
+
+  let mixedContentCount = 0;
+  if (window.location.protocol === 'https:') {
+    for (const el of Array.from(document.querySelectorAll('img[src], script[src], link[href], iframe[src]'))) {
+      const u = (el.getAttribute('src') || el.getAttribute('href') || '').trim().toLowerCase();
+      if (u.startsWith('http://')) mixedContentCount++;
+    }
+  }
+  let unsafeTargetBlank = 0;
+  for (const a of Array.from(document.querySelectorAll('a[target="_blank"]'))) {
+    const rel = (a.getAttribute('rel') || '').toLowerCase();
+    if (!rel.includes('noopener') && !rel.includes('noreferrer')) unsafeTargetBlank++;
+  }
+  const passwordOverHttp = window.location.protocol === 'http:'
+    && window.location.hostname !== 'localhost'
+    && window.location.hostname !== '127.0.0.1'
+    && Boolean(document.querySelector('input[type="password"]'));
+  const secretStorageKeys = [];
+  const secretKeyRe = /(token|secret|password|apikey|api_key|jwt|bearer|auth)/i;
+  for (const getStore of [() => window.localStorage, () => window.sessionStorage]) {
+    try {
+      const store = getStore();
+      if (!store) continue;
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k && secretKeyRe.test(k) && secretStorageKeys.length < 10) {
+          secretStorageKeys.push(k.slice(0, 64));
+        }
+      }
+    } catch {}
+  }
+
+  return {
+    url: window.location.href,
+    title,
+    a11y: { missingLang: !lang, missingTitle: !title, missingMain, missingH1, unnamedButtons, missingImgAlt, unlabeledInputs },
+    perf: { loadMs, ttfbMs, domNodes, transferBytes },
+    security: { mixedContentCount, unsafeTargetBlank, passwordOverHttp, secretStorageKeys }
+  };
+})()"#;
 
 /// Supported MCP protocol versions, newest first.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -1161,18 +1244,19 @@ async fn handle_tool_call(
             let mut tab_url = "about:blank".to_string();
             let mut tab_title = String::new();
 
-            if let Some(url) = args
+            if let Some(raw_url) = args
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                let url = validate_http_url(raw_url)?;
                 let (_, engine, viewport, _) = sessions.root_init_info(&session_name)?;
                 let nav_result = send_command(
                     paths,
                     &child_sid,
                     Command::Open(OpenOpts {
-                        url: url.to_string(),
+                        url: url.clone(),
                         engine,
                         as_profile: None,
                         viewport,
@@ -1290,7 +1374,7 @@ async fn handle_tool_call(
 
         // --- Core browser automation tools ---
         "browser_navigate" => {
-            let url = require_str(args, "url")?;
+            let url = validate_http_url(require_str(args, "url")?)?;
             let target = sessions.resolve_target(
                 args.get("session").and_then(Value::as_str),
                 args.get("tab_id").and_then(Value::as_str),
@@ -1299,7 +1383,7 @@ async fn handle_tool_call(
                 paths,
                 &target.daemon_session_id,
                 Command::Open(OpenOpts {
-                    url: url.to_string(),
+                    url,
                     engine: target.engine,
                     as_profile: None,
                     viewport: target.viewport,
@@ -1630,8 +1714,497 @@ async fn handle_tool_call(
             Ok(text_content(rendered))
         }
 
+        // --- MCP v2 agent-native tools ---
+        "browser_batch" => {
+            let target = sessions.resolve_target(
+                args.get("session").and_then(Value::as_str),
+                args.get("tab_id").and_then(Value::as_str),
+            )?;
+            let (steps, want_snap) =
+                parse_mcp_batch_steps(args, target.engine, target.viewport.clone())?;
+            let snap = args
+                .get("snap")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                || want_snap;
+            let resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::BatchDo {
+                    steps,
+                    snap,
+                    strict_settle: false,
+                    timeout_ms: args.get("timeout_ms").and_then(Value::as_u64),
+                },
+                true,
+            )
+            .await?;
+            let rendered = format_response_human(&resp, show_secrets);
+            if resp.status == ResponseStatus::Error {
+                anyhow::bail!("{rendered}");
+            }
+            update_tab_from_response(sessions, &target.session_name, &target.tab_id, &resp);
+            Ok(text_content(format!(
+                "[mcp session={} tab={}]\n{rendered}",
+                target.session_name, target.tab_id
+            )))
+        }
+
+        "browser_audit" => {
+            let raw_gates = args
+                .get("gates")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all");
+            let gates = parse_explore_audit_gates(raw_gates)?;
+            let target = sessions.resolve_target(
+                args.get("session").and_then(Value::as_str),
+                args.get("tab_id").and_then(Value::as_str),
+            )?;
+            let resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::Eval(EvalOpts {
+                    expression: MCP_AUDIT_PROBE_EXPRESSION.to_string(),
+                    timeout_ms: args.get("timeout_ms").and_then(Value::as_u64).or(Some(10_000)),
+                }),
+                true,
+            )
+            .await?;
+            if resp.status == ResponseStatus::Error {
+                anyhow::bail!("{}", format_response_human(&resp, show_secrets));
+            }
+            let Some(ResponsePayload::EvalResult(val)) = resp.data else {
+                anyhow::bail!("audit probe returned no result");
+            };
+            let raw_url = val.get("url").and_then(Value::as_str).unwrap_or("");
+            let safe_url = redact_ai_prompt_secrets(raw_url);
+            let mut result_obj = serde_json::Map::new();
+            result_obj.insert("session".to_string(), json!(target.session_name));
+            result_obj.insert("tab_id".to_string(), json!(target.tab_id));
+            result_obj.insert("url".to_string(), json!(safe_url));
+            result_obj.insert("gates".to_string(), json!(raw_gates));
+            if gates.a11y {
+                result_obj.insert(
+                    "a11y".to_string(),
+                    redact_mcp_json_value(val.get("a11y").cloned().unwrap_or(json!({}))),
+                );
+            }
+            if gates.perf {
+                result_obj.insert(
+                    "perf".to_string(),
+                    redact_mcp_json_value(val.get("perf").cloned().unwrap_or(json!({}))),
+                );
+            }
+            if gates.security {
+                let mut sec = redact_mcp_json_value(val.get("security").cloned().unwrap_or(json!({})));
+                if let Some(obj) = sec.as_object_mut() {
+                    obj.insert("secretInUrl".to_string(), json!(safe_url.contains("<redacted>")));
+                }
+                result_obj.insert("security".to_string(), sec);
+            }
+            result_obj.insert("redacted".to_string(), json!(true));
+            Ok(text_content(serde_json::to_string_pretty(&Value::Object(
+                result_obj,
+            ))?))
+        }
+
+        "browser_export_test" => {
+            let target = sessions.resolve_target(
+                args.get("session").and_then(Value::as_str),
+                args.get("tab_id").and_then(Value::as_str),
+            )?;
+            let test_name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let include_assertions = args
+                .get("include_assertions")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::ExportTest {
+                    output_path: None,
+                    test_name,
+                    include_assertions,
+                },
+                true,
+            )
+            .await?;
+            if resp.status == ResponseStatus::Error {
+                anyhow::bail!("{}", format_response_human(&resp, show_secrets));
+            }
+            let (code, step_count) = match resp.data {
+                Some(ResponsePayload::ExportedTest {
+                    code, step_count, ..
+                }) => (redact_ai_prompt_secrets(&code), step_count),
+                _ => anyhow::bail!("daemon returned no exported test payload"),
+            };
+            let out = serde_json::to_string_pretty(&json!({
+                "session": target.session_name,
+                "tab_id": target.tab_id,
+                "spec": code,
+                "step_count": step_count,
+                "redacted": true
+            }))?;
+            Ok(text_content(out))
+        }
+
+        "browser_ai_prompt" => {
+            let target = sessions.resolve_target(
+                args.get("session").and_then(Value::as_str),
+                args.get("tab_id").and_then(Value::as_str),
+            )?;
+            let snap_resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::Snap(SnapOpts {
+                    full_page: false,
+                    raw_only: false,
+                    cached: true,
+                    out_path: None,
+                }),
+                true,
+            )
+            .await?;
+            let console_resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::GetConsole {
+                    errors_only: true,
+                    clear: false,
+                    limit: 25,
+                },
+                true,
+            )
+            .await
+            .ok();
+            let network_resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::GetNetwork {
+                    errors_only: true,
+                    clear: false,
+                    limit: 25,
+                    since_seq: 0,
+                    include_started: false,
+                },
+                true,
+            )
+            .await
+            .ok();
+
+            let mut md = String::new();
+            md.push_str("## PlayRight Session Diagnostic\n\n");
+            md.push_str(&format!(
+                "- **Session:** `{}` (tab `{}`)\n",
+                target.session_name, target.tab_id
+            ));
+            if let Some(ResponsePayload::Capsule(cap)) = snap_resp.data {
+                md.push_str(&format!("- **URL:** `{}`\n", cap.url));
+                if !cap.title.is_empty() {
+                    md.push_str(&format!("- **Title:** {}\n", cap.title));
+                }
+                if !cap.refs.is_empty() {
+                    md.push_str("\n### Interactive Refs\n");
+                    for r in cap.refs.iter().take(20) {
+                        md.push_str(&format!("- `@{}` {} \"{}\"\n", r.ref_id, r.role, r.name));
+                    }
+                }
+            }
+            if let Some(events) = console_resp.and_then(|resp| match resp.data {
+                Some(ResponsePayload::TelemetryList(events)) if !events.is_empty() => Some(events),
+                _ => None,
+            }) {
+                md.push_str("\n### Console Errors\n");
+                for ev in events.iter().take(15) {
+                    let msg = match &ev.kind {
+                        TelemetryEventKind::ConsoleError { message, .. }
+                        | TelemetryEventKind::UncaughtError { message, .. }
+                        | TelemetryEventKind::ConsoleWarn { message, .. }
+                        | TelemetryEventKind::ConsoleInfo { message, .. } => message,
+                        _ => continue,
+                    };
+                    md.push_str(&format!("- {msg}\n"));
+                }
+            }
+            if let Some(events) = network_resp.and_then(|resp| match resp.data {
+                Some(ResponsePayload::TelemetryList(events)) if !events.is_empty() => Some(events),
+                _ => None,
+            }) {
+                md.push_str("\n### Failed Network Requests\n");
+                for ev in events.iter().take(15) {
+                    match &ev.kind {
+                        TelemetryEventKind::HttpFailure {
+                            method,
+                            url,
+                            status,
+                            ..
+                        }
+                        | TelemetryEventKind::HttpRequest {
+                            method,
+                            url,
+                            status,
+                            ..
+                        } => {
+                            md.push_str(&format!("- HTTP {status} {method} `{url}`\n"));
+                        }
+                        TelemetryEventKind::RequestFailed {
+                            method,
+                            url,
+                            error_text,
+                            ..
+                        } => {
+                            md.push_str(&format!("- FAILED {method} `{url}` ({error_text})\n"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let redacted = redact_ai_prompt_secrets(&md);
+            Ok(text_content(redacted))
+        }
+
+        "browser_session_pin" => {
+            let pinned = args
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| anyhow::anyhow!("missing required boolean argument 'pinned'"))?;
+            let target = sessions.resolve_target(
+                args.get("session").and_then(Value::as_str),
+                args.get("tab_id").and_then(Value::as_str),
+            )?;
+            let resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::SetPinned { pinned },
+                true,
+            )
+            .await?;
+            if resp.status == ResponseStatus::Error {
+                anyhow::bail!("{}", format_response_human(&resp, show_secrets));
+            }
+            let out = serde_json::to_string_pretty(&json!({
+                "session": target.session_name,
+                "tab_id": target.tab_id,
+                "pinned": pinned
+            }))?;
+            Ok(text_content(out))
+        }
+
+        "browser_wait_for" => {
+            let wait_opts = parse_mcp_wait_opts(args)?;
+            let target = sessions.resolve_target(
+                args.get("session").and_then(Value::as_str),
+                args.get("tab_id").and_then(Value::as_str),
+            )?;
+            let resp = send_command(
+                paths,
+                &target.daemon_session_id,
+                Command::Wait(wait_opts),
+                true,
+            )
+            .await?;
+            let rendered = format_response_human(&resp, show_secrets);
+            if resp.status == ResponseStatus::Error {
+                anyhow::bail!("{rendered}");
+            }
+            update_tab_from_response(sessions, &target.session_name, &target.tab_id, &resp);
+            Ok(text_content(rendered))
+        }
+
         other => anyhow::bail!("unknown tool '{other}'"),
     }
+}
+
+fn redact_mcp_json_value(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_ai_prompt_secrets(&s)),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_mcp_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, val)| (k, redact_mcp_json_value(val)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn parse_mcp_wait_opts(args: &Value) -> anyhow::Result<WaitOpts> {
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let selector = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let ms = args.get("ms").and_then(Value::as_u64);
+    if ms.is_some_and(|m| m == 0 || m > MAX_MCP_WAIT_TIMEOUT_MS) {
+        anyhow::bail!("'ms' must be between 1 and {MAX_MCP_WAIT_TIMEOUT_MS}");
+    }
+    if text.is_none() && selector.is_none() && url.is_none() && ms.is_none() {
+        anyhow::bail!(
+            "browser_wait_for requires at least one of 'text', 'selector', 'url', or 'ms'"
+        );
+    }
+    let timeout_ms = match args.get("timeout_ms").and_then(Value::as_u64) {
+        Some(t) if t == 0 || t > MAX_MCP_WAIT_TIMEOUT_MS => {
+            anyhow::bail!("'timeout_ms' must be between 1 and {MAX_MCP_WAIT_TIMEOUT_MS}");
+        }
+        Some(t) => Some(t),
+        None => Some(10_000),
+    };
+    Ok(WaitOpts {
+        text,
+        url,
+        selector,
+        ms,
+        timeout_ms,
+    })
+}
+
+fn parse_mcp_batch_steps(
+    args: &Value,
+    engine: Option<EngineKind>,
+    viewport: Option<ViewportConfig>,
+) -> anyhow::Result<(Vec<BatchStep>, bool)> {
+    let raw_steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("missing required array argument 'steps'"))?;
+    if raw_steps.is_empty() {
+        anyhow::bail!("'steps' must contain at least 1 step");
+    }
+    if raw_steps.len() > MAX_MCP_BATCH_STEPS {
+        anyhow::bail!(
+            "'steps' exceeds maximum of {MAX_MCP_BATCH_STEPS} steps (got {})",
+            raw_steps.len()
+        );
+    }
+
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    let mut want_snap = false;
+    for (idx, item) in raw_steps.iter().enumerate() {
+        match item {
+            Value::String(s) => {
+                let parsed = parse_batch_step(s)
+                    .map_err(|e| anyhow::anyhow!("invalid step[{idx}] '{s}': {e}"))?;
+                if let BatchStep::Open(ref o) = parsed {
+                    validate_http_url(&o.url)
+                        .map_err(|e| anyhow::anyhow!("invalid URL in step[{idx}]: {e}"))?;
+                }
+                steps.push(parsed);
+            }
+            Value::Object(map) => {
+                let action = map
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("step[{idx}] missing string 'action'"))?;
+                match action.to_ascii_lowercase().as_str() {
+                    "open" | "navigate" => {
+                        let url = validate_http_url(require_str(item, "url")?)
+                            .map_err(|e| anyhow::anyhow!("invalid URL in step[{idx}]: {e}"))?;
+                        steps.push(BatchStep::Open(OpenOpts {
+                            url,
+                            engine,
+                            as_profile: None,
+                            viewport: viewport.clone(),
+                            snap: false,
+                            strict_settle: false,
+                            timeout_ms: map.get("timeout_ms").and_then(Value::as_u64),
+                            wait_until: None,
+                        }));
+                    }
+                    "click" => {
+                        let target = require_target(item)?.to_string();
+                        steps.push(BatchStep::Click(ClickOpts {
+                            target,
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            force: map.get("force").and_then(Value::as_bool).unwrap_or(false),
+                            snap: false,
+                            strict_settle: false,
+                            timeout_ms: map.get("timeout_ms").and_then(Value::as_u64),
+                        }));
+                    }
+                    "fill" => {
+                        let target = require_target(item)?.to_string();
+                        let value = map
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow::anyhow!("step[{idx}] fill missing 'value'"))?
+                            .to_string();
+                        steps.push(BatchStep::Fill(FillOpts {
+                            target,
+                            value,
+                            clear: map.get("clear").and_then(Value::as_bool).unwrap_or(true),
+                            snap: false,
+                            strict_settle: false,
+                            timeout_ms: map.get("timeout_ms").and_then(Value::as_u64),
+                        }));
+                    }
+                    "type" => {
+                        let target = require_target(item)?.to_string();
+                        let text = map
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow::anyhow!("step[{idx}] type missing 'text'"))?
+                            .to_string();
+                        steps.push(BatchStep::Type(TypeOpts {
+                            target,
+                            text,
+                            delay_ms: map.get("delay_ms").and_then(Value::as_u64).unwrap_or(0),
+                            snap: false,
+                            strict_settle: false,
+                            timeout_ms: map.get("timeout_ms").and_then(Value::as_u64),
+                        }));
+                    }
+                    "press" => {
+                        let key = require_str(item, "key")?.to_string();
+                        let target = map
+                            .get("ref_or_selector")
+                            .or_else(|| map.get("target"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        steps.push(BatchStep::Press(PressOpts {
+                            key,
+                            target,
+                            snap: false,
+                            strict_settle: false,
+                            timeout_ms: map.get("timeout_ms").and_then(Value::as_u64),
+                            settle_mode: None,
+                        }));
+                    }
+                    "wait" => {
+                        steps.push(BatchStep::Wait(parse_mcp_wait_opts(item)?));
+                    }
+                    "snap" | "snapshot" => {
+                        want_snap = true;
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "unsupported batch action '{other}' at step[{idx}]; valid: open, click, fill, type, press, wait, snap"
+                        );
+                    }
+                }
+            }
+            _ => anyhow::bail!("step[{idx}] must be a string or object"),
+        }
+    }
+    Ok((steps, want_snap))
 }
 
 fn detect_image_mime(bytes: &[u8]) -> &'static str {
@@ -1923,6 +2496,92 @@ pub fn tool_definitions() -> Value {
                     "include_started": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "browser_batch",
+            "description": "Execute up to 32 browser actions (open, click, fill, type, press, wait, snap) in a single daemon round-trip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "description": "Ordered list of batch steps (CLI step strings or { action, ... } objects)"
+                    },
+                    "snap": { "type": "boolean", "description": "Capture interactive snapshot after the final step (default: true)" },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["steps"]
+            }
+        },
+        {
+            "name": "browser_audit",
+            "description": "Run PlayRight's passive a11y, perf, and security quality audit probe on the active page and return redacted findings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "gates": { "type": "string", "description": "Comma-separated gates: a11y, perf, security, or all (default: all)" },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "browser_export_test",
+            "description": "Export recorded session actions into a secret-redacted @crewkit/playright TypeScript spec.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "name": { "type": "string", "description": "Optional test title" },
+                    "include_assertions": { "type": "boolean", "description": "Include generated assertions (default: true)" }
+                }
+            }
+        },
+        {
+            "name": "browser_ai_prompt",
+            "description": "Generate a concise, secret-redacted Markdown diagnostic bundle (URL, title, refs, console errors, failed network requests) for debugging.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "tab_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_session_pin",
+            "description": "Pin or unpin an active browser session to protect it from idle eviction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "pinned": { "type": "boolean" }
+                },
+                "required": ["pinned"]
+            }
+        },
+        {
+            "name": "browser_wait_for",
+            "description": "Wait for visible text, CSS selector, URL glob, or bounded duration (1..=30000ms) on the active page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "tab_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "url": { "type": "string" },
+                    "ms": { "type": "integer", "minimum": 1, "maximum": 30000 },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+                }
+            }
         }
     ])
 }
@@ -2015,6 +2674,12 @@ mod tests {
             "browser_screenshot",
             "browser_console",
             "browser_network",
+            "browser_batch",
+            "browser_audit",
+            "browser_export_test",
+            "browser_ai_prompt",
+            "browser_session_pin",
+            "browser_wait_for",
         ];
         for name in expected {
             assert!(
@@ -2277,5 +2942,49 @@ mod tests {
         assert_eq!(vp_obj.height, 600);
         assert_eq!(vp_obj.device_scale_factor, 2.0);
         assert!(parse_viewport_arg(&json!("0x600")).is_err());
+    }
+
+    #[test]
+    fn mcp_v2_batch_url_and_wait_validation_enforces_bounds_and_schemes() {
+        // Empty and oversized batch rejected
+        assert!(parse_mcp_batch_steps(&json!({ "steps": [] }), None, None).is_err());
+        let too_many: Vec<Value> = (0..33).map(|_| json!({ "action": "press", "key": "Tab" })).collect();
+        assert!(parse_mcp_batch_steps(&json!({ "steps": too_many }), None, None).is_err());
+
+        // Unsafe URL schemes rejected in both object and string steps
+        assert!(
+            parse_mcp_batch_steps(&json!({ "steps": [{ "action": "open", "url": "javascript:alert(1)" }] }), None, None)
+                .is_err()
+        );
+        assert!(
+            parse_mcp_batch_steps(&json!({ "steps": ["open file:///etc/passwd"] }), None, None)
+                .is_err()
+        );
+
+        // Valid mixed steps succeed
+        let (steps, want_snap) = parse_mcp_batch_steps(
+            &json!({
+                "steps": [
+                    { "action": "open", "url": "http://127.0.0.1:3000/" },
+                    { "action": "fill", "ref_or_selector": "#email", "value": "a@b.com" },
+                    { "action": "click", "ref_or_selector": "#submit" },
+                    { "action": "snap" }
+                ]
+            }),
+            None,
+            None,
+        )
+        .expect("valid batch");
+        assert_eq!(steps.len(), 3);
+        assert!(want_snap);
+
+        // Wait bounds enforced
+        assert!(parse_mcp_wait_opts(&json!({})).is_err());
+        assert!(parse_mcp_wait_opts(&json!({ "text": "ok", "timeout_ms": 0 })).is_err());
+        assert!(parse_mcp_wait_opts(&json!({ "text": "ok", "timeout_ms": 30_001 })).is_err());
+        assert!(parse_mcp_wait_opts(&json!({ "ms": 30_001 })).is_err());
+        let ok_wait = parse_mcp_wait_opts(&json!({ "text": "Ready", "timeout_ms": 5000 })).unwrap();
+        assert_eq!(ok_wait.text.as_deref(), Some("Ready"));
+        assert_eq!(ok_wait.timeout_ms, Some(5000));
     }
 }

@@ -556,7 +556,7 @@ Every terminal, IDE agent, or subagent receives strict cookie/storage/`@ref` iso
 
 <a id="mcp-skill"></a>
 
-## Built-in MCP Server (`17` Multi-Session Tools) & Agent Skill
+## Built-in MCP Server (`23` Multi-Session Tools) & Agent Skill
 
 Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playright` binary automatically with `playright mcp install` (or `--config-path <file>` / `--print`)—no separate Node wrapper package required:
 
@@ -571,10 +571,11 @@ Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playrigh
 }
 ```
 
-**Exposed Async MCP Tool Surface (`17` tools, multi-session & multi-tab)**:
-- **Sessions (3)**: `browser_session_create` · `browser_session_list` · `browser_session_close`
+**Exposed Async MCP Tool Surface (`23` tools, multi-session & multi-tab, strict `http://`/`https://` URL validation & secret redaction)**:
+- **Sessions (4)**: `browser_session_create` · `browser_session_list` · `browser_session_close` · `browser_session_pin`
 - **Tabs (4)**: `browser_tab_new` · `browser_tab_list` · `browser_tab_select` · `browser_tab_close`
-- **Navigation, Actions, Vision & Telemetry (10)**: `browser_navigate` · `browser_snapshot` · `browser_click` · `browser_fill` · `browser_type` · `browser_press` · `browser_evaluate` · `browser_screenshot` · `browser_console` · `browser_network`
+- **Navigation, Actions, Batching & Waits (10)**: `browser_navigate` · `browser_snapshot` · `browser_click` · `browser_fill` · `browser_type` · `browser_press` · `browser_batch` · `browser_wait_for` · `browser_evaluate` · `browser_screenshot`
+- **Telemetry, Audits & Export (5)**: `browser_console` · `browser_network` · `browser_audit` · `browser_export_test` · `browser_ai_prompt`
 
 For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`skills/playright/SKILL.md`](skills/playright/SKILL.md) to enforce the 1-turn batch + Auth Vault + Telemetry Delta + `.webp` inspection workflow.
 

@@ -161,6 +161,22 @@ impl McpClient {
         })
     }
 
+    fn call_tool_expect_error(&mut self, name: &str, arguments: Value) {
+        let resp = self.request(
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments
+            }),
+        );
+        let is_rpc_err = resp.get("error").is_some();
+        let is_tool_err = resp["result"].get("isError").and_then(Value::as_bool) == Some(true);
+        assert!(
+            is_rpc_err || is_tool_err,
+            "expected error from tool {name}, got: {resp}"
+        );
+    }
+
     fn close_and_wait(mut self) -> std::process::ExitStatus {
         self.stdin.take();
         self.child.wait().expect("failed to wait for mcp child")
@@ -227,6 +243,19 @@ fn start_fixture_http_server() -> String {
                              <button id=\"ping-btn\">Ping</button></body></html>"
                         ),
                     )
+                } else if target.starts_with("/v2-form") {
+                    (
+                        "200 OK",
+                        String::new(),
+                        "<!doctype html><html><head><title>MCP v2 Form</title></head>\
+                         <body>\
+                         <input id=\"name\" aria-label=\"Name\" type=\"text\" />\
+                         <button id=\"go\" onclick=\"console.error('boom ' + window.location.href); document.getElementById('out').textContent = 'Hello ' + document.getElementById('name').value;\">Submit</button>\
+                         <div id=\"out\"></div>\
+                         <img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" />\
+                         </body></html>"
+                            .to_string(),
+                    )
                 } else {
                     (
                         "200 OK",
@@ -277,6 +306,12 @@ fn mcp_stdio_initialize_tools_list_and_multi_session_tabs() {
     let tools = listed["result"]["tools"]
         .as_array()
         .expect("tools/list must return an array");
+    assert_eq!(
+        tools.len(),
+        23,
+        "expected 23 MCP v2 tools, got {}",
+        tools.len()
+    );
     let tool_names: Vec<&str> = tools
         .iter()
         .filter_map(|t| t["name"].as_str())
@@ -299,6 +334,12 @@ fn mcp_stdio_initialize_tools_list_and_multi_session_tabs() {
         "browser_screenshot",
         "browser_console",
         "browser_network",
+        "browser_batch",
+        "browser_audit",
+        "browser_export_test",
+        "browser_ai_prompt",
+        "browser_session_pin",
+        "browser_wait_for",
     ] {
         assert!(
             tool_names.contains(&required),
@@ -423,4 +464,127 @@ fn mcp_stdio_initialize_tools_list_and_multi_session_tabs() {
         payload.is_empty(),
         "expected zero orphan sessions after MCP stdio EOF, found: {remaining}"
     );
+}
+
+#[test]
+fn mcp_v2_batch_audit_export_test_ai_prompt_pin_wait_for_and_security() {
+    let base_url = start_fixture_http_server();
+    let env = McpTestEnv::new("mcp-v2");
+    let mut client = env.spawn_mcp(&["--engine", "chromium"]);
+    let secret = concat!("super", "secret123");
+
+    let init = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "mcp-v2-test", "version": "1.3.0" }
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    client.send_notification("notifications/initialized", json!({}));
+
+    let sess = client.call_tool_json("browser_session_create", json!({ "name": "v2" }));
+    assert_eq!(sess["session"], "v2");
+
+    // 1. Security: browser_navigate rejects javascript: and file: URLs.
+    client.call_tool_expect_error(
+        "browser_navigate",
+        json!({ "session": "v2", "url": "javascript:alert(1)" }),
+    );
+    client.call_tool_expect_error(
+        "browser_navigate",
+        json!({ "session": "v2", "url": "file:///etc/passwd" }),
+    );
+
+    // 2. browser_batch executes open + fill + click in one daemon round-trip.
+    let form_url = format!("{base_url}/v2-form?token={secret}");
+    let batch_res = client.call_tool(
+        "browser_batch",
+        json!({
+            "session": "v2",
+            "steps": [
+                { "action": "open", "url": form_url },
+                { "action": "fill", "target": "#name", "value": "PlayRight" },
+                { "action": "click", "target": "#go" }
+            ],
+            "snap": true
+        }),
+    );
+    let batch_text = batch_res["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        !batch_text.contains(secret),
+        "browser_batch output leaked secret `{secret}`: {batch_text}"
+    );
+
+    // 3. browser_wait_for resolves on visible text produced by click.
+    client.call_tool(
+        "browser_wait_for",
+        json!({
+            "session": "v2",
+            "text": "Hello PlayRight",
+            "timeout_ms": 5000
+        }),
+    );
+
+    // 4. browser_session_pin pins and unpins cleanly.
+    let pinned = client.call_tool_json(
+        "browser_session_pin",
+        json!({ "session": "v2", "pinned": true }),
+    );
+    assert_eq!(pinned["pinned"], true);
+    let unpinned = client.call_tool_json(
+        "browser_session_pin",
+        json!({ "session": "v2", "pinned": false }),
+    );
+    assert_eq!(unpinned["pinned"], false);
+
+    // 5. browser_audit returns structured a11y/perf/security findings with zero secret leaks.
+    let audit = client.call_tool_json(
+        "browser_audit",
+        json!({ "session": "v2", "gates": "all" }),
+    );
+    assert_eq!(audit["redacted"], true);
+    assert!(audit.get("a11y").is_some(), "missing a11y in audit: {audit}");
+    assert!(audit.get("perf").is_some(), "missing perf in audit: {audit}");
+    assert!(
+        audit.get("security").is_some(),
+        "missing security in audit: {audit}"
+    );
+    let audit_str = serde_json::to_string(&audit).unwrap();
+    assert!(
+        !audit_str.contains(secret),
+        "browser_audit leaked secret `{secret}`: {audit_str}"
+    );
+
+    // 6. browser_export_test returns valid @crewkit/playright spec with zero secret leaks.
+    let exported = client.call_tool_json(
+        "browser_export_test",
+        json!({ "session": "v2", "name": "mcp v2 flow" }),
+    );
+    assert_eq!(exported["redacted"], true);
+    let spec = exported["spec"].as_str().unwrap_or("");
+    assert!(
+        spec.contains("@crewkit/playright"),
+        "expected @crewkit/playright spec, got:\n{spec}"
+    );
+    assert!(
+        !spec.contains(secret),
+        "browser_export_test leaked secret `{secret}`:\n{spec}"
+    );
+
+    // 7. browser_ai_prompt returns redacted Markdown diagnostic bundle with zero secret leaks.
+    let ai_res = client.call_tool("browser_ai_prompt", json!({ "session": "v2" }));
+    let ai_md = ai_res["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        ai_md.contains("## PlayRight Session Diagnostic"),
+        "expected diagnostic heading in browser_ai_prompt, got:\n{ai_md}"
+    );
+    assert!(
+        !ai_md.contains(secret),
+        "browser_ai_prompt leaked secret `{secret}`:\n{ai_md}"
+    );
+
+    let status = client.close_and_wait();
+    assert!(status.success(), "playright mcp should exit 0 on stdio EOF");
 }

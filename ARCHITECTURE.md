@@ -428,14 +428,14 @@ Each limit in `config.toml` is optional. The collector removes expired items fir
 
 ---
 
-## 7. Post-Phase 3 Subsystems (v0.4.0–v1.2.0)
+## 7. Post-Phase 3 Subsystems (v0.4.0–v1.3.0)
 
-Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK with nine modular subsystems while preserving the single-daemon architecture, `0600` private storage, and zero-`innerHTML` local UI contracts:
+Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK with modular subsystems while preserving the single-daemon architecture, `0600` private storage, and zero-`innerHTML` local UI contracts:
 
 ### 7.1 Multi-Session Stdio MCP Server (`crates/playright-cli/src/mcp_server.rs`)
 - Zero-dependency JSON-RPC 2.0 stdio server (`playright mcp --stdio`, protocol `2025-03-26` / `2024-11-05`) backed by the shared `playrightd` daemon.
-- Exposes **17 tools** across session management (`browser_session_{create,list,close}`), tab management (`browser_tab_{new,list,select,close}`), and browser actions/telemetry (`browser_{navigate,snapshot,click,fill,type,press,evaluate,screenshot,console,network}`).
-- Enforces bounded 4 MiB stdin framing, a 32-session cap, a 16-tabs-per-session cap, URL secret redaction in human output (overridable via `PLAYRIGHT_MCP_SHOW_SECRETS=1`), and automatic EOF teardown of MCP-owned sessions.
+- Exposes **23 tools** (MCP v2, `v1.3.0`) across session management (`browser_session_{create,list,close,pin}`), tab management (`browser_tab_{new,list,select,close}`), actions/batching/waits (`browser_{navigate,snapshot,click,fill,type,press,batch,wait_for,evaluate,screenshot}`), and telemetry/audits/export (`browser_{console,network,audit,export_test,ai_prompt}`).
+- Enforces bounded 4 MiB stdin framing, a 32-session cap, a 16-tabs-per-session cap, 1..=32 step batch bounds and 1..=30,000 ms wait bounds, strict `http://`/`https://` URL validation (`explore_cmd::validate_http_url`) on `browser_navigate` / `browser_tab_new` / `browser_batch`, secret redaction (`trace_viewer::redact_ai_prompt_secrets`) across `browser_audit`, `browser_export_test`, and `browser_ai_prompt` (plus human URL redaction overridable via `PLAYRIGHT_MCP_SHOW_SECRETS=1`), and automatic EOF teardown of MCP-owned sessions.
 
 ### 7.2 Authenticated Remote TCP Daemon (`crates/playright-daemon/src/remote.rs`)
 - `playright daemon start|run --listen <host:port>` (or `PLAYRIGHT_DAEMON_LISTEN`) serves the length-prefixed MessagePack/JSON wire protocol over TCP alongside the local Unix socket.
