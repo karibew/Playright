@@ -1035,6 +1035,31 @@ export interface Frame {
   getByAltText(text: string | RegExp, options?: { exact?: boolean }): Locator;
   getByTitle(text: string | RegExp, options?: { exact?: boolean }): Locator;
   getByTestId(testId: string | RegExp): Locator;
+  click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
+  dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
+  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void>;
+  press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
+  check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  selectOption(
+    selector: string,
+    values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<string[]>;
+  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
+  innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
+  innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
+  getAttribute(selector: string, name: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
+  inputValue(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
+  isVisible(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isHidden(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isEnabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
 }
 
 export type DialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
@@ -1389,8 +1414,37 @@ export interface Page {
     waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
     timeout?: number;
   }): Promise<Response | null>;
-  /** Shorthand for `page.locator(selector).fill(value)`. */
-  fill(selector: string, value: string, options?: TimeoutOption): Promise<void>;
+  /** Shorthand for `page.locator(selector).fill(value)` (non-strict by default). */
+  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
+  dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
+  focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void>;
+  press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
+  check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  selectOption(
+    selector: string,
+    values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<string[]>;
+  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
+  innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
+  innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
+  getAttribute(selector: string, name: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
+  inputValue(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
+  isVisible(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isHidden(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isEnabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  waitForNavigation(options?: {
+    url?: string | RegExp | ((url: URL) => boolean);
+    waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+    timeout?: number;
+  }): Promise<Response | null>;
   /** Waits as `goto` does without `waitUntil`. */
   goBack(options?: TimeoutOption): Promise<Response | null>;
   /** Waits as `goto` does without `waitUntil`. */
@@ -1844,6 +1898,11 @@ export interface APIRequestContext {
   dispose(options?: { reason?: string }): Promise<void>;
 }
 
+/** Top-level `request` export matching `@playwright/test`'s `APIRequest`. */
+export interface APIRequest {
+  newContext(options?: APIRequestNewContextOptions): Promise<APIRequestContext>;
+}
+
 /** Options of `playwright.request.newContext()`; unset keys come from the test's `use`. */
 export interface APIRequestNewContextOptions {
   baseURL?: string;
@@ -2046,7 +2105,7 @@ export type DownloadReadStream = {
   destroy(error?: Error): any;
 };
 
-export interface LocatorAssertions {
+export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;
   toBeHidden(options?: TimeoutOption): Promise<void>;
@@ -2125,7 +2184,7 @@ export interface LocatorAssertions {
   toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
 }
 
-export interface PageAssertions {
+export interface PageAssertions extends Omit<ValueAssertions, 'not'> {
   readonly not: PageAssertions;
   toHaveURL(
     urlOrRegExp: string | RegExp | ((url: URL) => boolean),
@@ -2442,9 +2501,11 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   afterEach(
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ): void;
-  skip: TestType<Fixtures> & ((condition?: boolean, reason?: string) => void);
+  skip: TestType<Fixtures> &
+    ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
   only: TestType<Fixtures>;
-  fixme: TestType<Fixtures>;
+  fixme: TestType<Fixtures> &
+    ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
   /** Built-in options plus the option fixtures declared with `extend`; unknown keys are rejected. */
   use(options: PlayRightUseOptions & Partial<Omit<Fixtures, keyof BuiltinFixtures>>): void;
@@ -2485,5 +2546,6 @@ export declare const test: TestType<BuiltinFixtures>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export declare function mergeTests<T extends readonly TestType<any>[]>(...tests: T): TestType<MergedTestFixtures<T>>;
 export declare const devices: Record<string, PlayRightUseOptions>;
+export declare const request: APIRequest;
 export declare const selectors: Selectors;
 export declare function defineConfig(config: PlayRightConfig): PlayRightConfig;

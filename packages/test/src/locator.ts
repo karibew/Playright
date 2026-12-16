@@ -201,6 +201,385 @@ function isRetryableActionError(err: unknown): boolean {
   return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
 }
 
+/**
+ * Splits a Playwright selector on top-level `>>` combinators (outside quotes,
+ * parentheses, and brackets).
+ */
+function splitChainedSelector(selector: string): string[] {
+  const parts: string[] = [];
+  let br = 0;
+  let pr = 0;
+  let q = '';
+  let start = 0;
+  for (let i = 0; i < selector.length; i++) {
+    const c = selector[i];
+    if (q) {
+      if (c === '\\') i++;
+      else if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      continue;
+    }
+    if (c === '[') {
+      br++;
+      continue;
+    }
+    if (c === ']') {
+      if (br > 0) br--;
+      continue;
+    }
+    if (c === '(') {
+      pr++;
+      continue;
+    }
+    if (c === ')') {
+      if (pr > 0) pr--;
+      continue;
+    }
+    if (br === 0 && pr === 0 && c === '>' && selector[i + 1] === '>') {
+      const part = selector.slice(start, i).trim();
+      if (part) parts.push(part);
+      i++;
+      start = i + 1;
+    }
+  }
+  const tail = selector.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/** Parses `/pattern/flags` regex syntax used by Playwright `text=/.../` and `:has-text(/.../)`. */
+function parseSelectorRegex(raw: string): RegExp | null {
+  const s = raw.trim();
+  const m = s.match(/^\/((?:\\.|[^\\/])+)\/([gimsuyd]*)$/);
+  if (!m) return null;
+  try {
+    return new RegExp(m[1], m[2]);
+  } catch {
+    return null;
+  }
+}
+
+/** Returns true if `rest` contains any top-level CSS combinator (` `, `>`, `+`, `~`, `,`). */
+function hasTopLevelCombinator(rest: string): boolean {
+  let br = 0;
+  let pr = 0;
+  let q = '';
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i];
+    if (q) {
+      if (c === '\\') i++;
+      else if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") q = c;
+    else if (c === '[') br++;
+    else if (c === ']' && br > 0) br--;
+    else if (c === '(') pr++;
+    else if (c === ')' && pr > 0) pr--;
+    else if (br === 0 && pr === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~' || c === ',')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Parses a quoted or unquoted argument inside `:has-text(...)` / `:text(...)` / `text=...`. */
+function unquoteSelectorText(raw: string): { value: string; quoted: boolean } {
+  const s = raw.trim();
+  if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+    const quote = s[0];
+    let out = '';
+    for (let i = 1; i < s.length - 1; i++) {
+      if (s[i] === '\\' && i + 1 < s.length - 1) {
+        const next = s[++i];
+        out += next === 'n' ? '\n' : next === 't' ? '\t' : next === 'r' ? '\r' : next === quote ? quote : next;
+      } else {
+        out += s[i];
+      }
+    }
+    return { value: out, quoted: true };
+  }
+  return { value: s, quoted: false };
+}
+
+/**
+ * Extracts Playwright text pseudo-classes (`:has-text(...)`, `:text(...)`, `:text-is(...)`)
+ * from the trailing compound of a single CSS selector segment (never inside parentheses
+ * like `:not(...)` and never across comma-separated lists or ancestor combinators).
+ */
+function extractTextPseudos(segment: string): {
+  css: string;
+  pseudos: Array<{ kind: 'has-text' | 'text' | 'text-is'; value: string | RegExp }>;
+} {
+  // Bail out on top-level comma lists so `a:has-text("x"), b:has-text("y")` is not corrupted.
+  {
+    let br = 0;
+    let pr = 0;
+    let q = '';
+    for (let i = 0; i < segment.length; i++) {
+      const c = segment[i];
+      if (q) {
+        if (c === '\\') i++;
+        else if (c === q) q = '';
+        continue;
+      }
+      if (c === '\\') {
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'") q = c;
+      else if (c === '[') br++;
+      else if (c === ']' && br > 0) br--;
+      else if (c === '(') pr++;
+      else if (c === ')' && pr > 0) pr--;
+      else if (br === 0 && pr === 0 && c === ',') {
+        return { css: segment.trim(), pseudos: [] };
+      }
+    }
+  }
+
+  const pseudos: Array<{ kind: 'has-text' | 'text' | 'text-is'; value: string | RegExp }> = [];
+  let out = '';
+  let br = 0;
+  let pr = 0;
+  let q = '';
+  let i = 0;
+  while (i < segment.length) {
+    const c = segment[i];
+    if (q) {
+      out += c;
+      if (c === '\\' && i + 1 < segment.length) {
+        out += segment[++i];
+      } else if (c === q) {
+        q = '';
+      }
+      i++;
+      continue;
+    }
+    if (c === '\\' && i + 1 < segment.length) {
+      out += c + segment[++i];
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === '[') {
+      br++;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === ']') {
+      if (br > 0) br--;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === '(') {
+      pr++;
+      out += c;
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      if (pr > 0) pr--;
+      out += c;
+      i++;
+      continue;
+    }
+    if (br === 0 && pr === 0 && c === ':') {
+      let matched: 'has-text' | 'text-is' | 'text' | null = null;
+      let prefixLen = 0;
+      if (segment.startsWith(':has-text(', i)) {
+        matched = 'has-text';
+        prefixLen = ':has-text('.length;
+      } else if (segment.startsWith(':text-is(', i)) {
+        matched = 'text-is';
+        prefixLen = ':text-is('.length;
+      } else if (segment.startsWith(':text(', i)) {
+        matched = 'text';
+        prefixLen = ':text('.length;
+      }
+      if (matched) {
+        let j = i + prefixLen;
+        let depth = 1;
+        let pq = '';
+        while (j < segment.length && depth > 0) {
+          const pc = segment[j];
+          if (pq) {
+            if (pc === '\\') j++;
+            else if (pc === pq) pq = '';
+          } else if (pc === '"' || pc === "'") {
+            pq = pc;
+          } else if (pc === '(') {
+            depth++;
+          } else if (pc === ')') {
+            depth--;
+            if (depth === 0) break;
+          }
+          j++;
+        }
+        if (depth === 0) {
+          const rest = segment.slice(j + 1).trim();
+          if (!hasTopLevelCombinator(rest)) {
+            const inner = segment.slice(i + prefixLen, j);
+            const { value, quoted } = unquoteSelectorText(inner);
+            const regexVal = !quoted && matched !== 'text-is' ? parseSelectorRegex(inner) : null;
+            pseudos.push({ kind: matched, value: regexVal ?? value });
+            i = j + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out += c;
+    i++;
+  }
+  return { css: out.trim(), pseudos };
+}
+
+function parseNthMatchSegment(segment: string): { subSel: string; index: number } | null {
+  if (!segment.startsWith(':nth-match(') || !segment.endsWith(')')) return null;
+  // Verify the opening `(` at index 10 matches the final `)`.
+  let depth = 0;
+  let br = 0;
+  let q = '';
+  let commaIdx = -1;
+  for (let i = ':nth-match('.length - 1; i < segment.length; i++) {
+    const c = segment[i];
+    if (q) {
+      if (c === '\\') i++;
+      else if (c === q) q = '';
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      q = c;
+      continue;
+    }
+    if (c === '[') br++;
+    else if (c === ']' && br > 0) br--;
+    else if (c === '(') depth++;
+    else if (c === ')') {
+      depth--;
+      if (depth === 0 && i !== segment.length - 1) return null;
+    } else if (depth === 1 && br === 0 && c === ',') {
+      commaIdx = i;
+    }
+  }
+  if (depth !== 0 || commaIdx < 0) return null;
+  const subSel = segment.slice(':nth-match('.length, commaIdx).trim();
+  const idxOneBased = Number(segment.slice(commaIdx + 1, -1).trim());
+  if (!subSel || !Number.isInteger(idxOneBased) || idxOneBased < 1) return null;
+  return { subSel, index: idxOneBased - 1 };
+}
+
+/**
+ * Converts a Playwright selector string (supporting `>>` chaining, `:nth-match(sel, N)`,
+ * `:has-text(...)`, `:text(...)`, `:text-is(...)`, `text=...`, `xpath=...`, `nth=N`,
+ * `id=...`, `data-testid=...`, `data-test-id=...`, `data-test=...`, and `css=...`)
+ * into PlayRight `LocatorStepPayload[]`.
+ */
+export function selectorToSteps(rawSelector: string): LocatorStepPayload[] {
+  const trimmed = rawSelector.trim();
+  const parts = splitChainedSelector(trimmed);
+  if (parts.length === 0) {
+    return [{ kind: 'css', selector: rawSelector }];
+  }
+
+  const steps: LocatorStepPayload[] = [];
+  for (const part of parts) {
+    const nthMatch = parseNthMatchSegment(part);
+    if (nthMatch) {
+      steps.push(...selectorToSteps(nthMatch.subSel), { kind: 'nth', index: nthMatch.index });
+      continue;
+    }
+    if (part.startsWith('xpath=') || part.startsWith('//') || part.startsWith('..')) {
+      steps.push({
+        kind: 'x_path',
+        expression: part.startsWith('xpath=') ? part.slice(6) : part,
+      });
+      continue;
+    }
+    if (part.startsWith('nth=')) {
+      const rawIdx = part.slice(4).trim();
+      const idx = Math.trunc(Number(rawIdx));
+      if (rawIdx !== '' && Number.isFinite(idx)) {
+        steps.push({ kind: 'nth', index: idx });
+        continue;
+      }
+    }
+    const attrEngineMatch = part.match(/^(id|data-testid|data-test-id|data-test)=(.*)$/s);
+    if (attrEngineMatch) {
+      const attrName = attrEngineMatch[1];
+      const { value } = unquoteSelectorText(attrEngineMatch[2]);
+      steps.push({ kind: 'test_id', attribute: attrName, matcher: toStringMatcher(value, true) });
+      continue;
+    }
+    if (part.startsWith('text=')) {
+      const body = part.slice(5);
+      const { value, quoted } = unquoteSelectorText(body);
+      const regexVal = !quoted ? parseSelectorRegex(body) : null;
+      steps.push({
+        kind: 'text',
+        matcher: toStringMatcher(regexVal ?? value, quoted),
+        exact: quoted,
+      });
+      continue;
+    }
+    const cssPart = part.startsWith('css=') ? part.slice(4).trim() : part;
+    const { css, pseudos } = extractTextPseudos(cssPart);
+    if (pseudos.length === 0) {
+      steps.push({ kind: 'css', selector: cssPart });
+      continue;
+    }
+    const pseudoFilterMatcher = (p: { kind: 'has-text' | 'text' | 'text-is'; value: string | RegExp }) => {
+      if (p.kind === 'text-is' && typeof p.value === 'string') {
+        const escaped = p.value
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((tok) => tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+          .join('\\s+');
+        return toStringMatcher(new RegExp(`^\\s*${escaped}\\s*$`), true);
+      }
+      return toStringMatcher(p.value, false);
+    };
+    if (css) {
+      steps.push({ kind: 'css', selector: css });
+      for (const p of pseudos) {
+        steps.push({ kind: 'filter', has_text: pseudoFilterMatcher(p) });
+      }
+    } else {
+      const first = pseudos[0];
+      const exact = first.kind === 'text-is';
+      steps.push({
+        kind: 'text',
+        matcher: toStringMatcher(first.value, exact),
+        exact,
+      });
+      for (const p of pseudos.slice(1)) {
+        steps.push({ kind: 'filter', has_text: pseudoFilterMatcher(p) });
+      }
+    }
+  }
+  return steps;
+}
+
 export class LocatorImpl implements Locator {
   readonly [LOCATOR_BRAND] = true;
   readonly chain: LocatorChainPayload;
@@ -256,13 +635,10 @@ export class LocatorImpl implements Locator {
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
-    // As in Playwright, a selector starting with `//` or `..` is XPath (`..` is the parent).
-    let next: LocatorImpl = selector.startsWith('xpath=') || selector.startsWith('//') || selector.startsWith('..')
-      ? this.append({
-          kind: 'x_path',
-          expression: selector.startsWith('xpath=') ? selector.slice(6) : selector,
-        })
-      : this.append({ kind: 'css', selector });
+    let next: LocatorImpl = this;
+    for (const step of selectorToSteps(selector)) {
+      next = next.append(step);
+    }
     if (options) {
       next = next.filter(options) as LocatorImpl;
     }
@@ -402,7 +778,11 @@ export class LocatorImpl implements Locator {
   }
 
   nth(index: number): Locator {
-    return this.append({ kind: 'nth', index });
+    const n = Math.trunc(Number(index));
+    if (!Number.isFinite(n)) {
+      throw new TypeError(`locator.nth: expected a finite integer index, received ${String(index)}`);
+    }
+    return this.append({ kind: 'nth', index: n });
   }
 
   /** Tells the active test which locator failed, so reporters can name it. */

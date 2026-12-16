@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isTestAbortedError, type DaemonSocketClient } from './ipc.ts';
+import { selectorToSteps } from './locator.ts';
+import { serializeEvaluateArg } from './serializeArg.ts';
 import type {
   ClickOptions,
   ElementHandle,
@@ -510,10 +512,9 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
       return unwrapReturnByValue<R>(resp.data?.payload);
     }
     if (this.fallbackPage) {
-      const selfLit =
-        this.localValue === undefined ? 'undefined' : JSON.stringify(this.localValue);
+      const selfLit = serializeEvaluateArg(this.localValue);
       const serializedArgs =
-        arg !== undefined ? `${selfLit}, ${JSON.stringify(arg)}` : selfLit;
+        arg !== undefined ? `${selfLit}, ${serializeEvaluateArg(arg)}` : selfLit;
       return this.fallbackPage.evaluate<R>(`((${fnSrc})(${serializedArgs}))`);
     }
     throw new Error('JSHandle.evaluate: handle has no page host');
@@ -1334,11 +1335,13 @@ export async function queryHandleOnHost(
   selector: string,
   opts?: { parentHandleId?: string; frameId?: string; locator?: LocatorChainPayload }
 ): Promise<ElementHandle | null> {
+  const effectiveLocator =
+    opts?.locator ?? (!opts?.parentHandleId && selector ? { steps: selectorToSteps(selector) } : undefined);
   const resp = await host.client.send(host.sessionId, 'query_handle', {
     selector,
     parent_handle_id: opts?.parentHandleId,
     frame_id: opts?.frameId || undefined,
-    locator: opts?.locator,
+    locator: effectiveLocator,
   });
   const desc = resp.data?.payload as RemoteHandleDescriptor | null | undefined;
   if (!desc || !desc.handle_id || !desc.is_element) {
@@ -1352,11 +1355,13 @@ export async function queryHandlesOnHost(
   selector: string,
   opts?: { parentHandleId?: string; frameId?: string; locator?: LocatorChainPayload }
 ): Promise<ElementHandle[]> {
+  const effectiveLocator =
+    opts?.locator ?? (!opts?.parentHandleId && selector ? { steps: selectorToSteps(selector) } : undefined);
   const resp = await host.client.send(host.sessionId, 'query_handles', {
     selector,
     parent_handle_id: opts?.parentHandleId,
     frame_id: opts?.frameId || undefined,
-    locator: opts?.locator,
+    locator: effectiveLocator,
   });
   const list = (resp.data?.payload as RemoteHandleDescriptor[] | null | undefined) ?? [];
   const out: ElementHandle[] = [];

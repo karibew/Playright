@@ -122,6 +122,12 @@ export function fixtureParamNames(fn: unknown): string[] | null {
   return null;
 }
 
+export interface SkipCondition {
+  fn: (fixtures: Record<string, unknown>) => boolean;
+  reason?: string;
+  fixme?: boolean;
+}
+
 export interface RegisteredTest {
   id: number;
   title: string;
@@ -141,6 +147,7 @@ export interface RegisteredTest {
   afterEachHooks: Array<(fixtures: Record<string, unknown>, info: TestInfo) => Promise<void> | void>;
   beforeAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
   afterAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
+  skipConditions?: SkipCondition[];
   scopes: TestScopeHooks[];
   fn: (fixtures: Record<string, unknown>, testInfo: TestInfo) => Promise<void> | void;
   /** Innermost `describe.configure({ mode: 'serial' })` scope: a failure skips the rest. */
@@ -164,6 +171,7 @@ interface DescribeScope {
   afterEachHooks: RegisteredTest['afterEachHooks'];
   beforeAllHooks: RegisteredTest['beforeAllHooks'];
   afterAllHooks: RegisteredTest['afterAllHooks'];
+  skipConditions?: SkipCondition[];
   slow?: boolean;
   skip?: boolean;
   only?: boolean;
@@ -320,9 +328,11 @@ export interface TestType<Fixtures = BuiltinFixtures> {
   afterEach(
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ): void;
-  skip: TestType<Fixtures> & ((condition?: boolean, reason?: string) => void);
+  skip: TestType<Fixtures> &
+    ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
   only: TestType<Fixtures>;
-  fixme: TestType<Fixtures>;
+  fixme: TestType<Fixtures> &
+    ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
   /** Built-in options plus the option fixtures declared with `extend`; unknown keys are rejected. */
   use(options: PlayRightUseOptions & Partial<Omit<Fixtures, keyof BuiltinFixtures>>): void;
@@ -363,7 +373,7 @@ function buildTestFn<Fixtures>(
   mode: { skip?: boolean; only?: boolean; fixme?: boolean } = {}
 ): TestType<Fixtures> {
   const register = (
-    titleOrCond: string | boolean | undefined,
+    titleOrCond: string | boolean | ((fixtures: Fixtures) => boolean) | undefined,
     fnOrReasonOrDetails?:
       | ((fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void)
       | string
@@ -385,6 +395,20 @@ function buildTestFn<Fixtures>(
     }
     const reg = getRegistry();
     const scope = topScope();
+    if (typeof titleOrCond === 'function' && (mode.skip || mode.fixme)) {
+      if ((globalThis as Record<string, unknown>).__playrightActiveTestInfo) {
+        throw new Error(
+          `test.${mode.fixme ? 'fixme' : 'skip'}(callback) can only be called at file or describe scope, not inside a test body`
+        );
+      }
+      if (!scope.skipConditions) scope.skipConditions = [];
+      scope.skipConditions.push({
+        fn: titleOrCond as unknown as (fixtures: Record<string, unknown>) => boolean,
+        reason: typeof fnOrReason === 'string' ? fnOrReason : undefined,
+        fixme: !!mode.fixme,
+      });
+      return;
+    }
     if (typeof titleOrCond === 'boolean' || titleOrCond === undefined) {
       if (titleOrCond === true) {
         // Dynamic skip inside a test body
@@ -392,14 +416,15 @@ function buildTestFn<Fixtures>(
       }
       return;
     }
-    if (typeof fnOrReason !== 'function') {
-      throw new Error('test(title, fn) requires a test body function');
+    if (typeof titleOrCond !== 'string' || typeof fnOrReason !== 'function') {
+      throw new Error('test(title, fn) requires a test title string and a test body function');
     }
 
     const allBeforeEach = reg.scopeStack.flatMap((s) => s.beforeEachHooks);
     const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
     const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
     const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    const allSkipConditions = reg.scopeStack.flatMap((s) => s.skipConditions ?? []);
     const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
     const scopeFixme = reg.scopeStack.some((s) => !!s.fixme);
     const scopeOnly = reg.scopeStack.some((s) => !!s.only);
@@ -433,6 +458,7 @@ function buildTestFn<Fixtures>(
       afterEachHooks: allAfterEach,
       beforeAllHooks: allBeforeAll,
       afterAllHooks: allAfterAll,
+      skipConditions: allSkipConditions.length > 0 ? allSkipConditions : undefined,
       scopes,
       fn: fnOrReason as RegisteredTest['fn'],
       // The outermost serial group: a failure inside skips the rest of all of it, as Playwright does.
@@ -622,13 +648,13 @@ function buildTestFn<Fixtures>(
   });
 
   if (!mode.skip) {
-    fnObj.skip = buildTestFn<Fixtures>(customFixtures, { ...mode, skip: true }) as TestType<Fixtures> & ((condition?: boolean, reason?: string) => void);
+    fnObj.skip = buildTestFn<Fixtures>(customFixtures, { ...mode, skip: true }) as TestType<Fixtures>['skip'];
   }
   if (!mode.only) {
     fnObj.only = buildTestFn<Fixtures>(customFixtures, { ...mode, only: true });
   }
   if (!mode.fixme) {
-    fnObj.fixme = buildTestFn<Fixtures>(customFixtures, { ...mode, fixme: true });
+    fnObj.fixme = buildTestFn<Fixtures>(customFixtures, { ...mode, fixme: true }) as TestType<Fixtures>['fixme'];
   }
 
   return fnObj;

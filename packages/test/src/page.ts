@@ -35,6 +35,7 @@ import {
   raceTestAbort,
 } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
+import { serializeEvaluateArg } from './serializeArg.ts';
 import {
   buildScreenshotQuery,
   FrameLocatorImpl,
@@ -54,8 +55,10 @@ import type {
   AddScriptTagOptions,
   AddStyleTagOptions,
   APIRequestContext,
+  APIRequestNewContextOptions,
   APIRequestOptions,
   APIResponse,
+  ClickOptions,
   Clock,
   Frame,
   AriaRole,
@@ -77,6 +80,7 @@ import type {
   ForceTimeoutOptions,
   FrameLocator,
   Geolocation,
+  HoverOptions,
   JSHandle,
   Keyboard,
   LoadState,
@@ -85,6 +89,7 @@ import type {
   Mouse,
   Page,
   PdfOptions,
+  PressOptions,
   RecordHarOptions,
   Request,
   Response,
@@ -92,6 +97,7 @@ import type {
   RouteFromHAROptions,
   RouteFulfillOptions,
   ScreenshotOptions,
+  SelectOptionInput,
   BinaryBuffer,
   StorageState,
   StorageStateOptions,
@@ -294,7 +300,7 @@ async function resolveInitScriptSource<Arg = unknown>(
   arg?: Arg
 ): Promise<string> {
   if (typeof script === 'function') {
-    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''});`;
+    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''});`;
   }
   if (arg !== undefined) {
     throw new Error('addInitScript only accepts an argument when script is a function');
@@ -609,9 +615,9 @@ class WorkerImpl implements Worker {
     const wrapBox = typeof pageFunction === 'function';
     const rawExpr =
       typeof pageFunction === 'function'
-        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
         : arg !== undefined
-          ? `(${pageFunction})(${JSON.stringify(arg)})`
+          ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
     const expression = wrapBox
       ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
@@ -2198,9 +2204,102 @@ export class PageImpl implements Page {
     return new URL(target, this.baseURL).toString();
   }
 
-  /** Shorthand for `page.locator(selector).fill(value)`. */
-  async fill(selector: string, value: string, options?: TimeoutOption): Promise<void> {
-    await this.locator(selector).fill(value, options);
+  private targetLocator(selector: string, options?: { strict?: boolean }): Locator {
+    const loc = this.locator(selector);
+    return options?.strict ? loc : loc.first();
+  }
+
+  /** Shorthand for `page.locator(selector).fill(value)` (non-strict by default, matching Playwright). */
+  async fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).fill(value, options);
+  }
+
+  async click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).click(options);
+  }
+
+  async dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).dblclick(options);
+  }
+
+  async focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).focus(options);
+  }
+
+  async hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).hover(options);
+  }
+
+  async press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).press(key, options);
+  }
+
+  async check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).check(options);
+  }
+
+  async uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
+    await this.targetLocator(selector, options).uncheck(options);
+  }
+
+  async selectOption(
+    selector: string,
+    values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<string[]> {
+    return this.targetLocator(selector, options).selectOption(values === null ? [] : values, options);
+  }
+
+  async setInputFiles(
+    selector: string,
+    files: string | string[] | FilePayload | FilePayload[],
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void> {
+    await this.targetLocator(selector, options).setInputFiles(files, options);
+  }
+
+  async textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
+    return this.targetLocator(selector, options).textContent(options);
+  }
+
+  async innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
+    return this.targetLocator(selector, options).innerText(options);
+  }
+
+  async innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
+    return this.targetLocator(selector, options).innerHTML(options);
+  }
+
+  async getAttribute(selector: string, name: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
+    return this.targetLocator(selector, options).getAttribute(name, options);
+  }
+
+  async inputValue(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
+    return this.targetLocator(selector, options).inputValue(options);
+  }
+
+  async isVisible(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isVisible(options);
+  }
+
+  async isHidden(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isHidden(options);
+  }
+
+  async isEnabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isEnabled(options);
+  }
+
+  async isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isDisabled(options);
+  }
+
+  async isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isChecked(options);
+  }
+
+  async isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
+    return this.targetLocator(selector, options).isEditable(options);
   }
 
   /**
@@ -2349,9 +2448,9 @@ export class PageImpl implements Page {
     const wrapBox = typeof fn === 'function' || arg !== undefined;
     const rawExpr =
       typeof fn === 'function'
-        ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
         : arg !== undefined
-          ? `(${fn})(${JSON.stringify(arg)})`
+          ? `(${fn})(${serializeEvaluateArg(arg)})`
           : fn;
     const expression = wrapBox
       ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()`
@@ -2451,9 +2550,9 @@ export class PageImpl implements Page {
 
     const rawExpr =
       typeof pageFunction === 'function'
-        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? JSON.stringify(arg) : ''})`
+        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
         : arg !== undefined
-          ? `(${pageFunction})(${JSON.stringify(arg)})`
+          ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
 
     const expression = `(async () => {
@@ -2917,42 +3016,129 @@ ${rawExpr}
     }
   }
 
+  private isFatalPollError(err: unknown): boolean {
+    if (isTestAbortedError(err) || this.closed) return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return (
+      msg.includes('DaemonSocketClient is closed') ||
+      msg.includes('SESSION_NOT_FOUND') ||
+      msg.includes('Target closed') ||
+      msg.includes('Session closed')
+    );
+  }
+
   async waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
   ): Promise<void> {
     const timeout = this.resolveNavTimeout(options?.timeout);
-    if (typeof url === 'function') {
-      const start = Date.now();
-      while (Date.now() - start < timeout) {
+    const matcher =
+      typeof url === 'function'
+        ? (cur: string) => {
+            try {
+              return Boolean(url(new URL(cur)));
+            } catch {
+              return false;
+            }
+          }
+        : url instanceof RegExp
+          ? (() => {
+              const re = new RegExp(url.source, url.flags.replace(/g/g, ''));
+              return (cur: string) => re.test(cur);
+            })()
+          : (() => {
+              const re = globToRegex(this.resolveUrl(url));
+              return (cur: string) => re.test(cur);
+            })();
+
+    const start = Date.now();
+    let lastUrl = this.currentUrl;
+    while (true) {
+      if (this.closed) {
+        throw new Error('waitForURL: page was closed');
+      }
+      const remaining = Math.max(1, timeout - (Date.now() - start));
+      try {
         const resp = await this.client.send(this.sessionId, 'locator_query', {
           query: { query: 'page_url' },
+          timeout_ms: Math.min(5000, remaining),
         });
         const cur = String(resp.data?.payload ?? '');
         this.currentUrl = cur;
-        if (url(new URL(cur))) return;
-        await this.waitForTimeout(30);
+        lastUrl = cur;
+        if (matcher(cur)) return;
+      } catch (err) {
+        if (this.isFatalPollError(err)) throw err;
       }
-      throw new Error(`waitForURL timed out after ${timeout}ms`);
+      const left = timeout - (Date.now() - start);
+      if (left <= 0) {
+        throw new Error(`waitForURL timed out after ${timeout}ms (last URL: ${lastUrl})`);
+      }
+      await abortableDelay(Math.min(30, left));
     }
+  }
 
-    const expected =
-      url instanceof RegExp
-        ? {
-            match_kind: 'regex',
-            source: url.source,
-            flags: url.flags.replace(/g/g, ''),
-          }
-        : { match_kind: 'regex', source: globToRegex(this.resolveUrl(url)).source, flags: '' };
-    await this.client.send(this.sessionId, 'assert_page', {
-      assertion: { assert: 'to_have_url', expected },
-      negate: false,
-      timeout_ms: timeout,
-    });
-    const resp = await this.client.send(this.sessionId, 'locator_query', {
-      query: { query: 'page_url' },
-    });
-    this.currentUrl = String(resp.data?.payload ?? this.currentUrl);
+  async waitForNavigation(options?: {
+    url?: string | RegExp | ((url: URL) => boolean);
+    waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+    timeout?: number;
+  }): Promise<Response | null> {
+    const timeout = this.resolveNavTimeout(options?.timeout);
+    const waitUntil = options?.waitUntil ?? 'load';
+    const start = Date.now();
+    const awaitLoadIfNeeded = async () => {
+      if (waitUntil !== 'commit') {
+        const remaining = Math.max(100, timeout - (Date.now() - start));
+        await this.waitForLoadState(waitUntil, { timeout: remaining });
+      }
+    };
+    if (options?.url !== undefined) {
+      await this.waitForURL(options.url, { timeout });
+      await awaitLoadIfNeeded();
+      return null;
+    }
+    // Snapshot currentUrl synchronously before yielding so `Promise.all([page.waitForNavigation(), click()])`
+    // does not race and capture the post-navigation URL as `startUrl`.
+    let startUrl = this.currentUrl;
+    if (!startUrl) {
+      try {
+        const initResp = await this.client.send(this.sessionId, 'locator_query', {
+          query: { query: 'page_url' },
+          timeout_ms: Math.min(5000, timeout),
+        });
+        if (initResp.data?.payload) {
+          startUrl = String(initResp.data.payload);
+          this.currentUrl = startUrl;
+        }
+      } catch (err) {
+        if (this.isFatalPollError(err)) throw err;
+      }
+    }
+    while (true) {
+      if (this.closed) {
+        throw new Error('waitForNavigation: page was closed');
+      }
+      const remaining = Math.max(1, timeout - (Date.now() - start));
+      try {
+        const resp = await this.client.send(this.sessionId, 'locator_query', {
+          query: { query: 'page_url' },
+          timeout_ms: Math.min(5000, remaining),
+        });
+        const cur = String(resp.data?.payload ?? '');
+        this.currentUrl = cur;
+        if (cur && cur !== startUrl) {
+          await awaitLoadIfNeeded();
+          return null;
+        }
+      } catch (err) {
+        if (this.isFatalPollError(err)) throw err;
+      }
+      const left = timeout - (Date.now() - start);
+      if (left <= 0) {
+        throw new Error(`waitForNavigation timed out after ${timeout}ms`);
+      }
+      await abortableDelay(Math.min(30, left));
+    }
   }
 
   async waitForTimeout(timeout: number): Promise<void> {
@@ -5620,6 +5806,9 @@ export class APIRequestContextImpl implements APIRequestContext {
   }
 
   async storageState(options?: StorageStateOptions): Promise<StorageState> {
+    if (this.disposed !== null) {
+      throw new Error(`apiRequestContext.storageState: ${this.disposed}`);
+    }
     const state = await this.cookieStore.storageState(
       options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined
     );
@@ -5982,3 +6171,28 @@ instrumentApi(VideoImpl.prototype, 'video', undefined, [
   'markFailed',
   'isFinalized',
 ]);
+
+export async function createStandaloneRequestContext(
+  options: APIRequestNewContextOptions = {}
+): Promise<APIRequestContext> {
+  const jar = new CookieJar();
+  if (options.storageState) {
+    let state: StorageState | undefined;
+    if (typeof options.storageState === 'string') {
+      const raw = await fs.readFile(path.resolve(process.cwd(), options.storageState), 'utf8');
+      state = JSON.parse(raw) as StorageState;
+    } else {
+      state = options.storageState;
+    }
+    if (Array.isArray(state?.cookies)) {
+      jar.add(state.cookies);
+    }
+  }
+  return new APIRequestContextImpl({
+    baseURL: options.baseURL,
+    extraHTTPHeaders: options.extraHTTPHeaders,
+    ignoreHTTPSErrors: options.ignoreHTTPSErrors,
+    cookies: jarCookieStore(jar),
+    timeout: options.timeout,
+  });
+}

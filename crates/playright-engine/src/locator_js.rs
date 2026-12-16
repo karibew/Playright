@@ -1131,7 +1131,18 @@ function __prIsEnabled(el) {
 
 function __prIsChecked(el) {
   if (typeof el.checked === 'boolean') return el.checked;
-  return el.getAttribute('aria-checked') === 'true';
+  const ariaChecked = el.getAttribute('aria-checked');
+  if (ariaChecked !== null) return ariaChecked === 'true';
+  if (
+    !el.isContentEditable &&
+    !(el.matches && el.matches('a, input, textarea, button, select, option, optgroup, [role=link], [role=button], [role=checkbox], [role=radio]'))
+  ) {
+    const lbl = el.closest && el.closest('label');
+    if (lbl && lbl.control && typeof lbl.control.checked === 'boolean') {
+      return lbl.control.checked;
+    }
+  }
+  return false;
 }
 
 // Playwright's `:visible` pseudo-class in a CSS selector, which native `querySelectorAll`
@@ -1449,7 +1460,8 @@ function __prEvalStep(roots, step, scopeRoots) {
     case 'text': {
       const all = candidatesFromRoots(roots);
       const matching = all.filter(el => {
-        if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(el.tagName)) return false;
+        if (['HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TITLE'].includes(el.tagName)) return false;
+        if (el.closest && el.closest('head, template')) return false;
         return __prMatches(el.innerText || el.textContent || '', step.matcher, !!step.exact, !step.exact);
       });
       // Leaf-most filter: omit ancestor if a composed/Shadow DOM descendant also matches

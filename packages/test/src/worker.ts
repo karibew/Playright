@@ -761,7 +761,12 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
   const runnable = Object.keys(defs).filter((k) => !defs[k].isOption);
   const wanted = new Set<string>();
   let everything = false;
-  for (const fn of [t.fn, ...t.beforeEachHooks, ...t.afterEachHooks]) {
+  for (const fn of [
+    t.fn,
+    ...t.beforeEachHooks,
+    ...t.afterEachHooks,
+    ...(t.skipConditions ?? []).map((c) => c.fn),
+  ]) {
     const names = fixtureParamNames(fn);
     if (names === null) everything = true;
     else for (const n of names) wanted.add(n);
@@ -964,7 +969,18 @@ async function runWithFixtures(
       return;
     }
 
+    let skippedByCondition = false;
     const body = (async () => {
+      for (const cond of t.skipConditions ?? []) {
+        if (cond.fn(resolved)) {
+          skippedByCondition = true;
+          testInfo.annotations.push({
+            type: cond.fixme ? 'fixme' : 'skip',
+            ...(cond.reason ? { description: cond.reason } : {}),
+          });
+          throw new Error(`__PR_SKIP__:${cond.reason ?? ''}`);
+        }
+      }
       for (const hook of t.beforeEachHooks) {
         await hook(resolved, testInfo);
       }
@@ -996,11 +1012,13 @@ async function runWithFixtures(
           : primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:')
             ? 'skipped'
             : 'failed';
-      for (const hook of t.afterEachHooks) {
-        try {
-          await hook(resolved, testInfo);
-        } catch (hookErr) {
-          if (primaryError === null) primaryError = hookErr;
+      if (!skippedByCondition) {
+        for (const hook of t.afterEachHooks) {
+          try {
+            await hook(resolved, testInfo);
+          } catch (hookErr) {
+            if (primaryError === null) primaryError = hookErr;
+          }
         }
       }
     }
@@ -1168,6 +1186,7 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
     ? config.projects?.find((p) => p.name === baseProjectName)
     : undefined;
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
+  let loadErrors = 0;
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
     const reg = resetRegistry(absFile);
@@ -1213,20 +1232,32 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (job.listOnly) {
+        const msg = err instanceof Error ? (err.stack ?? err.message) : String(err);
+        process.stderr.write(`Error loading ${file}:\n${msg}\n`);
+        loadErrors++;
+      }
       counts[file] = 1;
       if (job.collectUnits) {
         units.push({ file, testIds: [] });
       }
     }
   }
+  if (job.listOnly && loadErrors > 0) {
+    throw new Error(`${loadErrors} test file(s) failed to load`);
+  }
+  const writeStdoutChunk = (chunk: string) =>
+    new Promise<void>((resolve, reject) => {
+      process.stdout.write(chunk, (err) => (err ? reject(err) : resolve()));
+    });
   if (job.listOnly) {
-    process.stdout.write(`\n__PR_COLLECT_TESTS__:${JSON.stringify(listed)}\n`);
+    await writeStdoutChunk(`\n__PR_COLLECT_TESTS__:${JSON.stringify(listed)}\n`);
   }
   if (job.collectUnits) {
-    process.stdout.write(`\n__PR_COLLECT_UNITS__:${JSON.stringify(units)}\n`);
+    await writeStdoutChunk(`\n__PR_COLLECT_UNITS__:${JSON.stringify(units)}\n`);
   }
-  process.stdout.write(`\n__PR_COLLECT__:${JSON.stringify(counts)}\n`);
+  await writeStdoutChunk(`\n__PR_COLLECT__:${JSON.stringify(counts)}\n`);
 }
 
 // For a single managed server, supply its origin or resolve a matching port-0
@@ -2356,9 +2387,27 @@ async function main(): Promise<void> {
 // Exit explicitly once the results are flushed: a timed-out test may have left timers or
 // sockets behind, and they must not keep the worker (and the whole run) alive.
 const exitWhenFlushed = (code: number) => {
-  process.stdout.write('', () => process.exit(code));
+  process.exitCode = code;
+  let exited = false;
+  const done = () => {
+    if (exited) return;
+    exited = true;
+    process.exit(code);
+  };
+  const flushStdout = () => {
+    if (!process.stdout.isTTY) {
+      process.stdout.end(done);
+    } else {
+      process.stdout.write('', done);
+    }
+  };
+  if (code !== 0 && !process.stderr.isTTY) {
+    process.stderr.write('', flushStdout);
+  } else {
+    flushStdout();
+  }
   // Should the runtime never call back, exit anyway.
-  const fallback = setTimeout(() => process.exit(code), 2000);
+  const fallback = setTimeout(done, 2000);
   (fallback as { unref?: () => void }).unref?.();
 };
 
