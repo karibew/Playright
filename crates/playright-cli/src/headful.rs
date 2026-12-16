@@ -16,6 +16,18 @@ use playright_protocol::ViewportConfig;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+pub(crate) fn is_headless_or_ci() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    {
+        return true;
+    }
+    std::env::var("CI")
+        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
 pub async fn run_auth_login(
     paths: &RuntimePaths,
     name: &str,

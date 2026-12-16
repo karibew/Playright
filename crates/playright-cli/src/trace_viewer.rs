@@ -1633,7 +1633,7 @@ pub async fn run_show_trace(opts: ShowTraceOpts) -> anyhow::Result<()> {
         println!("\n  Serving Trace Viewer at {bind_url}. Press Ctrl+C to quit.\n");
     }
 
-    if !opts.no_open && !is_headless_or_ci() {
+    if !opts.no_open && !crate::headful::is_headless_or_ci() {
         open_in_os_browser(&open_url);
     }
 
@@ -1868,23 +1868,6 @@ fn browser_open_url(host: &str, port: u16) -> String {
     } else {
         format_host_url(host, port)
     }
-}
-
-fn is_headless_or_ci() -> bool {
-    let ci = std::env::var("CI")
-        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    if ci {
-        return true;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_display {
-            return true;
-        }
-    }
-    false
 }
 
 fn open_in_os_browser(url: &str) {
