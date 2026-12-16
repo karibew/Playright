@@ -1982,7 +1982,9 @@ fn build_resolve_strict_locator_js_inner(
       for (const [px, py] of points) {{
         if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
         const hit = __prDeepElementFromPoint(px, py);
-        if (hit && (hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
+        // A native label forwards activation to its associated control, even as a sibling.
+        const associatedLabel = hit?.localName === 'label' && hit.control === el;
+        if (hit && (associatedLabel || hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
           readyPt = {{ x: px, y: py }};
           readyHit = hit;
           break;
@@ -1993,8 +1995,7 @@ fn build_resolve_strict_locator_js_inner(
         return {{ status: 'obscured', blocker: lastBlocker }};
       }}
       window.__pr_loc_target = el;
-      // An ancestor that takes the click for the element (a label over a hidden checkbox, a
-      // row under a `pointer-events: none` text): the hit target guard accepts that one too.
+      // The hit target guard also accepts the associated label or ancestor taking the click.
       window.__pr_loc_hit = (readyHit !== el && !__prComposedContains(el, readyHit)) ? readyHit : null;
       return {{ status: 'ready', x: readyPt.x, y: readyPt.y }};
     }}
