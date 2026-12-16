@@ -185,4 +185,34 @@ describe('top-level request, suite test.skip(callback), and expect(locator) sync
     expect({ ok: true }).toBeTruthy();
     expect({ ok: true }).toBeDefined();
   });
+
+  it('supports expect(promise).resolves and expect(promise).rejects', async () => {
+    await expect(Promise.resolve(undefined)).resolves.toBeUndefined();
+    await expect(Promise.resolve(42)).resolves.toBe(42);
+    await expect(Promise.resolve(42)).resolves.not.toBe(99);
+    await expect(Promise.reject(new Error('boom'))).rejects.toThrow('boom');
+    await expect(Promise.reject(new Error('boom'))).rejects.not.toThrow('other');
+
+    await assert.rejects(
+      () => expect(Promise.reject(new Error('nope'))).resolves.toBeUndefined(),
+      /promise rejected/
+    );
+    await assert.rejects(
+      () => expect(Promise.resolve('ok')).rejects.toThrow(),
+      /promise resolved/
+    );
+  });
+
+  it('registers test.fail(title, fn) and suite-level test.fail(callback, reason)', () => {
+    const reg = resetRegistry('virtual-fail-test.spec.ts');
+    test.describe('fail suite', () => {
+      test.fail('expected to fail', async () => {});
+      test.fail(({ browserName }) => browserName === 'webkit', 'known webkit issue');
+      test('conditional fail', async () => {});
+    });
+    assert.equal(reg.tests.length, 2);
+    assert.equal(reg.tests[0].expectedFail, true);
+    assert.equal(reg.tests[1].failConditions?.length, 1);
+    assert.equal(reg.tests[1].failConditions?.[0].reason, 'known webkit issue');
+  });
 });

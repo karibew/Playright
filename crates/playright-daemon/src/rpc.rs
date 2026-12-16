@@ -2297,7 +2297,9 @@ async fn dispatch_command(
                     ));
                 }
                 let mode = match action {
-                    LocatorActionKind::Press { .. } => LocatorMode::Keyboard,
+                    LocatorActionKind::Press { .. }
+                    | LocatorActionKind::PressSequentially { .. } => LocatorMode::Keyboard,
+                    LocatorActionKind::SetInputFiles { .. } => LocatorMode::Attached,
                     LocatorActionKind::Click { force: true, .. }
                     | LocatorActionKind::Check { force: true }
                     | LocatorActionKind::Uncheck { force: true }
@@ -2307,7 +2309,6 @@ async fn dispatch_command(
                     | LocatorActionKind::Blur
                     | LocatorActionKind::Tap { force: true, .. }
                     | LocatorActionKind::SelectText { force: true }
-                    | LocatorActionKind::SetInputFiles { .. }
                     | LocatorActionKind::DragTo { force: true, .. } => LocatorMode::Pointer { force: true },
                     _ => LocatorMode::Pointer { force: false },
                 };
@@ -2367,10 +2368,39 @@ async fn dispatch_command(
                             .map_err(CodedAppError::from_engine)?;
                     }
                     LocatorActionKind::PressSequentially { text, delay_ms } => {
-                        live.page
-                            .mouse_click(x, y, MouseButton::Left, 1)
+                        // Focus the target only if it is not already the active element so an
+                        // existing text selection (e.g. from `selectText()`) is preserved.
+                        let focused = live.page
+                            .eval_internal_json(
+                                r#"(() => {
+                                  const el = window.__pr_loc_target;
+                                  if (!el?.isConnected) return false;
+                                  const frames = [];
+                                  let f = el.ownerDocument?.defaultView?.frameElement;
+                                  while (f) {
+                                    frames.push(f);
+                                    f = f.ownerDocument?.defaultView?.frameElement;
+                                  }
+                                  frames.reverse();
+                                  for (const fr of frames) {
+                                    try { fr.focus?.(); } catch (_) {}
+                                  }
+                                  if (el.getRootNode().activeElement !== el) {
+                                    el.focus?.();
+                                  }
+                                  return el.isConnected;
+                                })()"#,
+                                false,
+                            )
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                        if focused.as_bool() != Some(true) {
+                            return Err(CodedAppError::simple(
+                                ErrorCode::InvalidRequest,
+                                "locator.pressSequentially could not focus the target element",
+                                false,
+                            ));
+                        }
                         live.page
                             .type_text(&text, delay_ms)
                             .await

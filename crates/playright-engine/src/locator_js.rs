@@ -1921,12 +1921,14 @@ fn build_resolve_strict_locator_js_inner(
     let chain_json = json!(chain);
     let force = matches!(mode, LocatorMode::Pointer { force: true });
     let keyboard = matches!(mode, LocatorMode::Keyboard);
+    let attached = matches!(mode, LocatorMode::Attached);
     format!(
         r#"(async () => {{
   {LOCATOR_RUNTIME_CORE}
   const CHAIN = {chain_json};
   const FORCE = {force};
   const KEYBOARD = {keyboard};
+  const ATTACHED = {attached};
   const TIMEOUT_MS = {timeout_ms};
   const SKIP_FRAME_WAIT = {skip_frame_wait};
   const nextFrame = () => new Promise(resolve => {{
@@ -1950,10 +1952,10 @@ fn build_resolve_strict_locator_js_inner(
     }}
     const el = matched[0];
     if (!el.isConnected) return {{ status: 'not_found' }};
-    if (!KEYBOARD) __prScrollIntoViewChain(el);
-    if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
+    if (!KEYBOARD && !ATTACHED) __prScrollIntoViewChain(el);
+    if (!ATTACHED && !__prIsVisible(el)) return {{ status: 'not_visible' }};
     if (KEYBOARD && !__prIsEnabled(el)) return {{ status: 'disabled' }};
-    if (!FORCE && !KEYBOARD) {{
+    if (!FORCE && !KEYBOARD && !ATTACHED) {{
       let r1;
       let r2;
       if (SKIP_FRAME_WAIT) {{

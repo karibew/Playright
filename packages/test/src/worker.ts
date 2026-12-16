@@ -766,6 +766,7 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
     ...t.beforeEachHooks,
     ...t.afterEachHooks,
     ...(t.skipConditions ?? []).map((c) => c.fn),
+    ...(t.failConditions ?? []).map((c) => c.fn),
   ]) {
     const names = fixtureParamNames(fn);
     if (names === null) everything = true;
@@ -970,6 +971,12 @@ async function runWithFixtures(
     }
 
     let skippedByCondition = false;
+    let expectedFail = Boolean(t.expectedFail);
+    (globalThis as Record<string, unknown>).__playrightActiveTestExpectedFail = null;
+    if (expectedFail) {
+      testInfo.expectedStatus = 'failed';
+      testInfo.annotations.push({ type: 'fail' });
+    }
     const body = (async () => {
       for (const cond of t.skipConditions ?? []) {
         if (cond.fn(resolved)) {
@@ -979,6 +986,16 @@ async function runWithFixtures(
             ...(cond.reason ? { description: cond.reason } : {}),
           });
           throw new Error(`__PR_SKIP__:${cond.reason ?? ''}`);
+        }
+      }
+      for (const cond of t.failConditions ?? []) {
+        if (cond.fn(resolved)) {
+          expectedFail = true;
+          testInfo.expectedStatus = 'failed';
+          testInfo.annotations.push({
+            type: 'fail',
+            ...(cond.reason ? { description: cond.reason } : {}),
+          });
         }
       }
       for (const hook of t.beforeEachHooks) {
@@ -1005,11 +1022,31 @@ async function runWithFixtures(
         if (stopped) liftTestAbort();
         else endTestAbortScope();
       }
+      const isExpectedFail =
+        expectedFail || Boolean((globalThis as Record<string, unknown>).__playrightActiveTestExpectedFail);
+      (globalThis as Record<string, unknown>).__playrightActiveTestExpectedFail = null;
+      const isSkipped =
+        primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:');
+      const activeExpectCtx = (globalThis as Record<string, unknown>).__playrightExpectContext as
+        | { softErrors?: Error[] }
+        | null
+        | undefined;
+      const hasSoftErrors = Boolean(activeExpectCtx?.softErrors && activeExpectCtx.softErrors.length > 0);
+      if (isExpectedFail && !isSkipped && !timedOut) {
+        if (primaryError === null && !hasSoftErrors) {
+          primaryError = new Error('Expected to fail, but passed.');
+        } else {
+          primaryError = null;
+          if (activeExpectCtx?.softErrors) {
+            activeExpectCtx.softErrors.length = 0;
+          }
+        }
+      }
       testInfo.status = timedOut
         ? 'timedOut'
         : primaryError === null
           ? 'passed'
-          : primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:')
+          : isSkipped
             ? 'skipped'
             : 'failed';
       if (!skippedByCondition) {

@@ -881,6 +881,8 @@ export interface Locator {
   first(): Locator;
   last(): Locator;
   nth(index: number): Locator;
+  /** Returns the `Page` this locator belongs to. */
+  page(): Page;
 
   click(options?: ClickOptions): Promise<void>;
   dblclick(options?: ClickOptions): Promise<void>;
@@ -2105,7 +2107,7 @@ export type DownloadReadStream = {
   destroy(error?: Error): any;
 };
 
-export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {
+export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'> {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;
   toBeHidden(options?: TimeoutOption): Promise<void>;
@@ -2184,7 +2186,7 @@ export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {
   toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
 }
 
-export interface PageAssertions extends Omit<ValueAssertions, 'not'> {
+export interface PageAssertions extends Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'> {
   readonly not: PageAssertions;
   toHaveURL(
     urlOrRegExp: string | RegExp | ((url: URL) => boolean),
@@ -2212,6 +2214,8 @@ export interface PageAssertions extends Omit<ValueAssertions, 'not'> {
 
 export interface ValueAssertions {
   readonly not: ValueAssertions;
+  readonly resolves: PromiseValueAssertions;
+  readonly rejects: PromiseValueAssertions;
   toBe(expected: unknown): void;
   toEqual(expected: unknown): void;
   toStrictEqual(expected: unknown): void;
@@ -2296,6 +2300,15 @@ export interface PollValueAssertions {
   toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
+}
+
+export interface PromiseValueAssertions extends Omit<PollValueAssertions, 'not'> {
+  readonly not: PromiseValueAssertions;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): Promise<void>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrowError(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): Promise<void>;
+  toBeOK(): Promise<void>;
 }
 
 export interface MatcherReturnType {
@@ -2505,6 +2518,8 @@ export interface TestType<Fixtures = BuiltinFixtures> {
     ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
   only: TestType<Fixtures>;
   fixme: TestType<Fixtures> &
+    ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
+  fail: TestType<Fixtures> &
     ((condition?: boolean | ((fixtures: Fixtures) => boolean), reason?: string) => void);
   step<T>(title: string, body: () => Promise<T>): Promise<T>;
   /** Built-in options plus the option fixtures declared with `extend`; unknown keys are rejected. */

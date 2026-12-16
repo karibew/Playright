@@ -591,6 +591,8 @@ export class LocatorImpl implements Locator {
   readonly onUrlUpdate?: (url: string) => void;
   readonly handlerHooks?: LocatorHandlerHooks;
   readonly handleHost?: HandleHost;
+  readonly ownerPage?: Page;
+  readonly hasExplicitTimeout?: () => boolean;
 
   get defaultTimeout(): number {
     return typeof this.defaultTimeoutProvider === 'function'
@@ -607,7 +609,9 @@ export class LocatorImpl implements Locator {
     beforeAction?: () => Promise<void>,
     onUrlUpdate?: (url: string) => void,
     handlerHooks?: LocatorHandlerHooks,
-    handleHost?: HandleHost
+    handleHost?: HandleHost,
+    ownerPage?: Page,
+    hasExplicitTimeout?: () => boolean
   ) {
     this.client = client;
     this.sessionId = sessionId;
@@ -618,6 +622,8 @@ export class LocatorImpl implements Locator {
     this.onUrlUpdate = onUrlUpdate;
     this.handlerHooks = handlerHooks;
     this.handleHost = handleHost;
+    this.ownerPage = ownerPage;
+    this.hasExplicitTimeout = hasExplicitTimeout;
   }
 
   private append(step: LocatorStepPayload): LocatorImpl {
@@ -630,8 +636,17 @@ export class LocatorImpl implements Locator {
       this.beforeAction,
       this.onUrlUpdate,
       this.handlerHooks,
-      this.handleHost
+      this.handleHost,
+      this.ownerPage,
+      this.hasExplicitTimeout
     );
+  }
+
+  page(): Page {
+    if (!this.ownerPage) {
+      throw new Error('locator.page(): locator is not associated with a Page');
+    }
+    return this.ownerPage;
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {
@@ -1328,7 +1343,20 @@ export class LocatorImpl implements Locator {
           `locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`
         );
     }
-    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    let rawTimeout = options?.timeout;
+    if (rawTimeout === undefined) {
+      if (this.hasExplicitTimeout?.()) {
+        rawTimeout = this.defaultTimeout;
+      } else {
+        const activeInfo = (globalThis as Record<string, unknown>).__playrightActiveTestInfo as
+          | { timeout?: number }
+          | undefined;
+        rawTimeout =
+          typeof activeInfo?.timeout === 'number' && activeInfo.timeout > 0
+            ? Math.max(this.defaultTimeout, activeInfo.timeout)
+            : this.defaultTimeout;
+      }
+    }
     const timeout = rawTimeout === 0 ? 300_000 : rawTimeout;
     await this.client
       .send(this.sessionId, 'assert_locator', {
@@ -1458,7 +1486,9 @@ export class FrameLocatorImpl implements FrameLocator {
       this.frameOwner.beforeAction,
       this.frameOwner.onUrlUpdate,
       this.frameOwner.handlerHooks,
-      this.frameOwner.handleHost
+      this.frameOwner.handleHost,
+      this.frameOwner.ownerPage,
+      this.frameOwner.hasExplicitTimeout
     );
   }
 

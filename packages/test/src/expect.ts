@@ -617,7 +617,7 @@ function resolveAriaSnapshotPath(name: string | undefined, ctx: ActiveExpectCont
   return path.join(specDir, snapshotDir, specBase, ...segments);
 }
 
-export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {
+export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'> {
   readonly not: LocatorAssertions;
   toBeVisible(options?: TimeoutOption): Promise<void>;
   toBeHidden(options?: TimeoutOption): Promise<void>;
@@ -696,7 +696,7 @@ export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {
   toPassAccessibilityAudit(options?: AccessibilityAuditOptions): Promise<void>;
 }
 
-export interface PageAssertions extends Omit<ValueAssertions, 'not'> {
+export interface PageAssertions extends Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'> {
   readonly not: PageAssertions;
   toHaveURL(
     urlOrRegExp: string | RegExp | ((url: URL) => boolean),
@@ -724,6 +724,8 @@ export interface PageAssertions extends Omit<ValueAssertions, 'not'> {
 
 export interface ValueAssertions {
   readonly not: ValueAssertions;
+  readonly resolves: PromiseValueAssertions;
+  readonly rejects: PromiseValueAssertions;
   toBe(expected: unknown): void;
   toEqual(expected: unknown): void;
   toStrictEqual(expected: unknown): void;
@@ -808,6 +810,15 @@ export interface PollValueAssertions {
   toHaveProperty(keyPath: string | Array<string | number>, value?: unknown): Promise<void>;
   toMatchObject(expected: Record<string, unknown> | unknown[]): Promise<void>;
   toContainEqual(expected: unknown): Promise<void>;
+}
+
+export interface PromiseValueAssertions extends Omit<PollValueAssertions, 'not'> {
+  readonly not: PromiseValueAssertions;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): Promise<void>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  toThrowError(expected?: string | RegExp | Error | (new (...args: any[]) => unknown)): Promise<void>;
+  toBeOK(): Promise<void>;
 }
 
 function makeLocatorAssertions(
@@ -896,11 +907,11 @@ function makeLocatorAssertions(
   const rawValueBase = makeValueAssertions(loc, negate, soft, false, {}) as unknown as Record<string, unknown>;
   const valueBase: Record<string, unknown> = {};
   for (const k of Object.keys(rawValueBase)) {
-    if (k !== 'not') valueBase[k] = rawValueBase[k];
+    if (k !== 'not' && k !== 'resolves' && k !== 'rejects') valueBase[k] = rawValueBase[k];
   }
   return attachCustomMatchers(
     {
-      ...(valueBase as unknown as Omit<ValueAssertions, 'not'>),
+      ...(valueBase as unknown as Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'>),
       get not() {
         return makeLocatorAssertions(loc, !negate, soft, customMatchers);
       },
@@ -1330,11 +1341,11 @@ function makePageAssertions(
   const rawValueBase = makeValueAssertions(page, negate, soft, false, {}) as unknown as Record<string, unknown>;
   const valueBase: Record<string, unknown> = {};
   for (const k of Object.keys(rawValueBase)) {
-    if (k !== 'not') valueBase[k] = rawValueBase[k];
+    if (k !== 'not' && k !== 'resolves' && k !== 'rejects') valueBase[k] = rawValueBase[k];
   }
   return attachCustomMatchers(
     {
-      ...(valueBase as unknown as Omit<ValueAssertions, 'not'>),
+      ...(valueBase as unknown as Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'>),
       get not() {
         return makePageAssertions(page, !negate, soft, customMatchers);
       },
@@ -1687,10 +1698,71 @@ function makeValueAssertions(
     }
   };
 
+  const makePromiseAssertions = (
+    mode: 'resolves' | 'rejects',
+    pNegate: boolean
+  ): PromiseValueAssertions => {
+    const target: Record<string, unknown> = {};
+    return new Proxy(target, {
+      get(_t, prop) {
+        if (prop === 'then') return undefined;
+        if (prop === 'not') {
+          return makePromiseAssertions(mode, !pNegate);
+        }
+        if (typeof prop !== 'string') return undefined;
+        return async (...args: unknown[]) => {
+          let settledVal: unknown;
+          let didReject = false;
+          try {
+            settledVal = await actual;
+          } catch (err) {
+            didReject = true;
+            settledVal = err;
+          }
+          if (mode === 'resolves' && didReject) {
+            handleSoftOrThrow(
+              new Error(`expect(promise).resolves.${prop}() failed: promise rejected with ${fmtValue(settledVal)}`),
+              soft
+            );
+            return;
+          }
+          if (mode === 'rejects' && !didReject) {
+            handleSoftOrThrow(
+              new Error(`expect(promise).rejects.${prop}() failed: promise resolved with ${fmtValue(settledVal)}`),
+              soft
+            );
+            return;
+          }
+          const subject =
+            mode === 'rejects' && (prop === 'toThrow' || prop === 'toThrowError')
+              ? () => {
+                  throw settledVal;
+                }
+              : settledVal;
+          const inner = makeValueAssertions(subject, pNegate, soft, false, customMatchers) as unknown as Record<
+            string,
+            unknown
+          >;
+          const fn = inner[prop];
+          if (typeof fn !== 'function') {
+            throw new TypeError(`expect(promise).${mode}.${prop} is not a function`);
+          }
+          await (fn as (...a: unknown[]) => unknown)(...args);
+        };
+      },
+    }) as unknown as PromiseValueAssertions;
+  };
+
   return attachCustomMatchers(
     {
       get not() {
         return makeValueAssertions(actual, !negate, soft, inPoll, customMatchers);
+      },
+      get resolves() {
+        return makePromiseAssertions('resolves', negate);
+      },
+      get rejects() {
+        return makePromiseAssertions('rejects', negate);
       },
     toBe(expected) {
       equality('toBe', expected, Object.is(actual, expected));
