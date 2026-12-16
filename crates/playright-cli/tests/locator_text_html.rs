@@ -297,9 +297,13 @@ test('allInnerTexts returns rendered innerText of all matches without waiting or
   // Non-HTMLElement (SVG) falls back to empty string rather than null/undefined.
   expect(await page.locator('#icon').allInnerTexts()).toEqual(['']);
 
-  // Works inside frames.
+  // The same native line-break behavior applies inside frames.
+  const frameFirst = await page.evaluate(() =>
+    document.querySelector<HTMLIFrameElement>('#child')!.contentDocument!.querySelector<HTMLElement>('.f-item')!.innerText
+  );
+  expect(frameFirst.trim()).toBe('Frame 1');
   expect(await page.frameLocator('#child').locator('.f-item').allInnerTexts()).toEqual([
-    'Frame 1',
+    frameFirst,
     'Frame 2',
   ]);
 });

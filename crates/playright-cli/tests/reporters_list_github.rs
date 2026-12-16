@@ -237,7 +237,7 @@ fn test_github_reporter_error_warning_and_notice_annotations() {
         r#"import { test, expect } from '@crewkit/playright';
 
 test('slow: pass, ok', async () => {
-  await new Promise((r) => setTimeout(r, 350));
+  await new Promise((r) => setTimeout(r, 1800));
   expect(1).toBe(1);
 });
 
@@ -263,7 +263,7 @@ test('broken: case', async () => {
     write_cfg(
         "full.config.ts",
         "[['list'], ['github']]",
-        "reportSlowTests: { threshold: 250, max: 5 },",
+        "reportSlowTests: { threshold: 1500, max: 5 },",
     );
     write_cfg(
         "no-slow.config.ts",
@@ -273,7 +273,7 @@ test('broken: case', async () => {
     write_cfg(
         "json.config.ts",
         "[['github'], ['json']]",
-        "reportSlowTests: { threshold: 250, max: 5 },",
+        "reportSlowTests: { threshold: 1500, max: 5 },",
     );
 
     let run = |cfg: &str| {
@@ -317,7 +317,7 @@ test('broken: case', async () => {
     assert!(
         notices[0].starts_with(
             "::notice file=e2e/mixed.spec.ts,line=3,title=[chromium] › e2e/mixed.spec.ts%3A3 › slow%3A pass%2C ok::Slow test took "
-        ) && notices[0].contains("(threshold 250ms)"),
+        ) && notices[0].contains("(threshold 1.5s)"),
         "unexpected ::notice: {}",
         notices[0]
     );

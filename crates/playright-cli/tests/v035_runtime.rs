@@ -243,6 +243,7 @@ impl RunnerEnv {
             .current_dir(&self.project_dir)
             .env("PLAYRIGHT_RUNTIME_DIR", &self.runtime_dir)
             .env("PLAYRIGHT_MAX_HOT_TABS", "6")
+            .env("PLAYRIGHT_MAX_WORKERS", "2")
             .env("PLAYRIGHT_FREEZE_SECS", "600")
             .env("PLAYRIGHT_HIBERNATE_SECS", "600")
             .env_remove("PLAYRIGHT_SESSION")
