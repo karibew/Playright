@@ -499,10 +499,8 @@ fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     }
     let (scheme, rest) = if let Some(r) = raw.strip_prefix("http://") {
         ("http", r)
-    } else if let Some(r) = raw.strip_prefix("https://") {
-        ("https", r)
     } else {
-        return None;
+        ("https", raw.strip_prefix("https://")?)
     };
     let slash_idx = rest.find('/');
     let query_idx = rest.find('?');
