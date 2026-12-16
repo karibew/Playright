@@ -79,7 +79,7 @@ fn start_server() -> String {
                         ("200 OK", "image/png", PIXEL_PNG.to_vec())
                     }
                     "/slow-pixel.png" => {
-                        std::thread::sleep(Duration::from_millis(2000));
+                        std::thread::sleep(Duration::from_secs(4));
                         ("200 OK", "image/png", PIXEL_PNG.to_vec())
                     }
                     "/hang-pixel.png" => {
@@ -277,7 +277,6 @@ test('inline scripts, DOMContentLoaded, and load waitUntil semantics', async ({{
 }});
 
 test('waitUntil domcontentloaded and commit return before slow subresources', async ({{ page }}) => {{
-  const t0 = Date.now();
   await page.setContent(`<!doctype html>
     <html>
       <body>
@@ -290,13 +289,11 @@ test('waitUntil domcontentloaded and commit return before slow subresources', as
         </script>
       </body>
     </html>`, {{ waitUntil: 'domcontentloaded', timeout: 5000 }});
-  const elapsed = Date.now() - t0;
+  // Check the actual load state instead of timing the WebKit IPC round trip.
+  expect(await page.evaluate(() => document.images[0].complete)).toBe(false);
 
   await expect(page.locator('#dcl-flag')).toHaveText('dcl-ready');
-  // The image takes 2000ms; domcontentloaded must resolve well before that.
-  expect(elapsed).toBeLessThan(1500);
 
-  const t1 = Date.now();
   await page.setContent(`<!doctype html>
     <html>
       <body>
@@ -304,9 +301,8 @@ test('waitUntil domcontentloaded and commit return before slow subresources', as
         <img src="${{BASE}}/slow-pixel.png" />
       </body>
     </html>`, {{ waitUntil: 'commit', timeout: 5000 }});
-  const commitElapsed = Date.now() - t1;
+  expect(await page.evaluate(() => document.images[0].complete)).toBe(false);
   await expect(page.locator('#committed')).toHaveText('ok');
-  expect(commitElapsed).toBeLessThan(1500);
 }});
 
 test('timeout rejects when load event does not fire in time', async ({{ page }}) => {{

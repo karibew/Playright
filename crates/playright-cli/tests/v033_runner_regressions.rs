@@ -471,7 +471,12 @@ test.describe('locale', () => {{
     }});
     await plainContext.close();
     expect(nativeHints).not.toBeNull();
-    expect(derivedHints.platformVersion).toBe(nativeHints.platformVersion);
+    // Linux headless shells can omit the native hint. The about:blank fallback then
+    // supplies the host kernel version, as required by the CDP metadata contract.
+    const expectedVersion = process.platform === 'linux' && !nativeHints.platformVersion
+      ? (await import('node:os')).release().match(/^\d+\.\d+\.\d+/)?.[0]
+      : nativeHints.platformVersion;
+    expect(derivedHints.platformVersion).toBe(expectedVersion);
     const nonGrease = (list: Array<{{ brand: string }}>) =>
       list.map((b) => b.brand).filter((b) => !/not.*brand/i.test(b)).sort();
     expect(nonGrease(derivedHints.brands)).toEqual(nonGrease(nativeHints.brands));

@@ -1280,7 +1280,7 @@ pub async fn run_review_command(opts: ReviewCmdOpts) -> anyhow::Result<()> {
 
     let env_no_open = std::env::var("PLAYRIGHT_REVIEW_NO_OPEN")
         .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    if !opts.no_open && !env_no_open && !is_headless_or_ci() {
+    if !opts.no_open && !env_no_open && !crate::headful::is_headless_or_ci() {
         open_in_os_browser(&open_url);
     }
 
@@ -2032,23 +2032,6 @@ fn browser_open_url(host: &str, port: u16) -> String {
     } else {
         format_host_url(host, port)
     }
-}
-
-fn is_headless_or_ci() -> bool {
-    let ci = std::env::var("CI")
-        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
-    if ci {
-        return true;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_display {
-            return true;
-        }
-    }
-    false
 }
 
 fn open_in_os_browser(url: &str) {

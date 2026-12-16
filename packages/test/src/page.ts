@@ -3929,6 +3929,7 @@ ${rawExpr}
     if (this.closed) return null;
     try {
       const query = buildScreenshotQuery({ type: 'jpeg', quality: 60 });
+      query.trace_frame = true;
       const resp = await this.client.send(this.sessionId, 'locator_query', {
         query,
         timeout_ms: 2000,
@@ -4827,10 +4828,11 @@ export class BrowserContextImpl implements BrowserContext {
       await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
     }
     this.attachAllForwardersToPage(child, true);
+    // Resolve one-shot page waiters before starting a poll that could claim a later popup.
+    this.emit('page', child);
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
     }
-    this.emit('page', child);
     return child;
   }
 
@@ -4942,10 +4944,10 @@ export class BrowserContextImpl implements BrowserContext {
     if (this.primaryDeferred) {
       this.primaryDeferred = false;
       this.attachAllForwardersToPage(this.primaryPage, false);
+      this.emit('page', this.primaryPage);
       if (this.hasPageWaiters()) {
         this.primaryPage.ensurePopupLoop();
       }
-      this.emit('page', this.primaryPage);
       return this.primaryPage;
     }
     const resp = await this.primaryPage.client.send(

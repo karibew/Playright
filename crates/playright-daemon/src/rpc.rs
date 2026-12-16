@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use playright_engine::{
     ActionPointResult, CaptureOptions, CookieRecord, EngineError, HibernatedTabState, HitTarget,
+    LocatorMode,
 };
 use playright_protocol::framing::{
     decode_frame_slice, read_handshake, read_raw_frame_bytes, write_frame, WireFormat,
@@ -440,7 +441,7 @@ where
                     tokio::time::sleep(pause).await;
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let ap = page
-                        .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+                        .resolve_strict_locator_for_action(locator, LocatorMode::Pointer { force }, left.as_millis() as u64)
                         .await
                         .map_err(CodedAppError::from_engine)?;
                     at = action_point(ap, locator)?;
@@ -472,7 +473,7 @@ where
         tokio::time::sleep(pause).await;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let ap = page
-            .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+            .resolve_strict_locator_for_action(locator, LocatorMode::Pointer { force }, left.as_millis() as u64)
             .await
             .map_err(CodedAppError::from_engine)?;
         at = action_point(ap, locator)?;
@@ -1450,6 +1451,21 @@ async fn dispatch_command(
                 }
                 // `page.keyboard.press()` in Playwright waits for nothing after the key.
                 let navigation_mode = crate::settle::is_navigation_mode(opts.settle_mode.as_deref());
+                if navigation_mode && !opts.snap && opts.target.is_none()
+                    && entry.pinned && entry.session_id.starts_with("test-")
+                {
+                    // The SDK only consumes the URL. Evaluating location, title or overlays
+                    // here can block on a provisional navigation started by the key.
+                    if let Some((url, _)) = live.page.committed_url().await {
+                        entry.url = url;
+                        entry.sync_meta();
+                    }
+                    let mut capsule = build_cached_capsule(&entry, started.elapsed().as_millis() as u64);
+                    capsule.rehydrated = rehydrated;
+                    capsule.refs.clear();
+                    capsule.raw_frame_path = None;
+                    return Ok(ResponsePayload::Capsule(capsule));
+                }
                 let settle = match navigation_mode {
                     true => crate::settle::SettleOutcome { settled: true, warning: None },
                     false => wait_for_smart_settle(
@@ -2280,23 +2296,25 @@ async fn dispatch_command(
                         false,
                     ));
                 }
-                let force = matches!(
-                    action,
+                let mode = match action {
+                    LocatorActionKind::Press { .. } => LocatorMode::Keyboard,
                     LocatorActionKind::Click { force: true, .. }
-                        | LocatorActionKind::Check { force: true }
-                        | LocatorActionKind::Uncheck { force: true }
-                        | LocatorActionKind::Hover { force: true, .. }
-                        | LocatorActionKind::ScrollIntoView
-                        | LocatorActionKind::Focus
-                        | LocatorActionKind::Blur
-                        | LocatorActionKind::Tap { force: true, .. }
-                        | LocatorActionKind::SelectText { force: true }
-                        | LocatorActionKind::SetInputFiles { .. }
-                        | LocatorActionKind::DragTo { force: true, .. }
-                );
+                    | LocatorActionKind::Check { force: true }
+                    | LocatorActionKind::Uncheck { force: true }
+                    | LocatorActionKind::Hover { force: true, .. }
+                    | LocatorActionKind::ScrollIntoView
+                    | LocatorActionKind::Focus
+                    | LocatorActionKind::Blur
+                    | LocatorActionKind::Tap { force: true, .. }
+                    | LocatorActionKind::SelectText { force: true }
+                    | LocatorActionKind::SetInputFiles { .. }
+                    | LocatorActionKind::DragTo { force: true, .. } => LocatorMode::Pointer { force: true },
+                    _ => LocatorMode::Pointer { force: false },
+                };
+                let force = matches!(mode, LocatorMode::Pointer { force: true });
                 let ap = live
                     .page
-                    .resolve_strict_locator_for_action(&locator, force, timeout)
+                    .resolve_strict_locator_for_action(&locator, mode, timeout)
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 let (x, y, bnid) = action_point(ap, &locator)?;
@@ -2348,17 +2366,6 @@ async fn dispatch_command(
                             .await
                             .map_err(CodedAppError::from_engine)?;
                     }
-                    LocatorActionKind::Press { key } => {
-                        live.page
-                            .mouse_click(x, y, MouseButton::Left, 1)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                        live.page
-                            .key_press(&key)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                        should_settle = true;
-                    }
                     LocatorActionKind::PressSequentially { text, delay_ms } => {
                         live.page
                             .mouse_click(x, y, MouseButton::Left, 1)
@@ -2397,12 +2404,12 @@ async fn dispatch_command(
                         .await
                         .map_err(CodedAppError::from_engine)?;
                     }
-                    LocatorActionKind::Focus => {
-                        live.page
+                    LocatorActionKind::Focus | LocatorActionKind::Press { .. } => {
+                        let focused = live.page
                             .eval_internal_json(
                                 r#"(() => {
                                   const el = window.__pr_loc_target;
-                                  if (!el) return false;
+                                  if (!el?.isConnected) return false;
                                   const frames = [];
                                   let f = el.ownerDocument?.defaultView?.frameElement;
                                   while (f) {
@@ -2414,12 +2421,26 @@ async fn dispatch_command(
                                     try { fr.focus?.(); } catch (_) {}
                                   }
                                   el.focus?.();
-                                  return true;
+                                  return el.isConnected && el.getRootNode().activeElement === el;
                                 })()"#,
                                 false,
                             )
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                        if let LocatorActionKind::Press { key } = action {
+                            if focused.as_bool() != Some(true) {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::InvalidRequest,
+                                    "locator.press could not focus the target element",
+                                    false,
+                                ));
+                            }
+                            live.page
+                                .key_press(&key)
+                                .await
+                                .map_err(CodedAppError::from_engine)?;
+                            should_settle = true;
+                        }
                     }
                     LocatorActionKind::Blur => {
                         live.page
@@ -2538,7 +2559,7 @@ async fn dispatch_command(
                         let drag_res: Result<(), CodedAppError> = async {
                             let ap_dst = live
                                 .page
-                                .resolve_strict_locator_for_action(&target, force, timeout)
+                                .resolve_strict_locator_for_action(&target, LocatorMode::Pointer { force }, timeout)
                                 .await
                                 .map_err(CodedAppError::from_engine)?;
                             let (tx, ty) = match ap_dst {
@@ -2830,6 +2851,7 @@ async fn dispatch_command(
                     animations,
                     caret,
                     scale,
+                    trace_frame,
                 } = query
                 {
                     if quality.is_some()
@@ -2862,6 +2884,7 @@ async fn dispatch_command(
                             false,
                         ));
                     }
+                    let jpeg_quality = quality.unwrap_or(80);
                     let parsed_mask_color = match mask_color.as_deref() {
                         Some(color) => parse_css_color(color).map_err(|e| {
                             CodedAppError::simple(ErrorCode::InvalidRequest, e.to_string(), false)
@@ -2914,8 +2937,30 @@ async fn dispatch_command(
                             .await;
                     }
 
-                    let capture_result: Result<(Option<CropRect>, Vec<CropRect>, _), CodedAppError> =
+                    enum Capture {
+                        TraceJpeg(String),
+                        Frame(Option<CropRect>, Vec<CropRect>, playright_engine::CapturedFrame),
+                    }
+                    let capture_result: Result<Capture, CodedAppError> =
                         async {
+                            // Avoid PNG decoding and JPEG re-encoding under the session lock.
+                            // Never bypass transformations such as masking or cropping.
+                            if trace_frame
+                                && image_type == playright_protocol::ScreenshotImageType::Jpeg
+                                && !full_page
+                                && locator.is_none()
+                                && clip.is_none()
+                                && mask.is_empty()
+                                && scale == playright_protocol::ScreenshotScale::Device
+                            {
+                                if let Some(data) = live.page
+                                    .capture_trace_jpeg(jpeg_quality)
+                                    .await
+                                    .map_err(CodedAppError::from_engine)?
+                                {
+                                    return Ok(Capture::TraceJpeg(data));
+                                }
+                            }
                             let crop = if let Some(ref loc) = locator {
                                 let boxes = live
                                     .page
@@ -2972,7 +3017,7 @@ async fn dispatch_command(
                                 .await
                                 .map_err(CodedAppError::from_engine)?;
 
-                            Ok((crop, masks, raw_frame))
+                            Ok(Capture::Frame(crop, masks, raw_frame))
                         }
                         .await;
 
@@ -3000,12 +3045,19 @@ async fn dispatch_command(
                             .await;
                     }
 
-                    let (crop, masks, raw_frame) = capture_result?;
+                    let (crop, masks, raw_frame) = match capture_result? {
+                        Capture::TraceJpeg(data) => {
+                            return Ok(ResponsePayload::QueryResult(serde_json::json!({
+                                "base64": data,
+                            })));
+                        }
+                        Capture::Frame(crop, masks, frame) => (crop, masks, frame),
+                    };
                     let encoding = match image_type {
                         playright_protocol::ScreenshotImageType::Png => ScreenshotEncoding::Png,
                         playright_protocol::ScreenshotImageType::Jpeg => {
                             ScreenshotEncoding::Jpeg {
-                                quality: quality.unwrap_or(80),
+                                quality: jpeg_quality,
                             }
                         }
                     };

@@ -437,14 +437,17 @@ async fn reader_loop(
                 )
             };
             if n > 0 {
-                buf.extend_from_slice(&chunk[..n as usize]);
-                while let Some(nul_pos) = buf.iter().position(|&b| b == 0) {
-                    let frame: Vec<u8> = buf.drain(..=nul_pos).collect();
-                    let json_slice = &frame[..frame.len() - 1];
-                    if !json_slice.is_empty() {
-                        dispatch_incoming(json_slice, &pending, &events_tx, &main_frame_urls).await;
+                // Only scan new bytes. A large response can span hundreds of pipe reads.
+                let mut unread = &chunk[..n as usize];
+                while let Some(end) = unread.iter().position(|&b| b == 0) {
+                    buf.extend_from_slice(&unread[..end]);
+                    if !buf.is_empty() {
+                        dispatch_incoming(&buf, &pending, &events_tx, &main_frame_urls).await;
+                        buf.clear();
                     }
+                    unread = &unread[end + 1..];
                 }
+                buf.extend_from_slice(unread);
             } else if n == 0 {
                 debug!("CDP pipe reached EOF");
                 alive.store(false, Ordering::Relaxed);

@@ -385,9 +385,9 @@ async fn p4_1_watch_mission_control_dashboard_and_remote_actions() {
         .recv_timeout(Duration::from_secs(5))
         .expect("watch should print tokenized URL");
 
-    // 1. Unauthenticated access must return 403
+    // 1. Unauthenticated access must return 401
     let (unauth_code, _, _) = http_req(watch_port, "GET", "/api/overview", None, None).await;
-    assert_eq!(unauth_code, 403, "expected 403 without token");
+    assert_eq!(unauth_code, 401, "expected 401 without token");
 
     // 2. Authenticated overview lists mc-demo with last_frame_path
     let (ov_code, _, ov_body) =
@@ -481,7 +481,7 @@ async fn p4_1_watch_mission_control_dashboard_and_remote_actions() {
     let code_str = exp_json["data"]["payload"]["code"].as_str().unwrap_or("");
     assert!(code_str.contains("@crewkit/playright"), "{exp_json}");
 
-    println!("[PASS P4-1] Mission Control (`playright watch`): 403 auth gate, WebP streaming, remote click_at, auth_save, and export_test passed");
+    println!("[PASS P4-1] Mission Control (`playright watch`): 401 auth gate, WebP streaming, remote click_at, auth_save, and export_test passed");
 }
 
 #[tokio::test]
@@ -753,7 +753,7 @@ async fn p4_4_beton_phase4_security_headful_and_sdk_regressions() {
         Some(payload.clone()),
     )
     .await;
-    assert_eq!(cookie_only_code, 403, "cookie-only POST /api/action must be rejected");
+    assert_eq!(cookie_only_code, 401, "cookie-only POST /api/action must be rejected");
 
     let (bad_origin_code, _, _) = http_req_raw(
         watch_port,

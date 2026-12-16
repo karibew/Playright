@@ -451,6 +451,7 @@ test('passing test discards trace', async ({ page }) => {
 
 test('failing test retains trace', async ({ page }) => {
   await page.goto('/page');
+  await page.locator('#btn').click();
   await expect(page.locator('#title')).toHaveText('Wrong Title', { timeout: 500 });
 });
 "#,
@@ -475,8 +476,22 @@ test('failing test retains trace', async ({ page }) => {
         "only failing tests should retain trace.zip, found: {traces:?}"
     );
     for t in &traces {
-        let bytes = std::fs::read(t).unwrap();
-        assert!(bytes.starts_with(&ZIP_MAGIC));
+        let (_viewer, addr) = spawn_show_trace(&env, t);
+        let (status, _, body) = http_get_raw(&addr, "/trace.json");
+        assert_eq!(status, 200);
+        let trace: Value = serde_json::from_slice(&body).unwrap();
+        assert!(trace["actions"].as_array().unwrap().iter().any(|action| {
+            action["apiName"] == "locator.click" && action["locator"] == r##"locator("#btn")"##
+        }));
+        assert!(!trace["snapshots"].as_array().unwrap().is_empty());
+        let frame = &trace["frames"][0];
+        let (status, _, bytes) = http_get_raw(&addr, frame["resourceUrl"].as_str().unwrap());
+        assert_eq!(status, 200);
+        let jpeg = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+        if trace["metadata"]["browserName"] == "chromium" {
+            assert_eq!(frame["width"], jpeg.width());
+            assert_eq!(frame["height"], jpeg.height());
+        }
     }
 
     // Verify JSON report attaches `trace` only on failed tests.
@@ -718,4 +733,41 @@ fn show_trace_ai_prompt_redacts_secrets_preserves_v7_and_blocks_dns_rebinding() 
     assert!(legacy_ai["markdown"]
         .as_str()
         .is_some_and(|m| m.contains("Legacy v7") && m.contains("page.goto")));
+}
+
+/// #170: use a relative budget on an idle machine, outside of timing-sensitive CI.
+#[test]
+#[ignore = "Chromium tracing performance comparison"]
+fn retain_on_failure_interaction_cost() {
+    let measure = |mode: &str| {
+        let env = RunnerEnv::new("cost", "http://localhost", "", &format!("trace: '{mode}'"));
+        env.write(
+            "tests/cost.spec.ts",
+            r#"
+import { test, expect } from '@crewkit/playright';
+test('repeated interactions', async ({ page }) => {
+  await page.setContent('<button onclick="this.textContent++">0</button>');
+  const button = page.getByRole('button');
+  for (let i = 1; i <= 40; i++) {
+    await button.click();
+    await expect(button).toHaveText(String(i));
+  }
+});
+"#,
+        );
+        let report = env.test_json(&["--project", "chromium"]);
+        assert_eq!(report["stats"]["passed"], 1, "{report}");
+        assert!(find_trace_zips(&env.project_dir.join("test-results")).is_empty());
+        report["tests"][0]["durationMs"].as_u64().unwrap()
+    };
+    let mut off = [0; 3];
+    let mut retained = [0; 3];
+    for i in 0..3 {
+        off[i] = measure("off");
+        retained[i] = measure("retain-on-failure");
+    }
+    off.sort_unstable();
+    retained.sort_unstable();
+    eprintln!("off {off:?} ms, retain-on-failure {retained:?} ms");
+    assert!(retained[1] < 2 * off[1], "tracing doubled interaction time");
 }

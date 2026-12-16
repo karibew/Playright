@@ -30,7 +30,7 @@ mod macos {
         ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
         ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
         EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, HitGuard,
-        InteractiveElementRaw, LifecycleState, NavigationOutcome, NavigationSignals,
+        InteractiveElementRaw, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignals,
         OriginStorageSnapshot, ScreencastFrame, ScrollSnapshot, SettleStateSnapshot,
     };
     use playright_protocol::{
@@ -736,11 +736,11 @@ mod macos {
         async fn resolve_strict_locator_for_action(
             &self,
             chain: &LocatorChain,
-            force: bool,
+            mode: LocatorMode,
             timeout_ms: u64,
         ) -> Result<ActionPointResult, EngineError> {
             self.inner
-                .resolve_strict_locator_for_action(chain, force, timeout_ms)
+                .resolve_strict_locator_for_action(chain, mode, timeout_ms)
                 .await
         }
 

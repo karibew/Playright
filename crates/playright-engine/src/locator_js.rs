@@ -1,3 +1,4 @@
+use crate::LocatorMode;
 use playright_protocol::{
     LocatorAssertionKind, LocatorChain, LocatorQueryKind, PageAssertionKind,
 };
@@ -1887,30 +1888,33 @@ function __prAriaRender(root) {
 
 pub fn build_resolve_strict_locator_js(
     chain: &LocatorChain,
-    force: bool,
+    mode: LocatorMode,
     timeout_ms: u64,
 ) -> String {
-    build_resolve_strict_locator_js_inner(chain, force, timeout_ms, false)
+    build_resolve_strict_locator_js_inner(chain, mode, timeout_ms, false)
 }
 
 /// Single-shot strict locator resolution that avoids in-page `setTimeout` / `requestAnimationFrame` /
 /// `MutationObserver`, used when page scripts are disabled (`javaScriptEnabled: false`).
-pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, force: bool) -> String {
-    build_resolve_strict_locator_js_inner(chain, force, 0, true)
+pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, mode: LocatorMode) -> String {
+    build_resolve_strict_locator_js_inner(chain, mode, 0, true)
 }
 
 fn build_resolve_strict_locator_js_inner(
     chain: &LocatorChain,
-    force: bool,
+    mode: LocatorMode,
     timeout_ms: u64,
     skip_frame_wait: bool,
 ) -> String {
     let chain_json = json!(chain);
+    let force = matches!(mode, LocatorMode::Pointer { force: true });
+    let keyboard = matches!(mode, LocatorMode::Keyboard);
     format!(
         r#"(async () => {{
   {LOCATOR_RUNTIME_CORE}
   const CHAIN = {chain_json};
   const FORCE = {force};
+  const KEYBOARD = {keyboard};
   const TIMEOUT_MS = {timeout_ms};
   const SKIP_FRAME_WAIT = {skip_frame_wait};
   const nextFrame = () => new Promise(resolve => {{
@@ -1934,9 +1938,10 @@ fn build_resolve_strict_locator_js_inner(
     }}
     const el = matched[0];
     if (!el.isConnected) return {{ status: 'not_found' }};
-    __prScrollIntoViewChain(el);
+    if (!KEYBOARD) __prScrollIntoViewChain(el);
     if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
-    if (!FORCE) {{
+    if (KEYBOARD && !__prIsEnabled(el)) return {{ status: 'disabled' }};
+    if (!FORCE && !KEYBOARD) {{
       let r1;
       let r2;
       if (SKIP_FRAME_WAIT) {{
@@ -1977,7 +1982,9 @@ fn build_resolve_strict_locator_js_inner(
       for (const [px, py] of points) {{
         if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
         const hit = __prDeepElementFromPoint(px, py);
-        if (hit && (hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
+        // A native label forwards activation to its associated control, even as a sibling.
+        const associatedLabel = hit?.localName === 'label' && hit.control === el;
+        if (hit && (associatedLabel || hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
           readyPt = {{ x: px, y: py }};
           readyHit = hit;
           break;
@@ -1988,8 +1995,7 @@ fn build_resolve_strict_locator_js_inner(
         return {{ status: 'obscured', blocker: lastBlocker }};
       }}
       window.__pr_loc_target = el;
-      // An ancestor that takes the click for the element (a label over a hidden checkbox, a
-      // row under a `pointer-events: none` text): the hit target guard accepts that one too.
+      // The hit target guard also accepts the associated label or ancestor taking the click.
       window.__pr_loc_hit = (readyHit !== el && !__prComposedContains(el, readyHit)) ? readyHit : null;
       return {{ status: 'ready', x: readyPt.x, y: readyPt.y }};
     }}

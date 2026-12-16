@@ -11,7 +11,7 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, HitGuard, HitTarget,
-    InteractiveElementRaw, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals,
+    InteractiveElementRaw, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignal, NavigationSignals,
     OriginStorageSnapshot, ScreencastFrame, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
@@ -946,6 +946,8 @@ impl BrowserEngine for ChromiumEngine {
         };
 
         ctx.apply_viewport(&opts.viewport).await?;
+        // Advertise touch support without converting mouse input to touch.
+        // tap() dispatches touch events explicitly and click() needs mouse events.
         if ctx.has_touch {
             ctx.conn
                 .call(
@@ -954,17 +956,6 @@ impl BrowserEngine for ChromiumEngine {
                     Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
                 )
                 .await?;
-            let _ = ctx
-                .conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Emulation.setEmitTouchEventsForMouse",
-                    Some(json!({
-                        "enabled": true,
-                        "configuration": if ctx.is_mobile { "mobile" } else { "desktop" },
-                    })),
-                )
-                .await;
         }
         if let Some(ref ua) = ctx.user_agent {
             ctx.conn
@@ -1584,17 +1575,6 @@ impl ChromiumContext {
                     Some(&cdp_session_id),
                     "Emulation.setTouchEmulationEnabled",
                     Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
-                )
-                .await;
-            let _ = self
-                .conn
-                .call(
-                    Some(&cdp_session_id),
-                    "Emulation.setEmitTouchEventsForMouse",
-                    Some(json!({
-                        "enabled": true,
-                        "configuration": if self.is_mobile { "mobile" } else { "desktop" },
-                    })),
                 )
                 .await;
         }
@@ -4105,6 +4085,19 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn capture_trace_jpeg(&self, quality: u8) -> Result<Option<String>, EngineError> {
+        self.ensure_active_target().await;
+        let result = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.captureScreenshot",
+                Some(json!({ "format": "jpeg", "quality": quality, "fromSurface": true })),
+            )
+            .await?;
+        Ok(result["data"].as_str().map(str::to_owned))
+    }
+
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
         self.ensure_active_target().await;
         let vp = self.viewport.lock().await.clone();
@@ -4696,11 +4689,11 @@ impl EnginePage for ChromiumPage {
     async fn resolve_strict_locator_for_action(
         &self,
         chain: &LocatorChain,
-        force: bool,
+        mode: LocatorMode,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
-            let script = build_resolve_strict_locator_sync_js(chain, force);
+            let script = build_resolve_strict_locator_sync_js(chain, mode);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_val = json!({ "status": "not_found" });
             loop {
@@ -4727,7 +4720,7 @@ impl EnginePage for ChromiumPage {
         } else {
             match self
                 .eval_with_nav_retry(timeout_ms, |rem| {
-                    build_resolve_strict_locator_js(chain, force, rem)
+                    build_resolve_strict_locator_js(chain, mode, rem)
                 })
                 .await
             {

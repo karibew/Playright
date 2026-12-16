@@ -351,3 +351,30 @@ test('locator.tap rejects without hasTouch and dispatches touch events with hasT
         ],
     );
 }
+
+#[test]
+fn locator_click_with_touch_enabled() {
+    let env = RunnerEnv::new("touch-click", "http://localhost");
+    env.write(
+        "tests/touch-click.spec.ts",
+        r#"
+import { test, expect } from '@crewkit/playright';
+
+test.use({ hasTouch: true });
+
+test('locator.click remains a mouse click with hasTouch', async ({ page, context }) => {
+  for (const p of [page, await context.newPage()]) {
+    await p.setContent(`<button onclick="this.textContent='ok'"
+      onpointerdown="this.dataset.pointer=event.pointerType">Add</button>`);
+    const button = p.getByRole('button');
+    await expect(button).toBeVisible();
+    await button.click();
+    await expect(button).toHaveText('ok');
+    await expect(button).toHaveAttribute('data-pointer', 'mouse');
+  }
+});
+"#,
+    );
+    let report = env.test_json(&["tests/touch-click.spec.ts", "--project", "chromium"]);
+    assert_eq!(report["tests"][0]["status"], "passed", "{report:#}");
+}
